@@ -13,7 +13,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from eva.cognition.independent_material import SPLITS
-from eva.cognition.daily_wire_exposure import CHECK, FORMAT, literal
+from eva.cognition.daily_wire_exposure import CHECK, FORMAT, literal, typed_atoms
 from eva.kernel import canonical, digest
 from eva.learning import Task, input_signature
 from eva.perception.example_manifest import parse_table, unique
@@ -28,22 +28,78 @@ def bounded_json(path, limit):
     return json.loads(payload, object_pairs_hook=unique), hashlib.sha256(payload).hexdigest()
 
 
+STANDING_SCOPE = "standing-domain/1"
+LEGACY_SCOPE = "typed-total-function/1"
+
+
+def domain_references(policy):
+    """Semantic kinds a generated-domain policy authorizes, in policy order.
+
+    A standing-domain/1 policy names meaning kinds (``references``, or a
+    single ``reference``); it never enumerates research source IDs or the
+    learner's free-text operation wording, so an unknown source or a new
+    phrasing of the same meaning still matches.  Legacy policies keep their
+    single reference plus the enumerated checks in matching_reference().
+    """
+    refs = policy.get("references")
+    if refs is None:
+        refs = [policy.get("reference")]
+    if (not isinstance(refs, list) or not refs or len(refs) > 64
+            or any(not isinstance(ref, str) for ref in refs)):
+        return []
+    return list(dict.fromkeys(refs))
+
+
+def matching_reference(policy, row):
+    """The one authorized semantic kind this request falls under, or None.
+
+    Acceptance stays exact: the (criterion, input_type, output_type) triple
+    must equal a pre-approved reference triple, the operation must be stated,
+    and every cited source must be a well-formed source ID (existence in the
+    learner's store is checked learner-side before the request is made and
+    again before material is accepted).  Only the legacy scope additionally
+    requires the operation wording and source IDs to have been enumerated in
+    advance.
+    """
+    from daily_material_author import REFERENCES, HEX
+    try:
+        task = row["task"]
+        sources = row["sources"]
+        if (not isinstance(task.get("operation"), str) or not task["operation"].strip()
+                or len(task["operation"]) > 500
+                or not isinstance(sources, list) or not sources
+                or any(not isinstance(h, str) or not HEX.fullmatch(h) for h in sources)):
+            return None
+        triple = (task["criterion"], task["input_type"], task["output_type"])
+        matches = [ref for ref in domain_references(policy)
+                   if REFERENCES.get(ref) == triple]
+        if len(matches) != 1:
+            return None
+        if policy.get("scope") == LEGACY_SCOPE:
+            if (task["operation"] not in policy.get("operations", [])
+                    or not set(sources) <= set(policy.get("approved_sources", []))):
+                return None
+        elif policy.get("scope") != STANDING_SCOPE:
+            return None
+        return matches[0]
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
 def generate_domain(policy,row,root,tmp):
     """A standing domain is a signed scope for semantics, never an individual dataset."""
     from daily_material_author import REFERENCES,HEX,exact
     from eva.cognition.daily_wire_exposure import typed_atoms
     import hmac
     task=row["task"]
-    ref=policy["reference"]
-    criterion,source,target=REFERENCES[ref]
-    if ((task["criterion"],task["input_type"],task["output_type"])!=(criterion,source,target)
-        or not task.get("operation") or task["operation"] not in policy["operations"]
-        or not row["sources"] or not set(row["sources"])<=set(policy["approved_sources"])):
+    ref=matching_reference(policy,row)
+    if ref is None:
         return None
-    if (not all(HEX.fullmatch(h) for h in row["sources"]) or not isinstance(policy["operations"],list)
-        or policy["metric"]!="existing-protected-lab/1" or policy["generation"]!="bounded-disjoint/1"
+    criterion,source,target=REFERENCES[ref]
+    if (policy["metric"]!="existing-protected-lab/1" or policy["generation"]!="bounded-disjoint/1"
         or policy["exposure_inventory"]!="stopped-wire/1" or not policy["basis"].strip()
-        or policy["scope"]!="typed-total-function/1"):
+        or policy["scope"] not in (STANDING_SCOPE,LEGACY_SCOPE)
+        or (policy["scope"]==LEGACY_SCOPE and not isinstance(policy.get("operations"),list))):
         raise PermissionError("unsupported_method_authority")
     # Three separately enrolled entropy sources. No learner answer, program, model
     # or material file participates in computing labels.
@@ -161,7 +217,98 @@ def reviewed_material(root, reviewer, row):
         return None
 
 
-def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_dir=None, reviewer=None):
+OUTSIDE_TRIPLE = "criterion_triple_outside_approved_references"
+SUPPLY_NOTICE_FORMAT = "eva-independent-supply-notice/1"
+
+
+def supply_reason(row, compatible=False, unavailable_exposure=False):
+    """Why this request cannot be supplied right now, as a stable code.
+
+    A triple outside the pre-approved references is a definitive
+    non-acceptance for generated supply, not a transient shortage; the
+    learner is told so (signed notice) and holds the request instead of
+    waiting indefinitely.  Material arriving later can still revive it.
+    """
+    from daily_material_author import REFERENCES
+    task = row.get("task") or {}
+    if (task.get("criterion"), task.get("input_type"), task.get("output_type")) \
+            not in set(REFERENCES.values()):
+        return OUTSIDE_TRIPLE
+    if unavailable_exposure:
+        return "evaluation_wire_unavailable_or_overlap"
+    if compatible:
+        return "approved_material_consumed"
+    return "no_approved_match"
+
+
+def generated_draft(row, domains, exposure_path, draft_dir):
+    """Author one unsigned generated-domain draft for the separate reviewer.
+
+    The issuer never attests its own generated material: the draft goes to a
+    reviewer-owned directory and only a reviewer-signed envelope in
+    reviewed_dir can turn it into issued material on a later emit() pass.
+    Returns a reason code, or None when no domain covers this request.
+    """
+    import tempfile
+    seen_refs = set()
+    for policy, records_root in domains:
+        ref = matching_reference(policy, row)
+        if ref is None or ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        try:
+            exposure, _ = bounded_json(exposure_path, 650_000)
+            if (exposure.get("format") != FORMAT or exposure["identity"] != row["identity"]
+                    or row["id"] not in exposure["requests"]
+                    or type(exposure["calls"]) is not int or exposure["calls"] < 1):
+                return "evaluation_wire_unavailable_or_overlap"
+            with tempfile.TemporaryDirectory() as scratch:
+                tmp = Path(scratch)
+                resolved = generate_domain(policy, row, records_root, tmp)
+                if resolved is None:
+                    continue
+                (tmp / "snapshot.json").write_text(canonical(exposure), encoding="utf8")
+                resolved["exposure_inventory"] = dict(
+                    file="snapshot.json", sha256=digest(exposure), kind=FORMAT)
+                path = tmp / "resolved.json"
+                path.write_text(canonical(resolved), encoding="utf8")
+                from daily_training_supply import propose
+                item, receipt = propose(row, tmp, path, digest(resolved))
+            draft_dir.mkdir(parents=True, exist_ok=True)
+            publish(draft_dir / (row["id"] + ".draft.json"), {
+                "format": "eva-daily-generated-draft/1", "request": row["id"],
+                "identity": row["identity"], "reference": ref,
+                "candidate_sha256": receipt["candidate_sha256"],
+                "draft": item, "receipt": receipt})
+            return "generated_draft_awaiting_review"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return str(exc) if type(exc) is ValueError and str(exc) in {
+                "input_overlap_or_exposure", "bank_separation",
+                "input_generation_exhausted", "method_input_type"} \
+                else "generated_domain_unavailable"
+    return None
+
+
+def publish_supply_notice(inbox, private, row, reason):
+    """Signed non-acceptance notice; carries no material and no answers."""
+    path = inbox / (row["id"] + ".supply.json")
+    try:
+        existing, _ = bounded_json(path, 32_000)
+        notice = existing.get("notice") or {}
+        if (notice.get("request") == row["id"] and notice.get("reason") == reason
+                and notice.get("identity") == row["identity"]):
+            return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    notice = {"format": SUPPLY_NOTICE_FORMAT, "request": row["id"],
+              "identity": row["identity"], "state": "held", "reason": reason,
+              "at": datetime.now(timezone.utc).isoformat()}
+    publish(path, {"notice": notice,
+                   "signature": private.sign(canonical(notice).encode()).hex()})
+
+
+def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_dir=None, reviewer=None,
+         generated_domains=(), draft_dir=None):
     ready, _ = bounded_json(requests, 650_000)
     if ready.get("format") != "eva-evaluation-requests/1":
         raise ValueError("unknown_request_catalogue")
@@ -182,7 +329,19 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
             protected = [*material["holdout"]["rows"], *material["replay"]["rows"]]
             if "comparison" in item:
                 protected.extend(item["comparison"]["data"]["rows"])
-            return not any(literal(item[0]) in fields or digest(input_signature(item[0])) in seen for item in protected)
+            for pair in protected:
+                value = pair[0]
+                if digest(input_signature(value)) in seen:
+                    return False
+                if isinstance(value, str):
+                    if literal(value) in fields:
+                        return False
+                elif (actual.get("typed_capture") != "bounded-atoms/1"
+                        or typed_atoms(value) & fields):
+                    # Non-text inputs need the typed-atom capture; without it
+                    # exposure cannot be ruled out and supply must not issue.
+                    return False
+            return True
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False
     new = waiting = 0
@@ -226,14 +385,24 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                     break
                 if bundle is None:
                     waiting += 1
+                    reason = supply_reason(row, compatible, unavailable_exposure)
+                    if reason == OUTSIDE_TRIPLE:
+                        # Definitive non-acceptance is recorded back to the
+                        # learner, signed, so it holds instead of waiting.
+                        publish_supply_notice(inbox, private, row, reason)
+                    elif draft_dir is not None and generated_domains:
+                        drafted = generated_draft(
+                            row, generated_domains,
+                            requests.parent / "evaluation-exposure.json", draft_dir)
+                        if drafted:
+                            reason = drafted
                     if review_queue is not None:
                         # Only proposal metadata; this file conveys no approval or evaluation answers.
                         unresolved[ident] = {"request": ident, "identity": row["identity"],
                             "research_sources": row["sources"],
                             "task": {key: row["task"][key] for key in ("dataset", "criterion", "input_type", "output_type")},
                             "state": "requires_independent_review",
-                            "reason": ("evaluation_wire_unavailable_or_overlap" if unavailable_exposure else
-                                       "approved_material_consumed" if compatible else "no_approved_match")}
+                            "reason": reason}
                     continue
         path = inbox / (ident + ".evidence.json")
         if path.exists():
@@ -256,9 +425,18 @@ def main():
                         help="Evaluator-only JSON file for currently unmatched requests")
     parser.add_argument("--reviewed-dir", type=Path, help="Reviewer-owned directory with signed draft approvals")
     parser.add_argument("--reviewer-public-key", help="Pinned separate reviewer Ed25519 public key, as hex")
+    parser.add_argument("--generated-domain", type=Path, action="append", default=[],
+                        help="Standing generated-domain policy JSON (repeatable); "
+                             "its banks are read from --domain-records")
+    parser.add_argument("--domain-records", type=Path,
+                        help="Evaluator-only directory holding generated-domain bank records")
+    parser.add_argument("--draft-dir", type=Path,
+                        help="Reviewer-owned directory receiving unsigned generated drafts")
     args = parser.parse_args()
     if (args.reviewed_dir is None) != (args.reviewer_public_key is None):
         parser.error("--reviewed-dir and --reviewer-public-key must be specified together")
+    if bool(args.generated_domain) != (args.domain_records is not None and args.draft_dir is not None):
+        parser.error("--generated-domain requires --domain-records and --draft-dir together")
     key, inbox, requests, pool, ledger_path = (item.resolve() for item in
         (args.private_key, args.inbox, args.requests, args.pool, args.ledger))
     if any(item.is_relative_to(inbox) for item in (key, ledger_path, pool)):
@@ -287,13 +465,33 @@ def main():
         if public_raw == private.public_key().public_bytes_raw():
             parser.error("Reviewer and issuer keys must be different")
         reviewer = Ed25519PublicKey.from_public_bytes(public_raw)
+    domains = ()
+    draft_dir = None
+    if args.generated_domain:
+        records = args.domain_records.resolve(strict=True)
+        draft_dir = args.draft_dir.resolve()
+        if (not records.is_dir() or records.is_relative_to(inbox)
+                or records.is_relative_to(requests.parent)
+                or draft_dir.is_relative_to(inbox)
+                or draft_dir.is_relative_to(requests.parent)
+                or draft_dir == records):
+            parser.error("Keep domain banks and generated drafts outside learner directories")
+        draft_dir.mkdir(parents=True, exist_ok=True)
+        loaded = []
+        for policy_path in args.generated_domain:
+            policy, _ = bounded_json(policy_path.resolve(strict=True), 32_000)
+            if policy.get("format") != "eva-generated-domain/1" or not domain_references(policy):
+                parser.error("Generated-domain policy must name authorized semantic kinds")
+            loaded.append((policy, records))
+        domains = tuple(loaded)
     with sqlite3.connect(ledger_path) as ledger:
         ledger.executescript("CREATE TABLE IF NOT EXISTS issuance(request TEXT PRIMARY KEY,item TEXT UNIQUE,payload TEXT);"
                              "CREATE TABLE IF NOT EXISTS reserved(input TEXT PRIMARY KEY);")
         while True:
             if requests.is_file():
                 print(json.dumps(emit(requests, pool, inbox, ledger, private, review_queue=queue,
-                                      reviewed_dir=reviewed, reviewer=reviewer)), flush=True)
+                                      reviewed_dir=reviewed, reviewer=reviewer,
+                                      generated_domains=domains, draft_dir=draft_dir)), flush=True)
             if not args.watch:
                 return
             time.sleep(30)

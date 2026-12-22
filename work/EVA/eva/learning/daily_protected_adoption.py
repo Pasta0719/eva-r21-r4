@@ -59,7 +59,7 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
         pending = None
         if daily_request is not None:
             from eva.cognition.daily_training_nomination import KIND
-            from eva.cognition.independent_material import REQUEST
+            from eva.cognition.independent_material import HELD_REASON, PENDING_REASON, REQUEST
             from eva.cognition.research_origin import source
             if type(daily_request) is not str or not re.fullmatch("[0-9a-f]{64}", daily_request):
                 raise PermissionError("daily_protected_pending_request_invalid")
@@ -77,7 +77,9 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
                     or request.get("status") != "pending_independent_material"
                     or not request.get("sources") or not all(source(store, ref) for ref in request["sources"])
                     or session.get("state") != "waiting"
-                    or session.get("reason") != "pending_independent_material"
+                    # A wait-limit-held session revives on the verdict,
+                    # exactly like a waiting one.
+                    or session.get("reason") not in (PENDING_REASON, HELD_REASON)
                     or session.get("independent_request") != daily_request):
                 raise PermissionError("daily_protected_pending_request_changed")
         verdict = verify(raw, signature, expected=expected, pinned_public_key=pinned_public_key, now=clock())

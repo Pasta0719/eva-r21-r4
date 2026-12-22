@@ -36,6 +36,10 @@ def test_pending_assay_does_not_block_second_research_request(tmp_path):
             ref = next((s for s in pkt.get("sources", []) if "codes" in source_text(s)), None)
             actions = pkt.get("available_actions", [])
             action = "prepare_learning" if ref and "prepare_learning" in actions else "wait"
+            if pkt.get("budget_phase") == "select":
+                # Split budget protocol: selection returns the action only.
+                return httpx.Response(200, json={"choices": [{"message": {
+                    "content": json.dumps({"action": action})}, "finish_reason": "stop"}]})
             result = {"action": action, "goal": "資料ごとの識別子を照合する", "hypothesis": "表記差を解消できる",
                       "question": "記録を安全に整形できるか？", "understanding": "資料に識別子の記述がある",
                       "reason": "資料に根拠がある", "missing": "未見の記録で方法を検証する必要がある"}

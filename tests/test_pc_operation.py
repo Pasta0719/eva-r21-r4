@@ -213,3 +213,136 @@ class PresentSearchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExpandedBrokerTest(unittest.TestCase):
+    """P1-P3 under the owner's startup grant.  All launchers mocked."""
+
+    def make(self, tmp, **kwargs):
+        import os
+        from eva.pc_operation import make_default_broker
+        launched, events, clipboard = [], [], []
+        broker = make_default_broker(
+            profile_dir=os.path.join(tmp, "profile"),
+            output_dir=os.path.join(tmp, "out"),
+            allowed_roots=(tmp,), log=events.append,
+            launcher=lambda argv: launched.append(tuple(argv)))
+        broker._clipboard_writer = clipboard.append
+        return broker, launched, events, clipboard
+
+    def test_startup_grant_offers_p0_to_p3_without_personal_profile(self):
+        import tempfile
+        from eva.pc_operation import Effect, owner_startup_grant
+        grant = owner_startup_grant()
+        self.assertNotIn(Effect.BROWSER_PROFILE_PERSONAL, grant.effects)
+        with tempfile.TemporaryDirectory() as tmp:
+            broker, *_ = self.make(tmp)
+            self.assertEqual(set(broker.available_capabilities()), {
+                "pc.present_search", "pc.reveal_path",
+                "pc.open_file_readonly", "pc.launch_app",
+                "pc.clipboard_write", "pc.create_file"})
+            broker.stop()
+            self.assertEqual(broker.available_capabilities(), ())
+
+    def test_reveal_and_open_inside_roots_only(self):
+        import os, tempfile
+        from eva.pc_operation import PathRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker, launched, events, _ = self.make(tmp)
+            revealed, opened = [], []
+            broker._revealer = revealed.append
+            broker._opener = opened.append
+            note = os.path.join(tmp, "note.txt")
+            with open(note, "w") as f:
+                f.write("x")
+            self.assertEqual(broker.reveal_path(
+                PathRequest(note)).status, "presented")
+            self.assertEqual(broker.open_file_readonly(
+                PathRequest(note)).status, "presented")
+            self.assertEqual((revealed, opened), ([note], [note]))
+            outside = broker.reveal_path(PathRequest("/etc/hosts"))
+            self.assertEqual(outside.reason, "path_outside_roots")
+            script = os.path.join(tmp, "run.ps1")
+            with open(script, "w") as f:
+                f.write("x")
+            denied = broker.open_file_readonly(PathRequest(script))
+            self.assertEqual(denied.reason, "extension_not_allowlisted")
+            secret = os.path.join(tmp, ".env")
+            with open(secret, "w") as f:
+                f.write("x")
+            self.assertEqual(broker.reveal_path(
+                PathRequest(secret)).reason, "path_outside_roots")
+            self.assertEqual(len(revealed) + len(opened), 2)
+
+    def test_launch_app_allowlist_fixed_argv(self):
+        import tempfile
+        from eva.pc_operation import LaunchAppRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker, launched, *_ = self.make(tmp)
+            receipt = broker.launch_app(LaunchAppRequest("calculator"))
+            self.assertEqual(receipt.status, "presented")
+            self.assertEqual(launched, [("calc.exe",)])
+            for bad in ("cmd", "calc.exe", "../calc", "calculator;rm"):
+                self.assertEqual(broker.launch_app(
+                    LaunchAppRequest(bad)).reason, "app_not_allowlisted")
+            self.assertEqual(len(launched), 1)
+
+    def test_clipboard_non_public_needs_exact_approval(self):
+        import tempfile
+        from eva.pc_operation import (Approval, ClipboardWriteRequest,
+                                      QueryOrigin)
+        with tempfile.TemporaryDirectory() as tmp:
+            broker, launched, events, clipboard = self.make(tmp)
+            request = ClipboardWriteRequest(
+                "私的な本文", QueryOrigin.NON_PUBLIC_DERIVED)
+            self.assertEqual(broker.clipboard_write(request).reason,
+                             "exact_approval_required")
+            self.assertEqual(clipboard, [])
+            approved = ClipboardWriteRequest(
+                "私的な本文", QueryOrigin.NON_PUBLIC_DERIVED,
+                approval=Approval.bind("私的な本文", "clipboard", 1))
+            self.assertEqual(broker.clipboard_write(approved).status, "done")
+            self.assertEqual(clipboard, ["私的な本文"])
+            self.assertNotIn("私的な本文", str(events))
+
+    def test_create_file_never_overwrites_or_escapes(self):
+        import os, tempfile
+        from eva.pc_operation import CreateFileRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker, *_ = self.make(tmp)
+            receipt = broker.create_file(
+                CreateFileRequest("memo.md", "# hi"))
+            self.assertEqual(receipt.status, "done")
+            with open(os.path.join(tmp, "out", "memo.md")) as f:
+                self.assertEqual(f.read(), "# hi")
+            again = broker.create_file(CreateFileRequest("memo.md", "other"))
+            self.assertEqual(again.reason, "file_already_exists")
+            for bad in ("../evil.txt", "sub/evil.txt", "evil.exe",
+                        "evil.ps1", "CON.txt"):
+                self.assertEqual(broker.create_file(
+                    CreateFileRequest(bad, "x")).reason,
+                    "name_not_allowlisted", bad)
+            with open(os.path.join(tmp, "out", "memo.md")) as f:
+                self.assertEqual(f.read(), "# hi")
+
+    def test_unknown_capability_and_stop_refused(self):
+        import tempfile
+        from eva.pc_operation import LaunchAppRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker, launched, *_ = self.make(tmp)
+            self.assertEqual(broker.execute(
+                "pc.delete_file", LaunchAppRequest("calculator")).reason,
+                "unknown_capability")
+            broker.stop()
+            self.assertEqual(broker.launch_app(
+                LaunchAppRequest("calculator")).reason, "stopped_or_revoked")
+            self.assertEqual(launched, [])
+
+    def test_real_launcher_is_argv_without_shell(self):
+        from unittest import mock
+        from eva import pc_operation
+        with mock.patch.object(pc_operation.subprocess, "Popen") as popen:
+            pc_operation.subprocess_launcher(("msedge", "--new-window", "u"))
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], ["msedge", "--new-window", "u"])
+        self.assertIs(kwargs["shell"], False)

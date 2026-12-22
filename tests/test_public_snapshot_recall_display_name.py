@@ -93,7 +93,12 @@ def test_normal_daily_ticks_research_followup_and_requests_independent_material(
                 return httpx.Response(200,json={"data":[{"id":MODEL,"context_length":8192}]})
             packet=json.loads(json.loads(request.content)["messages"][-1]["content"])
             if packet.get("budget_phase")=="select":
-                action="prepare_learning" if (packet.get("pending_search_review") and "prepare_learning" in packet["available_actions"]) else "wait"
+                # Mirror the completion choice below.
+                rows=packet.get("sources",[])
+                new=[s for r in rows for s in r.get("quote_spans",[]) if fresh in s["text"]]
+                action=("recall" if not packet.get("pending_search_review") and not seen else
+                        "prepare_learning" if new and packet.get("pending_search_review")
+                        and "prepare_learning" in packet["available_actions"] else "wait")
                 return httpx.Response(200,json={"choices":[{"message":{"content":json.dumps({"action":action})},
                                                             "finish_reason":"stop"}]})
             result=assessment("wait")
@@ -133,7 +138,9 @@ def test_normal_daily_ticks_research_followup_and_requests_independent_material(
             e=next(x for x in row["journal"] if x["kind"]=="retrieval_assessment")
             assert e["status"]=="criterion_witnessed_provisional"
             assert e["provenance"]["quote"]==fresh
-            assert row["reason"]=="pending_independent_material"
+            # The triple is outside the approved references, so supply holds
+            # the session (reason recorded) while the request stays pending.
+            assert row["reason"]=="independent_material_held"
             assert not app.store.genome()["inherited_skill_ids"]
         finally:
             await app.close()

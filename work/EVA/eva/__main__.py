@@ -25,8 +25,9 @@ def arguments():
     parser.add_argument("--daily", action="store_true", help="run the separated daily desktop profile")
     parser.add_argument("--public-research", action="store_true", help="enable read-only public research for the daily profile")
     parser.add_argument("--public-provider", action="append", choices=["Crossref", "Wikipedia", "arXiv", "Web"],
-                        help="allow only these public providers (default Crossref)")
-    parser.add_argument("--web-frontend", help="Wiby or authorized SearXNG HTML search page for experimental browser Web")
+                        help="allow only these public providers (default Crossref, Wikipedia, arXiv and Web)")
+    parser.add_argument("--web-frontend", help="Wiby or authorized SearXNG HTML search page for browser Web "
+                        "(default Wiby when Web is enabled)")
     parser.add_argument("--meta-approval", type=Path, help="separately signed learning-source evaluation")
     parser.add_argument("--meta-signer", help="independently trusted learning evaluator public key in hex")
     parser.add_argument("--evaluation-inbox", type=Path, help="local folder for externally signed Daily evaluation material")
@@ -193,16 +194,18 @@ def main():
             or bool(args.evaluation_inbox or args.protected_training_inbox) != bool(args.evaluation_signer)
             or (args.evaluation_inbox or args.protected_training_inbox) and not args.daily):
         raise SystemExit("通常稼働で独立評価の受領先と署名公開鍵をセットで指定してください。")
-    if (bool(args.web_frontend) != ("Web" in (args.public_provider or []))
-            or args.web_frontend and (not args.daily or not args.public_research
-                or args.headless_seconds is not None or len(set(args.public_provider)) < 2)):
-        raise SystemExit("Web試験には通常Daily GUI・公開調査許可・検索先・既存提供元の併用が必要です。")
-    if args.web_frontend:
-        from .research.browser_web import search_url
+    # No provider list opens every public channel, Web included, with the
+    # default Wiby frontend; an explicit list narrows it. Naming a search
+    # frontend still requires the daily profile and public-research opt-in.
+    if args.web_frontend and (not args.daily or not args.public_research
+            or args.headless_seconds is not None):
+        raise SystemExit("Web検索の検索先指定には通常Daily GUIと公開調査許可が必要です。")
+    if args.daily and (args.public_provider or args.web_frontend):
+        from .daily import resolve_input_channels
         try:
-            search_url(args.web_frontend, "configuration check")
+            resolve_input_channels(args.public_provider, args.web_frontend)
         except ValueError as exc:
-            raise SystemExit("Web試験の検索先は承認済みHTTPS /searchページを指定してください。") from exc
+            raise SystemExit(str(exc) + "検索先は承認済みHTTPS /searchページを指定してください。") from exc
     args.data_dir = args.data_dir.resolve()
     args.experiment_dir = args.experiment_dir.resolve()
     if offline:

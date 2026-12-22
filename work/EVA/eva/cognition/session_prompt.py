@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from ..self_rewrite import GUIDE as SELF_REWRITE_GUIDE
+
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 PUBLIC_TERM_PARTITION_GUIDE = (
@@ -49,6 +51,13 @@ AUTHORIZED_CRITERION_TRIPLES = (
     ("rootの隣接ノードを格納順に列挙", "graph", "texts"),
 )
 
+# Supply/held mechanism, also shown alone at action-selection time.
+SUPPLY_GUIDE = (
+    "仕組み:要求すると独立評価側が訓練・未見評価・再利用の資料を供給する。自作不要。"
+    "範囲外や長期未着の課題は待機でなく保持され理由が記録される。保持は棄却でなく、"
+    "適合資料の到着で再開できる。"
+)
+
 PREPARE_LEARNING_GUIDE = (
     "独立評価資料の供給が受理できるのは、criterion・input_type・output_typeの三つ組が"
     "次の正規文字列と完全一致する場合だけ（言い換え不可）。"
@@ -62,7 +71,56 @@ PREPARE_LEARNING_GUIDE = (
     "graph→texts:rootの隣接ノードを格納順に列挙。"
     "研究内容に合うものがあればその文字列をそのまま使う。合うものが無ければ、"
     "無理に合わせず本来の課題を書き、不受理理由の記録を受け取る。"
+) + SUPPLY_GUIDE
+
+
+# PC operation is a choice EVA may make, not a conclusion handed to it:
+# the broker (host side) alone executes, and only within the owner's
+# standing grant.  This text discloses the options and their limits.
+# Keep it terse: it rides on every reasoning turn, and the wire budget is a
+# UTF-8 byte estimate against an 8192 context (a long guide here pushed
+# ordinary sessions over budget into the split recovery path).
+PC_OPERATION_GUIDE = (
+    "pc_operateはPC操作の選択肢。pc_request.capability:"
+    "pc.present_search=専用Edgeで検索提示、pc.reveal_path=場所表示、"
+    "pc.open_file_readonly=文書・画像を開く、pc.launch_app=許可アプリ起動、"
+    "pc.clipboard_write=クリップボード書込、pc.create_file=新規ファイル作成。"
+    "ログイン・削除・購入・任意のURL・外部書込み不可。"
+    "検索語/本文は私的文脈由来として承認後に実行。"
+    "提示は作業を割り込むため価値がある時だけ。理念「人を助け、ともに歩む」で判断。"
 )
+
+
+# The public input channels EVA can draw on, presented as choices with
+# their meanings. Mechanism disclosure only, like the criterion guide:
+# which channel fits a given gap, and whether to use one at all, stays
+# EVA's judgement under the root principle. The separation sentence is
+# the section 9 boundary restated for the chooser: public queries are
+# derived from public material only, so private context never rides out.
+INPUT_CHANNEL_MEANINGS = {
+    "Crossref": "論文要旨",
+    "Wikipedia": "百科事典抜粋",
+    "arXiv": "プレプリント要旨",
+    "Web": "公開ページ抜粋",
+    "Wiby": "公開ページ抜粋",
+}
+
+
+def input_channels_guide(providers=None):
+    names = [name for name in (providers or INPUT_CHANNEL_MEANINGS)
+             if name in INPUT_CHANNEL_MEANINGS]
+    # Wiby is the Web frontend's display name; never list both.
+    if "Web" in names and "Wiby" in names:
+        names.remove("Wiby")
+    channels = "、".join(f"{name}（{INPUT_CHANNEL_MEANINGS[name]}）" for name in names)
+    return (
+        "入力経路は選択肢。手元資料・記憶はrecall、許可済み公開題材はpublic、"
+        "通常稼働では公開資料が届く"
+        + (f"（{channels}）" if channels else "")
+        + "。不足に合う経路を自分で選び、合わなければ待機/別件も可。"
+        "公開検索語は公開資料由来のみで、会話や非公開資料は外部へ送られない。"
+        "理念「人を助け、ともに歩む」で判断。"
+    )
 
 
 def search_feedback_guide(review):
@@ -164,7 +222,8 @@ def criterion_acceptance(task):
             "criterion": triple[0], "input_type": triple[1],
             "output_type": triple[2],
             "reason": "独立評価資料の供給は正規の三つ組と完全一致する課題だけを受理する。"
-                      "この課題は探索として保持され、資料到着では進まない。"}
+                      "この課題は待機ではなく保持され、不受理理由が記録される。"
+                      "適合する独立資料が後から届けば保持から再開できる。"}
 
 
 def preview_budget_packet(packet, *, phase=None, action=None):
@@ -282,6 +341,8 @@ def stage_packet(packet, phase, action=None):
             out.pop("parked", None)
         if action not in {"ask", "share"}:
             out.pop("social_state", None)
+        if action != "pc_operate":
+            out.pop("pc_operation", None)
         # Keep dataset choice binding whenever the dataset identity contract
         # is in force, including on wait/finish.
         if action not in _LEARNING and not out.get("dataset_identity"):
@@ -305,12 +366,18 @@ def completion_instructions(action, packet, comparing, attachment):
         "social":"交流のみ。social_topicを選ぶ。返信不要。",
         "request_approval":"提示済みapproval_idのみ。操作・対象・範囲を変更しない。",
         "defer":"目的・仮説・試行・不足を残して未解決のまま別件に譲る。",
+        "pc_operate":"pc_requestにcapabilityと必要な欄だけ。"+PC_OPERATION_GUIDE,
 
     }
+    if action == "public":
+        public_research = (packet.get("current_eva") or {}).get("public_research") or {}
+        rules["public"] = "許可済み公開題材のみ。" + input_channels_guide(
+            public_research.get("providers_configured"))
     from . import citation_spans
     selecting = packet.get("citation_mode") == citation_spans.MODE
     lines = ["目的・不足・理由を記す。", citation_spans.GUIDE if selecting else
-             "sourceとquoteは提示IDと短い原文。引用不可なら両方空。目録IDは引用不可。", rules.get(action,"")]
+             "sourceとquoteは提示IDと短い原文。引用不可なら両方空。目録IDは引用不可。", rules.get(action,""),
+             SELF_REWRITE_GUIDE]
     if action == "ask" and packet.get("evaluation_access"):
         lines.append("human_needは要件確認、閲覧範囲の確認、または新規の隔離評価登録。")
     if packet.get("evaluation_access") or packet.get("parent_learning_result"):
@@ -331,6 +398,9 @@ def completion_instructions(action, packet, comparing, attachment):
         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
     if comparing:
         lines.append(citation_spans.COMPARE if selecting else "別の原文とIDはcomparison_sources。")
+    if packet.get("signal_context"):
+        from . import signal_adapter
+        lines.append(signal_adapter.SIGNAL_GUIDE)
     if attachment:
         lines.append("最新添付Aを引用しattachment_inspectionで評価。")
     return "\n".join(filter(None, lines))

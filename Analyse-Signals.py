@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shadow-mode signal scan over a stopped profile, read-only.
+"""Read-only signal scan over a stopped profile (analysis only).
 
 Mirrors Analyse-Diagnostics.py: opens the SQLite store without importing
 the eva package (opening the Store would run initialisation/recovery),
@@ -64,7 +64,8 @@ def main(argv=None):
     finally:
         con.close()
 
-    result = adapter.scan(list(sessions.values()), skills, interests, claims)
+    result = adapter.scan(list(sessions.values()), skills, interests, claims,
+                          mode="shadow_read_only")
     report = {
         "mode": "shadow_read_only",
         "summary": result["summary"],
