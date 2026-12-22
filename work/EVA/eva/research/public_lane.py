@@ -1,0 +1,316 @@
+"""Public-only discovery. The process has no application DB or model input."""
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+import html
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from urllib.parse import quote
+from datetime import datetime, timedelta, timezone
+from xml.etree import ElementTree
+
+import httpx
+import psutil
+
+from ..kernel import digest, now
+from . import browser_web
+
+ENDPOINT = "https://api.crossref.org/works"
+WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
+ARXIV = "https://export.arxiv.org/api/query"
+PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV, "Web": None}
+INTERVAL = 60
+WINDOW = 32
+FRONTIER_HISTORY = 2048
+QUIET_INTERVAL = 6 * 3600
+DOI = re.compile(r"10\.\d{4,9}/[-._;()/:a-z0-9]+", re.I)
+ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(?:v\d{1,3})?")
+TERMS = re.compile(r"[a-z][a-z'-]{2,}|[一-龯ぁ-んァ-ヶー]{2,12}", re.I)
+COMMON = set("the and with from using study analysis effect effects based results into over through review their these those this".split())
+
+
+def read(path):
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(3_200_001)
+        value = json.loads(raw) if len(raw) <= 3_200_000 else None
+        return value if type(value) is dict else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def publish(path, value):
+    stage = path.with_suffix(".pending")
+    with stage.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    stage.replace(path)
+
+
+def clean(value, limit):
+    if not isinstance(value, str):
+        return ""
+    try:
+        value = value[:limit * 4].encode("utf-8", "replace").decode("utf-8")
+    except UnicodeError:
+        return ""
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", value)).split())[:limit]
+
+
+def source(item):
+    if not isinstance(item, dict):
+        return None
+    names = item.get("title")
+    name = clean(names[0], 250) if isinstance(names, list) and names else ""
+    doi = item.get("DOI")
+    if not name or not isinstance(doi, str) or not DOI.fullmatch(doi) or len(doi) > 200:
+        return None
+    doi = doi.casefold()
+    body = clean(item.get("abstract"), 4600)
+    return {"title": name, "doi": doi, "url": "https://doi.org/" + quote(doi, safe="/._-()"),
+            "body": body or name, "provider": "Crossref",
+            "coverage": "abstract" if body else "metadata", "retrieved_at": now()}
+
+
+def source_url(provider, item):
+    if not isinstance(item, str):
+        return None
+    if provider == "Crossref" and len(item) <= 200 and DOI.fullmatch(item):
+        return "https://doi.org/" + quote(item, safe="/._-()")
+    if provider == "Wikipedia" and re.fullmatch("[1-9][0-9]{0,13}", item):
+        return "https://en.wikipedia.org/?curid=" + item
+    if provider == "arXiv" and len(item) <= 35 and ARXIV_ID.fullmatch(item):
+        return "https://arxiv.org/abs/" + item
+    if provider == "Web":
+        return browser_web.public_url(item)
+    return None
+
+
+def provider_state(root, provider):
+    return root / ("state.json" if provider == "Crossref" else f"state-{provider.casefold()}.json")
+
+
+def entry(provider, reference, title, body):
+    if (url := source_url(provider, reference)) and (title := clean(title, 250)):
+        text = clean(body, 4600)
+        coverage = "extract" if provider in {"Wikipedia", "Web"} else "abstract"
+        return {"reference": reference, "title": title, "body": text or title, "provider": provider,
+                "coverage": coverage if text else "metadata", "url": url, "retrieved_at": now()}
+    return None
+
+
+def choose(rows, previous):
+    words = [[term for term in TERMS.findall(row["title"].casefold()) if term not in COMMON] for row in rows]
+    frequency = Counter(term for terms in words for term in set(terms))
+    # Prefer a phrase with recurring terms across sources. Titles, measured
+    # novelty and previous public queries are the only inputs.
+    names = []
+    for terms in words:
+        for start in range(len(terms) - 1):
+            phrase = " ".join(terms[start:start + 3])
+            if phrase not in previous and len(phrase) <= 90:
+                names.append((sum(frequency[t] for t in terms[start:start + 3]), phrase))
+    return max(names, default=(0, ""))[1]
+
+
+async def download(http, url, params, permitted, allowed_media):
+    if not permitted():
+        raise PermissionError("public_research_revoked")
+    async with http.stream("GET", url, params=params) as response:
+        response.raise_for_status()
+        if response.headers.get("content-type", "").partition(";")[0] not in allowed_media:
+            raise ValueError("public_provider_media_type")
+        body = bytearray()
+        async for chunk in response.aiter_bytes(32768):
+            if not permitted():
+                raise PermissionError("public_research_revoked")
+            body.extend(chunk)
+            if len(body) > 1_000_000:
+                raise ValueError("public_provider_response_limit")
+    return body
+
+
+async def catalogue(http, *, query=None, permitted, provider="Crossref"):
+    if provider == "Crossref":
+        args = ({"query.bibliographic": query, "rows": 5} if query else {"sample": 8})
+        args.update(filter="type:journal-article,has-abstract:true", select="DOI,title,abstract")
+        data = json.loads(await download(http, ENDPOINT, args, permitted, {"application/json"}))
+        return [row for item in data["message"]["items"][:12] if (row := source(item))]
+    if provider == "Wikipedia":
+        args = {"action": "query", "format": "json", "formatversion": 2, "prop": "extracts",
+                "exintro": 1, "explaintext": 1, "exlimit": 5, "maxlag": 5}
+        args.update({"generator": "search", "gsrnamespace": 0, "gsrsearch": query, "gsrlimit": 5}
+                    if query else {"generator": "random", "grnnamespace": 0, "grnlimit": 5})
+        data = json.loads(await download(http, WIKIPEDIA, args, permitted, {"application/json"}))
+        if "error" in data:
+            raise ValueError("public_provider_error")
+        return [row for item in data.get("query", {}).get("pages", [])[:12] if
+                (row := entry(provider, str(item.get("pageid")), item.get("title"), item.get("extract")))]
+    if provider != "arXiv":
+        raise ValueError("public_provider_not_allowed")
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=7)
+    expression = ('all:"' + query + '"' if query else
+                  f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]")
+    body = await download(http, ARXIV, {"search_query": expression, "max_results": 5, "sortBy": "submittedDate"},
+                          permitted, {"application/atom+xml", "application/xml", "text/xml"})
+    if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+        raise ValueError("public_provider_xml_declarations")
+    try:
+        root = ElementTree.fromstring(body)
+    except ElementTree.ParseError as exc:
+        raise ValueError("public_provider_invalid_atom") from exc
+    atom = {"a": "http://www.w3.org/2005/Atom"}
+    rows = []
+    for item in root.findall("a:entry", atom)[:12]:
+        reference = re.fullmatch(r"https?://arxiv\.org/abs/(.*)", item.findtext("a:id", "", atom))
+        if reference and (row := entry(provider, reference[1], item.findtext("a:title", "", atom),
+                                       item.findtext("a:summary", "", atom))):
+            rows.append(row)
+    return rows
+
+
+def retry_after(response, clock):
+    from email.utils import parsedate_to_datetime
+
+    value = response.headers.get("Retry-After", "").strip()
+    try:
+        return max(300, int(value) if value.isascii() and value.isdecimal()
+                   else parsedate_to_datetime(value).timestamp() - clock())
+    except (OverflowError, TypeError, ValueError):
+        return 300
+
+
+def material_id(row):
+    return digest([row["url"].casefold(), row["body"]])
+
+
+async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
+               web_frontend=None):
+    def permitted():
+        grant = read(root / "permission.json")
+        return grant.get("epoch") == epoch and provider in grant.get("providers", ["Crossref"])
+
+    saved = provider_state(root, provider)
+    state = read(saved)
+    if not permitted() or state.get("next", 0) > clock() or state.get("parked_epoch") == epoch:
+        return
+    state = {**state, "next": clock() + interval, "status": "requesting", "at": now(), "error": None}
+    publish(saved, state)
+    try:
+        frontier = state.get("frontier", [])
+        query = choose(frontier, state.get("attempted_queries", state.get("queries", [])))
+        if provider == "Web":
+            # Bootstrap from already-public worker titles, never from dialogue,
+            # model context, private training corpora or the evaluation vault.
+            if not frontier:
+                allowed = read(root / "permission.json").get("providers", [])
+                for name in ("Crossref", "Wikipedia", "arXiv"):
+                    if name in allowed:
+                        seeded = read(provider_state(root, name))
+                        frontier.extend(row for batch in seeded.get("batches", [])[-3:]
+                                        if batch.get("epoch") == epoch
+                                        for row in batch.get("sources", []))
+                query = choose(frontier, state.get("attempted_queries", []))
+            if not query:
+                publish(saved, {**state, "status": "waiting_public_query"})
+                return
+            rows = [row for url, title, body in await browser_web.discover(web_frontend, query, permitted)
+                    if (row := entry("Web", url, title, body))]
+        else:
+            rows = await catalogue(http, query=query, permitted=permitted, provider=provider)
+        if not permitted():
+            return
+        seen = dict.fromkeys(state.get("seen_material", []))
+        if not seen:
+            for batch in state.get("batches", []):
+                seen.update(dict.fromkeys(material_id(row) for row in batch["sources"]))
+        fresh = []
+        for row in rows:
+            key = material_id(row)
+            if key not in seen:
+                if len(fresh) == 5:
+                    break
+                fresh.append(row)
+                seen[key] = None
+        receipts = state.get("batches", [])
+        if fresh:
+            roots = [material_id(row) for row in frontier if
+                     set(TERMS.findall(query)) & set(TERMS.findall(row["title"].casefold()))]
+            gap = "compare_scope" if len(roots) > 1 else "seek_independent_context"
+            group = {"epoch": epoch, "query": query, "at": now(), "sources": fresh,
+                     "question_scope": gap, "query_evidence": roots}
+            receipts = [*receipts, {**group, "id": digest(group)}][-WINDOW:]
+        misses = 0 if fresh else min(12, state.get("empty_streak", 0) + 1)
+        seen_queries = [*state.get("attempted_queries", state.get("queries", [])), *([query] if query else [])]
+        next_frontier = fresh if fresh else frontier
+        delay = interval if fresh else min(QUIET_INTERVAL, interval * (2 ** misses))
+        exhausted = not fresh and not choose(next_frontier, seen_queries)
+        if exhausted:
+            delay = QUIET_INTERVAL
+            next_frontier = []
+        publish(saved, {**state, "frontier": next_frontier, "empty_streak": misses, "failures": 0,
+                        "next": clock() + delay, "attempted_queries": seen_queries[-WINDOW:],
+                        "seen_material": list(seen)[-FRONTIER_HISTORY:],
+                        "parked_epoch": epoch if exhausted and misses >= 3 else None,
+                        "queries": [*state.get("queries", []), *([query] if query else [])][-WINDOW:],
+                        "batches": receipts, "status": "read" if fresh else "no_new_evidence"})
+    except (PermissionError, httpx.HTTPError, ValueError, KeyError, TypeError, OSError) as exc:
+        if permitted():
+            error = type(exc).__name__
+            if provider == "Web" and isinstance(exc, browser_web.WebStopped):
+                publish(saved, {**state, "status": "waiting_provider",
+                                "parked_epoch": epoch, "error": str(exc)})
+                return
+            if provider == "Web" and str(exc) in {"web_browser_dependency_missing",
+                    "web_browser_start_failed", "web_browser_render_failed",
+                    "web_search_frontend_or_query_invalid"}:
+                error = str(exc)
+            if isinstance(exc, httpx.HTTPStatusError):
+                status = exc.response.status_code
+                error = f"HTTP {status}"
+                if status in (429, 503):
+                    state["next"] = max(state["next"], clock() + retry_after(exc.response, clock))
+            state["failures"] = min(10, state.get("failures", 0) + 1)
+            state["next"] = max(state["next"], clock() + interval * (2 ** state["failures"]))
+            publish(saved, {**state, "status": "waiting_provider", "error": error})
+
+
+async def run(root, parent, born, web_frontend=None):
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
+            timeout=httpx.Timeout(12), headers={"User-Agent": "EVA-Local/1.2 (read-only research)"}) as http:
+        while parent_is_running(parent, born):
+            grant = read(root / "permission.json")
+            if epoch := grant.get("epoch"):
+                for provider in grant.get("providers", ["Crossref"]):
+                    if provider not in PROVIDERS:
+                        continue
+                    saved = provider_state(root, provider)
+                    try:
+                        async with asyncio.timeout(30):
+                            await step(root, http, epoch, provider=provider,
+                                       interval=INTERVAL if provider=="Crossref" else 180,
+                                       web_frontend=web_frontend)
+                    except TimeoutError:
+                        state = read(saved)
+                        if read(root / "permission.json").get("epoch") == epoch:
+                            publish(saved, {**state, "status": "waiting_provider", "error": "TimeoutError",
+                                            "next": max(state.get("next", 0), time.time() + 300)})
+            await asyncio.sleep(2)
+
+
+def parent_is_running(parent, born):
+    try:
+        return psutil.Process(parent).create_time() == born
+    except psutil.Error:
+        return False
+
+
+if __name__ == "__main__":
+    asyncio.run(run(Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), *sys.argv[4:]))

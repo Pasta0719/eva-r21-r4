@@ -1,0 +1,192 @@
+--- a/START-R4-CITATION-SELECTION-JA.md
++++ b/START-R4-CITATION-SELECTION-JA.md
+@@ -19,3 +19,8 @@
+ 既存の学習用資料専用モードに合わせ、停止済みの元試行から既登録の公開鍵設定を読み、送信記録を複製先へ読み取り専用で複製する。
+ 複製側で新規の空の学習資料受領箱を使い、外部評価者・元の受領箱・秘密鍵・評価資料を使用しない。元DBと元送信記録のSHA-256を照合する。
+ `R4_RETAINED_TRAINING_BOUNDARY_PRESERVED` が保護の維持を示す。送信履歴や停止条件を検証できない場合は推論を実行しない。合成モードは別試験。
++
++## 複数原文片への対応
++Windowsの実35Bが、実際に送信済みの `O1.1,O2.1,O3.1` を1つの欄に指定した。旧ランチャーでは複数IDをひとつの存在しないIDとして拒否した。
++本版は1〜3件を順番に照合し、1件でも未送信・未知・出典変更・重複・空要素の場合は主引用の全件を拒否。最初のIDが従来の主根拠、残りは補助根拠で採否判定を肩代わりしない。
++`citation: span_selected` と `selected_spans` を確認し、選択したすべてが `sent_span_ids` 内にあることを確認する。検索結果が空なら `no_new_information` は正常で、引用成立と検索進展は別。
+--- a/tests/test_r4_citation_selection.py
++++ b/tests/test_r4_citation_selection.py
+@@ -16,7 +16,7 @@
+ 
+ 
+ @pytest.mark.parametrize("stage", ["full", "split"])
+-@pytest.mark.parametrize("selection", ["valid", "bad_id", "abstain"])
++@pytest.mark.parametrize("selection", ["valid", "bad_id", "abstain", "three", "mixed", "duplicate", "empty_part", "overlimit"])
+ def test_public_research_selects_only_current_wire_spans(tmp_path, monkeypatch, stage, selection):
+     async def run():
+         path = workspace(tmp_path)
+@@ -29,6 +29,12 @@
+         quote = "The reference instrument was kept below 4 degrees Celsius."
+         source = public_lane.source({"DOI":"10.1234/conditions", "title":["Instrument conditions"],
+                                      "abstract":quote + " Another observation concerns water levels."})
++        extras = ["The observation mentions lake ice.", "The controls logged frost outside."]
++        added = [public_lane.source({"DOI":f"10.1234/extra-{i}", "title":[f"Extra {i}"],
++                                     "abstract":t}) for i,t in enumerate(extras)]
++        choices={"bad_id":"O1.999","abstain":"","three":"O1.1,O2.1,O3.1",
++                 "mixed":"O1.1,O2.1,O3.999","duplicate":"O1.1,O1.1",
++                 "empty_part":"O1.1,,O2.1","overlimit":"O1.1,O1.2,O2.1,O3.1"}
+         def mock(request):
+             if request.method == "GET":
+                 return httpx.Response(200,json={"data":[{"id":MODEL,"context_length":8192}]})
+@@ -43,7 +49,7 @@
+                 root = packet["sources"][0]
+                 assert "text" not in root
+                 span = next(s for s in root["quote_spans"] if s["text"] == quote)
+-                response = assessment("defer", source={"valid":span["id"],"bad_id":"O1.999","abstain":""}[selection])
++                response = assessment("defer", source=span["id"] if selection=="valid" else choices[selection])
+                 response.pop("quote")
+             return httpx.Response(200,json={"choices":[{"message":{"content":json.dumps(response)},
+                                                          "finish_reason":"stop"}]})
+@@ -51,10 +57,13 @@
+             app.registry.transports[LAMQ] = httpx.MockTransport(mock)
+             await app.registry.refresh()
+             daily.permit(True)
+-            batch={"epoch":daily.epoch,"query":"instrument conditions","at":"fixture","sources":[source]}
++            batch={"epoch":daily.epoch,"query":"instrument conditions","at":"fixture","sources":[source,*added]}
+             daily.ingest(app,{"batches":[{**batch,"id":digest(batch)}]})
+             event_id,event=app.store.rows("events",event_type="research_followup")[0]
+             row=session.new(app,research_origin.event_seed(app.store,event_id,event))
++            row=session.record(app.store,row,"retrieval",status="no_local_match",attempt="none",
++                               conditions={"mode":"compare","terms":["instrument","chamber"]},
++                               retrieved=[],memory_ids=[])
+             if stage == "split":
+                 monkeypatch.setattr(session,"_daily_fit_retry",lambda *_: True)
+                 row=session.save(app.store,row,preview_split_v4_pending=True)
+@@ -65,16 +74,25 @@
+             assert rows[-1]["request_id"]==rows[-2]["request_id"]
+             assert rows[-1]["sent_span_ids"]
+             assert entry["submitted_citation"]["quote"] is None
+-            assert entry["citation"]=={"valid":"span_selected","bad_id":"invalid_unknown_citation_span_id",
+-                                        "abstain":"not_provided"}[selection]
+-            if selection=="valid":
++            expected={"valid":"span_selected","three":"span_selected","bad_id":"invalid_unknown_citation_span_id",
++                      "mixed":"invalid_unknown_citation_span_id","abstain":"not_provided",
++                      "duplicate":"invalid_citation_span_list","empty_part":"invalid_citation_span_list",
++                      "overlimit":"invalid_citation_span_list"}
++            assert entry["citation"]==expected[selection]
++            search=next(e for e in final["journal"] if e["kind"]=="retrieval_assessment")
++            assert search["status"]=="no_new_information" and search["provenance"] is None
++            if selection in {"valid","three"}:
+                 assert entry["status"]=="provisional_grounded"
+                 assert entry["provenance"]["quote"]==quote
+                 assert entry["provenance"]["ref"]["origin"]=="stored_public_research"
+                 assert entry["provenance"]["entailment"]=="not_independently_evaluated"
+                 assert rows[-1]["resolved_quote"]==quote
++                if selection=="three":
++                    assert rows[-1]["selected_spans"]==["O1.1","O2.1","O3.1"]
++                    assert rows[-1]["additional_quotes"]==extras
+             else:
+                 assert entry["status"]=="unbound_proposal" and entry["provenance"] is None
++                assert rows[-1]["selected_spans"]==[]
+             assert not app.store.genome()["inherited_skill_ids"]
+         finally:
+             await app.close()
+--- a/work/EVA/Replay-R4-Citation.py
++++ b/work/EVA/Replay-R4-Citation.py
+@@ -145,6 +145,7 @@
+                 result["request_id"]=decision.get("request_id")
+                 result["submitted_span"]=decision["submitted"]["source"]
+                 result["sent_span_ids"]=decision.get("sent_span_ids")
++                result["selected_spans"]=decision.get("selected_spans")
+                 result["search_assessment"]=decision["search_assessment"]
+         print(json.dumps(result, ensure_ascii=True), flush=True)
+     finally:
+--- a/work/EVA/eva/cognition/citation_spans.py
++++ b/work/EVA/eva/cognition/citation_spans.py
+@@ -6,7 +6,9 @@
+ from .semantic import array_schema, object_schema
+ 
+ MODE = "public_original_spans_v1"
+-GUIDE = ("sourceは今回提示されたquote_spansの原文片ID（例O1.1）だけ。"
++MAX_PRIMARY_SPANS = 3
++GUIDE = ("sourceは今回提示されたquote_spansの原文片IDだけ。1件ならO1.1、"
++         "複数なら主根拠から最大3件を半角カンマで連記（例O1.1,O2.1）。"
+          "原文や資料IDだけは返さない。根拠なしは空文字。目録IDは引用不可。")
+ COMPARE = "comparison_sourcesも別の原文片IDだけ。"
+ 
+@@ -47,7 +49,7 @@
+                 spans.append({"id":token,"text":text})
+             out[section].append({**{k:v for k,v in row.items() if k != field}, "quote_spans":spans})
+     properties = {k:v for k,v in schema["properties"].items() if k != "quote"}
+-    properties["source"] = STR(14)
++    properties["source"] = STR(48)
+     if comparing:
+         properties["comparison_sources"] = array_schema(object_schema(source=STR(14)), 2)
+     return out, {**schema, "properties":properties,
+@@ -64,3 +66,13 @@
+     if current.get(parent, {}).get("text") != original:
+         raise CitationError("source_changed")
+     return parent, quote
++
++
++def selections(value):
++    """Bounded ordered list. No extraction from prose, normalization or fallback."""
++    tokens = tuple(part.strip() for part in value.split(","))
++    if len(tokens) == 1:
++        return tokens
++    if len(tokens) > MAX_PRIMARY_SPANS or any(not token for token in tokens) or len(set(tokens)) != len(tokens):
++        raise CitationError("invalid_citation_span_list")
++    return tokens
+--- a/work/EVA/eva/cognition/session.py
++++ b/work/EVA/eva/cognition/session.py
+@@ -2789,9 +2789,19 @@
+             raise CitationError("source_changed")
+         return {"ref":ref,"quote":quote,"bound_id":bound_id,
+                 "entailment":"not_independently_evaluated"},("span_selected" if span_registry is not None else status),previous
++    selected_spans=()
++    corroborating=[]
+     if plan["source"] or plan.get("quote"):
+         try:
+-            support,citation,citation_previous=bind(plan)
++            if span_registry is None:
++                support,citation,citation_previous=bind(plan)
++            else:
++                ids=citation_spans.selections(plan["source"])
++                # All primary-list items must validate before any can bind.
++                checked=[bind({"source":token}) for token in ids]
++                support,citation,citation_previous=checked[0]
++                corroborating=[item[0] for item in checked[1:]]
++                selected_spans=ids
+         except CitationError as exc:
+             citation=str(exc)
+     grounded_status=("provisional_human_report" if support and support["ref"].get("origin")=="human_report"
+@@ -2805,6 +2815,9 @@
+     row=record(store,row,"interpretation",status=grounded_status,
+                model=model,provenance=support,citation=citation,citation_previous=citation_previous,
+                submitted_citation={"source":plan["source"],"quote":plan.get("quote")},
++               **({"selected_spans":list(selected_spans),
++                   "comparison_sources":[{"provenance":extra} for extra in corroborating]}
++                  if span_registry is not None else {}),
+                diagnostics=diag,**candidate)
+     if (design_pin is not None and "design_finding" in plan and row["seed"]["table"]==OUTCOME_RESEARCH
+             and packet.get("self_structure") and type(plan.get("hypothesis")) is str
+@@ -2827,6 +2840,12 @@
+         previous_refs=[*refs.values(),*attachment_refs(app,row).values()]
+         status,evidence=search_contract.assessment(latest_search,support if support and support["bound_id"]!="T1" else None,plan,previous_refs)
+         compared=[]
++        if comparing:
++            for extra in corroborating:
++                verdict,eligible=search_contract.assessment(latest_search,extra,plan,previous_refs)
++                if eligible and (not evidence or eligible["bound_id"]!=evidence["bound_id"]) and all(
++                        (cite.get("provenance") or {}).get("bound_id")!=eligible["bound_id"] for cite in compared):
++                    compared.append({"status":verdict,"provenance":eligible})
+         for alternative in plan.get("comparison_sources",[]) if comparing else []:
+             try:
+                 extra,extra_citation,_=bind(alternative)
+@@ -2864,7 +2883,10 @@
+         citation_trace.write("citation_assessment",row,**(citation_trace.last or {}),model=model,
+             action=plan["action"],interpretation_status=grounded_status,
+             submitted={"source":plan["source"],"quote":plan.get("quote")},citation=citation,
+-            **({"resolved_quote":support["quote"] if support else None} if span_registry is not None else {}),
++            **({"resolved_quote":support["quote"] if support else None,
++                "selected_spans":list(selected_spans),
++                "additional_quotes":[extra["quote"] for extra in corroborating]}
++               if span_registry is not None else {}),
+             rejection_code=citation if support is None else None,
+             previous_citation_code=citation_previous, bound_source_id=support["bound_id"] if support else None,
+             search_assessment=citation_search,comparison_citations=comparison_trace)

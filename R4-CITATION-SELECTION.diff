@@ -1,0 +1,686 @@
+--- /dev/null
++++ b/evidence/r4-citation-selection/run-regression.sh
+@@ -0,0 +1,4 @@
++set -euo pipefail
++cd "$1"
++export PYTHONPATH="$PWD/work/EVA:$PWD/work/operator:$PWD/reference-tests/parent:$D"
++python -B -m pytest -q -p no:cacheprovider tests/test_r4_citation_diagnostics.py reference-tests/parent/test_session_search_dispatch.py reference-tests/parent/test_real_lamq_diagnostic.py reference-tests/parent/test_cognition_session.py tests/test_design_budget_fallback.py tests/test_daily_desktop.py tests/test_daily_integration.py tests/test_daily_audit_fixes.py tests/test_daily_launch_supply.py tests/test_daily_material_nonblocking.py tests/test_daily_browser_web.py
+--- /dev/null
++++ b/evidence/r4-citation-selection/verify-source.py
+@@ -0,0 +1,32 @@
++"""Usage: python verify-source.py ORIGINAL_DIAGNOSTIC_TREE PATCHED_TREE."""
++import ast
++import sys
++from pathlib import Path
++
++before,after=(Path(s) for s in sys.argv[1:])
++prefix=Path("work/EVA/eva")
++for file in ("cognition/grounding.py","cognition/session_search.py",
++             "cognition/independent_material.py","intelligence/prompt_budget.py"):
++    assert (before/prefix/file).read_bytes()==(after/prefix/file).read_bytes(),file
++for folder in ("work/EVA/eva/learning","work/operator","evaluator"):
++    assert {p.relative_to(before/folder) for p in (before/folder).rglob("*.py")}=={
++        p.relative_to(after/folder) for p in (after/folder).rglob("*.py")}
++    for f in (before/folder).rglob("*.py"):
++        assert f.read_bytes()==(after/folder/f.relative_to(before/folder)).read_bytes(),f.name
++
++def tree(root):
++    return ast.parse((root/prefix/"cognition/session.py").read_text())
++left,right=tree(before),tree(after)
++def index(root):
++    return {n.name:ast.dump(n,include_attributes=False) for n in root.body
++            if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
++li,ri=map(index,(left,right))
++assert li.keys()==ri.keys()
++assert {k for k in li if li[k]!=ri[k]}=={"infer","_reason"}
++def gates(root):
++    reason=next(n for n in root.body if getattr(n,"name",None)=="_reason")
++    return {ast.unparse(n.test):ast.dump(n,include_attributes=False) for n in reason.body
++            if isinstance(n,ast.If) and ast.unparse(n.test) in ("action == 'prepare_learning'","action == 'resume'")}
++assert len(gates(left))==2 and gates(left)==gates(right)
++print("GROUNDING/SEARCH/BUDGET/ADOPTION/OPERATOR BYTE IDENTITY PASS")
++print("PREPARE LEARNING AND RESUME GATES AST IDENTITY PASS")
+--- /dev/null
++++ b/tests/r4_citation_fixture.py
+@@ -0,0 +1,15 @@
++"""Fixture transport helpers: keep test decisions, adopt the wire citation contract."""
++def text(ref):
++    return ref.get("text") or " ".join(p["text"] for p in ref.get("quote_spans", ()))
++
++
++def select(packet, response, ref):
++    if packet.get("citation_mode") != "public_original_spans_v1":
++        return response
++    response.pop("quote", None)
++    if response.get("source"):
++        assert ref["quote_spans"]
++        response["source"] = ref["quote_spans"][0]["id"]
++    else:
++        response["source"] = ""
++    return response
+--- a/tests/test_daily_audit_fixes.py
++++ b/tests/test_daily_audit_fixes.py
+@@ -2,6 +2,8 @@
+ from datetime import datetime, timedelta, timezone
+ import hashlib
+ import json
++
++from r4_citation_fixture import select as citation_fixture, text as source_text
+ import sqlite3
+ import os
+ from pathlib import Path
+@@ -155,6 +157,7 @@
+                     "understanding": "資料中に観測地点の記録がある", "reason": "地点の表記を照合する"}
+                 if choice == "prepare_learning":
+                     answer["learning_task"] = TASK
++                citation_fixture(packet, answer, ref)
+             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answer, ensure_ascii=False)},
+                                                           "finish_reason": "stop"}]})
+ 
+@@ -288,9 +291,9 @@
+                     result = {"steps": [{"op": candidate["id"], "type": "num", "args": [operand]}]}
+                 else:
+                     menu = packet["available_actions"]
+-                    ref = next((r for r in packet["sources"] if f"calibration {phase}" in r["text"]), {})
++                    ref = next((r for r in packet["sources"] if f"calibration {phase}" in source_text(r)), {})
+                     if phase == "followup":
+-                        ref = next((r for r in packet["sources"] if "sample" in r["text"]), {})
++                        ref = next((r for r in packet["sources"] if "sample" in source_text(r)), {})
+                     used = any(r.get("kind") == "measured_result" for r in packet["recent_outcomes"])
+                     action = ("calculate" if ref and phase == "followup" and "calculate" in menu and not used else
+                               "learn" if ref and phase != "followup" and "learn" in menu else
+@@ -302,6 +305,7 @@
+                               "understanding": "独立した照合が必要", "reason": "観測値を照合する"}
+                     if action == "prepare_learning":
+                         result["learning_task"] = task
++                    citation_fixture(packet, result, ref)
+                 return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result, ensure_ascii=False)},
+                                                               "finish_reason": "stop"}]})
+ 
+--- a/tests/test_daily_launch_supply.py
++++ b/tests/test_daily_launch_supply.py
+@@ -5,6 +5,8 @@
+ """
+ import hashlib
+ import json
++
++from r4_citation_fixture import select as citation_fixture, text as source_text
+ import os
+ from pathlib import Path
+ import runpy
+@@ -61,6 +63,7 @@
+         }
+         if action == "prepare_learning":
+             result["learning_task"] = task
++        citation_fixture(packet, result, ref)
+     return httpx.Response(200, json={"choices": [{"message": {
+         "content": json.dumps(result, ensure_ascii=False)}, "finish_reason": "stop"}]})
+ 
+--- a/tests/test_daily_material_nonblocking.py
++++ b/tests/test_daily_material_nonblocking.py
+@@ -1,6 +1,8 @@
+ """Ordinary scheduler must not reserve the whole runtime for an unserved assay."""
+ import asyncio
+ import json
++
++from r4_citation_fixture import select as citation_fixture, text as source_text
+ 
+ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+ import httpx
+@@ -31,17 +33,18 @@
+             if request.method == "GET":
+                 return httpx.Response(200, json={"data": [{"id": MODEL, "context_length": 8192}]})
+             pkt = json.loads(json.loads(request.content)["messages"][-1]["content"])
+-            ref = next((s for s in pkt.get("sources", []) if "codes" in s["text"]), None)
++            ref = next((s for s in pkt.get("sources", []) if "codes" in source_text(s)), None)
+             actions = pkt.get("available_actions", [])
+             action = "prepare_learning" if ref and "prepare_learning" in actions else "wait"
+             result = {"action": action, "goal": "資料ごとの識別子を照合する", "hypothesis": "表記差を解消できる",
+                       "question": "記録を安全に整形できるか？", "understanding": "資料に識別子の記述がある",
+                       "reason": "資料に根拠がある", "missing": "未見の記録で方法を検証する必要がある"}
+             if action == "prepare_learning":
+-                prefix = "greenhouse" if "greenhouse" in ref["text"] else "river"
++                prefix = "greenhouse" if "greenhouse" in source_text(ref) else "river"
+                 visited.add(prefix)
+-                result.update(source=ref["id"], quote=ref["text"][:42].strip(),
++                result.update(source=ref["id"], quote=source_text(ref)[:42].strip(),
+                               learning_task={**TASK, "dataset": prefix + "-codes"})
++            citation_fixture(pkt, result, ref)
+             return httpx.Response(200, json={"choices": [{"message": {
+                 "content": json.dumps(result, ensure_ascii=False)}, "finish_reason": "stop"}]})
+ 
+--- /dev/null
++++ b/tests/test_r4_citation_selection.py
+@@ -0,0 +1,182 @@
++import asyncio
++import json
++from pathlib import Path
++
++import httpx
++import pytest
++
++from eva.app import EVA
++from eva.cognition import citation_diagnostics, citation_spans, research_origin, session
++from eva.cognition.grounding import CitationError
++from eva.daily import Daily, LAMQ, MODEL
++from eva.kernel import digest
++from eva.research import public_lane
++from test_cognition_session import assessment
++from test_daily_desktop import workspace
++
++
++@pytest.mark.parametrize("stage", ["full", "split"])
++@pytest.mark.parametrize("selection", ["valid", "bad_id", "abstain"])
++def test_public_research_selects_only_current_wire_spans(tmp_path, monkeypatch, stage, selection):
++    async def run():
++        path = workspace(tmp_path)
++        daily = Daily(path)
++        app = EVA(path / "eva.db", path / "experiments", daily=daily)
++        daily.configure(app)
++        app.resources.pressure = lambda *_: .1
++        app.configure(semantic_memory=False, initiative=False)
++        phases = []
++        quote = "The reference instrument was kept below 4 degrees Celsius."
++        source = public_lane.source({"DOI":"10.1234/conditions", "title":["Instrument conditions"],
++                                     "abstract":quote + " Another observation concerns water levels."})
++        def mock(request):
++            if request.method == "GET":
++                return httpx.Response(200,json={"data":[{"id":MODEL,"context_length":8192}]})
++            body = json.loads(request.content)
++            packet = json.loads(body["messages"][-1]["content"])
++            assert packet["citation_mode"] == citation_spans.MODE
++            phase = packet.get("budget_phase", "full")
++            phases.append(phase)
++            if phase == "select":
++                response = {"action":"defer"}
++            else:
++                root = packet["sources"][0]
++                assert "text" not in root
++                span = next(s for s in root["quote_spans"] if s["text"] == quote)
++                response = assessment("defer", source={"valid":span["id"],"bad_id":"O1.999","abstain":""}[selection])
++                response.pop("quote")
++            return httpx.Response(200,json={"choices":[{"message":{"content":json.dumps(response)},
++                                                         "finish_reason":"stop"}]})
++        try:
++            app.registry.transports[LAMQ] = httpx.MockTransport(mock)
++            await app.registry.refresh()
++            daily.permit(True)
++            batch={"epoch":daily.epoch,"query":"instrument conditions","at":"fixture","sources":[source]}
++            daily.ingest(app,{"batches":[{**batch,"id":digest(batch)}]})
++            event_id,event=app.store.rows("events",event_type="research_followup")[0]
++            row=session.new(app,research_origin.event_seed(app.store,event_id,event))
++            if stage == "split":
++                monkeypatch.setattr(session,"_daily_fit_retry",lambda *_: True)
++                row=session.save(app.store,row,preview_split_v4_pending=True)
++            final=await session._reason(app,row)
++            entry=next(e for e in final["journal"] if e["kind"]=="interpretation")
++            assert phases==(["select","complete"] if stage=="split" else ["full"])
++            rows = [json.loads(line) for line in (path / citation_diagnostics.FILENAME).read_text().splitlines()]
++            assert rows[-1]["request_id"]==rows[-2]["request_id"]
++            assert rows[-1]["sent_span_ids"]
++            assert entry["submitted_citation"]["quote"] is None
++            assert entry["citation"]=={"valid":"span_selected","bad_id":"invalid_unknown_citation_span_id",
++                                        "abstain":"not_provided"}[selection]
++            if selection=="valid":
++                assert entry["status"]=="provisional_grounded"
++                assert entry["provenance"]["quote"]==quote
++                assert entry["provenance"]["ref"]["origin"]=="stored_public_research"
++                assert entry["provenance"]["entailment"]=="not_independently_evaluated"
++                assert rows[-1]["resolved_quote"]==quote
++            else:
++                assert entry["status"]=="unbound_proposal" and entry["provenance"] is None
++            assert not app.store.genome()["inherited_skill_ids"]
++        finally:
++            await app.close()
++    monkeypatch.setenv(citation_diagnostics.FLAG,"1")
++    asyncio.run(run())
++
++
++def test_registry_refuses_unsent_or_changed_and_keeps_comparison_contract():
++    source = "Exact text from the first document. Exact text from another paragraph."
++    packet = {"sources":[{"id":"O1","text":source},{"id":"O2","text":"Second source."}],
++              "memories":[{"id":"M1","record":"Remembered phrase.","record_id":"durable"},
++                          {"id":"M2","record":"Non-quotable summary."}],
++              "document_catalogue":[{"id":"N1"}]}
++    out,schema,registry=citation_spans.project(packet,session.SEMANTIC,comparing=True)
++    assert "quote" not in schema["properties"] and "quote" not in schema["required"]
++    assert set(schema["properties"]["comparison_sources"]["items"]["properties"])=={"source"}
++    assert "M2.1" not in registry and "N1.1" not in registry
++    assert "text" in packet["sources"][0] and out["sources"][0]["quote_spans"][1]["id"]=="O1.2"
++    current={"O1":{"text":source},"O2":{"text":"Second source."}}
++    assert citation_spans.resolve("O1.2",registry,{"sources":{"O1"}},current)==("O1","Exact text from another paragraph.")
++    for token,offered,expected in (("O1",{"sources":{"O1"}},"invalid_unknown_citation_span_id"),
++                                   ("O2.1",{"sources":{"O1"}},"invalid_citation_span_not_supplied"),
++                                   ("O1.1",{"memories":{"O1"}},"invalid_citation_span_not_supplied")):
++        with pytest.raises(CitationError,match=expected):
++            citation_spans.resolve(token,registry,offered,current)
++    with pytest.raises(CitationError,match="source_changed"):
++        citation_spans.resolve("O1.1",registry,{"sources":{"O1"}},{"O1":{"text":"Changed"}})
++
++
++def test_replay_clones_only_stopped_exact_session_and_preserves_original(tmp_path):
++    import runpy
++    import sqlite3
++    runner=runpy.run_path(str(Path(__file__).resolve().parents[1]/"work"/"EVA"/"Replay-R4-Citation.py"))
++    source=tmp_path/"eva.db"
++    target=tmp_path/"clone.db"
++    with sqlite3.connect(source) as db:
++        db.execute("CREATE TABLE operational (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
++        db.execute("INSERT INTO operational VALUES (?,?)",
++                   (runner["SESSION"],json.dumps({"state":"ready","stage":"reason","seed":{"table":"research_followup"}})))
++    status=source.with_name("daily-status.json")
++    status.write_text('{"stage":"running"}')
++    with pytest.raises(ValueError,match="NOT_CONFIRMED_STOPPED"):
++        runner["clone"](source,target)
++    assert not target.exists()
++    status.write_text('{"stage":"stopped"}')
++    wal=source.with_name("eva.db-wal")
++    wal.write_bytes(b"not empty")
++    with pytest.raises(ValueError,match="WAL_PRESENT"):
++        runner["clone"](source,target)
++    wal.unlink()
++    before=source.read_bytes()
++    assert runner["clone"](source,target)==runner["sha"](source)
++    with sqlite3.connect(target) as db:
++        db.execute("DELETE FROM operational")
++    assert source.read_bytes()==before
++
++
++def test_comparison_resolves_primary_and_distinct_secondary_at_runtime(tmp_path, monkeypatch):
++    async def run():
++        path=workspace(tmp_path)
++        daily=Daily(path)
++        app=EVA(path/"eva.db",path/"experiments",daily=daily)
++        daily.configure(app)
++        app.resources.pressure=lambda *_: .1
++        app.configure(semantic_memory=False,initiative=False)
++        texts=["Experiment A used a sealed chamber at 4 C.",
++               "Experiment B used an open chamber at 4 C."]
++        def mock(request):
++            if request.method=="GET":
++                return httpx.Response(200,json={"data":[{"id":MODEL,"context_length":8192}]})
++            pkt=json.loads(json.loads(request.content)["messages"][-1]["content"])
++            first,second=[r["quote_spans"][0]["id"] for r in pkt["sources"]][:2]
++            result=assessment("defer",source=first,comparison_sources=[
++                {"source":second},{"source":"O1.999"}])
++            result.pop("quote")
++            return httpx.Response(200,json={"choices":[{"message":{"content":json.dumps(result)},
++                                                        "finish_reason":"stop"}]})
++        try:
++            app.registry.transports[LAMQ]=httpx.MockTransport(mock)
++            await app.registry.refresh()
++            daily.permit(True)
++            sources=[public_lane.source({"DOI":f"10.1234/case-{i}", "title":[f"Experiment {i}"],
++                                         "abstract":t}) for i,t in enumerate(texts)]
++            batch={"epoch":daily.epoch,"query":"chamber 4 C","at":"fixture","sources":sources}
++            daily.ingest(app,{"batches":[{**batch,"id":digest(batch)}]})
++            key,event=app.store.rows("events",event_type="research_followup")[0]
++            seed=research_origin.event_seed(app.store,key,event)
++            row=session.new(app,seed)
++            # Supply a recorded retrieval receipt, not a successful interpretation.
++            fields=("file","line","end_line","document_id","sha256","chunk_id","offset","end_offset")
++            row=session.record(app.store,row,"retrieval",status="records_retrieved_unassessed",
++                               attempt="fresh",conditions={"mode":"compare","terms":["chamber","4 c"]},
++                               retrieved=[{k:r[k] for k in fields} for r in seed["origin_refs"]],
++                               memory_ids=[])
++            final=await session._reason(app,row)
++            e=next(r for r in final["journal"] if r["kind"]=="retrieval_assessment")
++            assert e["status"]=="criterion_witnessed_provisional"
++            assert e["semantics_independently_verified"] is False
++            assert e["provenance"]["quote"]==texts[0]
++            positive,rejected=e["comparison_sources"]
++            assert positive["provenance"]["quote"]==texts[1]
++            assert rejected["status"]=="invalid_unknown_citation_span_id"
++        finally:
++            await app.close()
++    asyncio.run(run())
+--- /dev/null
++++ b/work/EVA/Replay-R4-Citation.py
+@@ -0,0 +1,138 @@
++"""One targeted citation replay on a disposable copy. No worker or evaluator."""
++import argparse
++import asyncio
++import hashlib
++import json
++import os
++from pathlib import Path
++import sqlite3
++import tempfile
++
++from eva.app import EVA
++from eva.cognition import citation_diagnostics, research_origin, session
++from eva.daily import Daily, LAMQ, MODEL, URL, profile
++from eva.kernel import digest
++from eva.research import public_lane
++
++# Exact session ID from the retained Windows checkpoint (not from a new model).
++SESSION = "cognition-session:d5bb88476cad6560ec7a07e0a1c68106249818fbdb9dc5876f3131ec39c91433"
++GROWTH = "growth-5c22cd64d4e943eabfc8fe4ed71d1f53"
++ORIGINAL = Path.home() / "Documents" / "Codex" / "2026-12-22" / "new-chat" / "work" / "real4" / GROWTH / "profile" / "eva.db"
++
++
++def sha(path):
++    with path.open("rb") as f:
++        return hashlib.file_digest(f, "sha256").hexdigest()
++
++
++def clone(source, target):
++    if not source.is_file():
++        raise ValueError("R4_RETAINED_PROFILE_NOT_FOUND")
++    status = public_lane.read(source.with_name("daily-status.json"))
++    if status.get("stage") != "stopped":
++        raise ValueError("R4_RETAINED_PROFILE_NOT_CONFIRMED_STOPPED")
++    def no_wal():
++        wal = source.with_name("eva.db-wal")
++        if wal.exists() and wal.stat().st_size:
++            raise ValueError("R4_RETAINED_PROFILE_WAL_PRESENT")
++    no_wal()
++    before = sha(source)
++    with sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True) as src:
++        original = src.execute("SELECT body FROM operational WHERE id=?", (SESSION,)).fetchone()
++        if not original:
++            raise ValueError("R4_RETAINED_SESSION_NOT_FOUND")
++        row = json.loads(original[0])
++        if (row.get("state"),row.get("stage"),row.get("seed",{}).get("table")) != ("ready","reason","research_followup"):
++            raise ValueError("R4_RETAINED_SESSION_NOT_AT_BEFORE_RETRY")
++        if row.get("pending") or row.get("inference_inflight"):
++            raise ValueError("R4_RETAINED_SESSION_PENDING")
++        with sqlite3.connect(target) as dst:
++            src.backup(dst)
++    no_wal()
++    if sha(source) != before:
++        raise ValueError("R4_RETAINED_PROFILE_CHANGED")
++    return before
++
++
++def fixture(app, daily):
++    """Introduces known invented sources only; never a real-growth claim."""
++    daily.permit(True)
++    sources = [public_lane.source({"DOI": "10.0000/r4-fixture-" + str(i),
++                "title": ["Synthetic cooling-control study " + str(i)], "abstract": text})
++               for i, text in enumerate((
++                  "The cooling-control experiment used a sealed chamber. It ran at four degrees Celsius.",
++                  "The second cooling-control experiment used an open chamber. It ran at four degrees Celsius."))]
++    batch = {"epoch": daily.epoch, "query":"cooling-control experiment",
++             "at":"local-synthetic-fixture", "sources":sources}
++    daily.ingest(app, {"batches":[{**batch, "id":digest(batch)}]})
++    daily.permit(False)
++    key,event = app.store.rows("events", event_type="research_followup")[0]
++    return session.new(app,research_origin.event_seed(app.store,key,event))
++
++
++async def run(directory, *, previous):
++    daily = Daily(directory)
++    app = EVA(directory/"eva.db", directory/"experiments", daily=daily)
++    try:
++        daily.configure(app)
++        enabled=[(key,r.get("url")) for key,r in app.store.rows("intelligence_backends") if r.get("enabled")]
++        if enabled != [(LAMQ,URL)]:
++            raise ValueError("R4_REPLAY_REQUIRES_LOOPBACK_LAMQ_ONLY")
++        if previous:
++            row=app.store.get("operational",SESSION)
++            if not session._daily_fit_retry(app,row):
++                raise ValueError("R4_RETAINED_PRE_HTTP_REFUSAL_NOT_CONFIRMED")
++        else:
++            row=fixture(app,daily)
++        await app.registry.refresh()
++        if not any(m.get("model_id")==MODEL and m.get("availability") is True
++                   for _,m in app.store.rows("model_registry",backend_id=LAMQ)):
++            raise ValueError("R4_REPLAY_35B_NOT_AVAILABLE")
++        # Run through the production reasoner, but do not launch research,
++        # execution, learning, adoption, or other scheduler work.
++        end=await session._reason(app,row)
++        recs=end["journal"][len(row["journal"]):]
++        decisions=[e for e in recs if e["kind"]=="interpretation"]
++        result={"mode":"retained_before_retry" if previous else "synthetic_public_sources",
++                "session":row["id"],"state":end["state"],
++                "events":[[e["kind"],e.get("status")] for e in recs],
++                "citation":decisions[-1].get("citation") if decisions else None}
++        trace_path=directory/citation_diagnostics.FILENAME
++        if trace_path.is_file():
++            entries=[json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
++            decision=next((e for e in reversed(entries) if e["kind"]=="citation_assessment"),None)
++            if decision:
++                result["request_id"]=decision.get("request_id")
++                result["submitted_span"]=decision["submitted"]["source"]
++                result["sent_span_ids"]=decision.get("sent_span_ids")
++                result["search_assessment"]=decision["search_assessment"]
++        print(json.dumps(result, ensure_ascii=True), flush=True)
++    finally:
++        await app.close()
++
++
++def main():
++    parser=argparse.ArgumentParser()
++    parser.add_argument("-m","--mode",choices=("retained","fixture"),default="retained")
++    args=parser.parse_args()
++    base=Path(__file__).resolve().parents[2]
++    directory=Path(tempfile.mkdtemp(prefix="CitationReplay-",dir=base))
++    profile(directory)
++    print(f"EVA_R4_CITATION_PROFILE={directory}",flush=True)
++    print(f"EVA_R4_CITATION_LOG={directory/citation_diagnostics.FILENAME}",flush=True)
++    previous=args.mode=="retained"
++    try:
++        before=clone(ORIGINAL,directory/"eva.db") if previous else None
++        os.environ[citation_diagnostics.FLAG]="1"
++        asyncio.run(run(directory,previous=previous))
++    except (OSError,sqlite3.Error,ValueError) as exc:
++        raise SystemExit(str(exc)) from None
++    finally:
++        if previous and "before" in locals():
++            if sha(ORIGINAL)!=before:
++                raise SystemExit("R4_RETAINED_PROFILE_CHANGED")
++            print("R4_RETAINED_DB_SHA256_UNCHANGED",flush=True)
++
++
++if __name__=="__main__":
++    main()
+--- a/work/EVA/eva/cognition/citation_diagnostics.py
++++ b/work/EVA/eva/cognition/citation_diagnostics.py
+@@ -33,7 +33,7 @@
+             # Loss of optional telemetry is not a reason to change cognition.
+             LOG.warning("EVA_R4_CITATION_TRACE_WRITE_FAILED")
+ 
+-    def inference(self, row, request_id, phase, diag, offered):
++    def inference(self, row, request_id, phase, diag, offered, *, packet=None):
+         attempt = diag[-1] if diag else {}
+         sent = bool(attempt.get("http_request_started")
+                     or (attempt.get("provider_started") and attempt.get("finish_reason")))
+@@ -48,6 +48,10 @@
+                      "retry_index": attempt.get("retry_index"),
+                      "phase": phase or "full", "sent_to_provider": sent,
+                      "sent_citation_ids": refs}
++        if packet and packet.get("citation_mode"):
++            self.last["sent_span_ids"] = sorted(
++                span["id"] for name in ("sources", "memories") for item in packet.get(name, [])
++                if item["id"] in refs[name] for span in item.get("quote_spans", []))
+         self.write("reason_inference", row, **self.last,
+                    inference_status=attempt.get("status"),
+                    inference_error=attempt.get("error"),
+--- /dev/null
++++ b/work/EVA/eva/cognition/citation_spans.py
+@@ -0,0 +1,66 @@
++"""Turn-local citation choices for ordinary public-research reasoning."""
++import re
++
++from .grounding import CitationError
++from .resolution_phases import STR
++from .semantic import array_schema, object_schema
++
++MODE = "public_original_spans_v1"
++GUIDE = ("sourceは今回提示されたquote_spansの原文片ID（例O1.1）だけ。"
++         "原文や資料IDだけは返さない。根拠なしは空文字。目録IDは引用不可。")
++COMPARE = "comparison_sourcesも別の原文片IDだけ。"
++
++
++def _chunks(text):
++    for sentence in re.split(r"(?<=。|！|？)|(?<=[.!?])\s+|\n+", text):
++        sentence = sentence.strip()
++        while len(sentence) > 110:
++            end = sentence.rfind(" ", 65, 111)
++            if end < 0:
++                end = 110
++            yield sentence[:end].strip()
++            sentence = sentence[end:].lstrip()
++        if sentence:
++            yield sentence
++
++
++def project(packet, schema, *, comparing):
++    """The parent packet row is omitted or sent as a unit by the budgeter."""
++    out = {**packet, "citation_mode": MODE}
++    registry = {}
++    for section, field in (("sources", "text"), ("memories", "record")):
++        if section not in packet:
++            continue
++        out[section] = []
++        for row in packet[section]:
++            original = row.get(field)
++            if not isinstance(original, str) or (section == "memories" and not row.get("record_id")):
++                out[section].append(row)
++                continue
++            spans = []
++            for index, text in enumerate(_chunks(original), 1):
++                token = f'{row["id"]}.{index}'
++                entry = (section, row["id"], original, text)
++                if token in registry:
++                    raise ValueError("duplicate_citation_span")
++                registry[token] = entry
++                spans.append({"id":token,"text":text})
++            out[section].append({**{k:v for k,v in row.items() if k != field}, "quote_spans":spans})
++    properties = {k:v for k,v in schema["properties"].items() if k != "quote"}
++    properties["source"] = STR(14)
++    if comparing:
++        properties["comparison_sources"] = array_schema(object_schema(source=STR(14)), 2)
++    return out, {**schema, "properties":properties,
++                 "required":[k for k in schema["required"] if k != "quote"]}, registry
++
++
++def resolve(token, registry, offered, current):
++    entry = registry.get(token.strip())
++    if entry is None:
++        raise CitationError("invalid_unknown_citation_span_id")
++    section, parent, original, quote = entry
++    if parent not in offered.get(section, ()):
++        raise CitationError("invalid_citation_span_not_supplied")
++    if current.get(parent, {}).get("text") != original:
++        raise CitationError("source_changed")
++    return parent, quote
+--- a/work/EVA/eva/cognition/session.py
++++ b/work/EVA/eva/cognition/session.py
+@@ -22,7 +22,7 @@
+ from ..research import ARXIV_REVOKED, OwnerResearchRevoked
+ from . import center, inquiry_admission, experience_context as memory, resolution as tools, resolution_retrieval as retrieval, resumption
+ from .grounding import bind_session, CitationError
+-from . import citation_diagnostics
++from . import citation_diagnostics, citation_spans
+ from .experience_learning import parse_table, task_key
+ from ..perception.documents import chunks, evaluation_only, evaluation_session, indexed_stamp, session_document_fence
+ from ..perception.example_manifest import parse_selected_table
+@@ -1898,7 +1898,7 @@
+         log_session_input(app,row,stage,packet,sent,[*prior_attempts,*diag],audit,
+                           current_attempt=diag[-1] if diag else {})
+         if citation_trace is not None:
+-            citation_trace.inference(row,citation_request_id,budget_phase,diag,sent.get("packet_ids",{}))
++            citation_trace.inference(row,citation_request_id,budget_phase,diag,sent.get("packet_ids",{}),packet=packet)
+     preview=_preview_budget_route(app.store) or (stage=="reason" and _daily_fit_retry(app,row))
+     ceiling=RESOURCE_CEILING
+     settings=app.store.get("operational","inference",{})
+@@ -2671,8 +2671,22 @@
+     citation_trace=citation_diagnostics.start(store)
+     if citation_trace is not None and (evaluation_session(store,row) or session_document_fence(store,row)):
+         citation_trace=None
+-    plan,model,offered,diag,err=await _infer_reason(app,row,send_packet,
+-        instructions+_reason_format_repair(row)+(
++    span_registry=None
++    wire_packet=send_packet
++    if (getattr(app,"daily",None) is not None and row["seed"]["table"]=="research_followup"
++            and not evaluation_session(store,row) and not session_document_fence(store,row)):
++        wire_packet,schema,span_registry=citation_spans.project(send_packet,schema,comparing=comparing)
++        instructions=instructions.replace("sourceは提示ID、quoteは原文。","").replace(
++            "sourceは提示ID、quoteは短い原文。","").replace(
++            "source/quoteはsources、memoriesの文章record、scoped_resultsの原文のみ。他ID不可。引用なしは両方空。","").replace(
++            "比較の補助根拠はcomparison_sourcesに原文とID。","").replace(
++            "別根拠の原文とIDをcomparison_sourcesへ。","")
++        instructions+=citation_spans.GUIDE+(citation_spans.COMPARE if comparing else "")
++    repair=_reason_format_repair(row)
++    if span_registry is not None:
++        repair=repair.replace("quoteは短い原文のまま。","")
++    plan,model,offered,diag,err=await _infer_reason(app,row,wire_packet,
++        instructions+repair+(
+             "\n前回は引用を照合できなかった。今回は提示された引用可能なIDと原文を照合し、不足ならrecall。"
+             if row["journal"] and (
+                 row["journal"][-1].get("status")=="learning_preparation_requires_grounded_gap"
+@@ -2754,13 +2768,17 @@
+         sent.update(offered.get("scoped_results",set()))
+     navigation=session_materials.bindings(store,docs,offered.get("document_catalogue",set()))
+     def bind(item):
+-        requested=item["source"].strip().strip("[]").upper()
++        selected=item["source"]
++        original=item.get("quote","")
++        if span_registry is not None:
++            selected,original=citation_spans.resolve(selected,span_registry,offered,sources)
++        requested=selected.strip().strip("[]").upper()
+         if requested not in sources and any(requested in offered.get(section,set()) for section in
+                 ("memories","datasets","training_catalogue","document_catalogue","parked")):
+             raise CitationError("invalid_nonquotable_catalogue_id")
+         if requested not in sources and re.fullmatch(r"[NLD][0-9]+",requested):
+             raise CitationError("invalid_catalogue_id_not_sent")
+-        bound_id,quote,status,previous=bind_session(item["source"],item["quote"],
++        bound_id,quote,status,previous=bind_session(selected,original,
+             plan["understanding"] or plan["question"],sent,sources)
+         ref=sources[bound_id]
+         valid=(ref["text"] in store.get("episodes",ref["record_id"],{}).get("text","")
+@@ -2770,8 +2788,8 @@
+         if not valid:
+             raise CitationError("source_changed")
+         return {"ref":ref,"quote":quote,"bound_id":bound_id,
+-                "entailment":"not_independently_evaluated"},status,previous
+-    if plan["source"] or plan["quote"]:
++                "entailment":"not_independently_evaluated"},("span_selected" if span_registry is not None else status),previous
++    if plan["source"] or plan.get("quote"):
+         try:
+             support,citation,citation_previous=bind(plan)
+         except CitationError as exc:
+@@ -2786,7 +2804,7 @@
+     # Record meaningful but unbound language as a proposal, never as knowledge.
+     row=record(store,row,"interpretation",status=grounded_status,
+                model=model,provenance=support,citation=citation,citation_previous=citation_previous,
+-               submitted_citation={"source":plan["source"],"quote":plan["quote"]},
++               submitted_citation={"source":plan["source"],"quote":plan.get("quote")},
+                diagnostics=diag,**candidate)
+     if (design_pin is not None and "design_finding" in plan and row["seed"]["table"]==OUTCOME_RESEARCH
+             and packet.get("self_structure") and type(plan.get("hypothesis")) is str
+@@ -2845,7 +2863,8 @@
+     if citation_trace is not None:
+         citation_trace.write("citation_assessment",row,**(citation_trace.last or {}),model=model,
+             action=plan["action"],interpretation_status=grounded_status,
+-            submitted={"source":plan["source"],"quote":plan["quote"]},citation=citation,
++            submitted={"source":plan["source"],"quote":plan.get("quote")},citation=citation,
++            **({"resolved_quote":support["quote"] if support else None} if span_registry is not None else {}),
+             rejection_code=citation if support is None else None,
+             previous_citation_code=citation_previous, bound_source_id=support["bound_id"] if support else None,
+             search_assessment=citation_search,comparison_citations=comparison_trace)
+--- a/work/EVA/eva/cognition/session_prompt.py
++++ b/work/EVA/eva/cognition/session_prompt.py
+@@ -147,7 +147,10 @@
+         "defer":"目的・仮説・試行・不足を残して未解決のまま別件に譲る。",
+ 
+     }
+-    lines = ["目的・不足・理由を記す。sourceとquoteは提示IDと短い原文。引用不可なら両方空。目録IDは引用不可。",rules.get(action,"")]
++    from . import citation_spans
++    selecting = packet.get("citation_mode") == citation_spans.MODE
++    lines = ["目的・不足・理由を記す。", citation_spans.GUIDE if selecting else
++             "sourceとquoteは提示IDと短い原文。引用不可なら両方空。目録IDは引用不可。", rules.get(action,"")]
+     if action == "ask" and packet.get("evaluation_access"):
+         lines.append("human_needは要件確認、閲覧範囲の確認、または新規の隔離評価登録。")
+     if packet.get("evaluation_access") or packet.get("parent_learning_result"):
+@@ -159,7 +162,7 @@
+     if packet.get("dataset_identity"):
+         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
+     if comparing:
+-        lines.append("別の原文とIDはcomparison_sources。")
++        lines.append(citation_spans.COMPARE if selecting else "別の原文とIDはcomparison_sources。")
+     if attachment:
+         lines.append("最新添付Aを引用しattachment_inspectionで評価。")
+     return "\n".join(filter(None, lines))

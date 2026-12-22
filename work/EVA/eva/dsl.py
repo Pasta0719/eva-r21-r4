@@ -1,0 +1,240 @@
+"""Bounded, data-only interpreter, also invoked directly by the laboratory subprocess."""
+from __future__ import annotations
+
+import json
+import math
+import operator
+import statistics
+import sys
+
+TYPES = {"num", "bool", "text", "nums", "texts", "graph"}
+SIGNATURES = {
+    "add": (("num", "num"), "num"), "sub": (("num", "num"), "num"),
+    "mul": (("num", "num"), "num"), "div": (("num", "num"), "num"),
+    "abs": (("num",), "num"), "sqrt": (("num",), "num"), "clip01": (("num",), "num"),
+    "lt": (("num", "num"), "bool"), "and": (("bool", "bool"), "bool"),
+    "or": (("bool", "bool"), "bool"), "not": (("bool",), "bool"),
+    "lower": (("text",), "text"), "strip": (("text",), "text"),
+    "concat": (("text", "text"), "text"), "split": (("text",), "texts"),
+    "text_len": (("text",), "num"), "list_len": (("texts",), "num"),
+    "sum": (("nums",), "num"), "mean": (("nums",), "num"),
+    "median": (("nums",), "num"), "stdev": (("nums",), "num"),
+    "min": (("nums",), "num"), "max": (("nums",), "num"),
+    "first": (("nums",), "num"), "last": (("nums",), "num"),
+    "reverse": (("nums",), "nums"), "sort": (("nums",), "nums"),
+    "norm": (("nums",), "num"), "dot": (("nums", "nums"), "num"),
+    "pearson": (("nums", "nums"), "num"),
+    "neighbors": (("graph", "text"), "texts"),
+}
+MAX_ITEMS = 128
+MAX_TEXT = 4096
+MAX_NODES = 256
+MAX_DEPTH = 16
+MAX_STEPS = 50000
+MAX_BATCH_EXECUTIONS = 300
+MAX_BATCH_SKILLS = 24
+
+
+def typecheck(value, kind: str) -> bool:
+    if kind == "num":
+        return type(value) in (float, int) and abs(value) <= 1e12
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "text":
+        return type(value) is str and len(value) <= MAX_TEXT
+    if kind in {"nums", "texts"}:
+        return type(value) is list and len(value) <= MAX_ITEMS and all(typecheck(v, kind[:-1]) for v in value)
+    return (kind == "graph" and type(value) is dict and len(value) <= 64
+            and all(typecheck(k, "text") and typecheck(v, "texts")
+                    and len(k) <= 100 and all(len(s) <= 100 for s in v) for k, v in value.items()))
+
+
+def node(op, result, *args, **params):
+    return {"op": op, "type": result, **({"args": list(args)} if args else {}), **params}
+
+
+def validate(program: dict, skills: dict | None = None, *, referenced: set[str] | None = None) -> None:
+    skills = skills or {}
+    nodes = 0
+
+    def check(ast, input_type, locals_, stack=(), depth=0):
+        nonlocal nodes
+        nodes += 1
+        if not isinstance(ast, dict) or nodes > MAX_NODES or depth > MAX_DEPTH or len(stack) > 5:
+            raise ValueError("DSL構文のサイズまたは深さの上限")
+        op, kind = ast.get("op"), ast.get("type")
+        if not isinstance(op, str) or not isinstance(kind, str) or kind not in TYPES:
+            raise ValueError("無効な命令または型")
+        child = lambda expr, env=locals_: check(expr, input_type, env, stack, depth + 1)
+        args = ast.get("args", [])
+        if not isinstance(args, list) or len(args) > 3:
+            raise ValueError("無効な引数")
+        permitted = {"op", "type", "args"}
+        if op == "input":
+            valid = kind == input_type and not args
+        elif op == "const":
+            permitted.add("value")
+            valid = not args and typecheck(ast.get("value"), kind)
+        elif op in {"item", "acc"}:
+            valid = kind == locals_.get(op) and not args
+        elif op == "if":
+            valid = [child(v) for v in args] == ["bool", kind, kind]
+        elif op in {"map", "fold"}:
+            valid = False
+            if op == "map" and len(args) == 2 and kind in {"nums", "texts"}:
+                source_kind = child(args[0])
+                valid = source_kind in {"nums", "texts"} and child(args[1], {"item": source_kind[:-1]}) == kind[:-1]
+            if op == "fold" and len(args) == 3:
+                source_kind = child(args[0])
+                valid = (source_kind in {"nums", "texts"} and child(args[1]) == kind
+                         and child(args[2], {"item": source_kind[:-1], "acc": kind}) == kind)
+        elif op == "call":
+            permitted.add("skill")
+            key = ast.get("skill")
+            sub = skills.get(key) if isinstance(key, str) else None
+            valid = bool(sub and key not in stack and len(args) == 1 and kind == sub["output_type"]
+                         and child(args[0]) == sub["input_type"])
+            if valid:
+                if referenced is not None:
+                    referenced.add(key)
+                valid = check(sub["ast"], sub["input_type"], {}, (*stack, key), depth + 1) == kind
+        elif op in SIGNATURES:
+            params, expected = SIGNATURES[op]
+            valid = kind == expected and tuple(child(v) for v in args) == params
+        else:
+            valid = False
+        if not valid or ast.keys() - permitted:
+            raise ValueError(f"許可されないDSL構文または型不一致: {op}")
+        return kind
+
+    input_type, output_type = program.get("input_type"), program.get("output_type")
+    if (input_type not in TYPES or output_type not in TYPES
+            or check(program.get("ast"), input_type, {}) != output_type):
+        raise ValueError("DSL入出力の型不一致")
+
+
+def skills_for_batch(programs, skills):
+    """Project a large catalogue to the transitive dependencies of this batch."""
+    if len(skills) <= MAX_BATCH_SKILLS:
+        return skills
+    referenced = set()
+    for program in programs:
+        try:
+            validate(program, skills, referenced=referenced)
+        except (ValueError, KeyError, TypeError, RecursionError):
+            # Keep the visited dependencies and let the worker report its
+            # normal per-program validation error.
+            continue
+    return {key: skills[key] for key in sorted(referenced)}
+
+
+OPERATIONS = {
+    "add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.truediv,
+    "abs": abs, "sqrt": math.sqrt, "clip01": lambda n: max(0., min(1., n)),
+    "lt": operator.lt, "and": operator.and_,
+    "or": operator.or_, "not": operator.not_, "lower": str.lower, "strip": str.strip,
+    "concat": operator.add, "split": str.split, "text_len": len, "list_len": len,
+    "sum": sum, "mean": statistics.fmean, "median": statistics.median,
+    "stdev": statistics.pstdev, "min": min, "max": max, "first": lambda v: v[0], "last": lambda v: v[-1],
+    "reverse": lambda v: v[::-1],
+    "sort": sorted, "norm": lambda v: math.hypot(*v), "dot": math.sumprod,
+    "pearson": statistics.correlation,
+    "neighbors": lambda graph, source: graph.get(source, []),
+}
+
+
+def execute(program: dict, value, skills=None, *, checked=False, calls=None):
+    skills = skills or {}
+    if not checked:
+        validate(program, skills)
+    if not typecheck(value, program["input_type"]):
+        raise ValueError("DSL入力の型またはサイズが無効です")
+    steps = 0
+
+    def run(ast, original, env):
+        nonlocal steps
+        steps += 1
+        if steps > MAX_STEPS:
+            raise ValueError("DSL実行ステップの上限")
+        op, kind, args = ast["op"], ast["type"], ast.get("args", [])
+        if op == "input":
+            result = original
+        elif op == "const":
+            result = ast["value"]
+        elif op in {"item", "acc"}:
+            result = env[op]
+        elif op == "if":
+            result = run(args[1] if run(args[0], original, env) else args[2], original, env)
+        elif op == "map":
+            result = [run(args[1], original, {"item": item}) for item in run(args[0], original, env)]
+        elif op == "fold":
+            result = run(args[1], original, env)
+            for item in run(args[0], original, env):
+                result = run(args[2], original, {"item": item, "acc": result})
+        elif op == "call":
+            key = ast["skill"]
+            operand = run(args[0], original, env)
+            if calls is not None:
+                calls.add(key)
+            result = run(skills[key]["ast"], operand, {})
+        else:
+            result = OPERATIONS[op](*(run(arg, original, env) for arg in args))
+        if not typecheck(result, kind):
+            raise ValueError("DSL実行結果の型またはサイズが無効です")
+        return result
+
+    return run(program["ast"], value, {}), steps
+
+
+def worker(payload):
+    programs, examples, skills = payload["programs"], payload["inputs"], payload["skills"]
+    record_calls = payload.get("record_calls") is True
+    if len(programs) > 12 or len(examples) > 120 or len(skills) > MAX_BATCH_SKILLS:
+        raise ValueError("実験バッチの上限")
+    if len(programs) * len(examples) > MAX_BATCH_EXECUTIONS:
+        raise ValueError("実験回数の上限")
+    results = []
+    for program in programs:
+        outputs, steps, called_by_input = [], [], []
+        try:
+            validate(program, skills)
+            for value in examples:
+                calls = set() if record_calls else None
+                result, cost = execute(program, value, skills, checked=True, calls=calls)
+                outputs.append(result)
+                steps.append(cost)
+                if calls is not None:
+                    called_by_input.append(sorted(calls))
+            results.append({"outputs": outputs, "steps": steps,
+                            **({"called_skills": called_by_input} if record_calls else {})})
+        except (ValueError, TypeError, LookupError, ArithmeticError, RecursionError) as exc:
+            results.append({"error": f"{type(exc).__name__}: {exc}"})
+    return results
+
+
+def _limit_worker_address_space():
+    """Enforce Linux worker memory capacity before evaluating an input.
+
+    Called only in the isolated CLI process. Preserve stricter inherited
+    limits; an inability to enforce the cap must not run inputs on Linux.
+    Native DSL size, step and depth bounds also apply on other platforms.
+    """
+    if sys.platform != "linux":
+        return
+    import resource
+    cap = 512 * 1024**2
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    hard = cap if hard == resource.RLIM_INFINITY else min(cap, hard)
+    soft = hard if soft == resource.RLIM_INFINITY else min(hard, soft)
+    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+
+if __name__ == "__main__":
+    _limit_worker_address_space()
+    try:
+        raw = sys.stdin.buffer.read(512001)
+        if len(raw) > 512000:
+            raise ValueError("実験要求の容量上限")
+        print(json.dumps(worker(json.loads(raw)), ensure_ascii=True, allow_nan=False))
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=True))

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eva-local"
+version = "1.2.0.dev4"
+description = "Persistent local cognitive workspace"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "PySide6>=6.8,<7", "numpy>=1.26,<3", "networkx>=3.3,<4",
+  "scikit-learn>=1.5,<2", "httpx>=0.27,<1", "jsonschema>=4.22,<5",
+  "trafilatura>=1.12,<3", "pymupdf>=1.24,<2", "faster-whisper>=1.1,<2",
+  "mss>=9,<11", "opencv-python-headless>=4.10,<5", "sounddevice>=0.5,<1",
+  "pywin32>=306; sys_platform == 'win32'", "psutil>=6,<8", "nvidia-ml-py>=12",
+  "cryptography>=42,<53", "fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "websockets>=15,<17",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+web-browser = ["playwright==1.62.0"]
+
+[tool.setuptools.packages.find]
+include = ["eva*"]
+
+[tool.setuptools.package-data]
+"eva.gui" = ["assets/*.webp"]
+"eva.gui.classic_assets" = ["assets/*.webp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: uses an explicitly enabled real local backend or device"]

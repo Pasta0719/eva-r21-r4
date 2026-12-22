@@ -1,0 +1,259 @@
+--- /dev/null
++++ b/tests/test_daily_disjoint_public_query.py
+@@ -0,0 +1,107 @@
++"""An AND miss must not become evidence; model may choose a narrower recall."""
++import asyncio
++import json
++
++import httpx
++import pytest
++
++from eva.app import EVA
++from eva.cognition import session
++from eva.daily import Daily,LAMQ,MODEL
++from eva.kernel import digest
++from eva.research import public_lane
++from test_cognition_session import assessment
++from test_daily_desktop import workspace
++
++
++@pytest.mark.parametrize("case",["disjoint","joint","zero"])
++def test_daily_replans_only_after_observed_term_partition(tmp_path,case):
++    async def run():
++        path=workspace(tmp_path)
++        daily=Daily(path)
++        app=EVA(path/"eva.db",path/"experiments",daily=daily)
++        daily.configure(app)
++        app.resources.pressure=lambda *_:.1
++        app.configure(initiative=False,semantic_memory=False)
++        terms=["network scheduling","grid balance","book indexing","library schema"]
++        books=("The book indexing plan used a library schema."
++               if case!="zero" else "The paper contained only an unrelated anecdote.")
++        grid="The network scheduling model used grid balance."
++        if case=="joint":
++            grid="The network scheduling and grid balance model ruled out book indexing and library schema."
++        records=[]
++        for i,(title,fresh) in enumerate((("Engineering schedules",grid),("Library metadata",books))):
++            source=public_lane.source({"DOI":f"10.1234/query-{i}","title":[title],
++                                      "abstract":"A short baseline note starts the paper. "+fresh})
++            records.append({**source,"question_evidence":"A short baseline note starts the paper."})
++        seen=[]
++
++        def mock(req):
++            if req.method=="GET":
++                return httpx.Response(200,json={"data":[{"id":MODEL,"context_length":8192}]})
++            pkt=json.loads(json.loads(req.content)["messages"][-1]["content"])
++            pending=pkt.get("pending_search_review") or {}
++            hint=pending.get("public_term_partition")
++            if pkt.get("budget_phase")=="select":
++                result={"action":"recall" if hint else "defer"}
++            else:
++                result=assessment("wait")
++                if pkt.get("citation_mode"):
++                    if not seen:
++                        seen.append("original")
++                        result=assessment("recall",search_plan={"terms":terms,"files":["Engineering schedules","Library metadata"],"scope":"documents"})
++                    elif hint:
++                        assert case=="disjoint"
++                        assert hint["status"]=="named_sources_match_different_terms"
++                        assert pending["retrieved"]==[] and pending["status"]=="no_local_match"
++                        assert len(hint["matches"])==2
++                        seen.append("scoped")
++                        result=assessment("recall",search_plan={"terms":terms[:2],"files":["Engineering schedules"],"scope":"documents"})
++                    elif pending.get("retrieved"):
++                        assert case in {"disjoint","joint"}
++                        offered=next(s["id"] for doc in pkt["sources"] for s in doc["quote_spans"] if "network scheduling" in s["text"])
++                        result=assessment("defer",source=offered,understanding="The local excerpt describes the selected calculation.")
++                    else:
++                        result=assessment("defer")
++                    result.pop("quote")
++            return httpx.Response(200,json={"choices":[{"message":{"content":json.dumps(result)},
++                                                        "finish_reason":"stop"}]})
++
++        try:
++            app.registry.transports[LAMQ]=httpx.MockTransport(mock)
++            await app.registry.refresh()
++            daily.permit(True)
++            batch={"epoch":daily.epoch,"query":"baseline note","at":"fixture","sources":records}
++            daily.ingest(app,{"batches":[{**batch,"id":digest(batch)}]})
++            daily.permit(False)
++            for _ in range(14):
++                await app.tick(wait=True)
++            row=next(r for _,r in session.rows(app.store) if r["seed"]["table"]=="research_followup")
++            recs=[e for e in row["journal"] if e["kind"]=="retrieval"]
++            reviews=[e for e in row["journal"] if e["kind"]=="retrieval_assessment"]
++            assert not app.store.genome()["inherited_skill_ids"]
++            if case=="disjoint":
++                assert seen==["original","scoped"]
++                assert [e["status"] for e in recs]==["no_local_match","records_retrieved_unassessed"]
++                assert reviews[0]["status"]=="no_new_information" and reviews[0]["provenance"] is None
++                assert reviews[1]["status"]=="criterion_witnessed_provisional"
++                assert reviews[1]["provenance"]["quote"]==grid
++            else:
++                assert seen==["original"] and len(recs)==1
++                assert not recs[0]["search"].get("public_term_partition")
++                assert recs[0]["status"]==("records_retrieved_unassessed" if case=="joint" else "no_local_match")
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_replan_hint_survives_split_completion_without_new_search_permissions():
++    from eva.cognition import session_prompt
++    packet={"session":{},"available_actions":["recall","defer"],
++            "pending_search_review":{"status":"no_local_match","retrieved":[],
++                                     "public_term_partition":{"status":"named_sources_match_different_terms"}}}
++    completed=session_prompt.stage_packet(packet,"complete","recall")
++    assert completed["available_actions"]==["recall"]
++    assert completed["pending_search_review"]["retrieved"]==[]
++    assert session_prompt.PUBLIC_TERM_PARTITION_GUIDE in session_prompt.completion_instructions("recall",completed,False,False)
++    assert session_prompt.PUBLIC_TERM_PARTITION_GUIDE not in session_prompt.completion_instructions("recall",{},False,False)
+--- a/work/EVA/Replay-R4-Citation.py
++++ b/work/EVA/Replay-R4-Citation.py
+@@ -131,11 +131,12 @@
+                                     for r in (result or {}).get("retrieved",[])),
+              "research_windows_examined":trace.get("research_windows_examined"),
+              "unknown_name_count":len(trace.get("explicit_not_observed") or []),
+-             "issues":sorted({r["reason"] for r in trace.get("known_without_usable_excerpt",[])})}
++             "issues":sorted({r["reason"] for r in trace.get("known_without_usable_excerpt",[])}),
++             "term_scope":(trace.get("public_term_partition") or {}).get("status")}
+     return done,summary
+ 
+ 
+-async def run(directory, *, previous, marker=None, research=False):
++async def run(directory, *, previous, marker=None, research=False, recall_only=False):
+     daily = replay_daily(directory,marker)
+     app = EVA(directory/"eva.db", directory/"experiments", daily=daily)
+     try:
+@@ -157,7 +158,7 @@
+         recall=None
+         if research:
+             row,recall=await replay_saved_recall(app,row)
+-            if not recall["new_public_count"]:
++            if recall_only or not recall["new_public_count"]:
+                 print(json.dumps({"mode":"retained_local_research_retry","recall":recall,
+                                   "reasoning_sent":False,"acquisition_claimed":False}),flush=True)
+                 return
+@@ -195,18 +196,19 @@
+ 
+ def main():
+     parser=argparse.ArgumentParser()
+-    parser.add_argument("-m","--mode",choices=("retained","fixture","research"),default="retained")
++    parser.add_argument("-m","--mode",choices=("retained","fixture","research","recall-check"),default="retained")
+     args=parser.parse_args()
+     base=Path(__file__).resolve().parents[2]
+     directory=Path(tempfile.mkdtemp(prefix="CitationReplay-",dir=base))
+     profile(directory)
+     print(f"EVA_R4_CITATION_PROFILE={directory}",flush=True)
+     print(f"EVA_R4_CITATION_LOG={directory/citation_diagnostics.FILENAME}",flush=True)
+-    previous=args.mode in {"retained","research"}
++    previous=args.mode in {"retained","research","recall-check"}
+     try:
+         before,marker=clone(ORIGINAL,directory/"eva.db") if previous else ({},None)
+         os.environ[citation_diagnostics.FLAG]="1"
+-        asyncio.run(run(directory,previous=previous,marker=marker,research=args.mode=="research"))
++        asyncio.run(run(directory,previous=previous,marker=marker,
++                        research=args.mode in {"research","recall-check"},recall_only=args.mode=="recall-check"))
+     except (OSError,sqlite3.Error,ValueError) as exc:
+         raise SystemExit(str(exc)) from None
+     finally:
+--- a/work/EVA/eva/cognition/resolution_retrieval.py
++++ b/work/EVA/eva/cognition/resolution_retrieval.py
+@@ -107,6 +107,18 @@
+     exact_keys=set()
+     used_ids=set(seen_ids)
+     ambiguous=set()
++    partial_terms={}
++    joint_public_match=False
++
++    def coverage(name,hits):
++        nonlocal joint_public_match
++        if not (mode=="terms" and len(targets)>1 and name in targets):
++            return
++        if hits.issuperset(terms):
++            joint_public_match=True
++        elif hits:
++            partial_terms.setdefault(name,set()).update(hits)
++
+     def consider(raw, rank, *, named=False):
+         if bound and (raw.get("document_id")!=bound["id"] or raw.get("sha256")!=bound["sha256"]):
+             return
+@@ -122,6 +134,8 @@
+             return
+         plain=normalized(exact["text"])
+         hits={t for t in terms if has_term(t,plain)}
++        if exact.get("origin")=="stored_public_research":
++            coverage(normalized(exact["file"]),hits)
+         if direct and ((mode=="terms" and not hits.issuperset(terms))
+                        or (mode=="compare" and not hits)
+                        or targets and normalized(exact["file"]) not in targets):
+@@ -206,6 +220,10 @@
+                   if r.get("origin")=="stored_public_research" and r.get("document_id")==key
+                   and r.get("sha256")==body_sha and type(r.get("offset")) is int
+                   and type(r.get("end_offset")) is int and 0<=r["offset"]<r["end_offset"]<=len(body)]
++            if mode=="terms" and len(targets)>1:
++                for lo,hi in seen:
++                    plain=normalized(body[lo:hi])
++                    coverage(title,{t for t in terms if has_term(t,plain)})
+             if mode=="lines":
+                 first,last=conditions["lines"]
+                 offsets=[0,*[m.end() for m in re.finditer(r"\n",body)],len(body)]
+@@ -382,6 +400,12 @@
+     trace["matches"]="additional_records_retrieved" if picked or episodes else (
+         "known_but_not_retrieved" if trace["known_without_usable_excerpt"] else
+         "no_match_in_bounded_catalogue" if trace["truncated"] else "no_match_in_searched_records")
++    if (not picked and not joint_public_match and not trace["truncated"] and len(partial_terms)>=2
++            and any(left-right and right-left for left in partial_terms.values() for right in partial_terms.values())):
++        trace["public_term_partition"]={
++            "status":"named_sources_match_different_terms","mode":"terms",
++            "matches":[{"file":name,"term_indexes":[i for i,term in enumerate(terms) if term in matches]}
++                       for name,matches in sorted(partial_terms.items())]}
+     trace["retrieved"]=[{k:r.get(k) for k in ("document_id","sha256","chunk_id","file","line","end_line",
+                                                "offset","end_offset")} for r in picked]
+     trace["memory_ids"]=[r["id"] for r in episodes]
+--- a/work/EVA/eva/cognition/session.py
++++ b/work/EVA/eva/cognition/session.py
+@@ -2570,6 +2570,10 @@
+         # Keep compact locators in the re-decision input; all original spans stay in the journal.
+         packet["pending_search_review"]["retrieved"]=[{k:r[k] for k in ("file","line","end_line")}
+                                                       for r in latest_search.get("retrieved",[])]
++        if (row["seed"]["table"]=="research_followup" and latest_search.get("status")=="no_local_match"
++                and not evaluation_session(store,row)
++                and (partition:=(latest_search.get("search") or {}).get("public_term_partition"))):
++            packet["pending_search_review"]["public_term_partition"]=partition
+     latest_attachment=next((k for k in reversed(list(attachment_refs(app,row))) if k.endswith("_1")),None)
+     fresh_attachment=latest_attachment and latest_attachment not in row.get("reviewed_attachments",[])
+     if fresh_attachment:
+@@ -2682,6 +2686,8 @@
+             "比較の補助根拠はcomparison_sourcesに原文とID。","").replace(
+             "別根拠の原文とIDをcomparison_sourcesへ。","")
+         instructions+=citation_spans.GUIDE+(citation_spans.COMPARE if comparing else "")
++    if (wire_packet.get("pending_search_review") or {}).get("public_term_partition"):
++        instructions+=session_prompt.PUBLIC_TERM_PARTITION_GUIDE
+     repair=_reason_format_repair(row)
+     if span_registry is not None:
+         repair=repair.replace("quoteは短い原文のまま。","")
+--- a/work/EVA/eva/cognition/session_prompt.py
++++ b/work/EVA/eva/cognition/session_prompt.py
+@@ -5,6 +5,12 @@
+ 
+ 
+ _DIGEST = re.compile(r"[a-f0-9]{64}")
++PUBLIC_TERM_PARTITION_GUIDE = (
++    "指定した資料ごとに一致語が分かれ、全語が同じ抜粋にある箇所は無かった。"
++    "term_indexesはconditions.termsの0始まりの位置。"
++    "資料に共通の結論があるとは限らない。適切なら1資料と対応語に絞り、"
++    "同じ条件は繰り返さない。比較は同じ問いの根拠がある場合だけ。結果0件を進展とみなさない。"
++)
+ 
+ 
+ def preview_budget_packet(packet, *, phase=None, action=None):
+@@ -159,6 +165,8 @@
+         lines.append("失敗や推定を実測扱いしない。")
+     if packet.get("pending_search_review"):
+         lines.append("検索結果の原文で進展と不足を確認。")
++        if packet["pending_search_review"].get("public_term_partition"):
++            lines.append(PUBLIC_TERM_PARTITION_GUIDE)
+     if packet.get("dataset_identity"):
+         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
+     if comparing:

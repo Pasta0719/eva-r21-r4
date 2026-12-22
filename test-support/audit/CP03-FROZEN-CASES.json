@@ -1,0 +1,14 @@
+{
+ "comparison_scope":"Code-bound SourceInquiry.run completion and persisted review, not all of EVA or an arbitrary observed source",
+ "cases":[
+  {"name":"matching_source_before_invocation","expect":"no_record"},
+  {"name":"actual_queue_and_review_commits","expect":"match"},
+  {"name":"actual_queue_with_isolated_missing_review_write","expect":"mismatch"},
+  {"name":"observed_own_source_with_altered_revision","expect":"stale_source"},
+  {"name":"unrelated_text_with_claims_of_runtime_observation","expect":"not_bound"},
+  {"name":"same_bytes_no_second_queue_or_receipt","expect":"no_duplicate"},
+  {"name":"prior_process_valid_same_source","expect":"historical_match"},
+  {"name":"captured_event_version_no_longer_current","expect":"superseded_event"}
+ ],
+ "rules":"Completed event with missing review row is only a mismatch when the event and exact expected inquiry revision were selected before the call and the runtime code has verified source binding. A superseded event is not an executed check. A historical receipt does not prove current activity. Never import or execute the observed bytes."
+}

@@ -1,0 +1,354 @@
+--- a/tests/test_daily_character_startup.py
++++ b/tests/test_daily_character_startup.py
+@@ -18,7 +18,8 @@
+         calls.append(("dialogue", app.store.identity()["id"], text))
+         return "応答：" + text, "fixture-model"
+ 
+-    async def microphone(self):
++    async def microphone(self, *, conversation=False):
++        assert conversation
+         calls.append(("mic", self.store.identity()["id"]))
+         return "声のテスト"
+ 
+--- a/tests/test_daily_desktop.py
++++ b/tests/test_daily_desktop.py
+@@ -145,7 +145,8 @@
+             app.store.put("operational", "audio", {"whisper_path": str(model), "language": "ja"})
+             monkeypatch.setattr(app.perception, "_microphone", lambda dev: [0.0])
+ 
+-            async def transcript(audio):
++            async def transcript(audio, *, conversation, segmented):
++                assert conversation and not segmented
+                 assert audio == [0.0]
+                 return "[0.1–1.4 秒] 川の濁りが気になります。"
+ 
+--- a/tests/test_daily_desktop_mascot.py
++++ b/tests/test_daily_desktop_mascot.py
+@@ -21,6 +21,7 @@
+     voice_tries = []
+     async def reply(app, req):
+         text = req.messages[-1]["content"]
++        assert ("この発言はマイクの自動文字起こしです" in req.messages[0]["content"]) == (text == "音声テスト")
+         if text == "音声テスト":
+             voice_tries.append(text)
+             if len(voice_tries) == 1:
+@@ -28,7 +29,8 @@
+         calls.append(("dialogue", app.store.identity()["id"], text))
+         return "応答：" + text, "fixture-model"
+ 
+-    async def microphone(self, *, cancel=None):
++    async def microphone(self, *, cancel=None, conversation=False):
++        assert conversation
+         calls.append(("mic", self.store.identity()["id"]))
+         if sum(c[0] == "mic" for c in calls) == 1:
+             return "音声テスト"
+@@ -176,3 +178,41 @@
+     samples = iter([])
+     cancel.set()
+     assert Perception._microphone_utterance(7, cancel) is None
++
++
++def test_whisper_live_dialogue_uses_ja_and_one_segmenter_without_changing_other_media(tmp_path, monkeypatch):
++    import sys
++    from types import SimpleNamespace
++    from threading import Event
++
++    async def run():
++        calls = []
++        class Whisper:
++            def __init__(self, path, **options):
++                assert options["local_files_only"] is True
++
++            def transcribe(self, audio, **options):
++                calls.append(options)
++                return iter([SimpleNamespace(text="夕飯のこと", start=0.1, end=1.2)]), None
++
++        monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Whisper))
++        app = EVA(tmp_path / "eva.db", tmp_path / "experiments", daily=Daily(tmp_path))
++        p = app.perception
++        monkeypatch.setattr(p, "_local_voice_model", lambda config: tmp_path / "cached-model")
++        monkeypatch.setattr(p, "_microphone_utterance", lambda device, cancel: [0.1])
++        monkeypatch.setattr(p, "_microphone", lambda device: [0.1])
++        try:
++            assert await p.voice_input(cancel=Event(), conversation=True) == "夕飯のこと"
++            assert await p.voice_input(conversation=True) == "夕飯のこと"
++            await p.transcribe([0.1])
++            app.store.put("operational", "audio", {"language": "en"})
++            await p.voice_input(cancel=Event(), conversation=True)
++            assert calls == [
++                {"language": "ja", "beam_size": 5, "vad_filter": False, "condition_on_previous_text": False},
++                {"language": "ja", "beam_size": 5, "vad_filter": True, "condition_on_previous_text": False},
++                {"language": None, "beam_size": 3, "vad_filter": True},
++                {"language": "en", "beam_size": 5, "vad_filter": False, "condition_on_previous_text": False},
++            ]
++        finally:
++            await app.close()
++    asyncio.run(run())
+--- a/tests/test_daily_spoken_dialogue.py
++++ b/tests/test_daily_spoken_dialogue.py
+@@ -197,3 +197,58 @@
+             await app.close()
+             await backend.close()
+     asyncio.run(run())
++
++
++def test_mixed_language_is_retried_without_fixed_vocabulary_or_reinjection(tmp_path, monkeypatch):
++    mixed = "温かいものの组合がおすすめです。taste の評価はできません。"
++    async def run():
++        app = EVA(tmp_path / "eva.db", tmp_path / "experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        seen = []
++        async def response(req):
++            seen.append(req)
++            assert req.response_schema is None
++            assert all(mixed not in row["content"] for row in req.messages)
++            return (mixed if len(seen) == 1 else "温かいスープと卵炒めはどう？"), "fixture"
++        monkeypatch.setattr(app, "_response", response)
++        try:
++            assert await app.chat("夜ご飯は何がいいと思う？") == "温かいスープと卵炒めはどう？"
++            assert len(seen) == 2
++            assert "具体案を先に" in seen[0].messages[0]["content"]
++            assert [row["text"] for _, row in app.store.rows("episodes", kind="assistant")] == [
++                "温かいスープと卵炒めはどう？"]
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_letter_words_and_quotes_have_contextual_exceptions():
++    from eva.cognition.spoken_final import final_text
++    assert not final_text("そちらはどうですか。rather、続きからでも。")
++    assert not final_text("応答の出来是否だけが分かります。")
++    assert not final_text("一般的に taste の評価は難しいです。")
++    assert final_text("LAMQを起動しています。")
++    assert final_text("この例では httpx を使います。", "httpxの使い方を教えて")
++    assert final_text("「taste」は味という意味です。")
++
++
++def test_voice_transcript_remains_verbatim_and_uncertainty_applies_only_to_mic(tmp_path, monkeypatch):
++    async def run():
++        app = EVA(tmp_path / "eva.db", tmp_path / "experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        seen = []
++        async def response(req):
++            seen.append(req.messages)
++            voice = "この発言はマイクの自動文字起こしです" in req.messages[0]["content"]
++            return ("夕飯のこと？" if voice else "もう少し詳しく聞かせて。"), "fixture"
++        monkeypatch.setattr(app, "_response", response)
++        try:
++            original = "今日の誘伐は何が良いと思いますか?"
++            assert await app.chat(original, from_microphone=True) == "夕飯のこと？"
++            assert await app.chat("今日の予定で迷っています。") == "もう少し詳しく聞かせて。"
++            assert seen[0][-1]["content"] == original
++            assert any(row["text"] == original and row["provenance"]["voice_transcribed"]
++                       for _, row in app.store.rows("episodes", kind="dialogue"))
++        finally:
++            await app.close()
++    asyncio.run(run())
+--- a/work/EVA/eva/app.py
++++ b/work/EVA/eva/app.py
+@@ -1323,15 +1323,15 @@
+             ingress_commit()
+             return session.human_reply(self,ident,"未検証の資料として添付しました。",document_id=job)
+ 
+-    async def chat(self, text, *, turn_id=None):
++    async def chat(self, text, *, turn_id=None, from_microphone=False):
+         with self.store.local_experience(self.daily is not None):
+-            return await self._chat_turn(text, turn_id=turn_id)
++            return await self._chat_turn(text, turn_id=turn_id, from_microphone=from_microphone)
+ 
+     async def voice_chat(self, *, turn_id=None):
+-        text = await self.perception.voice_input()
+-        return await self.chat(text, turn_id=turn_id)
+-
+-    async def _chat_turn(self, text, *, turn_id=None):
++        text = await self.perception.voice_input(conversation=self.daily is not None)
++        return await self.chat(text, turn_id=turn_id, from_microphone=True)
++
++    async def _chat_turn(self, text, *, turn_id=None, from_microphone=False):
+         text = text.strip()
+         if not text:
+             raise ValueError("メッセージが空です")
+@@ -1366,7 +1366,8 @@
+         trace = TurnTrace(self.store, turn_id)
+         try:
+             self.workspace.observe(text[:12000], "human", kind="dialogue",
+-                metadata={"private": True, "turn_id": turn_id, **private_turn}, key=turn_id)
++                metadata={"private": True, "turn_id": turn_id,
++                          **({"voice_transcribed": True} if from_microphone else {}), **private_turn}, key=turn_id)
+             async with self.chat_lock:
+                 prior_doc = self.store.get("operational", "document_conversation", {})
+                 prior_self = self.store.get("operational", "self_conversation", {})
+@@ -1493,7 +1494,12 @@
+             if "conversation_history" in context:
+                 context["conversation_history"] = [row for row in context["conversation_history"]
+                     if row.get("role") != "assistant" or spoken_final.draft_free(row.get("text"))]
+-            messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + VOICE + "\n" + spoken_final.INSTRUCTION}
++            intake = self.store.get("episodes", turn_id, {})
++            voice_note = spoken_final.MICROPHONE if intake.get("provenance", {}).get("voice_transcribed") else ""
++            messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + VOICE
++                           + "\n" + spoken_final.INSTRUCTION + voice_note}
++            language_reference = " ".join([text, *(row["text"] for row in context.get("conversation_history", [])),
++                                           *context.get("memories", []), str(context.get("knowledge", []))])
+         else:
+             context["eva_self"] = facts
+         req = InferenceRequest("chat", [*messages, {"role": "user", "content": text}],
+@@ -1506,7 +1512,7 @@
+         async with asyncio.timeout(deadline) as turn_timeout:
+             response, key = await self._response(req)
+             if self.daily is not None:
+-                response = spoken_final.final_text(response)
++                response = spoken_final.final_text(response, language_reference)
+                 if response is None and req.local_only:
+                     from dataclasses import replace
+                     # Regenerate from the original context, not from the leaked draft.
+@@ -1521,7 +1527,7 @@
+                             raise TimeoutError()
+                         async with asyncio.timeout(time_left - .1):
+                             refined, used = await self._response(retry)
+-                        response, key = spoken_final.final_text(refined), used
++                        response, key = spoken_final.final_text(refined, language_reference), used
+                     except (InferenceUnavailable, TimeoutError):
+                         pass
+                 if response is None:
+--- a/work/EVA/eva/cognition/spoken_final.py
++++ b/work/EVA/eva/cognition/spoken_final.py
+@@ -6,6 +6,15 @@
+ INSTRUCTION = (
+     "相手にそのまま聞かせる最終回答を一つだけ、日本語の会話文で返してください。"
+     "考え方のメモ、回答案、書き直しの指示、応答方針の説明は返さないでください。"
++    "雑談では、相手の質問にそのまま答えます。挨拶は挨拶で返し、内部状態の報告や相手への定型の逆質問は付けません。"
++    "おすすめを聞かれたら、会話で使う短い言い方で具体案を先に。体験の有無を聞かれていないときは定型の断り書きを足しません。"
++    "英語などを原文として出す必要があるときは引用として区切ります。"
++    "言い直しがあれば、訂正後の意味で直前の話を続けます。了解の一言だけで終わらせず、本題に戻ります。"
++)
++MICROPHONE = (
++    "\nこの発言はマイクの自動文字起こしです。文脈に合わない語は聞き違いの可能性があります。"
++    "質問の意味が一つに絞れないときだけ、聞き取りが曖昧だった箇所を短く尋ねてください。"
++    "あり得る言葉が文脈から推測できるときは候補として尋ね、勝手に言い換えて確定しないでください。"
+ )
+ # Check model-authored meta discussion outside quotations and code. Never trim
+ # individual draft paragraphs or guess which of several answers is the final one.
+@@ -22,13 +31,25 @@
+ def draft_free(text):
+     return isinstance(text, str) and not _DRAFT.search(_QUOTED.sub("", text))
+ 
+-def final_text(text):
++_UNLOCALIZED = re.compile(r"是否|[组饭样说听]|[ぁ-ヿ][啦嘛喔](?:[。！!？?]|$)")
++_LATIN = re.compile(r"(?<![A-Za-z0-9_])[a-z]{3,}(?![A-Za-z0-9_])")
++
++def final_text(text, reference=""):
+     if not isinstance(text, str):
+         return None
+     text = text.strip()
+     if not text or len(text) > 4000 or not draft_free(text):
+         return None
+     prose = _QUOTED.sub("", text).strip()
+-    if prose and foreign_prose(prose):
++    if prose and (foreign_prose(prose) or _UNLOCALIZED.search(prose)):
++        return None
++    # Leave user-provided terms, quoted foreign text and technical names intact.
++    # Only flag isolated lower-case prose words in otherwise Japanese speech.
++    if re.search(r"[ぁ-ゖァ-ヺ]", prose):
++        terms = set(_LATIN.findall(reference.casefold()))
++        words = set(_LATIN.findall(re.sub(r"https?://\S+", "", prose)))
++        if words - terms:
++            return None
++    if re.match(r"^\s*(?:\{\s*\x22|\[\s*\x22)", text):
+         return None
+     return text
+--- a/work/EVA/eva/gui/__init__.py
++++ b/work/EVA/eva/gui/__init__.py
+@@ -1487,13 +1487,13 @@
+         if self._submit_chat(self.entry.toPlainText().strip()):
+             self.entry.clear()
+ 
+-    def _submit_chat(self, text, *, desktop_readback=False):
++    def _submit_chat(self, text, *, desktop_readback=False, from_microphone=False):
+         if not text or len(self.chat_inflight) >= 8:
+             return False
+         if self.daily is not None:
+             self._stop_speech()
+         turn = uid()
+-        if not self._send("chat:"+turn, lambda app: app.chat(text, turn_id=turn)):
++        if not self._send("chat:"+turn, lambda app: app.chat(text, turn_id=turn, from_microphone=from_microphone)):
+             return False
+         self.chat_inflight.add(turn)
+         if desktop_readback:
+--- a/work/EVA/eva/gui/desktop_mascot.py
++++ b/work/EVA/eva/gui/desktop_mascot.py
+@@ -167,7 +167,7 @@
+                 owner._speech_playing or owner._speech_queue):
+             return
+         cancel = Event()
+-        if owner.bridge.call("desktop_listen", lambda app: app.perception.voice_input(cancel=cancel)):
++        if owner.bridge.call("desktop_listen", lambda app: app.perception.voice_input(cancel=cancel, conversation=True)):
+             self.capture = cancel
+ 
+     def listened(self, text, error=None):
+@@ -178,7 +178,7 @@
+             self.stop_listening()
+             self.show_error(error)
+         elif text:
+-            self.owner._submit_chat(text, desktop_readback=True)
++            self.owner._submit_chat(text, desktop_readback=True, from_microphone=True)
+ 
+     def mousePressEvent(self, event):
+         if event.button() == Qt.MouseButton.LeftButton:
+--- a/work/EVA/eva/perception/__init__.py
++++ b/work/EVA/eva/perception/__init__.py
+@@ -331,14 +331,18 @@
+     def _local_voice_model(self, config):
+         return local_voice_model(config, self.store.path.parent)
+ 
+-    async def transcribe(self, path_or_array):
++    async def transcribe(self, path_or_array, *, conversation=False, segmented=False):
+         config = self.store.get("operational", "audio", {})
+         path = self._local_voice_model(config)
+         if path is None:
+             raise ValueError("ローカル音声認識モデルが見つかりません。文字では会話できます。")
+-        return await asyncio.to_thread(self._transcribe, str(path), path_or_array, config.get("language"))
+-
+-    async def voice_input(self, *, cancel=None):
++        # Keep explicitly configured languages; Japanese is the default only
++        # for live Daily dialogue, not for imported or monitored media.
++        language = config.get("language") or ("ja" if conversation else None)
++        return await asyncio.to_thread(self._transcribe, str(path), path_or_array, language,
++                                       conversation=conversation, segmented=segmented)
++
++    async def voice_input(self, *, cancel=None, conversation=False):
+         # Microphone access starts only after a click; no persistent permission changes.
+         if cancel is not None and cancel.is_set():
+             return ""
+@@ -373,7 +377,10 @@
+                     raise PermissionError("音声認識の設定が変わりました")
+                 if cancel is not None:
+                     self.active["microphone"] = "認識中"
+-                text = await self.transcribe(audio)
++                if conversation:
++                    text = await self.transcribe(audio, conversation=True, segmented=cancel is not None)
++                else:
++                    text = await self.transcribe(audio)
+                 if cancel is not None and cancel.is_set():
+                     return ""
+                 if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
+@@ -414,7 +421,7 @@
+                 self.speech_cancel = None
+                 self.active.pop("speech", None)
+ 
+-    def _transcribe(self, path, audio, language):
++    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False):
+         from faster_whisper import WhisperModel
+ 
+         with self.whisper_lock:
+@@ -422,7 +429,9 @@
+                 self.whisper = WhisperModel(path, device="cpu", compute_type="int8", local_files_only=True, cpu_threads=3)
+                 self.whisper_path = path
+             segments, _ = self.whisper.transcribe(str(audio) if isinstance(audio, Path) else audio,
+-                language=language or None, beam_size=3, vad_filter=True)
++                language=language or None, beam_size=5 if conversation else 3,
++                vad_filter=not (conversation and segmented),
++                **({"condition_on_previous_text": False} if conversation else {}))
+             pieces = []
+             for segment in segments:
+                 pieces.append(f"[{segment.start:.1f}–{segment.end:.1f} 秒] {segment.text.strip()}")

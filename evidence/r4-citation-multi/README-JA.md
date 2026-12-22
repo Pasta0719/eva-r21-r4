@@ -1,0 +1,3 @@
+Windows実機のReplayFixでは保護と元DB無変更を確認したが、実35Bが送信済みの ID を O1.1,O2.1,O3.1 と連記し、単独の未知IDとして拒否された。検索は no_local_match で0件だった。
+Linuxの最終ソースで、関連37件、Daily回帰70件が合格（重複あり）。新規ケースは通常・分割で同じ3ID、未知ID混入、重複、空、上限超過を実SQLite・模擬HTTPで検査。全件照合できた場合のみ引用成立。検索0件は引き続き no_new_information、独立評価・採用の主張なし。srcの主要境界はバイトまたはAST一致。修正版のWindows実35Bは未実施。
+再実行: QT_QPA_PLATFORM=offscreen。配布内 evidence/r4-citation-selection/run-regression.sh は70件。関連37件は tests/test_r4_citation_selection.py tests/test_r4_citation_diagnostics.py tests/test_daily_protected_startup.py tests/test_daily_growth_cold_inbox.py reference-tests/parent/test_session_search_dispatch.py tests/test_daily_audit_fixes.py tests/test_daily_material_nonblocking.py を同じPYTHONPATHで実行。

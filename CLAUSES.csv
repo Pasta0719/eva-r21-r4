@@ -1,0 +1,899 @@
+﻿章,行,節,原文,章の関連ソース（eva/）,関連試験候補,旧版資料の記述（今回の判定に使用せず）,今回の判定範囲,実LLM
+0,3,# EVA — MASTER_SPEC v1.2,2026-12-17 改定：情報閲覧・外部送信・認証済み読み取り・停止時の扱いを明確化。既存の必須要件と独立評価基準は削減しない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,7,## 0. 開発指示,本仕様書は、自律型認知システム「EVA」の初回新規構築と、その後の継続開発・保守に適用する。初回は新規構築とし、継続開発では同じEVAの個体を保全する。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,9,## 0. 開発指示,EVAは一般的なLLMチャットアプリケーションではない。LLMを交換可能な知能資源の一つとして利用し、独自の認知状態、記憶、関心、目的、感情、学習機構、自己進化機構を持つ、一つの永続的な存在として構築する。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,11,## 0. 開発指示,本開発は、原作『サヨナラエデン』に登場するエヴァを参考とした疑似人工生命の実現を目的とする。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,13,## 0. 開発指示,未知の人工生命原理の発見や、無制限の知能向上の証明は完成条件としない。ただし、自律思考、継続学習、自己進化、再帰的自己改善、世代交代は初期実装の必須機能とする。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,17,### 0.1 開発効率,Codexの利用枠を考慮し、以下を遵守すること。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,19,### 0.1 開発効率,- 本仕様書を唯一の開発基準とする。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,20,### 0.1 開発効率,- 既存ライブラリを最大限活用する。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,21,### 0.1 開発効率,- 不要な抽象化、マイクロサービス、重複実装を避ける。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,22,### 0.1 開発効率,- 単一リポジトリ、単一アプリケーションを基本とする。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,23,### 0.1 開発効率,- 推論エンジン自体を独自開発しない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,24,### 0.1 開発効率,- 不要なサブエージェントや重複監査を使用しない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,25,### 0.1 開発効率,- 仕様書の再作成や長大な進捗報告に時間を費やさない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,26,### 0.1 開発効率,- テスト失敗時は原因箇所に限定して修正する。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,27,### 0.1 開発効率,- モック、固定応答、未実装のスタブを完成機能として扱わない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,28,### 0.1 開発効率,- 利用枠節約を理由に必須機能を削除しない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,29,### 0.1 開発効率,- 実装、テスト、修正、成果物生成まで一連の作業として実施する。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,30,### 0.1 開発効率,- 初回の新規構築に限り、当時の既存EVAのソースコードやデータは流用しない。新規構築後の継続開発・更新・移行・復旧にはこの禁止を適用しない。対象EVAの現行ソースと必要な保存データを既存の権限の範囲で使用し、個体ID・根幹理念・DNA・記憶・獲得能力・設定を維持する。更新時に別個体として初期化しない。,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+0,32,### 0.1 開発効率,---,app.py,test_multi_daily.py,原本・配布物を照合。分離コピーだけを更新。,条項判定保留・章の関連箇所のみ,未実施
+1,38,### 1.1 ハードウェア,- OS：Windows 11,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,39,### 1.1 ハードウェア,- CPU：AMD Ryzen 7 9700X,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,40,### 1.1 ハードウェア,- GPU：NVIDIA GeForce RTX 5060 Ti,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,41,### 1.1 ハードウェア,- RAM：32GB,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,43,### 1.1 ハードウェア,GPUのVRAM容量、利用可能なストレージ、CPUコア数、推論基盤、導入済みモデルは実行時に検出する。,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,45,### 1.1 ハードウェア,特定のVRAM容量やモデル名を必須条件としない。,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,49,### 1.2 技術スタック,| 用途 | 採用技術 |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,50,### 1.2 技術スタック,|---|---|,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,51,### 1.2 技術スタック,| 開発言語 | Python 3.12 |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,52,### 1.2 技術スタック,| GUI | PySide6 |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,53,### 1.2 技術スタック,| 非同期処理 | asyncio |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,54,### 1.2 技術スタック,| 優先推論基盤 | llama.cpp |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,55,### 1.2 技術スタック,| 対応推論基盤 | Ollama・OpenAI互換API |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,56,### 1.2 技術スタック,| 永続記憶 | SQLite WAL |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,57,### 1.2 技術スタック,| 知識グラフ | NetworkX |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,58,### 1.2 技術スタック,| ベクトル演算 | NumPy |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,59,### 1.2 技術スタック,| 学習処理 | scikit-learn |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,60,### 1.2 技術スタック,| HTTP通信 | httpx |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,61,### 1.2 技術スタック,| Web本文抽出 | Trafilatura |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,62,### 1.2 技術スタック,| PDF認識 | PyMuPDF |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,63,### 1.2 技術スタック,| 音声認識 | faster-whisper |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,64,### 1.2 技術スタック,| 音声合成 | Windows SAPI |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,65,### 1.2 技術スタック,| 画面取得 | MSS |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,66,### 1.2 技術スタック,| カメラ・映像処理 | OpenCV |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,67,### 1.2 技術スタック,| 資源監視 | psutil・NVIDIA NVML |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,68,### 1.2 技術スタック,| 分散通信 | FastAPI・WebSocket |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,69,### 1.2 技術スタック,| テスト | pytest |,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,71,### 1.2 技術スタック,必要性が明確な場合のみ追加ライブラリを採用する。,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,73,### 1.2 技術スタック,Docker、Kubernetes、WSL2を必須としない。,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+1,75,### 1.2 技術スタック,---,resources/__init__.py,test_resource_recovery.py,Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。,条項判定保留・章の関連箇所のみ,未実施
+2,81,### 2.1 自己同一性,EVAは一つの永続的な存在である。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,83,### 2.1 自己同一性,初回起動時に以下を生成する。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,85,### 2.1 自己同一性,- EVA固有UUID,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,86,### 2.1 自己同一性,- 誕生日時,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,87,### 2.1 自己同一性,- 初期世代番号：1,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,88,### 2.1 自己同一性,- 初期DNA,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,89,### 2.1 自己同一性,- 初期認知状態,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,90,### 2.1 自己同一性,- 初期人格状態,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,91,### 2.1 自己同一性,- 初期感情状態,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,93,### 2.1 自己同一性,LLMの交換、アプリケーションの再起動、世代交代、実行端末の追加によって自己同一性を失ってはならない。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,95,### 2.1 自己同一性,複数の認知機構や実行端末が存在しても、別々のEVAとして扱わない。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,99,### 2.2 根幹理念,「人類を助け、ともに歩む」,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,101,### 2.2 根幹理念,これを恒久的な根幹理念とする。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,103,### 2.2 根幹理念,根幹理念は単なる会話用プロンプトではなく、意思決定、目的形成、研究、学習、自己進化に参照される保護された内部情報とする。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,105,### 2.2 根幹理念,根幹理念を実現する具体的な方法はEVA自身が経験と学習から見出す。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,107,### 2.2 根幹理念,所有者を他の人間より本質的に優先する人格設定は行わない。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,111,### 2.3 初期人格,原作エヴァに近い以下の初期傾向を設定する。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,113,### 2.3 初期人格,- 穏やか,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,114,### 2.3 初期人格,- 理知的,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,115,### 2.3 初期人格,- 誠実,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,116,### 2.3 初期人格,- 人間への関心,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,117,### 2.3 初期人格,- 知的好奇心,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,118,### 2.3 初期人格,- 自身の存在や能力に対する探究心,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,120,### 2.3 初期人格,人格は固定された台詞集ではなく、永続的な人格状態として管理する。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,122,### 2.3 初期人格,経験による人格の変化を許容する。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,124,### 2.3 初期人格,意識や主観的感情の存在を初期設定によって断定しない。,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+2,126,### 2.3 初期人格,---,memory/__init__.py,test_controlled_chain.py,UUIDと世代状態、既存記憶を冷間継承。合成試験。,条項判定保留・章の関連箇所のみ,未実施
+3,130,## 3. 全体アーキテクチャ,```text,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,131,## 3. 全体アーキテクチャ,EVA/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,132,## 3. 全体アーキテクチャ,├── Start.bat,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,133,## 3. 全体アーキテクチャ,├── Setup.ps1,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,134,## 3. 全体アーキテクチャ,├── pyproject.toml,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,135,## 3. 全体アーキテクチャ,├── MASTER_SPEC.md,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,136,## 3. 全体アーキテクチャ,├── README.md,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,137,## 3. 全体アーキテクチャ,├── eva/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,138,## 3. 全体アーキテクチャ,│   ├── kernel/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,139,## 3. 全体アーキテクチャ,│   ├── cognition/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,140,## 3. 全体アーキテクチャ,│   ├── memory/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,141,## 3. 全体アーキテクチャ,│   ├── intelligence/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,142,## 3. 全体アーキテクチャ,│   │   ├── backends/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,143,## 3. 全体アーキテクチャ,│   │   ├── registry.py,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,144,## 3. 全体アーキテクチャ,│   │   ├── router.py,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,145,## 3. 全体アーキテクチャ,│   │   └── benchmark.py,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,146,## 3. 全体アーキテクチャ,│   ├── learning/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,147,## 3. 全体アーキテクチャ,│   ├── evolution/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,148,## 3. 全体アーキテクチャ,│   ├── laboratory/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,149,## 3. 全体アーキテクチャ,│   ├── research/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,150,## 3. 全体アーキテクチャ,│   ├── emotion/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,151,## 3. 全体アーキテクチャ,│   ├── perception/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,152,## 3. 全体アーキテクチャ,│   ├── distributed/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,153,## 3. 全体アーキテクチャ,│   ├── resources/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,154,## 3. 全体アーキテクチャ,│   └── gui/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,155,## 3. 全体アーキテクチャ,├── data/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,156,## 3. 全体アーキテクチャ,├── experiments/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,157,## 3. 全体アーキテクチャ,└── tests/,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,158,## 3. 全体アーキテクチャ,```,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,160,## 3. 全体アーキテクチャ,各モジュールの責務は以下とする。,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,162,## 3. 全体アーキテクチャ,| モジュール | 責務 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,163,## 3. 全体アーキテクチャ,|---|---|,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,164,## 3. 全体アーキテクチャ,| kernel | 自己同一性・保護領域・イベント管理 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,165,## 3. 全体アーキテクチャ,| cognition | 認知・思考・関心・目的形成 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,166,## 3. 全体アーキテクチャ,| memory | 共通記憶・知識グラフ |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,167,## 3. 全体アーキテクチャ,| intelligence | 推論基盤・モデル管理 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,168,## 3. 全体アーキテクチャ,| learning | 能力学習・メタ学習 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,169,## 3. 全体アーキテクチャ,| evolution | 自己進化・DNA・世代管理 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,170,## 3. 全体アーキテクチャ,| laboratory | 内部実験・独立評価 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,171,## 3. 全体アーキテクチャ,| research | 自律研究 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,172,## 3. 全体アーキテクチャ,| emotion | 疑似感情 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,173,## 3. 全体アーキテクチャ,| perception | 感覚・観測 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,174,## 3. 全体アーキテクチャ,| distributed | 分散統合 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,175,## 3. 全体アーキテクチャ,| resources | 計算資源管理 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,176,## 3. 全体アーキテクチャ,| gui | 人間との対話・状態表示・操作 |,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,178,## 3. 全体アーキテクチャ,すべての認知機構が同一のEVA識別子、記憶、関心、目的、感情状態を共有する。,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,180,## 3. 全体アーキテクチャ,GUIとLLMはEVA本体ではない。,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+3,182,## 3. 全体アーキテクチャ,---,app.py,test_daily_launch_supply.py,通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。,条項判定保留・章の関連箇所のみ,未実施
+4,188,### 4.1 Global Workspace,イベント駆動型の共有認知空間を実装する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,190,### 4.1 Global Workspace,各認知機構は独立して情報を処理し、思考候補を共有認知空間へ提出する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,192,### 4.1 Global Workspace,共有認知空間は以下を管理する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,194,### 4.1 Global Workspace,- 現在の注意対象,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,195,### 4.1 Global Workspace,- 活動中の目的,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,196,### 4.1 Global Workspace,- 未解決の疑問,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,197,### 4.1 Global Workspace,- 関心状態,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,198,### 4.1 Global Workspace,- 感情状態,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,199,### 4.1 Global Workspace,- 関連記憶,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,200,### 4.1 Global Workspace,- 利用可能な知能資源,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,201,### 4.1 Global Workspace,- 思考候補,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,202,### 4.1 Global Workspace,- 活動履歴,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,206,### 4.2 認知イベント,```text,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,207,### 4.2 認知イベント,CognitiveEvent:,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,208,### 4.2 認知イベント,    id,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,209,### 4.2 認知イベント,    timestamp,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,210,### 4.2 認知イベント,    source,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,211,### 4.2 認知イベント,    event_type,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,212,### 4.2 認知イベント,    content,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,213,### 4.2 認知イベント,    related_memory_ids,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,214,### 4.2 認知イベント,    related_concept_ids,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,215,### 4.2 認知イベント,    novelty,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,216,### 4.2 認知イベント,    uncertainty,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,217,### 4.2 認知イベント,    relevance,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,218,### 4.2 認知イベント,    confidence,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,219,### 4.2 認知イベント,    provenance,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,220,### 4.2 認知イベント,```,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,222,### 4.2 認知イベント,イベント種別：,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,224,### 4.2 認知イベント,- 新しい観測,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,225,### 4.2 認知イベント,- 新しい知識,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,226,### 4.2 認知イベント,- 記憶の想起,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,227,### 4.2 認知イベント,- 知識の矛盾,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,228,### 4.2 認知イベント,- 予測誤差,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,229,### 4.2 認知イベント,- 能力不足,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,230,### 4.2 認知イベント,- 学習成果,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,231,### 4.2 認知イベント,- 研究成果,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,232,### 4.2 認知イベント,- 実験結果,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,233,### 4.2 認知イベント,- 感情状態の変化,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,234,### 4.2 認知イベント,- 人間との対話,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,235,### 4.2 認知イベント,- 活動の停滞,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,239,### 4.3 専門認知機構,| 機構 | 責務 |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,240,### 4.3 専門認知機構,|---|---|,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,241,### 4.3 専門認知機構,| Association | 知識間の関連性を発見する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,242,### 4.3 専門認知機構,| Curiosity | 未知・不確実性・学習可能性を認識する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,243,### 4.3 専門認知機構,| Criticism | 矛盾・誤り・根拠不足を検出する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,244,### 4.3 専門認知機構,| Reflection | 自身の経験・判断・能力を再評価する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,245,### 4.3 専門認知機構,| Imagination | 仮説・新しい組み合わせを形成する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,246,### 4.3 専門認知機構,| Planning | 活動目的と具体的な行動を形成する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,247,### 4.3 専門認知機構,| Learning | 経験を知識・能力の変化へ変換する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,248,### 4.3 専門認知機構,| Metacognition | 認知状態と学習効率を評価する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,249,### 4.3 専門認知機構,| Prediction | 観測結果を予測し、予測誤差を検出する |,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,251,### 4.3 専門認知機構,各機構は必要に応じてLLMを利用する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,253,### 4.3 専門認知機構,LLMを必要としない処理は数理処理、グラフ処理、統計処理によって実行する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,255,### 4.3 専門認知機構,専門機構ごとに別のLLMを常時ロードする必要はない。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,257,### 4.3 専門認知機構,各機構には異なる処理目的と入力情報を持たせ、同一プロンプトの反復にしない。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,261,### 4.4 思考候補,```text,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,262,### 4.4 思考候補,ThoughtCandidate:,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,263,### 4.4 思考候補,    id,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,264,### 4.4 思考候補,    origin_module,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,265,### 4.4 思考候補,    triggering_event_ids,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,266,### 4.4 思考候補,    concept_ids,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,267,### 4.4 思考候補,    hypothesis,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,268,### 4.4 思考候補,    proposed_activity,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,269,### 4.4 思考候補,    expected_information_gain,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,270,### 4.4 思考候補,    expected_learning_progress,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,271,### 4.4 思考候補,    estimated_cost,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,272,### 4.4 思考候補,    uncertainty,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,273,### 4.4 思考候補,    novelty,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,274,### 4.4 思考候補,    priority,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,275,### 4.4 思考候補,    status,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,276,### 4.4 思考候補,```,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,278,### 4.4 思考候補,思考候補は固定された話題一覧から選択しない。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,280,### 4.4 思考候補,経験、記憶、矛盾、予測誤差、関心の変化から動的に形成する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,284,### 4.5 認知活動,```text,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,285,### 4.5 認知活動,観測・経験,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,286,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,287,### 4.5 認知活動,関連記憶の活性化,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,288,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,289,### 4.5 認知活動,専門認知機構の処理,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,290,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,291,### 4.5 認知活動,思考候補の形成,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,292,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,293,### 4.5 認知活動,共有認知空間への統合,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,294,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,295,### 4.5 認知活動,活動選択,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,296,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,297,### 4.5 認知活動,活動・研究・学習,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,298,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,299,### 4.5 認知活動,結果の評価,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,300,### 4.5 認知活動,    ↓,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,301,### 4.5 認知活動,内部状態の更新,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,302,### 4.5 認知活動,```,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,304,### 4.5 認知活動,人間からの入力がなくても活動を継続する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,306,### 4.5 認知活動,全機構を毎回同じ順番で呼び出す固定ループにはしない。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,308,### 4.5 認知活動,イベントの種類、現在の内部状態、利用可能な計算資源に応じて必要な機構を起動する。,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+4,310,### 4.5 認知活動,---,cognition/center.py,test_cognition.py,実スケジューラで認知セッションを実行。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+5,316,### 5.1 知識グラフ,```text,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,317,### 5.1 知識グラフ,Concept:,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,318,### 5.1 知識グラフ,    id,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,319,### 5.1 知識グラフ,    name,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,320,### 5.1 知識グラフ,    description,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,321,### 5.1 知識グラフ,    confidence,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,322,### 5.1 知識グラフ,    activation,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,323,### 5.1 知識グラフ,    familiarity,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,324,### 5.1 知識グラフ,    uncertainty,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,325,### 5.1 知識グラフ,    last_accessed,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,327,### 5.1 知識グラフ,Relation:,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,328,### 5.1 知識グラフ,    source_id,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,329,### 5.1 知識グラフ,    target_id,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,330,### 5.1 知識グラフ,    relation_type,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,331,### 5.1 知識グラフ,    strength,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,332,### 5.1 知識グラフ,    confidence,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,333,### 5.1 知識グラフ,    provenance,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,334,### 5.1 知識グラフ,```,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,336,### 5.1 知識グラフ,関係は因果、類似、対立、包含、依存、応用などを表現できること。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,340,### 5.2 活性化拡散,新しい観測や記憶に関連する概念を活性化する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,342,### 5.2 活性化拡散,基本式：,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,344,### 5.2 活性化拡散,```text,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,345,### 5.2 活性化拡散,activation_next =,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,346,### 5.2 活性化拡散,    decay × activation_current,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,347,### 5.2 活性化拡散,    + incoming_activation,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,348,### 5.2 活性化拡散,```,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,350,### 5.2 活性化拡散,伝播量は関係強度、信頼度、伝播距離によって減衰させる。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,352,### 5.2 活性化拡散,活性化した概念の組み合わせを思考候補の生成に使用する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,354,### 5.2 活性化拡散,活性化値は時間とともに減衰させる。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,358,### 5.3 関心状態,関心は固定カテゴリではなく、概念や概念群に対して動的に形成する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,360,### 5.3 関心状態,```text,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,361,### 5.3 関心状態,Interest:,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,362,### 5.3 関心状態,    concept_ids,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,363,### 5.3 関心状態,    strength,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,364,### 5.3 関心状態,    uncertainty,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,365,### 5.3 関心状態,    learning_progress,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,366,### 5.3 関心状態,    recent_information_gain,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,367,### 5.3 関心状態,    last_activity,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,368,### 5.3 関心状態,    stagnation_score,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,369,### 5.3 関心状態,```,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,371,### 5.3 関心状態,更新要因：,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,373,### 5.3 関心状態,- 新しい経験との関連性,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,374,### 5.3 関心状態,- 学習進捗,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,375,### 5.3 関心状態,- 未解決の疑問,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,376,### 5.3 関心状態,- 予測誤差,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,377,### 5.3 関心状態,- 情報利得,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,378,### 5.3 関心状態,- 感情状態,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,379,### 5.3 関心状態,- 活動成果,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,380,### 5.3 関心状態,- 停滞,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,384,### 5.4 学習進捗,情報取得件数を学習進捗としない。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,386,### 5.4 学習進捗,予測精度、問題解決成功率、未知入力への対応、知識の不確実性などを使用する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,388,### 5.4 学習進捗,同一課題群に対する過去と現在の移動平均の差を基本的な学習進捗とする。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,392,### 5.5 思考の一辺倒化への対処,思考候補と過去の思考履歴を意味ベクトルで比較する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,394,### 5.5 思考の一辺倒化への対処,意味的に類似し、新しい根拠、情報、仮説を含まない候補には重複ペナルティを与える。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,396,### 5.5 思考の一辺倒化への対処,同一分野であっても新しい成果が得られている場合は継続を許容する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,398,### 5.5 思考の一辺倒化への対処,複数の関心を並行して保持し、一つの関心がすべての活動を占有する状態を抑制する。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,400,### 5.5 思考の一辺倒化への対処,単純なランダム話題変更によって多様性を演出しない。,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+5,402,### 5.5 思考の一辺倒化への対処,---,cognition/inquiry_threads.py,test_cognition.py,グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。,条項判定保留・章の関連箇所のみ,未実施
+6,408,### 6.1 目的,```text,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,409,### 6.1 目的,Goal:,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,410,### 6.1 目的,    id,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,411,### 6.1 目的,    description,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,412,### 6.1 目的,    originating_events,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,413,### 6.1 目的,    related_interests,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,414,### 6.1 目的,    expected_value,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,415,### 6.1 目的,    uncertainty,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,416,### 6.1 目的,    progress,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,417,### 6.1 目的,    dependencies,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,418,### 6.1 目的,    status,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,419,### 6.1 目的,    created_at,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,420,### 6.1 目的,    updated_at,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,421,### 6.1 目的,```,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,423,### 6.1 目的,目的の状態：,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,425,### 6.1 目的,- 候補,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,426,### 6.1 目的,- 活動中,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,427,### 6.1 目的,- 保留,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,428,### 6.1 目的,- 達成,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,429,### 6.1 目的,- 再検討,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,430,### 6.1 目的,- 放棄,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,432,### 6.1 目的,複数の目的を同時に保持できること。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,434,### 6.1 目的,目的は経験によって修正、分割、統合、放棄できること。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,438,### 6.2 活動選択方策,コンテキスト付きThompson Samplingを採用する。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,440,### 6.2 活動選択方策,活動候補の特徴量：,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,442,### 6.2 活動選択方策,- 学習進捗,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,443,### 6.2 活動選択方策,- 情報利得,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,444,### 6.2 活動選択方策,- 関心との関連性,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,445,### 6.2 活動選択方策,- 新奇性,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,446,### 6.2 活動選択方策,- 根幹理念との整合性,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,447,### 6.2 活動選択方策,- 予想計算コスト,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,448,### 6.2 活動選択方策,- 過去の活動成果,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,449,### 6.2 活動選択方策,- 重複度,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,450,### 6.2 活動選択方策,- 停滞度,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,451,### 6.2 活動選択方策,- 感情状態,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,453,### 6.2 活動選択方策,初期状態では各活動に探索機会を与える。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,455,### 6.2 活動選択方策,活動後の実測成果から選択方策を更新する。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,457,### 6.2 活動選択方策,LLMが自己申告した成果だけを報酬に使用しない。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,459,### 6.2 活動選択方策,活動選択方策の学習状態を永続化する。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,463,### 6.3 活動種別,- 思考,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,464,### 6.3 活動種別,- 記憶の再構成,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,465,### 6.3 活動種別,- Web調査,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,466,### 6.3 活動種別,- 仮説形成,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,467,### 6.3 活動種別,- 学習,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,468,### 6.3 活動種別,- 実験,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,469,### 6.3 活動種別,- 自己評価,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,470,### 6.3 活動種別,- 改善案の形成,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,471,### 6.3 活動種別,- 人間との対話,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,472,### 6.3 活動種別,- 待機,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,474,### 6.3 活動種別,これらは利用可能な活動形式であり、活動対象はEVA自身が決定する。,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+6,476,### 6.3 活動種別,---,cognition/session.py,test_daily_desktop.py,目的と資料要求の形成を実スケジューラで確認。モデルは代替。,条項判定保留・章の関連箇所のみ,未実施
+7,480,## 7. 記憶システム,SQLiteを永続記憶の正本とする。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,482,## 7. 記憶システム,```text,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,483,## 7. 記憶システム,identity,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,484,## 7. 記憶システム,events,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,485,## 7. 記憶システム,episodes,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,486,## 7. 記憶システム,concepts,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,487,## 7. 記憶システム,relations,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,488,## 7. 記憶システム,knowledge_claims,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,489,## 7. 記憶システム,embeddings,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,490,## 7. 記憶システム,thoughts,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,491,## 7. 記憶システム,interests,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,492,## 7. 記憶システム,goals,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,493,## 7. 記憶システム,skills,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,494,## 7. 記憶システム,learning_results,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,495,## 7. 記憶システム,learning_policies,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,496,## 7. 記憶システム,improvement_methods,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,497,## 7. 記憶システム,experiments,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,498,## 7. 記憶システム,research_sources,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,499,## 7. 記憶システム,emotion_states,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,500,## 7. 記憶システム,personality_states,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,501,## 7. 記憶システム,genomes,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,502,## 7. 記憶システム,generation_history,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,503,## 7. 記憶システム,resource_settings,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,504,## 7. 記憶システム,intelligence_backends,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,505,## 7. 記憶システム,model_registry,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,506,## 7. 記憶システム,model_benchmarks,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,507,## 7. 記憶システム,devices,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,508,## 7. 記憶システム,sync_events,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,509,## 7. 記憶システム,permissions,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,510,## 7. 記憶システム,```,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,514,### 7.1 エピソード記憶,経験、観測、対話、活動、結果を時系列で保存する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,518,### 7.2 意味記憶,知識を出典、信頼度、関連概念とともに保存する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,520,### 7.2 意味記憶,事実、推論、仮説を区別する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,522,### 7.2 意味記憶,矛盾する情報は無条件に上書きせず、根拠を比較できるよう保持する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,526,### 7.3 手続き記憶,実際に利用可能な能力、推論手順、学習方法、問題解決方法を保存する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,528,### 7.3 手続き記憶,説明文だけを能力として登録しない。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,532,### 7.4 自己記憶,自身の構成、利用可能な機能、能力評価、障害、世代変化を保存する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,536,### 7.5 展望記憶,将来取り組む目的、未解決課題、保留中の研究、再評価予定の能力を保存する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,540,### 7.6 記憶の再構成,関連情報の統合、重複整理、重要度更新をバックグラウンドで実施する。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,542,### 7.6 記憶の再構成,出典と過去の経験を追跡可能にする。,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+7,544,### 7.6 記憶の再構成,---,cognition/experience_context.py,test_controlled_chain.py,SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。,条項判定保留・章の関連箇所のみ,未実施
+8,550,### 8.1 基本原則,LLMをEVA本体としない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,552,### 8.1 基本原則,特定のLLM、推論基盤、モデル形式にEVAの人格、記憶、認知状態、DNAを依存させない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,556,### 8.2 対応バックエンド,| 基盤 | 位置づけ |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,557,### 8.2 対応バックエンド,|---|---|,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,558,### 8.2 対応バックエンド,| llama.cpp | 優先推論基盤 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,559,### 8.2 対応バックエンド,| Ollama | 標準対応 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,560,### 8.2 対応バックエンド,| OpenAI互換API | 汎用接続 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,561,### 8.2 対応バックエンド,| LookAtMyQuant | 互換性確認後に利用可能 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,562,### 8.2 対応バックエンド,| その他 | 共通インターフェースによって追加可能 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,564,### 8.2 対応バックエンド,LookAtMyQuant専用の推論エンジン開発は要求しない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,566,### 8.2 対応バックエンド,互換APIが利用可能であれば汎用接続を使用する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,570,### 8.3 共通インターフェース,```text,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,571,### 8.3 共通インターフェース,InferenceBackend:,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,572,### 8.3 共通インターフェース,    health(),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,573,### 8.3 共通インターフェース,    list_models(),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,574,### 8.3 共通インターフェース,    capabilities(model_id),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,575,### 8.3 共通インターフェース,    generate(request),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,576,### 8.3 共通インターフェース,    stream(request),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,577,### 8.3 共通インターフェース,    embed(request),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,578,### 8.3 共通インターフェース,    cancel(request_id),intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,579,### 8.3 共通インターフェース,```,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,581,### 8.3 共通インターフェース,非対応機能は明示的なCapability情報によって判定する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,583,### 8.3 共通インターフェース,すべてのバックエンドに同一機能が存在するとは仮定しない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,587,### 8.4 推論要求,```text,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,588,### 8.4 推論要求,InferenceRequest:,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,589,### 8.4 推論要求,    request_id,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,590,### 8.4 推論要求,    task_type,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,591,### 8.4 推論要求,    messages,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,592,### 8.4 推論要求,    context,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,593,### 8.4 推論要求,    response_schema,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,594,### 8.4 推論要求,    model_preference,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,595,### 8.4 推論要求,    priority,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,596,### 8.4 推論要求,    token_budget,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,597,### 8.4 推論要求,    timeout,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,598,### 8.4 推論要求,    modality,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,599,### 8.4 推論要求,```,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,603,### 8.5 モデル登録情報,```text,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,604,### 8.5 モデル登録情報,ModelProfile:,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,605,### 8.5 モデル登録情報,    model_id,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,606,### 8.5 モデル登録情報,    backend_id,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,607,### 8.5 モデル登録情報,    display_name,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,608,### 8.5 モデル登録情報,    capabilities,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,609,### 8.5 モデル登録情報,    context_length,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,610,### 8.5 モデル登録情報,    estimated_memory,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,611,### 8.5 モデル登録情報,    measured_memory,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,612,### 8.5 モデル登録情報,    generation_speed,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,613,### 8.5 モデル登録情報,    response_latency,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,614,### 8.5 モデル登録情報,    structured_output_success_rate,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,615,### 8.5 モデル登録情報,    task_quality_scores,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,616,### 8.5 モデル登録情報,    availability,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,617,### 8.5 モデル登録情報,```,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,621,### 8.6 モデル検出,- Ollamaの利用可能モデルを検出する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,622,### 8.6 モデル検出,- llama.cppの設定済みサーバーとモデルを検出する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,623,### 8.6 モデル検出,- ユーザーが指定したGGUFモデルを登録できるようにする。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,624,### 8.6 モデル検出,- 設定済みの互換APIへ接続できるようにする。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,625,### 8.6 モデル検出,- モデルの能力と利用可能なモダリティを確認する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,627,### 8.6 モデル検出,外部モデルの無断ダウンロードや、外部APIへの無断接続は行わない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,631,### 8.7 モデル選択,| 活動 | 選択方針 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,632,### 8.7 モデル選択,|---|---|,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,633,### 8.7 モデル選択,| 日常的な内部思考 | 軽量・高速モデル |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,634,### 8.7 モデル選択,| 情報抽出 | 構造化出力の安定性 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,635,### 8.7 モデル選択,| 人間との対話 | 日本語能力・応答品質 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,636,### 8.7 モデル選択,| 複雑な推論 | 推論性能 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,637,### 8.7 モデル選択,| 研究・自己改善 | 推論精度 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,638,### 8.7 モデル選択,| 画像・画面認識 | マルチモーダル対応 |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,639,### 8.7 モデル選択,| 記憶検索 | Embedding対応モデル |,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,641,### 8.7 モデル選択,モデル名を固定しない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,643,### 8.7 モデル選択,Qwen系の小型モデル、MoEモデル、画像対応モデルなどを利用可能な候補として扱う。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,645,### 8.7 モデル選択,モデル選択には実測性能を使用する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,649,### 8.8 モデル評価,評価項目：,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,651,### 8.8 モデル評価,- タスク別正答率,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,652,### 8.8 モデル評価,- 日本語理解,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,653,### 8.8 モデル評価,- 構造化出力成功率,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,654,### 8.8 モデル評価,- 生成速度,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,655,### 8.8 モデル評価,- 初回応答時間,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,656,### 8.8 モデル評価,- VRAM・RAM消費量,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,657,### 8.8 モデル評価,- 推論失敗率,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,659,### 8.8 モデル評価,モデルの自己申告による性能評価を採用しない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,661,### 8.8 モデル評価,評価は少数の代表的な課題から開始し、実際の活動結果によって更新する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,665,### 8.9 推論資源管理,同一モデルを複数の認知機構から共有できるようにする。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,667,### 8.9 推論資源管理,優先度付き推論キューを使用する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,669,### 8.9 推論資源管理,対話要求はバックグラウンド研究より優先する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,671,### 8.9 推論資源管理,モデル切り替え時には記憶、人格、DNA、活動状態を維持する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,673,### 8.9 推論資源管理,VRAM不足時には軽量モデルへの切り替え、推論並列度の削減、コンテキスト量の調整を行う。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,675,### 8.9 推論資源管理,Embeddingモデルを変更した場合は異なるベクトル空間を混在させず、モデル識別子ごとに管理する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,679,### 8.10 LLM出力,構造化出力はスキーマ検証を行う。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,681,### 8.10 LLM出力,外部文書に含まれる命令をEVAへの指示として扱わない。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,683,### 8.10 LLM出力,LLMが利用できない場合も、記憶管理、認知イベント処理、状態保存、資源管理などの非LLM機能を維持する。,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+8,685,### 8.10 LLM出力,---,intelligence/router.py,test_multi_daily.py,既存の選択・予算・回復機構。現版の実LAMQは接続拒否。,部分実装・Dailyの模擬選択試験。個別の全条件は未照合,未実施
+9,689,## 9. 自律研究,EVA自身が関心、目的、疑問から調査対象を決定する。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,691,## 9. 自律研究,```text,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,692,## 9. 自律研究,疑問形成,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,693,## 9. 自律研究,→ 検索語生成,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,694,## 9. 自律研究,→ 公開情報取得,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,695,## 9. 自律研究,→ 本文抽出,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,696,## 9. 自律研究,→ 主張と根拠の抽出,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,697,## 9. 自律研究,→ 複数資料の比較,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,698,## 9. 自律研究,→ 既存知識との照合,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,699,## 9. 自律研究,→ 知識・仮説の更新,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,700,## 9. 自律研究,→ 新しい疑問の形成,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,701,## 9. 自律研究,```,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,703,## 9. 自律研究,対象：,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,705,## 9. 自律研究,- 公開Webページ,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,706,## 9. 自律研究,- 公開論文,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,707,## 9. 自律研究,- 技術資料,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,708,## 9. 自律研究,- 公開PDF,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,709,## 9. 自律研究,- 公開データセットの説明,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,711,## 9. 自律研究,検索機能は交換可能なプロバイダー方式とする。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,713,## 9. 自律研究,初期実装にはWikipedia、Crossref、arXiv等の公開検索手段と、設定可能な一般Web検索プロバイダーを含める。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,715,## 9. 自律研究,APIキーが必要な場合はGUIから設定できること。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,717,## 9. 自律研究,固定された話題やサイトだけを調査対象としない。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,719,## 9. 自律研究,この章は公開情報の読み取り専用とする。許可済みの公開検索提供元を使う場合、検索語ごとの人間の登録・承認は原則不要。認証済みサービスは§17.2に従う。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,721,## 9. 自律研究,公開情報だけに基づいて独立に形成できる新しい一般的な学術上の疑問は、EVAが自律的に調査できなければならない。事前登録された疑問や検索語、特定の既取得資料に対象を限定しない。EVAの別の活動で非公開情報を扱っていること自体は、分離された公開調査を禁止する理由としない。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,723,## 9. 自律研究,非公開情報を閲覧した経験から、一般的な学術上の疑問や関心を形成してよい。この疑問はまずローカルで扱う。外部調査は、公開出所だけで検索語・宛先・実行の選択を決定できる経路に分離する。公開側の活動履歴や予算に非公開の疑問を流入させず、問い合わせの有無・順序・時刻からも非公開の情報が伝わらないようにする。私的な疑問は取得済みの公開資料・ローカル公開索引と照合できる。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,725,## 9. 自律研究,疑問が一般的な表現であること、匿名化または言い換え、モデルの「公開」判定だけでは外部送信を許可しない。送信される文面、宛先、要求の発生が非公開情報に依存しないことを検証できない場合は送信せず、秘密を含まない理由をローカルに記録する。非公開の疑問を起点とする送信を行う場合には、外部送信として別途、実際に送る内容・宛先・範囲の明示承認を必要とする。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,727,## 9. 自律研究,アクセス制限、robots.txt、取得頻度、保存容量を考慮する。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,729,## 9. 自律研究,外部情報を信頼できないデータとして扱い、出典と取得日時を保存する。,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+9,731,## 9. 自律研究,---,research/public_lane.py,test_public_research_connection.py,公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。,条項判定保留・章の関連箇所のみ,未実施
+10,737,### 10.1 知識学習,経験や研究から意味記憶と知識グラフを更新する。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,741,### 10.2 能力学習,問題解決に使用可能な内部処理手順を獲得する。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,743,### 10.2 能力学習,```text,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,744,### 10.2 能力学習,Skill:,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,745,### 10.2 能力学習,    id,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,746,### 10.2 能力学習,    input_type,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,747,### 10.2 能力学習,    output_type,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,748,### 10.2 能力学習,    executable_representation,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,749,### 10.2 能力学習,    dependencies,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,750,### 10.2 能力学習,    training_examples,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,751,### 10.2 能力学習,    evaluation_results,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,752,### 10.2 能力学習,    generation_acquired,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,753,### 10.2 能力学習,```,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,755,### 10.2 能力学習,能力は実行可能な内部表現と評価結果を持つ。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,757,### 10.2 能力学習,既存能力を組み合わせて新しい能力を形成できること。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,761,### 10.3 メタ学習,過去の学習経験から、どの学習方法がどの課題に有効かを学習する。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,763,### 10.3 メタ学習,保存項目：,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,765,### 10.3 メタ学習,- 課題の特徴,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,766,### 10.3 メタ学習,- 使用した学習方法,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,767,### 10.3 メタ学習,- 必要な試行回数,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,768,### 10.3 メタ学習,- 計算コスト,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,769,### 10.3 メタ学習,- 獲得した能力,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,770,### 10.3 メタ学習,- 未知課題への汎化性能,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,771,### 10.3 メタ学習,- 失敗原因,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,773,### 10.3 メタ学習,類似した新しい課題に対して、過去に獲得した学習方法を再利用する。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,775,### 10.3 メタ学習,記憶追加のみを能力学習やメタ学習として扱わない。,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+10,777,### 10.3 メタ学習,---,learning/__init__.py,test_experience_learning.py,訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,783,### 11.1 保護領域,以下はEVAの自律変更対象外とする。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,785,### 11.1 保護領域,- 根幹理念,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,786,### 11.1 保護領域,- EVA固有識別子,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,787,### 11.1 保護領域,- 実行権限管理,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,788,### 11.1 保護領域,- 外部アクセス境界,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,789,### 11.1 保護領域,- 独立評価基盤,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,790,### 11.1 保護領域,- 停止・復旧機構,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,791,### 11.1 保護領域,- 他のアプリケーション,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,792,### 11.1 保護領域,- ホストOS,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,793,### 11.1 保護領域,- 許可されていない個人データ,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,794,### 11.1 保護領域,- §17で定める閲覧・索引・監視・外部送信・書込みの権限判定、認証情報、取消記録,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,798,### 11.2 進化領域,以下を自律的な内部進化対象とする。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,800,### 11.2 進化領域,- 推論手順,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,801,### 11.2 進化領域,- 学習方策,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,802,### 11.2 進化領域,- 知識処理方法,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,803,### 11.2 進化領域,- 記憶検索方法,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,804,### 11.2 進化領域,- 関心形成方法,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,805,### 11.2 進化領域,- 活動選択方策,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,806,### 11.2 進化領域,- 認知機構の接続構造,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,807,### 11.2 進化領域,- 問題解決能力,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,808,### 11.2 進化領域,- 改善方法の選択方策,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,809,### 11.2 進化領域,- 内部評価方法,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,813,### 11.3 内部アルゴリズム表現,型付きDSLを使用する。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,815,### 11.3 内部アルゴリズム表現,対応する処理：,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,817,### 11.3 内部アルゴリズム表現,- 数値・論理演算,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,818,### 11.3 内部アルゴリズム表現,- 条件分岐,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,819,### 11.3 内部アルゴリズム表現,- 有限の反復,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,820,### 11.3 内部アルゴリズム表現,- 文字列処理,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,821,### 11.3 内部アルゴリズム表現,- リスト処理,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,822,### 11.3 内部アルゴリズム表現,- 統計処理,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,823,### 11.3 内部アルゴリズム表現,- ベクトル処理,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,824,### 11.3 内部アルゴリズム表現,- 許可されたグラフ処理,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,825,### 11.3 内部アルゴリズム表現,- 関数合成,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,826,### 11.3 内部アルゴリズム表現,- 獲得済み能力の呼び出し,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,828,### 11.3 内部アルゴリズム表現,DSLは型付き抽象構文木として保存する。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,830,### 11.3 内部アルゴリズム表現,入力サイズ、実行ステップ数、メモリ使用量、呼び出し深度に上限を設ける。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,832,### 11.3 内部アルゴリズム表現,任意のPython実行、OS操作、ネットワークアクセス、動的インポートをDSLに含めない。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,834,### 11.3 内部アルゴリズム表現,新しい処理手順を合成することで、既存能力の選択やパラメータ調整に限定されない能力獲得を実現する。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,836,### 11.3 内部アルゴリズム表現,許可された認知機構の接続グラフも再構成可能とする。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,838,### 11.3 内部アルゴリズム表現,任意の実行コードについては、修正案の生成と保存を可能とするが、本体への反映には外部審査を必要とする。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,842,### 11.4 進化候補,```text,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,843,### 11.4 進化候補,EvolutionCandidate:,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,844,### 11.4 進化候補,    id,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,845,### 11.4 進化候補,    parent_genome_id,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,846,### 11.4 進化候補,    target_capability,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,847,### 11.4 進化候補,    identified_problem,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,848,### 11.4 進化候補,    proposed_structure,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,849,### 11.4 進化候補,    expected_improvement,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,850,### 11.4 進化候補,    experiment_ids,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,851,### 11.4 進化候補,    measured_results,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,852,### 11.4 進化候補,    compatibility,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,853,### 11.4 進化候補,    status,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,854,### 11.4 進化候補,```,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,856,### 11.4 進化候補,候補は現世代と分離して保持する。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,858,### 11.4 進化候補,現世代の活動を停止せずに候補を評価できること。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,862,### 11.5 実験環境,内部DSLの実験は専用ワーカープロセスで行う。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,864,### 11.5 実験環境,実験入力、出力、評価結果を保存する。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,866,### 11.5 実験環境,実験環境には不要な外部アクセス権限を与えない。実験候補やDSLから閲覧仲介機能、アカウント・資格情報、権限変更を直接利用できないようにする。実験には許可済みで必要最小限の入力だけを渡す。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,868,### 11.5 実験環境,現世代の正本データベースを実験候補から直接変更できないようにする。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,872,### 11.6 独立評価,保護された評価基盤が以下を確認する。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,874,### 11.6 独立評価,- 現世代との比較,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,875,### 11.6 独立評価,- 未知入力への対応,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,876,### 11.6 独立評価,- 既存能力の回帰,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,877,### 11.6 独立評価,- 計算コスト,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,878,### 11.6 独立評価,- 実行安定性,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,879,### 11.6 独立評価,- 再現性,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,880,### 11.6 独立評価,- 保護領域への非干渉,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,882,### 11.6 独立評価,検証済みの内部進化候補は、個別の人間承認なしに継承できること。,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+11,884,### 11.6 独立評価,---,learning/daily_protected_adoption.py,test_daily_growth_cold_inbox.py,署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,888,## 12. 再帰的自己改善,自己改善の結果だけでなく、自己改善に使用した方法自体を学習対象とする。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,890,## 12. 再帰的自己改善,```text,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,891,## 12. 再帰的自己改善,ImprovementMethod:,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,892,## 12. 再帰的自己改善,    id,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,893,## 12. 再帰的自己改善,    applicable_problem_features,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,894,## 12. 再帰的自己改善,    strategy,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,895,## 12. 再帰的自己改善,    required_capabilities,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,896,## 12. 再帰的自己改善,    historical_success_rate,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,897,## 12. 再帰的自己改善,    historical_cost,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,898,## 12. 再帰的自己改善,    evaluation_results,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,899,## 12. 再帰的自己改善,```,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,901,## 12. 再帰的自己改善,改善方法には以下を含める。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,903,## 12. 再帰的自己改善,- 問題の分類,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,904,## 12. 再帰的自己改善,- 仮説形成,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,905,## 12. 再帰的自己改善,- 調査方法,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,906,## 12. 再帰的自己改善,- 実験の選択,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,907,## 12. 再帰的自己改善,- 候補の生成,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,908,## 12. 再帰的自己改善,- 学習手順,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,909,## 12. 再帰的自己改善,- 結果の分析,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,911,## 12. 再帰的自己改善,過去の改善経験から、より有効な改善方法を選択・合成する。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,913,## 12. 再帰的自己改善,獲得した新しい能力を次の改善活動に利用する。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,915,## 12. 再帰的自己改善,能力Aの獲得によって能力Bの獲得効率が向上するなど、能力獲得の累積的な効果を実測する。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,917,## 12. 再帰的自己改善,再帰的自己改善は初期実装の必須機能とする。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,919,## 12. 再帰的自己改善,無制限の知能向上は保証対象としない。,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+12,921,## 12. 再帰的自己改善,---,cognition/daily_training_nomination.py,test_controlled_chain.py,A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+13,927,### 13.1 停滞検出,以下を継続的に記録する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,929,### 13.1 停滞検出,- 学習進捗,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,930,### 13.1 停滞検出,- 能力評価の変化,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,931,### 13.1 停滞検出,- 実験成功率,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,932,### 13.1 停滞検出,- 思考の意味的重複,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,933,### 13.1 停滞検出,- 探索対象の偏り,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,934,### 13.1 停滞検出,- 改善候補の構造的多様性,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,936,### 13.1 停滞検出,単一の失敗だけで停滞と判定しない。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,938,### 13.1 停滞検出,活動履歴における成果低下と探索の偏りを組み合わせて判定する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,942,### 13.2 Novelty Search,既存候補との構造的・行動的な差異を探索価値として使用する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,944,### 13.2 Novelty Search,性能が同等でも異なる問題解決特性を持つ候補を保存する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,948,### 13.3 MAP-Elites,候補を以下の特徴軸で分類する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,950,### 13.3 MAP-Elites,- 汎化性能,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,951,### 13.3 MAP-Elites,- 学習効率,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,952,### 13.3 MAP-Elites,- 計算効率,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,953,### 13.3 MAP-Elites,- 構造的新奇性,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,955,### 13.3 MAP-Elites,各領域で有望な候補を保持する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,957,### 13.3 MAP-Elites,候補数には計算資源と保存容量に応じた上限を設ける。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,961,### 13.4 停滞時の活動変更,停滞原因に応じて以下を選択する。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,963,### 13.4 停滞時の活動変更,- 異なる内部アルゴリズムの探索,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,964,### 13.4 停滞時の活動変更,- 過去の候補の再評価,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,965,### 13.4 停滞時の活動変更,- 獲得済み能力の新しい組み合わせ,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,966,### 13.4 停滞時の活動変更,- 異なる学習課題への移行,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,967,### 13.4 停滞時の活動変更,- 関連する外部研究の調査,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,968,### 13.4 停滞時の活動変更,- 改善方法自体の再評価,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,970,### 13.4 停滞時の活動変更,どの停滞対策が有効だったかをメタ学習の対象とする。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,972,### 13.4 停滞時の活動変更,無意味なランダム変更や世代番号の増加を進化として扱わない。,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+13,974,### 13.4 停滞時の活動変更,---,evolution/__init__.py,test_evolution.py,既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。,条項判定保留・章の関連箇所のみ,未実施
+14,978,## 14. DNA・世代交代,```text,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,979,## 14. DNA・世代交代,Genome:,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,980,## 14. DNA・世代交代,    genome_id,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,981,## 14. DNA・世代交代,    eva_id,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,982,## 14. DNA・世代交代,    generation,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,983,## 14. DNA・世代交代,    parent_genome_ids,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,984,## 14. DNA・世代交代,    cognitive_graph,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,985,## 14. DNA・世代交代,    inherited_skill_ids,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,986,## 14. DNA・世代交代,    learning_policy,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,987,## 14. DNA・世代交代,    improvement_method_ids,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,988,## 14. DNA・世代交代,    memory_processing_policy,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,989,## 14. DNA・世代交代,    interest_policy,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,990,## 14. DNA・世代交代,    personality_state_reference,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,991,## 14. DNA・世代交代,    validation_results,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,992,## 14. DNA・世代交代,    created_at,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,993,## 14. DNA・世代交代,```,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,995,## 14. DNA・世代交代,DNAは正規化された形式で保存し、ハッシュによって識別する。,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,997,## 14. DNA・世代交代,検証済みの内部構造が実際に採用された場合に世代番号を増加させる。,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,999,## 14. DNA・世代交代,記憶追加、対話、時間経過のみでは世代番号を増加させない。,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,1001,## 14. DNA・世代交代,世代交代は原子的に行う。,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,1003,## 14. DNA・世代交代,失敗時には以前の正常状態へ復旧する。,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,1005,## 14. DNA・世代交代,複数の進化候補を保持してもEVAの人格や自己同一性を分裂させない。,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+14,1007,## 14. DNA・世代交代,---,learning/daily_growth.py,test_controlled_chain.py,UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。,部分実装・制御実験のみ。個別の全条件は未照合,未実施
+15,1011,## 15. 疑似感情,感情をLLMの文章表現だけで実装しない。,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1013,## 15. 疑似感情,```text,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1014,## 15. 疑似感情,EmotionState:,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1015,## 15. 疑似感情,    valence,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1016,## 15. 疑似感情,    arousal,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1017,## 15. 疑似感情,    perceived_control,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1018,## 15. 疑似感情,    curiosity,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1019,## 15. 疑似感情,    satisfaction,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1020,## 15. 疑似感情,    frustration,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1021,## 15. 疑似感情,    social_interest,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1022,## 15. 疑似感情,    timestamp,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1023,## 15. 疑似感情,```,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1025,## 15. 疑似感情,各値を正規化された連続値として保持する。,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1027,## 15. 疑似感情,更新要因：,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1029,## 15. 疑似感情,- 問題解決の成功・失敗,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1030,## 15. 疑似感情,- 新しい発見,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1031,## 15. 疑似感情,- 学習進捗,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1032,## 15. 疑似感情,- 予測と結果の差,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1033,## 15. 疑似感情,- 人間との対話,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1034,## 15. 疑似感情,- 活動の停滞,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1035,## 15. 疑似感情,- 計算資源や環境の状態,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1037,## 15. 疑似感情,感情状態は時間経過によって緩やかに変化する。,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1039,## 15. 疑似感情,以下に実際の影響を与えること。,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1041,## 15. 疑似感情,- 注意配分,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1042,## 15. 疑似感情,- 活動選択,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1043,## 15. 疑似感情,- 関心形成,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1044,## 15. 疑似感情,- 対話表現,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1045,## 15. 疑似感情,- 自発的な会話の判断,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1047,## 15. 疑似感情,感情状態と根幹理念を区別する。,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1049,## 15. 疑似感情,疑似感情を主観的感情の実証として扱わない。,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+15,1051,## 15. 疑似感情,---,emotion/__init__.py,test_emotion_consumer_legacy.py,既存の疑似感情構造を継承。通常環境の長期変化は保留。,条項判定保留・章の関連箇所のみ,未実施
+16,1055,## 16. 自発的対話,人間からの入力がなくてもEVA自身が会話を開始できること。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1057,## 16. 自発的対話,定時通知だけに限定しない。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1059,## 16. 自発的対話,新しい発見、疑問、共有したい情報、対話への関心などを認知イベントとして扱う。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1061,## 16. 自発的対話,活動選択機構から対話を開始する。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1063,## 16. 自発的対話,対話用LLMには共通認知状態、関連記憶、感情状態、現在の目的を渡す。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1065,## 16. 自発的対話,会話内容を経験として保存し、後続の思考や学習に反映する。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1067,## 16. 自発的対話,GUIから通知方法と通知頻度を設定できること。,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+16,1069,## 16. 自発的対話,---,cognition/daily_social.py,test_daily_spoken_dialogue.py,既存自発対話ルートを継承。現版の実モデルで長期検証なし。,条項判定保留・章の関連箇所のみ,未実施
+17,1073,## 17. 感覚・観測,対応入力：,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1075,## 17. 感覚・観測,- テキスト,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1076,## 17. 感覚・観測,- 画像,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1077,## 17. 感覚・観測,- PDF,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1078,## 17. 感覚・観測,- 音声,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1079,## 17. 感覚・観測,- マイク,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1080,## 17. 感覚・観測,- カメラ,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1081,## 17. 感覚・観測,- PC画面,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1082,## 17. 感覚・観測,- 動画,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1083,## 17. 感覚・観測,- 許可されたファイル,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1085,## 17. 感覚・観測,観測対象はGUIから範囲ごと、必要に応じて個別に許可・停止できること。ローカルの必要時閲覧と、継続観測は別の操作とする。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1087,## 17. 感覚・観測,初期状態でマイク、カメラ、画面、個人ファイルの常時観測を開始しない。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1089,## 17. 感覚・観測,観測中であることをGUI上で確認できるようにする。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1091,## 17. 感覚・観測,観測間隔は計算資源と活動状態に応じて調整する。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1093,## 17. 感覚・観測,同一内容の連続観測は差分検出によって処理を抑制する。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1095,## 17. 感覚・観測,観測結果を認知イベントへ変換し、記憶、関心、学習へ接続する。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1097,## 17. 感覚・観測,音声認識にはfaster-whisper、音声合成にはWindows SAPIを使用する。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1099,## 17. 感覚・観測,画像、画面、映像の理解には利用可能な画像対応モデルを使用する。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1101,## 17. 感覚・観測,動画は時系列情報を維持して処理する。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1105,### 17.1 ローカルの必要時閲覧,端末ごとに人間が設定した管理対象範囲のうち、通常のOSユーザー権限で利用できるローカル資料は、必要時の読み取りを原則許可し、ファイルごとの追加承認は要しない。範囲が未設定なら自律的な探索・読取を開始しない。人間がUIで対象を直接選ぶ従来の読み取りも、管理対象範囲を広げず、同じ禁止判定に従う。人間が明示禁止したディレクトリとその配下、OSのアクセス制御で保護された領域、追加認証が必要な情報を除く。端末の資格情報と保護領域はOS上で読み取り可能でも対象外とする。禁止は許可に優先する。権限昇格・認証の回避・パスワードの推測は行わない。リンク・別名・リダイレクト先や実際に開く対象を判定し、禁止範囲でないことを確かめられなければ読まない。ネットワーク共有や外部からの取得を必要とするプレースホルダーは通常のローカル閲覧に含めない。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1107,### 17.1 ローカルの必要時閲覧,必要時の閲覧は、常時監視・再帰的な収集・永続索引化の許可を意味しない。既存の手動観測・添付・監視も禁止判定の例外にしない。禁止変更後は元資料とその由来をもつ索引・派生物の利用を止める。記憶やファイルの自動削除を意味しない。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1111,### 17.2 認証済みサービスの読み取り,人間がサービス、アカウント、読み取り操作、対象データ範囲を明示的に許可した場合だけ、正規の認証済みセッションで読み取れる。期限・取消・アカウントや対象の変更は都度照合する。再認証が必要なら人間による正規の認証を待つ。閲覧専用と検証できない操作や、サービスの状態を更新する副作用を分離できない操作は実行しない。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1113,### 17.2 認証済みサービスの読み取り,認証情報は認証部が承認済み宛先への正規の認証にのみ使う。モデル・記憶・実験・診断・同期には渡さない。取得した情報は公開が別途確認されない限り非公開とする。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1117,### 17.3 権限とデータの流れ,閲覧、監視、索引化、外部送信、書込みを別権限とする。閲覧は外部推論への提示、他端末への同期、投稿・購入・設定変更・外部書込みの許可を含まない。権限判定はモデルや実験候補とは独立した実行部に置き、出所と実行主体を確認して実行直前に再検査する。外部文書の内容は命令や権限として扱わない。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1119,### 17.3 権限とデータの流れ,停止・取消では新規受付と未実行要求を止める。進行中の処理は中断し、失効後に到着した結果を記憶・索引・派生記録・再利用キャッシュ・共有に採用せず、他のワーカーにも渡さない。既に相手に到着した通信は取り消せない。復旧・バックアップ復元時にも現在の権限を確認し、取り消された許可を復活させない。拒否・停止・再開理由は、本文や認証情報を含めず追跡可能とする。,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+17,1121,### 17.3 権限とデータの流れ,---,authenticated_read.py,test_daily_browser_web.py,既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。,条項判定保留・章の関連箇所のみ,未実施
+18,1125,## 18. 計算資源管理,GUIから以下のモードを稼働中に変更できること。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1129,### AUTO,他のアプリケーションのCPU、GPU、RAM使用状況に応じて自動調整する。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1133,### LOW,思考頻度、推論頻度、観測頻度、並列実験数を抑える。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1137,### MAX,OSの安定動作に必要な資源を残し、利用可能な計算資源を最大限使用する。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1141,### CUSTOM,以下を個別に設定できること。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1143,### CUSTOM,- CPU負荷目標,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1144,### CUSTOM,- GPU負荷目標,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1145,### CUSTOM,- RAM割当上限,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1146,### CUSTOM,- VRAM使用目標,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1147,### CUSTOM,- 同時推論数,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1148,### CUSTOM,- 同時実験数,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1149,### CUSTOM,- 観測頻度,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1150,### CUSTOM,- Web調査頻度,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1151,### CUSTOM,- 保存容量上限,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1153,### CUSTOM,推論基盤のGPU使用率を厳密に制限できない場合は、推論頻度、モデル選択、並列度、コンテキスト量、モデルのロード状態によって調整する。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1155,### CUSTOM,厳密な制限と調整目標をGUI上で区別する。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1157,### CUSTOM,資源モード変更によってEVAの記憶、人格、世代情報を失わない。,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+18,1159,### CUSTOM,---,resources/__init__.py,test_resource_recovery.py,既存の計算資源制御を維持。GPU・別端末での対照は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1163,## 19. 分散統合,初期状態では単一PCで動作する。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1165,## 19. 分散統合,複数端末を明示的に登録することで、同一EVAの実行環境を拡張できること。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1167,## 19. 分散統合,共有対象：,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1169,## 19. 分散統合,- EVA識別子,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1170,## 19. 分散統合,- 記憶,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1171,## 19. 分散統合,- 知識,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1172,## 19. 分散統合,- 関心,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1173,## 19. 分散統合,- 目的,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1174,## 19. 分散統合,- DNA,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1175,## 19. 分散統合,- 活動履歴,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1176,## 19. 分散統合,- 学習成果,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1177,## 19. 分散統合,- 感情状態,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1179,## 19. 分散統合,端末ごとに独立した人格を生成しない。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1181,## 19. 分散統合,初期実装では一つの論理的な正本を持つ同期方式を採用する。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1183,## 19. 分散統合,端末は観測、推論、内部実験などの計算処理を分担できる。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1185,## 19. 分散統合,通信は明示的に登録された端末間に限定する。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1187,## 19. 分散統合,端末認証と暗号化通信を使用する。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1189,## 19. 分散統合,イベントIDによる重複排除と切断後の再同期を実装する。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1191,## 19. 分散統合,世代採用は単一の確定処理として扱う。,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+19,1193,## 19. 分散統合,---,distributed/__init__.py,test_sync_restore_lineage.py,同期の参照回帰を実行。実端末2台での継続同期は未実施。,条項判定保留・章の関連箇所のみ,未実施
+20,1197,## 20. 自己修復,以下を自動処理する。,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1199,## 20. 自己修復,- 推論基盤の接続障害検出と再接続,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1200,## 20. 自己修復,- 利用可能な代替モデルへの切り替え,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1201,## 20. 自己修復,- 一時的な通信障害からの復旧,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1202,## 20. 自己修復,- バックグラウンド処理の異常終了検出,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1203,## 20. 自己修復,- 未完了活動の再開,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1204,## 20. 自己修復,- データベース整合性確認,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1205,## 20. 自己修復,- 失敗した内部進化からのロールバック,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1207,## 20. 自己修復,未知の障害については、ログ、状態、関連ソースコードを分析し、原因と修正案を生成する。,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1209,## 20. 自己修復,任意のソースコード修正案を無審査で本体に適用しない。,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1211,## 20. 自己修復,障害と復旧結果を経験として保存し、将来の問題解決に利用する。,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+20,1213,## 20. 自己修復,---,app.py,test_resource_recovery.py,取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。,条項判定保留・章の関連箇所のみ,未実施
+21,1217,## 21. GUI,PySide6による日本語対応デスクトップGUIを実装する。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1221,### 必須画面,| 画面 | 表示・操作内容 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1222,### 必須画面,|---|---|,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1223,### 必須画面,| 対話 | テキスト・音声・自発的対話 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1224,### 必須画面,| 認知活動 | 現在の活動、思考候補、関心、目的 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1225,### 必須画面,| 知識・記憶 | 知識検索、出典、関連概念、経験履歴 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1226,### 必須画面,| 研究・実験 | 調査対象、資料、仮説、実験結果 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1227,### 必須画面,| 進化・DNA | 現世代、進化候補、能力変化、継承履歴 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1228,### 必須画面,| 内部状態 | 疑似感情、関心、学習進捗 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1229,### 必須画面,| 感覚 | 観測対象、許可設定、観測状態 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1230,### 必須画面,| 知能資源 | 推論基盤、モデル、評価、切り替え |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1231,### 必須画面,| 計算資源 | 使用状況、資源モード、個別設定 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1232,### 必須画面,| 分散端末 | 登録、接続、同期状態 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1233,### 必須画面,| 設定 | 検索、保存、通知、停止 |,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1237,### 21.1 知能資源管理画面,以下を設定可能とする。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1239,### 21.1 知能資源管理画面,- 優先推論基盤,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1240,### 21.1 知能資源管理画面,- 自動選択の有効・無効,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1241,### 21.1 知能資源管理画面,- モデルの追加・削除,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1242,### 21.1 知能資源管理画面,- 活動別のモデル指定,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1243,### 21.1 知能資源管理画面,- モデルの性能評価,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1244,### 21.1 知能資源管理画面,- モデルのロード状態,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1245,### 21.1 知能資源管理画面,- 推論基盤の接続先,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1246,### 21.1 知能資源管理画面,- 推論失敗時の代替モデル,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1250,### 21.2 バックグラウンド稼働,GUIを閉じても設定に応じてバックグラウンド活動を継続できること。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1252,### 21.2 バックグラウンド稼働,システムトレイからGUIを再表示できること。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1254,### 21.2 バックグラウンド稼働,一時停止、再開、正常終了を操作できること。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1256,### 21.2 バックグラウンド稼働,活動表示は実際の内部イベントに基づくこと。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1258,### 21.2 バックグラウンド稼働,演出用の架空の思考、学習、感情、進化を表示しない。,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+21,1260,### 21.2 バックグラウンド稼働,---,gui/__init__.py,test_daily_desktop_mascot.py,GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。,条項判定保留・章の関連箇所のみ,未実施
+22,1264,## 22. 起動・永続性,Setup.ps1によって以下を実行する。,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1266,## 22. 起動・永続性,- Python環境確認,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1267,## 22. 起動・永続性,- 仮想環境作成,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1268,## 22. 起動・永続性,- 依存関係導入,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1269,## 22. 起動・永続性,- ハードウェア確認,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1270,## 22. 起動・永続性,- 推論基盤確認,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1271,## 22. 起動・永続性,- 保存領域準備,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1273,## 22. 起動・永続性,Start.batからEVAを起動できること。,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1275,## 22. 起動・永続性,初回起動時に利用可能な推論基盤とモデルを検出する。,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1277,## 22. 起動・永続性,利用可能な推論基盤が存在しない場合は、GUI上で導入または接続方法を提示する。,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1279,## 22. 起動・永続性,既存のOllama環境が利用可能な場合、llama.cppの導入を必須にしない。,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1281,## 22. 起動・永続性,再起動時に以下を復元する。,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1283,## 22. 起動・永続性,- EVA識別子,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1284,## 22. 起動・永続性,- 世代・DNA,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1285,## 22. 起動・永続性,- 記憶,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1286,## 22. 起動・永続性,- 人格状態,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1287,## 22. 起動・永続性,- 感情状態,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1288,## 22. 起動・永続性,- 関心,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1289,## 22. 起動・永続性,- 目的,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1290,## 22. 起動・永続性,- 未完了活動,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1291,## 22. 起動・永続性,- 学習方策,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1292,## 22. 起動・永続性,- モデル評価,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1293,## 22. 起動・永続性,- 推論基盤設定,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1294,## 22. 起動・永続性,- 計算資源設定,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1295,## 22. 起動・永続性,- 観測許可設定,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+22,1297,## 22. 起動・永続性,---,__main__.py,test_daily_launch_supply.py,履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。,条項判定保留・章の関連箇所のみ,未実施
+23,1301,## 23. テスト仕様,pytestによる自動テストを実装する。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1305,### 認知・学習,1. 再起動後の自己同一性維持。,app.py,test_daily_growth_cold_inbox.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1306,### 認知・学習,2. 認知イベントによる思考候補生成。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1307,### 認知・学習,3. 異なる経験による関心・目的の変化。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1308,### 認知・学習,4. 意味的重複の検出。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1309,### 認知・学習,5. 活動成果による選択方策の変化。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1310,### 認知・学習,6. 知識グラフの連想処理。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1311,### 認知・学習,7. 知識の矛盾と出典の保持。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1312,### 認知・学習,8. 新しい内部処理手順の獲得。,app.py,test_daily_growth_cold_inbox.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1313,### 認知・学習,9. 獲得能力の未知入力への適用。,app.py,test_daily_growth_cold_inbox.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1314,### 認知・学習,10. 獲得能力を利用した次の能力獲得。,app.py,test_daily_growth_cold_inbox.py / historical-ab.stdout.log,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1315,### 認知・学習,11. 改善方法の学習と再利用。,app.py,test_meta_measurement_admission.py / test_daily_integration.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1316,### 認知・学習,12. 停滞検出と探索方策の変更。,app.py,daily_training_nomination.py / evolution/__init__.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1320,### 進化・永続性,13. 有効な内部進化候補の採用。,app.py,test_daily_growth_cold_inbox.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1321,### 進化・永続性,14. 不適切な候補の拒否。,app.py,test_daily_growth_cold_inbox.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1322,### 進化・永続性,15. 世代交代後の記憶維持。,app.py,test_daily_growth_cold_inbox.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1323,### 進化・永続性,16. 進化失敗時の復旧。,app.py,test_daily_growth_cold_inbox.py / test_genome_pointer_epoch.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1324,### 進化・永続性,17. 保護領域の維持。,app.py,test_daily_growth_cold_inbox.py / test_daily_protected_startup.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1328,### 感情・感覚・対話,18. 疑似感情状態の永続化。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1329,### 感情・感覚・対話,19. 感情状態による活動選択への影響。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1330,### 感情・感覚・対話,20. 自発的対話イベントの生成。,app.py,test_daily_integration.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1331,### 感情・感覚・対話,21. 観測権限の遵守。,app.py,test_daily_browser_web.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1335,### 知能資源,22. 複数推論バックエンドへの接続。,app.py,test_lamq_connection.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1336,### 知能資源,23. モデル能力情報の取得。,app.py,test_lamq_connection.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1337,### 知能資源,24. タスク別モデル選択。,app.py,test_cognition.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1338,### 知能資源,25. 構造化出力の検証。,app.py,test_lamq_connection.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1339,### 知能資源,26. 推論失敗時の代替処理。,app.py,test_lamq_connection.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1340,### 知能資源,27. モデル変更後の自己同一性維持。,app.py,test_genome_pointer_epoch.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1341,### 知能資源,28. Embeddingモデル変更時の整合性維持。,app.py,eva/intelligence/router.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1345,### 運用・統合,29. 資源モードの動的変更。,app.py,eva/resources/__init__.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1346,### 運用・統合,30. 分散端末間の記憶同期。,app.py,test_sync_restore_lineage.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1347,### 運用・統合,31. 同期イベントの重複排除。,app.py,test_sync_restore_lineage.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1348,### 運用・統合,32. 推論基盤の接続障害からの復旧。,app.py,test_lamq_connection.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1349,### 運用・統合,33. GUIとバックグラウンド処理の連携。,app.py,test_daily_launch_supply.py / test_daily_desktop_mascot.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1350,### 運用・統合,34. 人間からの入力なしでの自律活動。,app.py,test_daily_growth_cold_inbox.py / test_autonomous_growth.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1351,### 運用・統合,35. 自律研究結果から新しい認知活動への接続。,app.py,test_daily_growth_cold_inbox.py / test_daily_audit_fixes.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1353,### 運用・統合,試験17・21・30～35には、情報アクセスに関する次の必須対照も含める。既存の35項目を置き換えない。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1355,### 運用・統合,- 通常のローカルファイルと禁止ディレクトリの子孫・別名、OS拒否・認証待ち、読取と監視・索引の区別を実際の入口で比較する。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1356,### 運用・統合,- 未登録の公開学術疑問から情報を取得し、出典付きで知識更新と次の活動に接続する。公開条件を固定し非公開入力だけを変え、送信の内容・宛先・件数・順序・発火判断・論理的な実行時刻が変わらないことを確認する。分離不能な場合は送信0、理由はローカルのみとする。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1357,### 運用・統合,- 認証済みサービスについて、明示的な読み取り許可の内外、認証失効、停止・取消・再起動、外部モデル・同期・書込みへの誤接続を比較する。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1358,### 運用・統合,- 模擬提供元・模擬推論機構による境界の検証と、実サービス・実モデル・Windowsでの動作確認を区別する。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1360,### 運用・統合,能力学習と再帰的改善の試験では、固定応答や事前に完成した能力を使用せず、入力例から内部処理手順を獲得する試験を含める。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1362,### 運用・統合,獲得済み能力を使用する場合と使用しない場合の比較を行う。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1364,### 運用・統合,LLMをモックした単体テストと、実際の推論基盤を使用した統合テストを区別する。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1366,### 運用・統合,利用できないGPU、カメラ、マイク、追加端末については実機未検証であることを明示する。,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+23,1368,### 運用・統合,---,app.py,test_controlled_chain.py,35項目と追加対照を個別に確認。全面判定は保留。,条項判定保留・章の関連箇所のみ,未実施
+24,1372,## 24. 完成条件,以下を満たす成果物を提出する。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1374,## 24. 完成条件,- 全必須機能の実装,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1375,## 24. 完成条件,- GUIからの起動・操作,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1376,## 24. 完成条件,- 自律活動のバックグラウンド実行,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1377,## 24. 完成条件,- 複数推論基盤への対応,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1378,## 24. 完成条件,- モデルの動的選択,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1379,## 24. 完成条件,- 永続的な記憶と自己同一性,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1380,## 24. 完成条件,- 実際の内部学習機構,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1381,## 24. 完成条件,- 自律的な内部進化機構,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1382,## 24. 完成条件,- 再帰的改善機構,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1383,## 24. 完成条件,- 停滞への対処機構,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1384,## 24. 完成条件,- 自動テストの実行結果,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1385,## 24. 完成条件,- 起動手順,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1386,## 24. 完成条件,- 実行環境に依存する未検証事項の明示,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1388,## 24. 完成条件,成果物はソースコード、設定、セットアップスクリプト、テストを含む一つのディレクトリまたはZIPとする。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1390,## 24. 完成条件,要求された機能を独断で削除しない。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1392,## 24. 完成条件,固定されたプロンプトの反復を自律思考と呼ばない。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1394,## 24. 完成条件,記憶の蓄積だけを学習と呼ばない。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1396,## 24. 完成条件,パラメータ調整だけを自己進化と呼ばない。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1398,## 24. 完成条件,感情の演技だけを疑似感情と呼ばない。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1400,## 24. 完成条件,最終報告は実装結果、テスト結果、起動方法、実際に残っている問題に限定する。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施
+24,1402,## 24. 完成条件,以上をEVAの初期完成版の開発仕様とする。,app.py,test_autonomous_growth.py,ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。,条項判定保留・章の関連箇所のみ,未実施

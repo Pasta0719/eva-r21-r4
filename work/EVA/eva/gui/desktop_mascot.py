@@ -1,0 +1,231 @@
+"""EVA Mascot v3.2 desktop presentation, connected to the Daily Bridge."""
+from math import sin
+import os
+from threading import Event
+from time import monotonic
+
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QWidget
+
+from .classic_assets.motion import motion
+from .classic_assets.rig import Rig
+
+
+class DesktopMascot(QWidget):
+    def __init__(self, owner):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowTitle("EVA")
+        self.setWindowIcon(owner.windowIcon())
+        self.owner = owner
+        self.positioned = False
+        self.start = monotonic()
+        self.press = None
+        self.dragging = False
+        self.ready = False
+        self.mic = False
+        self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
+        self.capture = None
+        self.phase = "rest"
+        self.reply = None
+        self.caption = ""
+        self.caption_until = 0.
+        self.expression = 0.
+        self.rig = Rig()
+        self.resize(340, 450)
+        self.setMouseTracking(True)
+        self.frames = QTimer(self)
+        self.frames.timeout.connect(self.update)
+        self.frames.start(33)
+        self.listen = QTimer(self)
+        self.listen.timeout.connect(self.maybe_listen)
+        self.listen.start(125)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = monotonic() - self.start
+        _, y, tilt, blink, gaze = motion(t)
+        width, body_height = self.width(), self.height() - 105
+        scale = min(width, body_height - 12) / 840
+        painter.save()
+        painter.translate(width / 2, body_height / 2 + y)
+        painter.rotate(tilt)
+        painter.scale(scale, scale)
+        painter.translate(-420, -420)
+        self.expression += ((-.6 if self.phase == "thinking" else 0.) - self.expression) * .09
+        level = (.56 + .24 * sin(t * 19)) if self.phase == "speaking" else 0.
+        pixels = self.rig.render(t, blink, gaze, level, self.expression)
+        painter.drawImage(0, 0, QImage(pixels.data, 840, 840, pixels.strides[0], QImage.Format.Format_ARGB32))
+        painter.restore()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#52d9a4" if self.mic else "#777777"))
+        painter.drawEllipse(width - 22, 12, 10, 10)
+        painter.setPen(QColor("#eeeeee"))
+        painter.setFont(QFont("Yu Gothic UI", 9))
+        label = ("MIC ON" if self.mic else "MIC OFF") + " / EVA"
+        if self.voice_diagnostics:
+            label += " / 録音診断"
+        painter.drawText(8, 22, label)
+        if self.caption and (self.phase == "speaking" or monotonic() < self.caption_until):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 32, 32, 230))
+            painter.drawRoundedRect(5, body_height + 5, width - 10, 95, 12, 12)
+            painter.setPen(QColor("white"))
+            painter.setFont(QFont("Yu Gothic UI", 11))
+            painter.drawText(QRect(14, body_height + 12, width - 28, 80),
+                             int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter), self.caption)
+
+    def set_phase(self, phase):
+        if self.phase == "speaking" and phase != "speaking":
+            self.caption_until = max(self.caption_until, monotonic() + 3)
+        self.phase = phase
+
+    def set_caption(self, text):
+        self.caption = text
+        self.caption_until = monotonic() + 8
+        self.update()
+
+    def update_reply(self, text):
+        if self.reply != text:
+            self.reply = text
+            if text:
+                self.set_caption(text)
+
+    def show_error(self, message):
+        self.set_caption(str(message)[:180])
+
+    def set_ready(self, enabled):
+        self.ready = enabled
+
+    def show_desktop(self):
+        if not self.positioned:
+            screen = QApplication.primaryScreen()
+            if screen:
+                rect = screen.availableGeometry()
+                self.move(max(rect.left(), rect.right() - self.width() - 22),
+                          max(rect.top(), rect.bottom() - self.height() - 30))
+            self.positioned = True
+        self.show()
+        self.raise_()
+
+    def relocate(self):
+        screen = QApplication.screenAt(self.cursor().pos()) or QApplication.primaryScreen()
+        if screen:
+            self.move(screen.availableGeometry().center() - QPoint(self.width() // 2, self.height() // 2))
+
+    def foreground_dialog(self, callback):
+        position = self.pos()
+        self.hide()
+        # Don't collect microphone input during the modal text dialog.
+        active = self.mic
+        self.stop_listening()
+        try:
+            return callback()
+        finally:
+            if not self.owner.really_closing:
+                self.mic = active
+                self.move(position)
+                self.show()
+                self.raise_()
+
+    def chat(self):
+        if self.ready:
+            text, ok = self.foreground_dialog(lambda: QInputDialog.getText(None, "EVA", "メッセージ"))
+            if ok and text.strip():
+                self.owner._submit_chat(text.strip(), desktop_readback=True)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.addAction("チャット", self.chat).setEnabled(self.ready)
+        menu.addAction("発話停止", self.owner._stop_speech)
+        if getattr(self.owner, "_last_reply_has_sources", False):
+            menu.addAction("出典", self.owner._show_dialogue_sources)
+        menu.addAction("拡大", lambda: self.resize(min(900, self.width()+40), min(1010, self.height()+40)))
+        menu.addAction("縮小", lambda: self.resize(max(200, self.width()-40), max(310, self.height()-40)))
+        menu.addAction("画面中央へ移動", self.relocate)
+        menu.addAction("管理画面", self.owner._show_management)
+        menu.addAction("終了", self.owner._quit)
+        menu.exec(event.globalPos())
+
+    def stop_listening(self):
+        self.mic = False
+        if self.capture:
+            self.capture.set()
+        self.update()
+
+    def toggle_mic(self):
+        if not self.ready:
+            self.show_error("EVAに接続中です。")
+        elif self.mic:
+            self.stop_listening()
+        else:
+            self.mic = True
+            self.maybe_listen()
+            self.update()
+
+    def maybe_listen(self):
+        owner = self.owner
+        if (not self.mic or not self.ready or not self.isVisible() or self.capture is not None or
+                owner.really_closing or owner.chat_inflight or owner._desktop_voice_turn or
+                owner._speech_playing or owner._speech_queue):
+            return
+        cancel = Event()
+        if owner.bridge.call("desktop_listen", lambda app: app.perception.voice_input(cancel=cancel, conversation=True)):
+            self.capture = cancel
+
+    def listened(self, text, error=None):
+        cancel, self.capture = self.capture, None
+        if cancel is None or cancel.is_set() or not self.mic:
+            return
+        if error:
+            self.stop_listening()
+            self.show_error(error)
+        elif text:
+            self.owner._submit_chat(text, desktop_readback=True, from_microphone=True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.press = event.globalPosition().toPoint()
+            self.origin = self.pos()
+            self.dragging = False
+            self.grabMouse()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def drag_to(self, point):
+        difference = point - self.press
+        if difference.manhattanLength() >= QApplication.startDragDistance():
+            self.dragging = True
+        if self.dragging:
+            self.move(self.origin + difference)
+
+    def mouseMoveEvent(self, event):
+        if self.press is not None:
+            self.drag_to(event.globalPosition().toPoint())
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.press is not None:
+            self.drag_to(event.globalPosition().toPoint())
+            self.press = None
+            self.releaseMouse()
+            event.accept()
+            if not self.dragging:
+                self.toggle_mic()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event):
+        self.stop_listening()
+        if self.owner.really_closing:
+            event.accept()
+        else:
+            self.owner._quit()
+            event.ignore()

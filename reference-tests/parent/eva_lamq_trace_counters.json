@@ -1,0 +1,40 @@
+{
+  "source_sha256": "1435c4db91265662640362cb20e326ffc619f1ecf5d16580337672e98201918f",
+  "source_scope": "real operator-supplied LAMQ diagnostic, measured counters only",
+  "observations": [
+    {
+      "input_estimate": 3337,
+      "prompt_tokens": 787,
+      "completion_tokens": 1327,
+      "max_tokens": 2129,
+      "finish_reason": "stop"
+    },
+    {
+      "input_estimate": 5298,
+      "prompt_tokens": 1311,
+      "completion_tokens": 2073,
+      "max_tokens": 2811,
+      "finish_reason": "stop"
+    },
+    {
+      "input_estimate": 7335,
+      "prompt_tokens": 1939,
+      "completion_tokens": 512,
+      "max_tokens": 512,
+      "finish_reason": "length"
+    }
+  ],
+  "empty_plan": {
+    "prompt_tokens": 520,
+    "completion_tokens": 38,
+    "finish_reason": "stop",
+    "final_chars": 12
+  },
+  "unknown_citation_count": 3,
+  "observed_paths": {
+    "self_started_questions": 3,
+    "linked_human_replies": 3,
+    "assessments_after_reply": 1,
+    "independent_method_trials": 0
+  }
+}

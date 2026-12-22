@@ -1,0 +1,9 @@
+{
+  "base_train":["  Arbor  ","  Beta","Cedar \t"," DUNE\n"," ÉTAPE ","\tFORK"],
+  "base_holdout":["  Amber Grove"," HAZEL\t","  Iris  "," JET STREAM\n"," Kara  "," LAGOON "],
+  "transfer_train":[" İA  ","  BİC  ","SİZ ","\tİİİ   "," PLAIN  "," İQLMNZ  ","  ÌÄSİĞ  "," İİ         "],
+  "transfer_holdout":[" QİV ","  İNUŞ\t"," İİİİR  "," CANARY ","\tGRİD ",
+                       "  LONGER LABEL İ    ","  Ϊ B İ   "," İİİİ XXXXX "],
+  "application_only":["  İŞIK  ","\tİİZ\n","  Test  ","  İİ Q İX  "," Çığ  ","  İKİ  "],
+  "oracle":"base lower after strip; transfer character count of the normalized text. Unicode input provides case expansion as well as removable spaces. One example family, equal inputs and existing evaluation; report search budget and separate evaluation metrics, not general understanding."
+}

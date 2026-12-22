@@ -1,0 +1,1041 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+
+import asyncio
+import random
+import sqlite3
+import statistics
+from dataclasses import asdict, replace
+from itertools import islice
+from time import perf_counter
+
+from ..dsl import execute, validate
+from ..kernel import PRINCIPLE, CognitiveEvent, canonical, digest, now, uid
+from ..laboratory import EvaluationAdmissionChanged, Laboratory, evaluate_worker, score, worker_authority
+from ..laboratory.guarded_input import bound_source
+from ..perception.file_access import ReadDenied
+from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, select_strategy, strategy_inputs, synthesize
+
+
+def initial_tasks():
+    rng = random.Random(711)
+    numeric = rng.sample(range(-140, 140), 32)
+    words = ["sample", "trail", "map", "test", "plain", "word", "list", "example", "forecast", "measure",
+             "forest", "stone", "orbit", "garden", "note", "desk", "plan", "blue", "green", "silver"]
+    families = [
+        ("lab:quadratic", "二次式の出力推定", "num", numeric, lambda x: 1.75 * x * x + 11),
+        ("lab:combined", "既存の数値変換を使った出力推定", "num", numeric[::-1],
+         lambda x: 3 * (1.75 * x * x + 11) - 7),
+        ("lab:word-count", "空白区切りのトークン数推定", "text",
+         [" ".join(words[i:i + 1 + i % 5]) for i in range(len(words))], lambda x: len(x.split())),
+    ]
+    for key, title, input_type, inputs, formula in families:
+        examples = [(x, formula(x)) for x in inputs]
+        yield Task(key, title, input_type, "num", examples[::2], examples[1::2])
+
+
+def dependencies(ast):
+    found = {ast["skill"]} if ast["op"] == "call" else set()
+    for child in ast.get("args", []):
+        found.update(dependencies(child))
+    return sorted(found)
+
+
+def stagnation(history):
+    recent = history[:12]
+    if len(recent) < 6:
+        return False
+    successes = statistics.fmean(row.get("reward", 0) for row in recent)
+    repeats = statistics.fmean(row.get("duplicate", 0) for row in recent)
+    concentration = max(sum(other.get("kind") == row.get("kind") for other in recent) for row in recent) / len(recent)
+    structures = [row["structure"] for row in recent if row.get("structure")]
+    structural_bias = len(set(structures)) <= len(structures) / 2 if len(structures) >= 4 else False
+    return successes < .32 and (repeats > .55 or concentration > .66 or structural_bias)
+
+
+class Evolution:
+    def __init__(self, store, scratch, resources=None):
+        self.store = store
+        self.lab = Laboratory(store, scratch, resources)
+        self.approved_learning_revision = None
+
+    def inherited(self) -> dict:
+        return {key: self.store.get("skills", key)["executable_representation"]
+                for key in self.store.genome()["inherited_skill_ids"]}
+
+    def next_task(self, *, explore=False, key=None, include_diagnostics=True):
+        if self.store.get("operational", "daily-protected-training-profile"):
+            return None
+        available = [Task(**item["task"]) for _, item in self.store.rows("operational", 60, kind="dataset")
+                     if item["task"]["key"] != "telemetry:cpu"]
+        if include_diagnostics:
+            available.extend(initial_tasks())
+        from ..learning.teacher_dispatch import RECIPE_TASK, explicit_available
+        eligible=[]
+        for task in available:
+            if task.key==RECIPE_TASK and not explicit_available(self.store):
+                continue
+            if key and task.key != key:
+                continue
+            old=self.store.get("operational","learned:"+task.key,{})
+            if not old or (explore and not task.key.startswith("lab:") and
+                           old.get("status")!="adopted" and old.get("attempts",0)<3):
+                eligible.append(task)
+        if not eligible:return None
+        if key:return eligible[0]
+        recent=[r.get("task","") for _,r in self.store.rows("learning_results",8)]
+        def family(task):
+            if task.startswith("policy:"):return "policy"
+            if task.startswith(("gap:", "experience:")):return "gap"
+            if task.startswith("lab:"):return "lab"
+            return "registered"
+        def rank(item):
+            group=family(item.key)
+            concentration=sum(family(t)==group for t in recent)/max(1,len(recent))
+            base={"gap":0.,"registered":.12,"lab":.24,"policy":.36}[group]
+            return base+.4*concentration+.11*self.task_runs(item.key),eligible.index(item)
+        return min(eligible,key=rank)
+
+    def task_runs(self, key):
+        return self.store.get("operational", "learned:" + key, {}).get("attempts", 0)
+
+    def register_task(self, task):
+        task.validate()
+        previous = self.store.get("operational", "dataset:" + task.key, {}).get("task")
+        if digest(previous) != digest(asdict(task)):
+            self.store.delete("operational", "learned:" + task.key)
+        self.store.put("operational", "dataset:" + task.key, {"kind": "dataset", "task": asdict(task),
+                       **({"task_origin":"explicit"} if task.key == "policy:recipe_use" else {})})
+
+    def use(self, key, value):
+        skills = self.inherited()
+        return execute(skills[key], value, skills)[0]
+
+    def skill_catalog(self):
+        descriptions = {task.key: task.description for task in initial_tasks()}
+        catalog = []
+        for key in self.inherited():
+            skill = self.store.get("skills", key)
+            if skill["task"] == "telemetry:cpu" or skill["task"].startswith("policy:"):
+                continue
+            catalog.append({"id": key, "description": skill.get("description") or descriptions.get(skill["task"], skill["task"]),
+                "input_type": skill["input_type"], "output_type": skill["output_type"]})
+        return catalog[-10:]
+
+    def apply(self, key, value):
+        skills = self.inherited()
+        skill = self.store.get("skills", key, {})
+        if key not in skills or skill["task"].startswith(("telemetry:", "policy:")):
+            raise ValueError("課題に使える継承済み能力を指定してください")
+        result, steps = execute(skills[key], value, skills)
+        return {"skill_id": key, "input": value, "output": result, "steps": steps, "task": skill["task"]}
+
+    async def compare_acquisition_methods(self, task, available, recipes, *, source_check=None, record_local=False):
+        """Controlled ablation: same inherited skills, training examples and search cap.
+        An independent evaluator checks untouched inputs; the candidate is never adopted here.
+        """
+        from copy import deepcopy
+        from ..memory.genome_scope import local_only
+        if source_check is not None:
+            source_check()
+        record_local = record_local or local_only(self.store.genome())
+        from ..learning.meta import (TRIAL_VERSION, TRIAL_BUDGET, TRIAL_PREFIX, arm_protocol,
+                                     pair_protocol, partition_key)
+        from ..learning.recipe_origin import cases, current_skill_origin, inspect, skill_disjoint
+
+        task=deepcopy(task)
+        task.validate()
+        available=deepcopy(available)
+        lineage=[(ast,*inspect(self.store,task,ast)) for ast in deepcopy(list(recipes[:8]))]
+        usable=[(ast,state,snapshot) for ast,state,snapshot in lineage if state not in {"overlap","invalid"}]
+        recipes=tuple(ast for ast,_,_ in usable)
+        training_only=replace(task,holdout=[])
+        training_hash=digest(task.training)
+        holdout_hash=digest(task.holdout)
+        skills_hash=digest(available)
+        input_partition=partition_key(task)
+        arms={}
+        # Freeze both search outcomes before introducing either holdout result.
+        candidates_by_arm={}
+        for name,seeds in (("without_recipe",()),("with_recipe",recipes)):
+            if source_check is not None:
+                source_check()
+            started=perf_counter()
+            candidates,attempts=await asyncio.to_thread(synthesize,training_only,available,"compose",TRIAL_BUDGET,seeds)
+            arms[name]={"attempts":attempts,"search_seconds":round(perf_counter()-started,6),
+                 "score":None,"repeatable":False,"all_examples_matched":False,"candidate":bool(candidates)}
+            if candidates:
+                candidates_by_arm[name]=candidates[0]["program"]
+        exposure=cases(task.input_type,task.holdout)
+        trusted={name:{"program_hash":digest(program),"attempts":arms[name]["attempts"],
+                           "input_type":program["input_type"],"output_type":program["output_type"],
+                           "skill_origins":[[skill,current_skill_origin(self.store,skill)[1]
+                                             if available.get(skill)==self.store.get("skills",skill,{}).get("executable_representation")
+                                             else None] for skill in dependencies(program["ast"])]}
+                    for name,program in candidates_by_arm.items()}
+        receipt={"kind":"local_paired_acquisition","version":TRIAL_VERSION,"pair_run":uid(),"task":task.key,
+                 "input_type":task.input_type,"output_type":task.output_type,"training_hash":training_hash,
+                 "training_count":len(task.training),"holdout_hash":holdout_hash,"partition":input_partition,
+                 "skills_hash":skills_hash,"recipe_hashes":[digest(a) for a in recipes],
+                 "recipe_origins":[snapshot for _,_,snapshot in usable],"per_arm_budget":TRIAL_BUDGET,
+                 "strategy":"compose","arms":trusted}
+        proto=pair_protocol(receipt) if len(trusted)==2 else None
+        for name,program in candidates_by_arm.items():
+            experiment,result=await self.lab.evaluate(program,task.holdout,available,
+                                                       local_examples=True,independent_replay=True,
+                                                       acquisition_trial=arm_protocol(proto,name,arms[name]["attempts"])
+                                                       if proto is not None else None,
+                                                       **({"source_check":source_check} if source_check is not None else {}),
+                                                       **({"record_local":True} if record_local else {}))
+            arms[name].update(score=result["score"],repeatable=result["repeatable"],steps=result["steps"],
+                             all_examples_matched=result["all_examples_matched"],experiment_id=experiment)
+            trusted[name].update(experiment=experiment,experiment_hash=digest(result))
+        base,seeded=arms["without_recipe"],arms["with_recipe"]
+        gained=bool(seeded["repeatable"] and seeded["all_examples_matched"] and
+             (not base["all_examples_matched"] or seeded["attempts"]<base["attempts"]))
+        trial={"task":task.key,"split":"same_independent_holdout","attempt_cap":TRIAL_BUDGET,
+               "inheritance":"identical_in_both_arms","recipe_hashes":[digest(a) for a in recipes],
+               "baseline":base,"seeded":seeded,"gain_observed":gained,
+               "blocked_recipes":len(lineage)-len(usable),
+               "recipe_lineage_verified":bool(usable) and all(state=="disjoint" for _,state,_ in usable),
+               "gain_scope":"task_local_not_generalized"}
+        # Missing/unreproduced arms remain diagnosable but cannot label meta learning.
+        if (trial["recipe_lineage_verified"] and len(trusted)==2 and base["repeatable"] and seeded["repeatable"]
+                and all(skill_disjoint(self.store,skill,proof,exposure)
+                        for arm in trusted.values() for skill,proof in arm["skill_origins"])):
+            key=digest(receipt)
+            with self.store.transaction() if source_check is not None else nullcontext():
+                if source_check is not None:
+                    source_check()
+                self.store.put("operational",TRIAL_PREFIX+key,receipt)
+                trial["local_receipt_id"]=key
+        return trial
+
+    async def improve(self, task: Task, *, explore=False, cognition_origin=None, automatic_teacher=None,
+                      experience_attempt=None, source_check=None, automatic_teacher_admitted=None,
+                      _typed_scope_ref=None, component=None, rejected_programs=()):
+        from ..memory.genome_scope import local_only
+        if source_check is not None:
+            source_check()
+        if self.store.get("operational", "daily-protected-training-profile"):
+            return {"task": task.key, "status": "blocked", "holdout_score": None,
+                    "reason": "protected_assessment_required"}
+        cost_factory = getattr(self,"cost_admission",None)
+        cost_admitted = cost_factory() if cost_factory is not None else None
+        founder_capture = getattr(self,"_preview_founder_setback",None)
+        founder_admitted = (founder_capture(task, experience_attempt, source_check)
+                            if callable(founder_capture) else None)
+        genome = self.store.genome()
+        standalone = local_only(genome)
+        with self.store.local_experience(standalone):
+            return await self._improve(task,genome,standalone,explore=explore,cognition_origin=cognition_origin,
+                                       automatic_teacher=automatic_teacher,experience_attempt=experience_attempt,
+                                       source_check=source_check,automatic_teacher_admitted=automatic_teacher_admitted,
+                                       cost_admitted=cost_admitted, typed_scope_ref=_typed_scope_ref,
+                                       founder_admitted=founder_admitted, component=component,rejected_programs=rejected_programs)
+
+    async def _improve(self, task, genome, standalone, *, explore=False, cognition_origin=None,
+                       automatic_teacher=None, experience_attempt=None, source_check=None,
+                       automatic_teacher_admitted=None,cost_admitted=None,typed_scope_ref=None,founder_admitted=None,component=None, rejected_programs=()):
+        def check_source():
+            if source_check is not None:
+                source_check()
+
+        def guarded_commit():
+            return self.store.transaction() if source_check is not None else nullcontext()
+
+        guarded={"source_check":bound_source(source_check,self.store.transaction)} if source_check is not None else {}
+        local_record={"record_local":True} if standalone else {}
+        check_source()
+        task.validate()
+        from ..learning import teacher_dispatch, teacher_fit
+        if automatic_teacher is not None:
+            if task.key!=teacher_dispatch.RECIPE_TASK:
+                raise ValueError("automatic teacher only supports recipe policy")
+            learned_key=teacher_dispatch.outcome_key(automatic_teacher)
+        else:
+            learned_key="learned:"+task.key
+
+        def attempts_so_far():
+            return self.store.get("operational",learned_key,{}).get("attempts",0)
+
+        parent = genome["genome_id"]
+        training_only=replace(task,holdout=[])
+        skills = self.inherited()
+        compatible = {key: item for key, item in skills.items()
+                      if item["input_type"] == task.input_type and item["output_type"] == task.output_type}
+        baseline_id = next((key for key in reversed(compatible) if self.store.get("skills", key)["task"] == task.key), None)
+        baseline = skills.get(baseline_id)
+        from ..learning import recipe_grounding
+
+        experiential = task.key.startswith("experience:")
+        available = {key: skill for key, skill in skills.items()
+                     if not self.store.get("skills", key)["task"].startswith("telemetry:")}
+        method_trial = None
+        method_trace=(policy_sample(self.store,"policy:method_search",
+                     strategy_inputs(task,any(s["input_type"]==task.input_type for s in available.values()),explore),0.)[1]
+                     if task.key not in BOOLEAN_POLICIES else {"status":"protected_method_evaluation"})
+        reusable = any(skill["input_type"] == task.input_type for skill in available.values())
+        chosen = select_strategy(self.store, task, reusable, explore)
+        revision = self.approved_learning_revision
+        # Protected teachers, explicit research variants, and non-Daily callers
+        # continue to select methods through their own existing authority.
+        if (revision and experiential and cognition_origin and automatic_teacher is None
+                and not typed_scope_ref and not component and not rejected_programs and not explore
+                and not str(task.key).startswith("policy:")):
+            revision_id, choose_revision = revision
+            prior = chosen
+            chosen = choose_revision(prior, reusable)
+            with self.store.local_experience():
+                self.store.put("operational", "daily-learning-source:" + task.key,
+                    {"kind":"daily_learning_source_use", "task":task.key, "revision":revision_id,
+                     "baseline_strategy":prior,"strategy":chosen, "changed":prior!=chosen,
+                     "parent":parent,"at":now()})
+        stages = [chosen, "compose"] if chosen == "reuse" else [chosen]
+        fit_record=None
+        fit_choice=None
+        fit_seal=None
+        fit_seal_key=None
+        if automatic_teacher is not None:
+            identity=self.store.identity()["id"]
+            teacher_epoch=self.store.genome_pointer_epoch(identity,parent)
+
+        def teacher_lease_ready():
+            return (teacher_epoch is not None and self.store.genome_pointer_epoch(identity,parent)==teacher_epoch
+                    and (automatic_teacher_admitted is None or automatic_teacher_admitted())
+                    and teacher_dispatch.authorized_to_commit(self.store,task,automatic_teacher)
+                    and (fit_seal is None or self.store.get("operational",fit_seal_key)==fit_seal))
+
+        def teacher_ready():
+            check_source()
+            return teacher_lease_ready()
+
+        def stop_teacher(reason, *, interrupted=False, score=None):
+            with self.store.local_experience(),self.store.transaction():
+                check_source()
+                refused={"task":task.key,"status":"interrupted" if interrupted else "abstained",
+                         "reason":reason,"holdout_score":score,"teacher_fit":fit_record,
+                         "recorded_at":now()}
+                if not interrupted and not teacher_ready():
+                    refused.update(status="interrupted",reason="automatic_teacher_evidence_superseded")
+                if refused["status"]=="abstained":
+                    self.store.put("operational",learned_key,{**refused,"attempts":attempts_so_far()+1})
+                self.store.put("learning_results",uid(),refused)
+                return refused
+
+        if automatic_teacher is not None:
+            async def fit_visible(view,inherited,method,cap):
+                return await asyncio.to_thread(synthesize,view,inherited,method,cap)
+            async def check_visible(programs,inputs,inherited):
+                return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,
+                                             **worker_authority(source_check,teacher_lease_ready,transaction=self.store.transaction))
+            fit_choice,fit_method,fit_record=await teacher_fit.select(training_only,available,stages,
+                                                    fit_visible,check_visible,teacher_ready)
+            if not teacher_ready():
+                return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+            if fit_choice is None:
+                return stop_teacher("automatic_teacher_"+fit_record["fit_status"])
+            # This local seal precedes opening the foreign data even for the
+            # diagnostic/replay paths. The order was chosen on fit facts only.
+            with self.store.local_experience(),self.store.transaction():
+                fit_seal_key=teacher_fit.seal_key(automatic_teacher)
+                if not teacher_ready() or self.store.get("operational",fit_seal_key):
+                    return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                fit_seal={"origin":automatic_teacher,"fit":fit_record,"parent":parent,"epoch":teacher_epoch}
+                self.store.put("operational",fit_seal_key,fit_seal)
+            stages=[fit_method]
+        recipe, recipe_proof, recipe_trace = recipe_grounding.prepare(self.store, training_only, available, dependencies)
+        if recipe is not None:
+            identity = self.store.identity()["id"]
+            epoch = self.store.genome_pointer_epoch(identity,parent)
+
+            def ready(frozen_recipe=recipe, frozen_proof=recipe_proof, frozen_policy=recipe_trace):
+                return (epoch is not None and self.store.genome_pointer_epoch(identity,parent) == epoch
+                        and (self.lab.resources is None or self.lab.resources.budget().experiment_workers >= 1)
+                        and recipe_grounding.current_authority(self.store,training_only,frozen_recipe,frozen_proof,
+                                                               frozen_policy,available,dependencies))
+
+            async def fit(view, inherited, strategy, cap, seeds):
+                check_source()
+                return await asyncio.to_thread(synthesize,view,inherited,strategy,cap,seeds)
+
+            async def check(programs, inputs, inherited):
+                return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,**guarded)
+
+            recipe_trace = await recipe_grounding.contrast(training_only,available,chosen,recipe,recipe_trace,
+                                                            fit=fit,check=check,ready=ready)
+            check_source()
+            # Record the measured work even when the optional recipe is not
+            # used. No held-out input or result enters this retrospective.
+            from ..learning import method_lifecycle
+            def cost_ready():
+                return cost_admitted is not None and cost_admitted() and ready()
+
+            if cost_ready():
+                method_lifecycle.record_visible_cost(self.store, training_only, parent, recipe_trace,
+                                                     source_check=source_check, admitted=cost_ready)
+            if recipe_trace["grounding"] != "supported":
+                recipe = None
+        # Only an explicit trusted embedding startup may install this offer.
+        # Settings, model results and past diagnostics supply no trust.
+        typed_offer = getattr(self, "_trusted_typed_nomination", None)
+        nomination = None
+        typed_attempt_bound = False
+
+        def typed_budget_available():
+            resources = self.lab.resources
+            return (resources is not None and resources.storage_available()
+                    and resources.pressure() < .98 and resources.budget().experiment_workers >= 1)
+
+        def typed_runtime_current():
+            # EVA supplies graph_runtime's live epoch guard to improve at
+            # entry (cost_admitted). Do not mint a second token after awaits.
+            return callable(cost_admitted) and cost_admitted()
+
+        def typed_source():
+            check_source()
+            if not typed_runtime_current():
+                raise ReadDenied("typed_method_runtime_epoch_changed")
+            if not typed_budget_available():
+                raise ReadDenied("typed_method_resources_unavailable")
+
+        if (typed_offer is not None and standalone and experiential and source_check is not None
+                and automatic_teacher is None and typed_scope_ref is not None and recipe is None
+                and typed_runtime_current() and typed_budget_available()):
+            from ..learning.typed_method_dispatch import DispatchRevoked, Nomination, Offer
+            from ..learning.typed_method_inheritance import METHOD, SLOT
+            from ..learning.typed_method_inventory import _features
+            if SLOT in genome:
+                try:
+                    offered = await typed_offer(self.store, training_only, scope_ref=typed_scope_ref,
+                                                source_check=bound_source(typed_source,self.store.transaction))
+                except DispatchRevoked as exc:
+                    raise ReadDenied("typed_method_source_revoked") from exc
+                typed_source()
+                if type(offered) is not Offer:
+                    raise ValueError("typed_method_offer_invalid")
+                if offered.nomination is not None:
+                    nomination = offered.nomination
+                    if offered.status != "typed_training_nomination" or type(nomination) is not Nomination:
+                        raise ValueError("typed_method_offer_invalid")
+                    members = [member for member in _features(genome)
+                               if member["method_id"] == nomination.method_id]
+                    installed = self.store.get("operational", METHOD + nomination.method_id, {})
+                    if (len(members) != 1 or digest(installed) != members[0]["method_sha256"]
+                            or digest(installed.get("plan")) != nomination.plan_sha256):
+                        raise ReadDenied("typed_method_candidate_changed")
+                    typed_attempt_bound = True
+
+        def check_attempt_source():
+            # Rejecting the optional nominee consumes its method-specific
+            # offer, not the runtime lease of this mixed acquisition.
+            if typed_attempt_bound:
+                typed_source()
+            else:
+                check_source()
+
+        def materialize_typed(nominee):
+            typed_source()
+            from ..learning.typed_method_dispatch import DispatchRevoked
+            try:
+                program = nominee.materialize()
+            except DispatchRevoked as exc:
+                raise ReadDenied("typed_method_source_revoked") from exc
+            if (digest(program) != nominee.candidate_sha256
+                    or (program.get("input_type"),program.get("output_type")) != (task.input_type,task.output_type)):
+                raise ReadDenied("typed_method_candidate_changed")
+            validate(program, {})
+            return program
+
+        previously_rejected = (frozenset(rejected_programs) if experiential and automatic_teacher is None
+                               and experience_attempt and source_check else frozenset())
+        component_program = component_trace = None
+        if (component and experiential and automatic_teacher is None and source_check is not None
+                and experience_attempt is not None and nomination is None):
+            from ..cognition.learning_revision import build_candidate
+            from ..cognition.parent_result import running_attempt
+            if running_attempt(self.store,task.key,experience_attempt):
+                component_program, component_trace = build_candidate(training_only,available,*component)
+                if component_program and digest(component_program) in previously_rejected:
+                    component_program=None
+                    component_trace={**component_trace,"status":"previously_rejected_exact_program"}
+                if component_program:
+                    xs,ys = map(list,zip(*training_only.training))
+                    fit = await evaluate_worker([component_program],xs,available,self.lab.scratch,**guarded)
+                    check_attempt_source()
+                    exact = len(fit)==1 and fit[0].get("outputs")==ys and not fit[0].get("error")
+                    component_trace={**component_trace,"status":"training_fit_only" if exact else "not_exact_on_training"}
+                    if not exact:
+                        component_program=None
+
+        accepted = None
+        accepted_typed = None
+        comparison = None
+        evaluated_incumbent = False
+        ordinary_search = []
+        trace_ordinary_search = bool(
+            experiential and experience_attempt and source_check and automatic_teacher is None
+            and nomination is None and not component and not previously_rejected and recipe is None
+        )
+        setback_proofs = []
+        complete_setback_evidence = True
+        performed = False
+
+        def setback_ready():
+            return callable(founder_admitted) and founder_admitted()
+
+        def check_pending_nomination():
+            if nomination is not None:
+                materialize_typed(nomination)
+            else:
+                check_attempt_source()
+
+        for strategy in stages:
+            pending_guarded = ({"source_check":bound_source(check_pending_nomination,self.store.transaction)}
+                               if typed_attempt_bound else guarded)
+            stage_recipe = recipe if strategy == chosen else None
+            recipes = (stage_recipe,) if stage_recipe is not None else ()
+            trace = {**recipe_trace,"seeded_search":bool(recipes)}
+            def stop_unmeasured(reason, attempts):
+                trace["holdout_eligibility"] = reason
+                refused = {"task":task.key,"status":"rejected","reason":"independent_recipe_"+reason,
+                           "holdout_score":None,"recipe_policy":trace,"method":strategy,
+                           "attempts":attempts,"recorded_at":now()}
+                with guarded_commit():
+                    check_attempt_source()
+                    self.store.put("operational",learned_key,{**refused,"attempts":attempts_so_far()+1})
+                    self.store.put("learning_results",uid(),refused)
+                return refused
+
+            if recipes and not ready():
+                trace["seeded_search"] = False
+                return stop_unmeasured("unverified",0)
+            check_pending_nomination()
+            if fit_choice is not None:
+                if not teacher_ready():
+                    return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                if digest(fit_choice["program"])!=fit_record["candidate_hash"]:
+                    return stop_teacher("automatic_teacher_fit_receipt_changed",interrupted=True)
+                candidates,attempts=[fit_choice],fit_record["feature_attempts"]
+            else:
+                candidates, attempts = await asyncio.to_thread(synthesize, training_only, available, strategy, recipes=recipes)
+            check_pending_nomination()
+            # Held-out overlap can make evaluation ineligible. It must not
+            # choose a different search arm or report a correctness failure.
+            if recipes:
+                eligibility = (recipe_grounding.replay_eligibility(self.store,task,stage_recipe,recipe_proof)
+                               if ready() else "unverified")
+                trace["holdout_eligibility"] = eligibility
+                if eligibility != "eligible":
+                    return stop_unmeasured(eligibility,attempts)
+            if not evaluated_incumbent:
+                evaluated_incumbent = True
+                # Neither equivalence nor the cold baseline can alter the
+                # already-frozen recipe decision or its candidate search.
+                if experiential and compatible:
+                    inputs, expected = map(list, zip(*task.holdout))
+                    # Checking all inherited abilities must not exceed a
+                    # worker packet's program/execution budget.
+                    from ..dsl import MAX_BATCH_EXECUTIONS
+                    width = min(12, MAX_BATCH_EXECUTIONS // len(inputs))
+                    programs = list(compatible.values())
+                    equivalent = []
+                    for offset in range(0, len(programs), width):
+                        equivalent.extend(await evaluate_worker(programs[offset:offset + width], inputs, skills,
+                                                               self.lab.scratch, **pending_guarded))
+                    check_pending_nomination()
+                    if any(score(entry.get("outputs",[]),expected) >= .999999999 for entry in equivalent):
+                        result = {"status":"rejected","reason":"already_covered_by_inherited_skill","holdout_score":1.,
+                                  "recipe_policy":trace}
+                        # Preserve the existing admission decision. A coverage
+                        # receipt is stricter: exact, repeated, and unseen in the
+                        # inherited skill's recorded lineage. Never claim benefit.
+                        from ..learning.recipe_origin import cases, current_skill_origin, skill_disjoint
+                        held=cases(task.input_type,task.holdout)
+                        matched={}
+                        for ident,entry in zip(compatible,equivalent):
+                            if entry.get("outputs")==expected:
+                                _,origin=current_skill_origin(self.store,ident)
+                                if skill_disjoint(self.store,ident,origin,held):
+                                    matched[ident]=origin
+                        repeated={}
+                        if matched and source_check is not None and experience_attempt is not None:
+                            programs = [compatible[k] for k in matched]
+                            reproduced = []
+                            for offset in range(0, len(programs), width):
+                                reproduced.extend(await evaluate_worker(programs[offset:offset + width], inputs,
+                                                                        skills, self.lab.scratch, **pending_guarded))
+                            repeated={k:origin for (k,origin),entry in zip(matched.items(),reproduced)
+                                      if entry.get("outputs")==expected}
+                        with guarded_commit():
+                            check_pending_nomination()
+                            if self.store.genome()["genome_id"]==parent and self.inherited()==skills:
+                                verified=[k for k,proof in repeated.items()
+                                          if current_skill_origin(self.store,k)[1]==proof
+                                          and skill_disjoint(self.store,k,proof,held)]
+                                if verified:
+                                    evidence={"kind":"independent_inherited_skill_holdout",
+                                        "scope":"new_task_exact_holdout_reproduced",
+                                        "task":task.key,"parent_genome":parent,
+                                        "skill_ids":verified,"cases":len(expected),
+                                        "holdout_digest":digest(task.holdout),
+                                        "attempt_digest":digest(experience_attempt),
+                                        "field_effect":"not_measured"}
+                                    key="inherited-holdout:"+digest(evidence)
+                                    with self.store.local_experience():
+                                        self.store.put("operational",key,evidence)
+                                    result["inherited_holdout"]={"receipt":key,
+                                        **{k:evidence[k] for k in ("scope","skill_ids","cases","field_effect")}}
+                            self.store.put("operational",learned_key,{**result,"attempts":attempts_so_far()+1})
+                        return result
+                if reusable and automatic_teacher is None:
+                    cold, cold_attempts = await asyncio.to_thread(synthesize,training_only,{},"compose")
+                    check_pending_nomination()
+                    if cold:
+                        _, cold_result = await self.lab.evaluate(cold[0]["program"],task.holdout,{},policy=task.key in POLICY_SLOTS,
+                                                    local_examples=standalone or experiential or task.key in BOOLEAN_POLICIES,
+                                                    **pending_guarded,**local_record)
+                        check_pending_nomination()
+                        comparison = {"attempts":cold_attempts,"holdout_score":cold_result["score"],"steps":cold_result["steps"]}
+            # The existing paired attribution has independent eligibility and
+            # receives holdout only after the normal candidates are frozen.
+            if method_trial is None and task.key not in BOOLEAN_POLICIES:
+                try:
+                    diagnostic_recipes = reusable_recipes(self.store,task,available)
+                except recipe_grounding.SOFT_FAILURE:
+                    diagnostic_recipes = ()
+                if diagnostic_recipes:
+                    method_trial=await self.compare_acquisition_methods(task, available, diagnostic_recipes,
+                                                                         **pending_guarded,**local_record)
+                    check_pending_nomination()
+                    method_trial.update(features=strategy_inputs(task,bool(diagnostic_recipes),False),family=task.features)
+            outcome = {"holdout_score": 0., "comparison_without_inherited": comparison,
+                       "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
+                       **({"component_revision":component_trace} if component_trace else {}),
+                       **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
+            if recipes and not ready():
+                return stop_unmeasured("unverified",attempts)
+            work = [(proposal, None) for proposal in islice((p for p in candidates
+                    if digest(p["program"]) not in previously_rejected), 0, 4)]
+            if trace_ordinary_search:
+                ordinary_search.append({"strategy": strategy, "attempts": attempts,
+                                        "frontier": [digest(item["program"]) for item, _ in work]})
+            if component_program is not None:
+                # The offer is fixed before evaluating any held-out input.
+                # Use one existing frontier slot, not an expanded holdout budget.
+                work = [(p,n) for p,n in work if p["program"]!=component_program]
+                work = [({"program":component_program,"train_score":1.,"recipe":None,
+                          "component_revision":component_trace},None),*work[:3]]
+                component_program = None
+            if nomination is not None:
+                # The separately scoped nomination is precommitted from training
+                # only. A real negative leaves all four incumbent slots intact.
+                work.insert(0, ({"program":materialize_typed(nomination),"recipe":None,"train_score":None},nomination))
+                nomination = None
+            if not work:
+                complete_setback_evidence = False
+            for proposal, typed in work:
+                performed = True
+                program = proposal["program"]
+
+                def check_candidate():
+                    check_attempt_source()
+                    if typed is not None and materialize_typed(typed) != program:
+                        raise ReadDenied("typed_method_candidate_changed")
+
+                candidate_guarded = ({"source_check":bound_source(check_candidate,self.store.transaction)}
+                                     if typed_attempt_bound else guarded)
+                preview_private_result = (typed is None and not recipes and automatic_teacher is None
+                                          and callable(founder_admitted) and founder_admitted())
+                try:
+                    experiment, result = await self.lab.evaluate(program,task.holdout,skills,baseline,
+                        policy=task.key in POLICY_SLOTS,local_examples=standalone or experiential or task.key in BOOLEAN_POLICIES,
+                        independent_replay=True,archive_task=task.key,
+                        **({"parent_attempt":experience_attempt} if experience_attempt is not None else {}),
+                        **candidate_guarded,**({"record_local":True} if preview_private_result else local_record),
+                        **({"admitted":teacher_lease_ready} if automatic_teacher is not None else {}))
+                    check_candidate()
+                except ReadDenied:
+                    raise
+                except EvaluationAdmissionChanged:
+                    if automatic_teacher is None:
+                        raise
+                    return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
+                    if automatic_teacher is not None:
+                        return stop_teacher("automatic_teacher_foreign_replay_unavailable")
+                    raise
+                if automatic_teacher is not None:
+                    if not teacher_ready():
+                        return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                    witness=self.store.get("operational","isolated-learning-check:"+experiment,{})
+                    if (digest(program)!=fit_record["candidate_hash"]
+                            or witness!={"experiment_hash":digest(result),"program_hash":fit_record["candidate_hash"],
+                                         "skills_hash":digest(skills),"archive_task":task.key}
+                            or result.get("repeatable") is not True or result.get("independent_replay") is not True
+                            or result.get("local_examples") is not True or result.get("error") is not None):
+                        return stop_teacher("automatic_teacher_foreign_replay_unavailable")
+                if recipes and not ready():
+                    return stop_unmeasured("unverified",attempts)
+                key = uid()
+                used = dependencies(program["ast"])
+                if typed is None:
+                    outcome = {**outcome, "holdout_score": max(result["score"], outcome["holdout_score"]),
+                               "used_skills": used}
+                with guarded_commit():
+                    check_candidate()
+                    archive_diagnostic = {}
+                    archived = self._archive(key,task,program,result,attempts,experiment=experiment,
+                                             skills=skills,diagnostic=archive_diagnostic)
+                    candidate = {
+                        "id": key, "parent_genome_id": parent, "target_capability": task.key,
+                        "identified_problem": task.description, "proposed_structure": program,
+                        "expected_improvement": (None if typed is not None else
+                                                 proposal["train_score"] - result["baseline_score"]),
+                        "experiment_ids": [experiment], "measured_results": result,
+                        "compatibility": result["repeatable"], "archive": archived, "status": "evaluated",
+                        **({"component_revision":proposal["component_revision"]} if "component_revision" in proposal else {}),
+                        **({"ordinary_search": {
+                            "format": "eva-ordinary-synthesis/1",
+                            "attempt": digest(experience_attempt),
+                            "training": digest(task.training),
+                            "holdout": digest(task.holdout),
+                            "available_in_order": list(available),
+                            "available_sha256": digest(available),
+                            "stages": list(ordinary_search),
+                        }} if trace_ordinary_search else {}),
+                        **({"archive_diagnostic": archive_diagnostic} if archive_diagnostic else {}),
+                       **({"typed_method_id":typed.method_id,"typed_plan_sha256":typed.plan_sha256}
+                          if typed is not None else {}),
+                    }
+                    self.store.put("evolution_candidates", key, candidate)
+                    setback_proof = None
+                    if (typed is None and not recipes and automatic_teacher is None
+                            and source_check is not None and experience_attempt is not None and setback_ready()):
+                        from ..learning.ordinary_setback import optional_proof, record
+                        with optional_proof(self.store) as writable:
+                            if writable:
+                                setback_proof = record(self.store, task=task, parent=parent,
+                                    experiment=experiment, result=result, program=program,
+                                    skills=skills, attempt=experience_attempt)
+                    if setback_proof is None:
+                        complete_setback_evidence = False
+                    else:
+                        setback_proofs.append(setback_proof)
+                try:
+                    preserved = result["passed"] and await self._regression(
+                        genome,skills,**candidate_guarded,
+                        **({"admitted":teacher_lease_ready} if automatic_teacher is not None else {}))
+                    check_candidate()
+                except ReadDenied:
+                    # Keep a measurement that was valid when sealed; mark the
+                    # subsequent candidate as unavailable, never as a failed score.
+                    self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
+                    raise
+                except EvaluationAdmissionChanged:
+                    if automatic_teacher is None:
+                        raise
+                    self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
+                    return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                if automatic_teacher is not None and not teacher_ready():
+                    self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
+                    return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                if recipes and not ready():
+                    self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
+                    return stop_unmeasured("unverified",attempts)
+                if typed is not None:
+                    with self.store.transaction(), self.store.local_experience():
+                        check_candidate()
+                        self.store.put("operational", "typed-method-acquisition:" + key, {
+                            "kind":"typed_method_acquisition","_local_experience":True,
+                            "method_id":typed.method_id,"plan_sha256":typed.plan_sha256,
+                            "program_sha256":typed.candidate_sha256,"experiment":experiment,
+                            "attempts":typed.attempts,"training_wall_s":typed.elapsed_s,
+                            "status":"evaluated" if preserved else "rejected","at":now()})
+                if preserved:
+                    if typed is not None:
+                        outcome.update(holdout_score=result["score"], used_skills=used)
+                    outcome.update(recipe=proposal.get("recipe"), candidate_steps=result["steps"],
+                                   reused_recipe=proposal.get("recipe") in recipes)
+                    accepted = (key, candidate, outcome)
+                    accepted_typed = typed
+                    break
+                candidate["status"] = "rejected"
+                with guarded_commit():
+                    check_attempt_source()
+                    self.store.put("evolution_candidates", key, candidate)
+                if automatic_teacher is not None:
+                    why=("automatic_teacher_prior_capability_regression" if result["passed"]
+                         else "automatic_teacher_frozen_candidate_failed_foreign_gate")
+                    return stop_teacher(why,score=result["score"])
+            with guarded_commit():
+                check_attempt_source()
+                method = (None if (automatic_teacher is not None or source_check is not None) and accepted else
+                          record_method(self.store, task, strategy, accepted is not None, attempts, outcome,
+                                        admit_recipe=False))
+                learning = {"task": task.key,
+                            "method": ("typed_proposal" if accepted_typed is not None else strategy),
+                            "attempts": (accepted_typed.attempts if accepted_typed is not None else attempts), **outcome,
+                            "status": "validated" if accepted else "rejected", "recorded_at": now()}
+                result_id = uid()
+                if source_check is None or not accepted:
+                    self.store.put("learning_results", result_id, learning)
+            if accepted:
+                key, candidate, _ = accepted
+                try:
+                    with self.store.transaction():
+                        check_attempt_source()
+                        if automatic_teacher is not None and not teacher_ready():
+                            self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
+                            interrupted={**learning,"status":"interrupted","reason":"automatic_teacher_evidence_superseded"}
+                            self.store.put("learning_results",result_id,interrupted)
+                            return interrupted
+                        if accepted_typed is not None:
+                            if materialize_typed(accepted_typed) != candidate["proposed_structure"]:
+                                raise ReadDenied("typed_method_candidate_changed")
+                            sealed = self.store.get("operational", "isolated-learning-check:" + experiment,{})
+                            if (sealed.get("experiment_hash") != digest(result)
+                                    or sealed.get("program_hash") != accepted_typed.candidate_sha256
+                                    or sealed.get("skills_hash") != digest(skills)
+                                    or not result["repeatable"] or not result["all_examples_matched"]
+                                    or not result["independent_replay"]):
+                                raise ValueError("typed_method_independent_candidate_unverified")
+                            generation = self._adopt(genome, task, candidate, accepted_typed.method_id, typed_method=True)
+                            trace_key = "typed-method-acquisition:" + key
+                            self.store.put("operational",trace_key,
+                                {**self.store.get("operational",trace_key),"status":"adopted","generation":generation})
+                            learning["typed_method_use"] = trace_key
+                        else:
+                            if automatic_teacher is not None or source_check is not None:
+                                method=record_method(self.store,task,strategy,True,attempts,outcome,admit_recipe=False)
+                            generation = self._adopt(genome, task, candidate, method)
+                        from ..learning.recipe_origin import registered_adoption
+                        registered_adoption(self.store,task,outcome.get("recipe"),candidate,recipes)
+                        if accepted_typed is None:
+                            commit_method_recipe(self.store,method,task,outcome)
+                        self.store.put("operational", learned_key,
+                                       {"status": "adopted", "attempts": attempts_so_far() + 1})
+                        self.store.put("learning_results", result_id,
+                                       {**learning, "status": "adopted", "generation": generation})
+                        event_id=self.store.emit(CognitiveEvent("laboratory", "learning_result",
+                            {"text": task.description, "candidate": key, "generation": generation,
+                             "gain": candidate["measured_results"]["score"]}, confidence=.99, novelty=.88,
+                            provenance={"private": not task.key.startswith("lab:"), "local_document": experiential}))
+                        from ..cognition.learning_origin import commit
+                        commit(self.store,event_id,result_id,key,parent_session=cognition_origin)
+                except ReadDenied:
+                    self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
+                    raise
+                except Exception as exc:
+                    self.store.put("evolution_candidates", key, {**candidate, "status": "rolled_back", "error": str(exc)})
+                    raise
+                return self.store.get("learning_results", result_id)
+        with guarded_commit():
+            check_attempt_source()
+            self.store.put("operational", learned_key,
+                           {"status": "rejected", "attempts": attempts_so_far() + 1})
+            if complete_setback_evidence and setback_proofs and setback_ready():
+                from ..learning.ordinary_setback import complete, optional_proof
+                with optional_proof(self.store) as writable:
+                    if writable:
+                        complete(self.store, task=task, parent=parent, attempt=experience_attempt,
+                                 measured=setback_proofs)
+            self.store.emit(CognitiveEvent("laboratory", "experiment_result",
+                           {"text": task.description, "gain": 0.0}, uncertainty=.81, confidence=.95,
+                           provenance={"private": not task.key.startswith("lab:"), "local_document": experiential}))
+        return {"status": "rejected", "task": task.key, "holdout_score": 0.,
+                "recipe_policy":trace,**({"component_revision":component_trace} if component_trace else {}),
+                # Only emitted after this ordinary search finished. A worker
+                # exception/interruption never claims a completed assessment.
+                **({"ordinary_candidate_evaluated":performed} if experience_attempt is not None else {}),
+                **({"reason":"no_new_training_candidate"} if previously_rejected and not performed else {})}
+
+    async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None):
+        if self.store.identity()["principle"] != PRINCIPLE:
+            return False
+        for key in genome["inherited_skill_ids"]:
+            if admitted is not None and not admitted():
+                return False
+            saved = self.store.get("skills", key)
+            if saved.get("protected_regression_ref") is not None:
+                # Only the evaluator host can supply resolved protected cases.
+                # No file reads or receipt resolution in the learner process.
+                cases = protected_rows.get(key) if protected_rows is not None else None
+                if cases is None:
+                    return False
+                inputs, expected = cases
+            else:
+                inputs, expected = saved.get("regression_inputs"), saved.get("regression_outputs")
+            if not inputs or not expected:
+                return False
+            result, = await evaluate_worker([skills[key]], inputs, skills, self.lab.scratch,
+                                            **worker_authority(source_check,admitted,transaction=self.store.transaction))
+            if ((admitted is not None and not admitted())
+                    or score(result.get("outputs", []), expected) < .99999):
+                return False
+        return True
+
+    def _adopt(self, previous, task, candidate, method, *, typed_method=False):
+        experiment = self.store.get("experiments", candidate["experiment_ids"][0], {})
+        if not experiment.get("passed") or not candidate["compatibility"]:
+            raise ValueError("独立評価に合格していません")
+        return self._commit_capability(previous, task, candidate, method, typed_method=typed_method,
+            score_value=experiment["score"] if task.key in POLICY_SLOTS else None,
+            regression={"regression_inputs": experiment["inputs"],
+                        "regression_outputs": experiment["outputs"]})
+
+    def _commit_capability(self, previous, task, candidate, method, *, typed_method=False,
+                           score_value=None, regression, protected=False, observed_at=None):
+        """Shared persistence, not authorization; caller must verify evidence and own transaction."""
+        from ..cognition import MODULES
+        from ..memory.genome_scope import local_only
+        from ..learning.skill_identity import for_adoption
+
+        if typed_method and method not in previous["improvement_method_ids"]:
+            raise ValueError("typed_method_not_inherited_at_capability_commit")
+        if self.store.get("operational", "daily-protected-training-profile") and not protected:
+            raise PermissionError("daily_protected_assessment_required")
+        if protected and (not self.store.db.in_transaction or typed_method or not task.key.startswith("experience:")):
+            raise PermissionError("daily_protected_commit_invalid")
+        executable = candidate["proposed_structure"]
+        validate(executable, self.inherited())
+        private = protected or local_only(previous)
+        skill_id,identity_scope = for_adoption(self.store,task.key,executable,private)
+        if protected and self.store.get("skills", skill_id) is not None:
+            raise PermissionError("daily_protected_skill_already_registered")
+        generation = previous["generation"] + 1
+        graph = {key: list(value) for key, value in previous["cognitive_graph"].items()}
+        if any(name not in MODULES for route in graph.values() for name in route):
+            raise ValueError("認知機構の接続先が無効です")
+        signature = task.features
+        from ..learning.typed_method_inventory import carry_validation
+        validation = carry_validation(self.store, previous, candidate["experiment_ids"])
+        # Only the isolated judge reconstitutes a previously signed transition.
+        if observed_at is not None and not protected:
+            raise ValueError("observed_transition_requires_protected_replay")
+        genome = {**previous, "generation": generation, "created_at": now() if observed_at is None else observed_at,
+            "parent_genome_ids": [previous["genome_id"]], "cognitive_graph": graph,
+            "inherited_skill_ids": list(dict.fromkeys([*previous["inherited_skill_ids"], skill_id])),
+            "improvement_method_ids": list(dict.fromkeys([*previous["improvement_method_ids"], *([method] if method is not None else [])])),
+            "learning_policy": (previous["learning_policy"] if typed_method or (protected and method is None) else
+                                   {**previous["learning_policy"], signature: method}),
+            "validation_results": validation}
+        if task.key in POLICY_SLOTS:
+            policy, field, _ = POLICY_SLOTS[task.key]
+            genome[policy] = {**previous.get(policy, {}), field: skill_id, "evaluated": score_value}
+        if private:
+            genome["_local_experience"] = True
+        genome.pop("genome_id")
+        target = digest(genome)
+        self.store.put("skills", skill_id, {
+            "description": task.description,
+            "id": skill_id, "task": task.key, "input_type": task.input_type, "output_type": task.output_type,
+            "executable_representation": executable, "dependencies": dependencies(executable["ast"]),
+            "training_examples": task.training, "evaluation_results": candidate["experiment_ids"],
+            **regression,
+            "generation_acquired": generation, "local_examples":task.key in BOOLEAN_POLICIES or task.key.startswith("experience:"),
+            **({"_local_experience":True} if private else {}),
+            **({"skill_identity_scope":identity_scope} if identity_scope else {}),
+        })
+        self.store.put("genomes", target, {"genome_id": target, **genome})
+        if not self.store.move_genome(previous["genome_id"], target):
+            raise RuntimeError("DNAの親世代が更新されています")
+        self.store.put("generation_history", target, {
+            "previous": previous["genome_id"], "generation": generation, "status": "adopted",
+            "created_at": genome["created_at"], "candidate": candidate["id"], "skills": [skill_id],
+            **({"_local_experience":True} if private else {}),
+        })
+        self.store.put("evolution_candidates", candidate["id"], {**candidate, "status": "adopted",
+                       **({"skill_identity_scope":identity_scope} if identity_scope else {})})
+        return generation
+
+    def _archive(self, key, task, program, result, attempts, *, experiment=None, skills=None, diagnostic=None):
+        from . import archive_storage as storage
+
+        # A single local transaction keeps incumbent and eviction checks
+        # consistent with the scan; no await, sync event, or external access.
+        with self.store.transaction():
+            persisted = storage.scan(self.store)
+            return self._archive_admission(key,task,program,result,attempts,persisted,experiment,skills,diagnostic)
+
+    def _archive_admission(self,key,task,program,result,attempts,persisted,experiment,skills,diagnostic):
+        from . import archive_evidence as evidence, archive_morphology as morphology_gate, archive_storage as storage
+
+        def unscored(reason):
+            if diagnostic is not None:
+                diagnostic.update(status="unscored",reason=reason)
+            return None
+
+        if persisted is None:
+            return unscored("archive_inventory_limit")
+        retained_calls = morphology_gate.RetainedCalls(self.store)
+        morphology = morphology_gate.validated_structure(program,skills if skills is not None else retained_calls)
+        if morphology is None:
+            return unscored("archive_candidate_structure_unverified")
+        types = evidence.shape(program)
+        history = [entry.comparison for entry in persisted[:72] if entry.quality is not None
+                   and evidence.shape(entry.comparison.get("program"))==types]
+        structures = [shape for row in history
+                      if (shape:=morphology_gate.validated_structure(row.get("program"),retained_calls)) is not None]
+        structural_measurement = statistics.fmean(x!=morphology for x in structures) if structures else None
+        structural_prior = 1. if structural_measurement is None else None
+        structural = structural_prior if structural_measurement is None else structural_measurement
+        probe = evidence.measure(self.store,task,program,result,experiment,skills)
+        differences = []
+        if probe:
+            seen = {probe.receipt["experiment"]}
+            for row in history:
+                marker = row.get("behavior_probe")
+                if (row.get("task")!=task.key or not isinstance(marker,dict)
+                        or marker.get("oracle")!=probe.receipt["oracle"]):
+                    continue  # No need to read another task or oracle's expected values.
+                try:
+                    historical = evidence.archived(self.store,row)
+                except (sqlite3.Error, RecursionError):
+                    historical = None
+                if historical and historical.receipt["experiment"] not in seen:
+                    seen.add(historical.receipt["experiment"])
+                    if (value:=evidence.discordance(probe,historical)) is not None:
+                        differences.append(value)
+        behavioral = statistics.fmean(differences) if differences else None
+        novelty = .65*structural + (.35*behavioral if behavioral is not None else 0.)
+        efficiency = 1 / (1 + result["steps"] / 8)
+        # Separate structural axis from the measured behavioral comparison.
+        # Legacy cells have a different axis and quality score; don't silently
+        # reinterpret or overwrite them under the new descriptor contract.
+        descriptor = [min(3,int(4*x)) for x in [result["score"],1/max(attempts,1),efficiency,structural]]
+        cell = digest(["typed_archive",evidence.VERSION,types,descriptor])
+        incumbent = next((row for row in persisted if row.key==cell),None)
+        quality = .7*result["score"] + .2*efficiency + .1*novelty
+        if not result["repeatable"]:
+            return novelty
+        if incumbent is not None and incumbent.quality is None:
+            return unscored("archive_incumbent_unrankable")
+        if incumbent is not None and quality<=incumbent.quality:
+            return novelty
+
+        fills = len(persisted)+(incumbent is None)
+        ranks = {row.key:row.quality for row in persisted if row.quality is not None}
+        if fills>storage.CAPACITY and len(ranks)!=len(persisted):
+            # Don't discard old unrankable history or reinterpret it as a
+            # low-quality victim. The measured learning result is independent.
+            return unscored("archive_capacity_unrankable")
+        artifact = {"structure":morphology,"behavior":result.get("outputs",[]),"cell":descriptor,
+            "descriptor_version":evidence.VERSION,"novelty":novelty,
+            "structural_novelty":structural_measurement,"structural_prior":structural_prior,
+            "structural_status":"static_comparison" if structures else "unmeasured",
+            "comparable_structure_runs":len(structures),"unverified_structure_runs":len(history)-len(structures),
+            "behavioral_novelty":behavioral,"behavioral_status":"measured" if differences else "unmeasured",
+            "comparable_behavior_runs":len(differences),
+            "behavior_probe":probe.receipt if probe else None,
+            "quality":quality,"candidate":key,"task":task.key,"program":program}
+        if len(canonical(artifact).encode("utf-8"))>storage.ROW_BYTES:
+            return unscored("archive_candidate_size_limit")
+        self.store.put("archive",cell,artifact)
+        if fills>storage.CAPACITY:
+            ranks[cell]=quality
+            order = [r["id"] for r in self.store.db.execute("SELECT id FROM archive ORDER BY updated DESC,id")]
+            for old in sorted(order,key=lambda ident:-ranks[ident])[storage.CAPACITY:]:
+                self.store.delete("archive",old)
+        return novelty

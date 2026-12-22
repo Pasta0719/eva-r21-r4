@@ -1,0 +1,460 @@
+"""Turn grounded unsuccessful activity into small supervised DSL experiments.
+
+Observed text is never executable. The model can select a dataset, not supply a
+label, change a split, select permissions, run code, or accept a candidate.
+"""
+from __future__ import annotations
+
+import asyncio
+from time import monotonic
+
+from ..intelligence.backends import InferenceUnavailable
+from ..intelligence.prompt_budget import Packet
+from ..kernel import canonical, digest, elapsed, now, uid
+from ..learning import Task, input_signature as input_key
+from ..observation_feed import publish
+from ..perception.documents import chunks, indexed_stamp
+from ..perception.file_access import ReadDenied
+from ..perception.example_manifest import parse_selected_table, parse_table, unique
+from .inquiry_threads import related
+from .semantic import object_schema
+
+
+def task_key(group, entries):
+    spec = group["spec"]
+    return "experience:" + digest([spec["input_type"], spec["output_type"],
+        [sorted(canonical([input_key(x), input_key(y)]) for x, y in entries[split])
+         for split in ("training", "holdout")]])
+
+
+# Protected capture may abstain before spending a trial. A real denial or
+# an incomplete comparison must never masquerade as this ordinary miss.
+PAIRED_OUTSIDE_SCOPE = object()
+PAIRED_CAPTURE_SPENT = object()
+
+DECISION = object_schema(
+    gap={"type": "string", "enum": ["information", "knowledge", "capability", "unclear"]},
+    dataset={"type": "string", "maxLength": 4},
+    reason={"type": "string", "maxLength": 180},
+    task={"type": "string", "maxLength": 120},
+)
+
+class ExperienceLearning:
+    def __init__(self, store, deliberation, evolution, lock):
+        self.store, self.deliberation, self.evolution, self.lock = store, deliberation, evolution, lock
+        self.cached = None
+        self.retry_at = 0.
+        # In-process supervisor hook, never supplied by model, user text or
+        # the DB. Absent outside explicitly protected disposable trials.
+        self._protected_paired_acquisition = None
+
+    def _save(self, row, state, **extras):
+        value = {**row, **extras, "state": state, "at": now()}
+        self.store.put("experience_learning", row["id"], value)
+        publish(self.store, "experience_" + state, request_id=value.get("request_id"), task="think",
+                reason=value.get("reason"))
+        return value
+
+    def tables(self):
+        # Authorization, cache selection and actual raw reads share one local
+        # snapshot. Put current authority in the cache key, including ABA.
+        with self.store.transaction():
+            docs=[]
+            from .independent_material import usable
+            for ext in (".json",".csv"):
+                for key,doc in self.store.rows("observed_documents",48,status="complete",ext=ext):
+                    chars=doc.get("characters")
+                    # No watch directory or reply attachment in this independent
+                    # selection. A separately bound reply may train its own session.
+                    if (doc.get("id")!=key or doc.get("manual_selection") is not True
+                            or doc.get("cognition_reply_request") or type(chars) is not int
+                            or not 0<chars<=32000 or not isinstance(doc.get("sha256"),str)):
+                        continue
+                    if doc.get("independent_ticket") and not usable(self.store, doc["independent_ticket"]):
+                        continue
+                    try:
+                        docs.append((key,doc,indexed_stamp(self.store,doc)))
+                    except ReadDenied:
+                        continue
+            stamp=tuple((key,binding) for key,_,binding in docs)
+            if self.cached and stamp==self.cached[0]:
+                return self.cached[1]
+            groups,seen={},set()
+            for key,doc,binding in docs:
+                ticket = doc.get("independent_ticket")
+                material = (doc["sha256"], ticket)
+                if material in seen:
+                    continue
+                parts=list(chunks(self.store,doc))
+                if not parts or any(not p for p in parts):
+                    continue
+                body="".join(p["text"] for p in parts)
+                if len(body)!=doc["characters"]:
+                    continue
+                try:
+                    parsed=parse_selected_table(body,doc["ext"])
+                except (ValueError,TypeError,UnicodeError,OverflowError):
+                    parsed=None
+                if not parsed:
+                    continue
+                spec,split,records=parsed
+                seen.add(material)
+                identity = digest([spec, ticket]) if ticket else digest(spec)
+                group=groups.setdefault(identity,{"spec":spec,"training":[],"holdout":[],"replay":[],
+                    "_source_bindings":{}, **({"_independent_ticket": ticket} if ticket else {})})
+                group[split].append((key,doc["sha256"],records))
+                group["_source_bindings"][key]=binding
+            self.cached=stamp,groups
+            return groups
+
+    def require_sources(self,group):
+        """Reauthorize exact file selections; testimony never authorizes a split."""
+        from .independent_material import reserved, usable
+        ticket = group.get("_independent_ticket")
+        required_docs = {}
+        if ticket:
+            if not usable(self.store, ticket):
+                raise ReadDenied("independent_material_unavailable")
+            required_docs = reserved(self.store, ticket)["documents"]
+        bindings=group.get("_source_bindings",{})
+        reports=set(group.get("human_training_ids",()))
+        keys=set()
+        for split in ("training","holdout","replay"):
+            if len(group[split])>4:
+                raise ReadDenied("selected_dataset_access_changed")
+            if ticket and [(key, sha) for key, sha, _ in group[split]] != [
+                    (required_docs[split]["id"], required_docs[split]["sha"])]:
+                raise ReadDenied("independent_split_binding_changed")
+            for key,sha,_ in group[split]:
+                if split=="training" and key in reports and key not in bindings:
+                    continue  # Session explicitly revalidates these owner report receipts.
+                record=self.store.get("observed_documents",key,{})
+                if (key not in bindings or record.get("id")!=key or record.get("status")!="complete"
+                        or record.get("sha256")!=sha or indexed_stamp(self.store,record)!=bindings[key]):
+                    raise ReadDenied("selected_dataset_access_changed")
+                keys.add(key)
+        if not keys or keys!=set(bindings):
+            raise ReadDenied("selected_dataset_access_changed")
+
+    def _contexts(self):
+        for key, row in self.store.rows("inquiry_threads", 20):
+            if row.get("state") not in {"awaiting_evidence", "reviewed", "failed"} or row.get("skill_application"):
+                continue
+            result = row.get("result") or {}
+            if result.get("status") == "measured" and result.get("consistent") is not False and not row.get("next_question"):
+                continue
+            yield "inquiry_threads", key, {"aim": row.get("next_question") or row.get("question") or row.get("hypothesis", ""),
+                "hypothesis": row.get("hypothesis",""), "outcome": result.get("reason") or row.get("reason") or "hypothesis_mismatch",
+                "method": row.get("selected_method"), "check_result": result.get("status"),
+                "refs": [r.get("document_id") for r in row.get("refs", [])[:8] if isinstance(r,dict)], "goals":[]}
+        # Deferred semantic proposals with no dataset are not executable, but
+        # their verified experience can justify a bounded diagnosis.
+        for key,row in self.store.rows("thoughts",24,status="deferred",decision="unbound_experiment"):
+            if not row.get("contributions"):
+                continue
+            known=[ref for ref in row.get("evidence_ids",[])[:8] if
+                   (self.store.get("knowledge_claims",ref) or self.store.get("observed_documents",ref) or
+                    self.store.get("research_sources",ref) or self.store.get("history",ref))]
+            question=row.get("question") or row.get("hypothesis")
+            if known and question:
+                yield "thoughts",key,{"aim":question,"outcome":"missing_evaluation_target","refs":known,"goals":[]}
+        for key, row in self.store.rows("history", 24):
+            if (row.get("kind") not in {"research", "learn", "consolidate", "self_evaluate"}
+                    or row.get("skill_application") or row.get("error") or row.get("gain", 1) >= .25
+                    or not row.get("hypothesis") or not (row.get("goal_ids") or row.get("input_evidence_ids"))):
+                continue
+            goals=[g.get("description","") for ident in row.get("goal_ids",[])[:3]
+                   if (g:=self.store.get("goals", ident))]
+            yield "history", key, {"aim": row["hypothesis"], "outcome": "limited_gain",
+                "gain": row["gain"] if "gain" in row else None, "goals": goals,
+                "refs": row.get("input_evidence_ids",[])[:8]}
+
+    def has_unfinished(self):
+        return any(row.get("state") in {"diagnosing","evaluating","waiting_model"}
+                   for _,row in self.store.rows("experience_learning",8))
+
+    def next(self, *, route_ready=None, origin_key=None):
+        if monotonic() < self.retry_at:
+            return None
+        groups = self.tables()
+        for table, key, origin in self._contexts():
+            if table=="inquiry_threads" and origin_key is None:
+                from .inquiry_threads import InquiryThreads
+                source=InquiryThreads(self.store,None)
+                thread=self.store.get(table,key,{})
+                if any(source.extract(ref) for ref in thread.get("refs",[])[:5]):
+                    continue  # This inquiry now has one integrated decision, not two competing diagnoses.
+            if (origin_key is not None and (table!="inquiry_threads" or key!=origin_key)) or not origin["aim"]:
+                continue
+            anchor=" ".join([origin["aim"], origin.get("hypothesis",""), *origin["goals"]])[:800]
+            matched = []
+            for ident, group in groups.items():
+                if group.get("_independent_ticket"):
+                    continue  # Signed research material is scoped to its admitting session.
+                title = group["spec"]["context"] + " " + group["spec"]["criterion"]
+                linked = bool(set(origin["refs"]) & {key for key,_,_ in group["training"]})
+                affinity = related(anchor,title)
+                if linked or affinity >= .24:
+                    matched.append((ident, group, int(linked)+affinity))
+            matched = sorted(matched, key=lambda m:(-m[2], m[0]))[:4]
+            fingerprint = digest([table, key, origin, [[i, sorted(h for split in ("training","holdout","replay")
+                         for _,h,_ in g[split])] for i,g,_ in matched]])
+            row = self.store.get("experience_learning", fingerprint, {})
+            if row.get("state") in {"classified","deferred_independent","rejected","applied","adopted","failed","access_unavailable"}:
+                continue
+            if row.get("state") == "waiting_model":
+                if row.get("reason")=="no_viable_route" and route_ready is not None:
+                    if not route_ready:
+                        continue
+                elif elapsed(row["at"]) < 120:
+                    continue
+            recent = self.store.rows("experience_learning", 24, origin_id=key)
+            if not row and len(recent) >= 3:
+                continue
+            return ({**row, "id":fingerprint, "origin_table":table, "origin_id":key,
+                     "question":origin["aim"][:260]}, origin, {f"D{n}":(i,g) for n,(i,g,_) in enumerate(matched,1)})
+        return None
+
+    def _examples(self, group):
+        entries = {}
+        all_inputs = set()
+        provenance = {}
+        for split in ("training","holdout","replay"):
+            files = group[split]
+            if not files:
+                raise ValueError("missing_" + split)
+            if len(files) > 4:
+                raise ValueError("too_many_source_files")
+            provenance[split]=[({"report_event_id":key,"content_digest":sha,"status":"reported_not_verified"}
+                if split=="training" and key in group.get("human_training_ids",())
+                else {"document_id":key,"sha256":sha}) for key,sha,_ in files]
+            pairs = [pair for _,_,records in files for pair in records]
+            if len(pairs) > (4 if split=="replay" else 36):
+                raise ValueError("too_many_examples")
+            keys=[input_key(pair[0]) for pair in pairs]
+            if all_inputs.intersection(keys) or len(set(keys))!=len(keys):
+                raise ValueError("overlapping_or_duplicate_inputs")
+            all_inputs.update(keys)
+            entries[split]=pairs
+        return entries, provenance
+
+    async def run(self, item, *, experience=(), diagnosis=None, component=None, rejected_programs=()):
+        row, origin, choices = item
+        self.retry_at = monotonic() + 12
+        request = diagnosis[2] if diagnosis else uid()
+        row = self._save(row, "diagnosing", request_id=request, reason="model_assessing_activity_result")
+        from . import experience_context as shared
+        supplied={}
+        try:
+            # Recheck choices at the model boundary, before any approved
+            # dataset description can enter a new request.
+            with self.store.transaction():
+                filtered={}
+                for label,value in choices.items():
+                    try:
+                        self.require_sources(value[1])
+                    except ReadDenied:
+                        continue
+                    filtered[label]=value
+            if diagnosis and choices and not filtered:
+                return self._save(row,"access_unavailable",reason="selected_dataset_access_changed")
+            choices=filtered
+            if diagnosis:
+                plan, model, _ = diagnosis
+            else:
+                contract=DECISION
+                guidance=""
+                if not choices and getattr(getattr(getattr(self,"app",None),"daily",None),"protected_training",None):
+                    from .session import LEARNING_BRIEF
+                    contract=object_schema(**DECISION["properties"],learning_task=LEARNING_BRIEF)
+                    guidance=("対応資料がない能力不足はlearning_taskに操作、型、採点条件、取得計画を記す。"
+                              "正解や評価例は作らない。課題がなければ文字欄は空欄。")
+                plan, model = await self.deliberation.infer("経験からの学習課題",
+                    "結果が伸びない理由を区別：information=別資料や追加観測が必要、"
+                    "knowledge=既存根拠の理解や統合が不足、capability=再利用可能な操作ができない、unclear=不明。"
+                    "capabilityの場合だけ、元の問いを進める操作に合う観測済み例のIDを一つ選び、"
+                    "必要な操作をtaskに書く。適合なしはdatasetを空欄。事実や正解を推定で補わない。"+guidance,
+                    {"experience":{k:v for k,v in origin.items() if k!="refs"},
+                     **({"related_experience":[{**shared.describe(r),"id":r["id"]} for r in experience[:2]]} if experience else {}),
+                     "datasets":[{"id":label, **g["spec"], "sets":[p for p in ("training","holdout","replay") if g[p]]}
+                                 for label,(_,g) in choices.items()]},
+                    contract, tokens=640 if guidance else 390, timeout=120, report_failure=True, request_id=request, lean_contract=True,
+                    packet_budget=Packet(("related_experience","datasets"),frozenset(list(choices)[:1])),
+                    budget_feedback=supplied)
+        except InferenceUnavailable as exc:
+            tries=row.get("model_attempts",0)+int(not getattr(exc,"no_viable_route",False))
+            return self._save(row,"waiting_model" if tries<2 else "failed", model_attempts=tries,
+                              reason="no_viable_route" if getattr(exc,"no_viable_route",False) else type(exc).__name__)
+        if not diagnosis:
+            sent=supplied.get("packet_ids",{})
+            choices={k:v for k,v in choices.items() if k in sent.get("datasets",choices)}
+        shared.receipt(self.store,"diagnosis:"+request,"activity",experience,
+                       supplied=sent.get("related_experience",set()) if not diagnosis else set(),
+                       mode="gap_diagnosis_context")
+        gap = plan["gap"]
+        label = plan["dataset"]
+        row = self._save(row,"classified", gap=gap, model=model, reason=plan["reason"],
+                         proposed_task=plan["task"])
+        if gap!="capability":
+            return row
+        if (not choices and not label and getattr(getattr(getattr(self,"app",None),"daily",None),
+                                                  "protected_training",None) is not None):
+            from .independent_material import experience_request
+            ident=experience_request(self.app,row,origin,plan.get("learning_task"),plan["task"])
+            return self._save(row,"deferred_independent",independent_request=ident,
+                              reason="pending_independent_material" if ident else "insufficient_public_evidence_or_task")
+        if label not in choices or not plan["task"].strip():
+            return self._save(row,"rejected", reason="no_grounded_compatible_dataset")
+        _, group = choices[label]
+
+        def source_check():
+            self.require_sources(group)
+
+        try:
+            with self.store.transaction():
+                source_check()
+                entries, sources = self._examples(group)
+            # One experiment per dataset revision, even if multiple overlapping goals suggest it.
+            key = task_key(group, entries)
+            task = Task(key, "観測された例からの限定操作", group["spec"]["input_type"],
+                        group["spec"]["output_type"], entries["training"], entries["holdout"])
+            task.validate()
+        except ReadDenied:
+            return self._save(row,"access_unavailable",reason="selected_dataset_access_changed")
+        except ValueError as exc:
+            return self._save(row,"rejected", reason=str(exc))
+        row = self._save(row,"evaluating", reason="isolated_DSL_holdout", task=key, sources=sources,
+                         example_counts={k:len(v) for k,v in entries.items()})
+        try:
+            async with self.lock:
+                source_check()
+                existing = self.store.get("operational", "learned:" + key,{})
+                ticket = group.get("_independent_ticket")
+                inherited_before = self.evolution.inherited() if ticket and not existing else {}
+                origin_id=row.get("origin_id")
+                from_session=(row.get("origin_table")=="operational" and isinstance(origin_id,str)
+                              and origin_id.startswith("cognition-session:"))
+                protected_dispatch = False
+                if not existing:
+                    kwargs={}
+                    if from_session:
+                        caller=self.store.get("operational",origin_id,{})
+                        attempt={"id":uid(),"owner":row["id"],"parent":origin_id,
+                                 "intent":(caller.get("pending") or {}).get("intent")}
+                        row={**row,"evaluation_origin":"own_attempt","evaluation_attempt":attempt}
+                        with self.store.transaction():
+                            self.store.put("experience_learning",row["id"],row)
+                            if not group.get("human_training_ids"):
+                                from .ordinary_learning_nomination import capture
+                                nominated=capture(self.store,task,attempt,sources)
+                                if nominated is not None:
+                                    row={**row,"ordinary_learning_nomination":nominated}
+                                    self.store.put("experience_learning",row["id"],row)
+                        kwargs={"cognition_origin":origin_id,"experience_attempt":attempt}
+                    # Bind only already-admitted observed split provenance. The
+                    # trusted dispatch hook is absent from ordinary startup.
+                    if (getattr(self.evolution, "_trusted_typed_nomination", None) is not None
+                            and not group.get("human_training_ids")):
+                        kwargs["_typed_scope_ref"] = digest(["typed-observed-task/1", key, sources])
+                    scope = kwargs.get("_typed_scope_ref")
+                    runner = self._protected_paired_acquisition
+                    if runner is not None and from_session and scope is not None:
+                        if component or rejected_programs:
+                            # This comparator freezes only the ordinary unmodified
+                            # acquisition. Do not suppress a different research plan
+                            # (such as an explicit skill combination) to fit it.
+                            row={**row,"paired_attribution":"unmeasured_distinct_plan"}
+                            self.store.put("experience_learning",row["id"],row)
+                        else:
+                            result = await runner(task, attempt, task_scope=scope, source_check=source_check)
+                            if result is PAIRED_OUTSIDE_SCOPE or result is PAIRED_CAPTURE_SPENT:
+                                kind=("unmeasured_capture_spent" if result is PAIRED_CAPTURE_SPENT
+                                      else "unmeasured_outside_scope")
+                                row={**row,"paired_attribution":kind}
+                                self.store.put("experience_learning",row["id"],row)
+                            else:
+                                protected_dispatch=True
+                    if not protected_dispatch:
+                        result = await self.evolution.improve(task,source_check=source_check,
+                            **({"component":component} if from_session and component else {}),
+                            **({"rejected_programs":rejected_programs} if from_session and rejected_programs else {}),**kwargs)
+                else:
+                    if from_session:
+                        row={**row,"evaluation_origin":"cached","evaluation_attempt":None}
+                        self.store.put("experience_learning",row["id"],row)
+                    result = existing
+                source_check()
+                # Keep prior results for non-session legacy summaries. A new
+                # session attempt never presents old task-key matches as its
+                # own experiments, even if search produced no new candidate.
+                if from_session:
+                    actual_attempt = row.get("evaluation_attempt")
+                    observed = self._evaluation(key, attempt=actual_attempt) if actual_attempt else []
+                    signal = (result.get("ordinary_candidate_evaluated")
+                              if actual_attempt and not protected_dispatch else None)
+                    if signal is False and not observed:
+                        row = {**row,"evaluation_work":"no_candidate_evaluated"}
+                else:
+                    observed = self._evaluation(key)
+                current_score = (result.get("holdout_score")
+                                 if not from_session or observed or result.get("inherited_holdout") else None)
+                skill = next((s for ident in reversed(self.store.genome()["inherited_skill_ids"])
+                              if (s:=self.store.get("skills",ident,{})).get("task")==key), None)
+                if result["status"] != "adopted" or not skill:
+                    # An inherited capability already solving the same examples is not newly acquired.
+                    fallback = ("cached_learning_result_not_remeasured" if from_session and existing else
+                                "no_candidate_reached_independent_evaluation" if row.get("evaluation_work") else
+                                "holdout_or_regression_failed")
+                    return self._save(row,"rejected", reason=result.get("reason",fallback),
+                                      holdout_score=current_score, evaluation=observed,
+                                      inherited_holdout=result.get("inherited_holdout") if not existing else None,
+                                      acquisition_method_trial=result.get("acquisition_method_trial"),
+                                      **({"component_revision":result["component_revision"]} if "component_revision" in result else {}))
+                if ticket and not existing:
+                    from .independent_material import reserved
+                    from ..learning.daily_growth import assess
+                    row = self._save(row, "replaying", skill_id=skill["id"], reason="independent_adoption_committed")
+                    proof = await assess(self, task, reserved(self.store, ticket), inherited_before, skill, source_check)
+                    row = {**row, "daily_growth_attribution": proof}
+                row = self._save(row,"replaying", skill_id=skill["id"], reason="holdout_and_regression_passed",
+                                 holdout_score=current_score, evaluation=observed,
+                                      acquisition_method_trial=result.get("acquisition_method_trial"),
+                                 **({"component_revision":result["component_revision"]} if "component_revision" in result else {}))
+                applied = [self.evolution.apply(skill["id"], pair[0]) for pair in entries["replay"]]
+        except asyncio.CancelledError:
+            self._save(row,"interrupted",reason="experiment_cancelled")
+            raise
+        except ReadDenied:
+            return self._save(row,"access_unavailable",reason="selected_dataset_access_changed")
+        except (ValueError, LookupError, RuntimeError, ArithmeticError, TimeoutError) as exc:
+            return self._save(row,"failed", reason=type(exc).__name__)
+        origin_row = self.store.get(row["origin_table"],row["origin_id"],{})
+        if not origin_row:
+            return self._save(row,"adopted",reason="origin_not_available_for_replay")
+        result={"skill_id":skill["id"],"outputs":[r["output"] for r in applied],"steps":sum(r["steps"] for r in applied),
+                "status":"provisional","scope":"local_replay_unlabelled","experience_id":row["id"],
+                "criterion": group["spec"]["criterion"], "sources":sources["replay"]}
+        try:
+            with self.store.local_experience(), self.store.transaction():
+                source_check()
+                self.store.put(row["origin_table"],row["origin_id"],{**origin_row,"skill_application":result})
+                return self._save(row,"applied",reason="replayed_origin_operation_unverified", result=result)
+        except ReadDenied:
+            return self._save(row,"access_unavailable",reason="selected_dataset_access_changed")
+
+    def _evaluation(self,key, *, attempt=None):
+        found = []
+        for _, candidate in self.store.rows("evolution_candidates",8,target_capability=key):
+            for eid in candidate.get("experiment_ids",[]):
+                e = self.store.get("experiments",eid)
+                if not e:
+                    continue
+                if attempt is not None:
+                    seal = self.store.get("operational","isolated-learning-check:"+eid,{})
+                    if (seal.get("parent_attempt") != attempt or seal.get("archive_task") != key
+                            or seal.get("experiment_hash") != digest(e)
+                            or seal.get("program_hash") != digest(candidate.get("proposed_structure",{}))):
+                        continue
+                found.append({"id":eid,"score":e.get("score"),"passed":e.get("passed"),
+                              "repeatable":e.get("repeatable")})
+        return found

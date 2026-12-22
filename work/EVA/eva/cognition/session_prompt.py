@@ -1,0 +1,232 @@
+"""Compact the preview reasoner's wire-only packet without changing budget policy."""
+from __future__ import annotations
+
+import re
+
+
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+PUBLIC_TERM_PARTITION_GUIDE = (
+    "指定した資料ごとに一致語が分かれ、全語が同じ抜粋にある箇所は無かった。"
+    "term_indexesはconditions.termsの0始まりの位置。"
+    "資料に共通の結論があるとは限らない。適切なら1資料と対応語に絞り、"
+    "同じ条件は繰り返さない。比較は同じ問いの根拠がある場合だけ。結果0件を進展とみなさない。"
+)
+
+
+def preview_budget_packet(packet, *, phase=None, action=None):
+    """Drop redundant wire fields, not memories, evidence, or actionable outcomes.
+
+    The persisted journal and execution deduplication use the original data.
+    This projection does not change reference IDs, what can be executed, or the
+    conservative tokenizer estimate. Keep structured ledgers when future
+    versions use the former digest fields for actual feedback. Results and
+    capabilities, including the protected continuation context, are verbatim.
+    """
+    out = dict(packet)
+    for key in ("completed_actions", "failed_actions"):
+        value = out.get(key)
+        if isinstance(value, list) and all(
+                isinstance(item, str) and _DIGEST.fullmatch(item) for item in value):
+            # A digest cannot tell a model what went wrong or how to repair it;
+            # the controller still uses those same hashes for deduplication.
+            out.pop(key)
+    pending = out.get("pending_search_review")
+    history = out.get("recent_search_conditions")
+    if (isinstance(pending, dict) and isinstance(history, list) and history
+            and "status" in pending and "conditions" in pending
+            and history[-1] == {k: pending[k] for k in ("status", "conditions")}):
+        # The latest retrieval is already in the richer review receipt,
+        # including its original status, conditions and locators.
+        if len(history) > 1:
+            out["recent_search_conditions"] = history[:-1]
+        else:
+            out.pop("recent_search_conditions")
+    if phase is not None:
+        if phase not in {"select", "complete"} or (phase == "complete") != (action is not None):
+            raise ValueError("invalid_preview_budget_phase")
+        out["budget_phase"] = phase
+        if phase == "complete":
+            # The validated enum determines the second request's contract.
+            # This list is used for diagnostics as well as the model input.
+            out["available_actions"] = [action]
+    return out
+
+
+def prefer_split_after_length(row):
+    """Select a smaller contract on the *next already admitted* reasoning turn.
+
+    Two genuine full-contract length responses are required. A failed pack,
+    malformed response, I/O failure or an already-split attempt doesn't trigger
+    the strategy. This predicate does not enqueue or retry any work.
+    """
+    if not row.get("failures") or not row.get("journal"):
+        return False
+    last = row["journal"][-1]
+    if (not isinstance(last, dict) or
+            (last.get("kind"), last.get("phase"), last.get("status")) !=
+            ("technical_failure", "reason", "generation_incomplete") or
+            last.get("preview_reason_packet_v3") is not True):
+        return False
+    attempts = last.get("diagnostics") or []
+    if not isinstance(attempts, list) or len(attempts) != 2:
+        return False
+    def actual_full_length(attempt):
+        return isinstance(attempt, dict) and (
+            attempt.get("budget_phase") is None
+            and attempt.get("http_request_started") is True
+            and attempt.get("http_response_received") is True
+            and attempt.get("failure_stage") == "generation"
+            and attempt.get("finish_reason") == "length"
+            and attempt.get("length_cause") == "generation_budget"
+            and type(attempt.get("wire_max_tokens")) is int
+            and type(attempt.get("completion_tokens")) is int
+            and 0 < attempt["wire_max_tokens"] <= attempt["completion_tokens"])
+    return all(map(actual_full_length, attempts))
+
+
+# Split contracts share the canonical goal, hypotheses and proof status. They
+# do not copy all of the descriptive/self-state packet into each wire request.
+# Lists below already come from permission-checked, relevance-ordered queries.
+_NAVIGATION = {"recall", "switch", "prepare_learning"}
+_LEARNING = {"learn", "prepare_learning"}
+
+
+def stage_packet(packet, phase, action=None):
+    out = preview_budget_packet(packet, phase=phase, action=action)
+    state = out.get("current_eva")
+    if isinstance(state, dict):
+        # Durable IDs still pin the turn and are checked by revalidate. Their
+        # full hashes do not help the model select or parameterize an action.
+        # Retain the actual purpose, authority, generation and capability
+        # descriptions, not a substitute identity invented for this stage.
+        out["current_eva"] = {k: v for k, v in state.items() if k != "identity"}
+        caps = state.get("current_capabilities")
+        if isinstance(caps, dict):
+            out["current_eva"]["current_capabilities"] = {
+                **{k: v for k, v in caps.items() if k != "sample"},
+                "sample": [r["capability"] for r in caps.get("sample", [])[:2]
+                           if isinstance(r, dict) and isinstance(r.get("capability"), str)]
+            }
+    session = out.get("session", {})
+    out["session"] = {k: v for k, v in session.items()
+                      if k not in {"id", "origin_record_id"}}
+    if isinstance(out.get("evaluation_access"), dict):
+        # The capability receipt is authoritative; explanatory boilerplate is
+        # kept once in instructions. Never include holdout/replay inputs.
+        out["evaluation_access"] = {k: v for k, v in out["evaluation_access"].items()
+                                    if k != "guidance"}
+    if phase == "complete":
+        if action != "request_approval":
+            out.pop("approval_options",None)
+        if action not in _NAVIGATION:
+            out.pop("document_catalogue", None)
+        if action not in _LEARNING:
+            out.pop("training_catalogue", None)
+        if action != "public":
+            out.pop("approved_public_topic", None)
+        if action != "resume":
+            out.pop("parked", None)
+        if action not in {"ask", "share"}:
+            out.pop("social_state", None)
+        # Keep dataset choice binding whenever the dataset identity contract
+        # is in force, including on wait/finish.
+        if action not in _LEARNING and not out.get("dataset_identity"):
+            out.pop("datasets", None)
+    return out
+
+
+def completion_instructions(action, packet, comparing, attachment):
+    # The selector has already considered alternatives. Keep one copy of
+    # action-specific instructions; the normal validators remain unchanged.
+    rules = {
+        "recall":"search_planのN=目録ID。linesは1資料・terms空・12行以内。compareは2語以上。",
+        "switch":"移動先を指定するならsearch_planのN=目録ID。",
+        "prepare_learning":"不足を引用。learning_taskに教材名（既存なら目録の正式名）、操作・採点・分割計画。",
+        "learn":"適合するDを検討。採点例や正解は作らない。",
+        "calculate":"calculation_goalに求める量。式やコマンドは禁止。",
+        "branch":"別の疑問を根拠付ける。",
+        "resume":"新根拠とresume_id。",
+        "ask":"自己解決できない不足とhuman_message。評価の入力・正解を求めない。",
+        "share":"根拠付き発見をhuman_messageに。",
+        "social":"交流のみ。social_topicを選ぶ。返信不要。",
+        "request_approval":"提示済みapproval_idのみ。操作・対象・範囲を変更しない。",
+        "defer":"目的・仮説・試行・不足を残して未解決のまま別件に譲る。",
+
+    }
+    from . import citation_spans
+    selecting = packet.get("citation_mode") == citation_spans.MODE
+    lines = ["目的・不足・理由を記す。", citation_spans.GUIDE if selecting else
+             "sourceとquoteは提示IDと短い原文。引用不可なら両方空。目録IDは引用不可。", rules.get(action,"")]
+    if action == "ask" and packet.get("evaluation_access"):
+        lines.append("human_needは要件確認、閲覧範囲の確認、または新規の隔離評価登録。")
+    if packet.get("evaluation_access") or packet.get("parent_learning_result"):
+        lines.append("隔離評価と原文の閲覧は別。キャッシュは未再計測。")
+    if packet.get("execution_feedback"):
+        lines.append("失敗や推定を実測扱いしない。")
+    if packet.get("pending_search_review"):
+        lines.append("検索結果の原文で進展と不足を確認。")
+        if packet["pending_search_review"].get("public_term_partition"):
+            lines.append(PUBLIC_TERM_PARTITION_GUIDE)
+    if packet.get("dataset_identity"):
+        lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
+    if comparing:
+        lines.append(citation_spans.COMPARE if selecting else "別の原文とIDはcomparison_sources。")
+    if attachment:
+        lines.append("最新添付Aを引用しattachment_inspectionで評価。")
+    return "\n".join(filter(None, lines))
+
+
+def restartable_v3_split(row, model, limits):
+    """Recognize precisely the old, unsent completion without reopening actions."""
+    if (row.get("state") != "paused" or row.get("stage") != "reason"
+            or row.get("reason") != "prompt_budget_exceeded" or row.get("pending")
+            or row.get("inference_inflight") or row.get("preview_split_v4_resumed")
+            or not 0 < row.get("reason_calls", 0) < limits["reason"]
+            or not 0 <= row.get("action_calls", 0) < limits["actions"]):
+        return False
+    tail = (row.get("journal") or [{}])[-1]
+    if ((tail.get("kind"), tail.get("phase"), tail.get("status")) !=
+            ("technical_failure", "reason", "prompt_budget_exceeded")
+            or tail.get("preview_reason_packet_v3") is not True
+            or tail.get("preview_split_v4") is True):
+        return False
+    attempts = tail.get("diagnostics") or []
+    if len(attempts) < 2 or not all(isinstance(a, dict) for a in attempts):
+        return False
+    last = attempts[-1]
+    selects = [a for a in attempts[:-1] if a.get("budget_phase") == "select"]
+    return bool(selects and selects[-1].get("http_response_received") is True
+                and selects[-1].get("status") == "decoded"
+                and last.get("budget_phase") == "complete"
+                and last.get("failure_stage") == "before_http_context_fit"
+                and last.get("error") == "PromptBudgetExceeded"
+                and last.get("model") == model and last.get("configured_tokens") == 6144
+                and last.get("context_length") == 8192
+                and "wire_max_tokens" in last and last["wire_max_tokens"] is None
+                and not last.get("http_request_started") and not last.get("http_response_received"))
+
+
+def restartable_v4_split(row, model, limits):
+    """An R17 context refusal before execution can use the new tokenizer once."""
+    if (row.get("state")!="paused" or row.get("stage")!="reason"
+            or row.get("reason")!="prompt_budget_exceeded" or row.get("pending")
+            or row.get("inference_inflight") or row.get("preview_tokenizer_v5_resumed")
+            or not 0<row.get("reason_calls",0)<limits["reason"]
+            or not 0<=row.get("action_calls",0)<limits["actions"]):
+        return False
+    tail=(row.get("journal") or [{}])[-1]
+    if ((tail.get("kind"),tail.get("phase"),tail.get("status"))!=
+            ("technical_failure","reason","prompt_budget_exceeded")
+            or tail.get("preview_split_v4") is not True):
+        return False
+    attempts=tail.get("diagnostics") or []
+    if not 1<=len(attempts)<=6 or not all(type(a) is dict for a in attempts):
+        return False
+    last=attempts[-1]
+    return (last.get("budget_phase") in {"select","complete"}
+            and last.get("model")==model and last.get("context_length")==8192
+            and last.get("configured_tokens")==6144
+            and last.get("failure_stage")=="before_http_context_fit"
+            and last.get("error")=="PromptBudgetExceeded"
+            and "wire_max_tokens" in last and last["wire_max_tokens"] is None
+            and not last.get("http_request_started") and not last.get("http_response_received"))

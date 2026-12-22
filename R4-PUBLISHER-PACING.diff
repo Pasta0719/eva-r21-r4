@@ -1,0 +1,115 @@
+--- a/work/EVA/eva/research/browser_web.py
++++ b/work/EVA/eva/research/browser_web.py
+@@ -131,7 +131,7 @@
+                 raise ValueError("web_charset_unsupported")
+             return buf.decode(encoding, errors="replace")
+ 
+-    async def document(self, url):
++    async def document(self, url, *, max_pacing_wait=0, on_pacing=None):
+         robots_url = "https://" + urlsplit(url).hostname + "/robots.txt"
+         rules = await self.get(robots_url, {"text/plain"}, absent_ok=True)
+         if rules is not None:
+@@ -139,8 +139,33 @@
+             robots.parse(rules.splitlines())
+             if not robots.can_fetch(AGENT, url):
+                 raise WebStopped("web_robots_disallowed")
+-            # This demo cannot honor long per-origin pacing directives.
+-            if robots.crawl_delay(AGENT) or robots.request_rate(AGENT):
++            if max_pacing_wait:
++                # A one-shot reader is conservative: honor the largest declared
++                # delay (including any other agent group), and wait the entire
++                # rate window instead of making a burst of requests.
++                delays = []
++                for line in rules.splitlines():
++                    name, _, value = line.split("#", 1)[0].partition(":")
++                    name, value = name.strip().lower(), value.strip()
++                    if name not in {"crawl-delay", "request-rate"}:
++                        continue
++                    pattern = (r"([0-9]{1,8})(?:\.([0-9]{1,6}))?" if name == "crawl-delay"
++                               else r"([1-9][0-9]{0,7})\s*/\s*([1-9][0-9]{0,7})")
++                    match = re.fullmatch(pattern, value)
++                    if not match:
++                        raise WebStopped("web_robots_pacing_unsupported")
++                    delay = (int(match[2]) if name == "request-rate"
++                             else int(match[1]) + bool(match[2] and int(match[2])))
++                    delays.append(delay)
++                delay = max(delays, default=0)
++                if delay > max_pacing_wait:
++                    raise WebStopped("web_robots_pacing_over_budget")
++                if delay:
++                    if on_pacing is not None:
++                        on_pacing(delay)
++                    await asyncio.sleep(delay)
++                    check(self.permitted)
++            elif robots.crawl_delay(AGENT) or robots.request_rate(AGENT):
+                 raise WebStopped("web_robots_pacing")
+         body = await self.get(url, {"text/html", "application/xhtml+xml"})
+         if re.search(r"captcha|challenge-form", body[:20_000], re.I) and not re.search(
+--- a/work/EVA/R4-Publisher-Trial.py
++++ b/work/EVA/R4-Publisher-Trial.py
+@@ -50,7 +50,10 @@
+ async def fetch_source():
+     reader = browser_web.Reader(lambda: True)  # one user-authorized fixed public URL; no search or private input
+     try:
+-        markup = await asyncio.wait_for(reader.document(PUBLISHER), 22)
++        report({"stage":"publisher_preflight"})
++        markup = await asyncio.wait_for(reader.document(
++            PUBLISHER, max_pacing_wait=180,
++            on_pacing=lambda delay: report({"stage":"publisher_pacing_wait","seconds":delay})), 205)
+         excerpt = publisher_excerpt(markup)
+         source = public_lane.entry("Web", PUBLISHER, TITLE, excerpt)
+         if not source or source["coverage"] != "extract":
+--- /dev/null	2026-12-22 22:31:39.659465364 +0900
++++ tests/test_publisher_pacing.py	2026-12-22 23:26:07.233641359 +0900
+@@ -0,0 +1,51 @@
++import asyncio
++import pytest
++from eva.research import browser_web as web
++
++URL="https://publisher.example.org/doi/article"
++
++@pytest.mark.parametrize("rules,budget,result,wait",[
++    ("Crawl-delay: 10",0,"web_robots_pacing",None),
++    ("Crawl-delay: 10",180,"body",10),
++    ("Crawl-delay: 10.5",180,"body",11),
++    ("Crawl-delay: 10\nRequest-rate: 4/60",180,"body",60),
++    ("Crawl-delay: 181",180,"web_robots_pacing_over_budget",None),
++    ("Request-rate: 2/10m",180,"web_robots_pacing_unsupported",None),
++    ("Disallow: /doi/\nCrawl-delay: 5",180,"web_robots_disallowed",None),
++    ("Crawl-delay: 50",180,"public_research_revoked",50),
++    ("Request-rate: 2/3",180,"web_access_restricted",3),
++    ("Crawl-delay: 0",180,"body",None),
++])
++def test_publisher_pacing_respects_existing_stops(monkeypatch,rules,budget,result,wait):
++    sequence=[]
++    permitted=True
++
++    async def test():
++        reader=web.Reader(lambda:permitted)
++        async def request(url,types,**kwargs):
++            sequence.append(("request",url))
++            if url.endswith("/robots.txt"):
++                return "User-agent: *\n"+rules
++            if result=="web_access_restricted":
++                raise web.WebStopped(result)
++            return "body"
++        async def sleep(delay):
++            nonlocal permitted
++            sequence.append(("wait",delay))
++            if result=="public_research_revoked":
++                permitted=False
++        monkeypatch.setattr(reader,"get",request)
++        monkeypatch.setattr(web.asyncio,"sleep",sleep)
++        try:
++            if result=="body":
++                assert await reader.document(URL,max_pacing_wait=budget)==result
++            else:
++                with pytest.raises((web.WebStopped,PermissionError),match=result):
++                    await reader.document(URL,max_pacing_wait=budget)
++        finally:
++            await reader.http.aclose()
++    asyncio.run(test())
++    expected=[("request","https://publisher.example.org/robots.txt")]
++    if wait: expected.append(("wait",wait))
++    if result in {"body","web_access_restricted"}: expected.append(("request",URL))
++    assert sequence==expected

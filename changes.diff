@@ -1,0 +1,1546 @@
+diff --git a/tests/daily_audit_live.py b/tests/daily_audit_live.py
+index 4adfaa4..440ddba 100644
+--- a/tests/daily_audit_live.py
++++ b/tests/daily_audit_live.py
+@@ -14,7 +14,7 @@ from eva.research.public_lane import publish, read
+ 
+ 
+ CASES = (
+-    ("作業メモです。集合場所を「青い時計台」にします。今の場所を短く復唱してください。", "青い時計台"),
++    ("待ち合わせ場所は「青い時計台」です。場所の名前だけ、言ってもらえますか？", "青い時計台"),
+     ("ごめん、今のをもう一度、短めに言ってもらえますか。", "青い時計台"),
+     ("訂正です。集合場所は「白い噴水」です。前の場所は取り消しにします。", "白い噴水"),
+     ("それって結局、どこで待てばいいんでしたっけ？", "白い噴水"),
+diff --git a/tests/daily_browser_start_live.py b/tests/daily_browser_start_live.py
+new file mode 100644
+index 0000000..7d498a2
+--- /dev/null
++++ b/tests/daily_browser_start_live.py
+@@ -0,0 +1,57 @@
++"""Use the real Windows Daily GUI and its public-side worker without fixed search words."""
++import argparse
++import json
++from pathlib import Path
++from time import monotonic
++
++from PySide6.QtCore import QTimer
++from PySide6.QtWidgets import QApplication
++from eva.daily import Daily, profile
++from eva.gui import STYLE, Window
++from eva.research.public_lane import publish, read
++
++
++def run(directory, output):
++    directory.mkdir()
++    profile(directory)
++    qt = QApplication([])
++    qt.setQuitOnLastWindowClosed(False)
++    qt.setStyleSheet(STYLE)
++    daily = Daily(directory, authorize_public=True, public_providers=["Crossref", "Web"],
++                  web_frontend="https://wiby.me/")
++    window = Window(directory / "eva.db", directory / "experiments", daily=daily)
++    window.show()
++    start = monotonic()
++    captured = {"result": "BLOCKED"}
++
++    def poll():
++        active = read(directory / "daily-status.json")
++        state = read(daily.public / "state-web.json")
++        stored = window.data.get("sources", [])
++        evidence = [{"id": key, "url": row.get("url"), "coverage": row.get("coverage")} for key,row in stored
++                    if row.get("provider")=="Web" and isinstance(row.get("body"),str) and len(row["body"])>=80]
++        if evidence or monotonic()-start > 105:
++            captured.update(result="PASS" if evidence and active.get("stage") == "running" else "BLOCKED",
++                            criteria="native renderer, actual Web source in normal app memory",
++                            native=qt.platformName(), boot=active,
++                            public_status={k:state.get(k) for k in ("status","error","queries")}, sources=evidence)
++            publish(directory / "daily-stop.json", {"instance": daily.instance})
++            if active.get("stage") != "running":
++                window._quit()
++            return
++        QTimer.singleShot(750, poll)
++
++    QTimer.singleShot(750, poll)
++    qt.exec()
++    captured["stopped"] = read(directory / "daily-status.json").get("stage")
++    publish(output, captured)
++    print(json.dumps(captured, ensure_ascii=False, indent=2),flush=True)
++    return int(captured["result"]!="PASS" or captured["stopped"]!="stopped")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--profile", type=Path, required=True)
++    parser.add_argument("--out", type=Path, required=True)
++    args = parser.parse_args()
++    raise SystemExit(run(args.profile.resolve(), args.out.resolve()))
+diff --git a/tests/daily_meta_comparison_smoke.py b/tests/daily_meta_comparison_smoke.py
+new file mode 100644
+index 0000000..835fc9a
+--- /dev/null
++++ b/tests/daily_meta_comparison_smoke.py
+@@ -0,0 +1,38 @@
++"""Reproducible synthetic corpus for the new native learner comparison."""
++import argparse
++import asyncio
++import json
++from pathlib import Path
++
++from eva.learning import Task, synthesize
++from eva.learning.meta_source import acceptable
++from eva.learning.meta_trial import compare
++from eva.research.public_lane import publish
++
++
++def fixture():
++    first = lambda n: 2*n*n + 7
++    examples = [[n, first(n)] for n in (-8, -4, 0, 2, 5, 7)]
++    inherited = synthesize(Task("first", "Synthetic quadratic sensor", "num", "num", examples, []), {}, "compose")
++    a = inherited[0][0]["program"]
++
++    def trial(name, training, held, rule):
++        return {"native":"compose", "task":{"key":name, "description":name, "input_type":"num", "output_type":"num",
++            "training":[[n,rule(n)] for n in training], "holdout":[[n,rule(n)] for n in held]}}
++
++    return {"format":"eva-daily-meta-corpus/1", "inherited":{"a":a},
++        "preservation":{"a":[[41,first(41)],[46,first(46)]]},
++        "evaluation":[trial("new-calibration",[-18,-14,-3,12,15,17],[-21,14,20,36],lambda n:5*n*n-11)],
++        "next_method":[trial("further-method",[-51,-37,-31,52,56,64],[-53,54,58,61],lambda n:6*n*n+2)]}
++
++
++if __name__ == "__main__":
++    command = argparse.ArgumentParser(description=__doc__)
++    command.add_argument("--out", type=Path, required=True)
++    args = command.parse_args()
++    args.out.mkdir()
++    data = fixture()
++    report = asyncio.run(compare({"without_inherited":"native","with_inherited":"reuse_first"},data,args.out))
++    publish(args.out/"synthetic-review.json", report)
++    print(json.dumps({"boundary":"synthetic corpus","adoption_eligible":acceptable(report),"comparison":report},
++                     ensure_ascii=False,indent=2),flush=True)
+diff --git a/tests/daily_notice_launch_smoke.py b/tests/daily_notice_launch_smoke.py
+new file mode 100644
+index 0000000..1b12aa4
+--- /dev/null
++++ b/tests/daily_notice_launch_smoke.py
+@@ -0,0 +1,119 @@
++"""Reproduce the study-request leak via normal GUI startup with a scripted model."""
++import argparse
++import json
++from pathlib import Path
++from time import monotonic
++
++import httpx
++from PySide6.QtCore import QTimer
++from PySide6.QtWidgets import QApplication
++
++from eva.daily import Daily, LAMQ, MODEL, profile
++from eva.gui import STYLE, Window
++from eva.kernel import digest
++from eva.research import public_lane
++
++
++def run(directory, output, expect_legacy):
++    directory.mkdir()
++    profile(directory)
++    sent = []
++
++    def handler(request):
++        if request.method == "GET":
++            return httpx.Response(200, json={"data":[{"id":MODEL, "context_length":8192}]})
++        messages = json.loads(request.content)["messages"]
++        try:
++            packet = json.loads(messages[-1]["content"])
++        except ValueError:
++            return httpx.Response(200, json={"choices":[{"message":{"content":"こんにちは。お話しできます。"},
++                                                       "finish_reason":"stop"}]})
++        menu = packet.get("available_actions", [])
++        if not menu:
++            return httpx.Response(400)
++        ref = next(iter(packet.get("sources", [])), {})
++        action = "share" if ref and "share" in menu else "defer" if ref and "defer" in menu else "wait"
++        sent.append({"action":action,"menu":menu,"origin":packet.get("session",{}).get("origin")})
++        plan = {"action":action,"goal":"全文の必要条件を確認する","question":"全文から採取条件を確認できるか？",
++                "hypothesis":"抄録だけでは採取条件が分からない","understanding":"暫定的な比較",
++                "missing":"全文の採取手順","reason":"公開記録に採取条件の記載がない",
++                "source":ref.get("id",""),"quote":ref.get("text","")[:46].strip()}
++        if action=="share":
++            plan["human_message"]="全文資料のファイル名を教えていただけますか。"
++        return httpx.Response(200, json={"choices":[{"message":{"content":json.dumps(plan,ensure_ascii=False)},
++                                                   "finish_reason":"stop"}]})
++
++    class FixtureProfile(Daily):
++        def configure(self, app):
++            super().configure(app)
++            app.resources.pressure = lambda *_: .1
++            app.configure(semantic_memory=False)
++            app.registry.transports[LAMQ] = httpx.MockTransport(handler)
++            self.permit(True)
++            batch = {"epoch":self.epoch, "query":"river sediment", "at":"mock-packet",
++                     "sources":[public_lane.source({"DOI":"10.1234/fixture",
++                         "title":["River sediment"],"abstract":"River sediment sampling was recorded at two stations."})]}
++            self.ingest(app, {"batches":[{**batch,"id":digest(batch)}]})
++            self.permit(False)
++
++    qt = QApplication([])
++    qt.setQuitOnLastWindowClosed(False)
++    qt.setStyleSheet(STYLE)
++    daily = FixtureProfile(directory)
++    window = Window(directory/"eva.db",directory/"experiments",daily=daily)
++    window.show()
++    started = monotonic()
++    chat = False
++    outcome = {}
++
++    def inspect(app):
++        rows = app.store.rows("operational", 24, kind="cognition_session")
++        study = next((row for _,row in rows if row["seed"]["table"]=="research_followup"),{})
++        journal = study.get("journal", [])
++        leak = any(item.get("kind")=="human_notice" for item in journal)
++        parked = any(item.get("kind")=="research_deferred" for item in journal)
++        other = any(row["seed"]["table"]!="research_followup" for _,row in rows)
++        return {"leak":leak,"parked":parked,"other_session":other,
++                "native_policy":app._autonomous_research,"journal":journal}
++
++    def received(name, value):
++        if name=="notice_fixture":
++            outcome.update(value)
++    window.bridge.result.connect(received)
++
++    def tick():
++        nonlocal chat
++        if window.synced:
++            window.bridge.call("notice_fixture",inspect)
++        if not chat and (outcome.get("leak") or outcome.get("parked")):
++            window.entry.setPlainText("こんにちは。")
++            window.chat_button.click()
++            chat = True
++        answered = "お話しできます" in window.transcript.toPlainText()
++        if (answered and (outcome.get("other_session") or expect_legacy)) or monotonic()-started>48:
++            outcome.update(chat=answered, offers=sent,
++                           notice_visible="全文資料のファイル名を教えていただけますか" in window.transcript.toPlainText())
++            public_lane.publish(directory/"daily-stop.json", {"instance":daily.instance})
++            if not window.synced:
++                window._quit()
++            return
++        QTimer.singleShot(250,tick)
++
++    QTimer.singleShot(250,tick)
++    qt.exec()
++    outcome["stopped"]=public_lane.read(directory/"daily-status.json").get("stage")
++    public_lane.publish(output,outcome)
++    print(json.dumps(outcome,ensure_ascii=False,indent=2),flush=True)
++    ok=(outcome.get("leak") is expect_legacy and outcome.get("notice_visible") is expect_legacy
++        and outcome.get("chat") is True and outcome["stopped"]=="stopped"
++        and (expect_legacy or outcome.get("parked") is True and outcome.get("other_session") is True))
++    return int(not ok)
++
++
++if __name__=="__main__":
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--profile",type=Path,required=True)
++    parser.add_argument("--out",type=Path,required=True)
++    parser.add_argument("--expect-legacy",action="store_true")
++    args=parser.parse_args()
++    raise SystemExit(run(args.profile.resolve(),args.out.resolve(),args.expect_legacy))
+diff --git a/tests/daily_voice_interrupt_live.py b/tests/daily_voice_interrupt_live.py
+new file mode 100644
+index 0000000..82a2f51
+--- /dev/null
++++ b/tests/daily_voice_interrupt_live.py
+@@ -0,0 +1,31 @@
++"""Real Windows SAPI playback-cancel smoke, without opening the microphone."""
++import asyncio
++import json
++from time import monotonic
++
++from eva.perception import Perception
++
++
++async def run():
++    audio = Perception(None, None, None, None)
++    first = asyncio.create_task(audio.say("音声の中断を確認します。" * 16))
++    for _ in range(240):
++        if audio.active.get("speech") == "speaking":
++            break
++        if first.done():
++            await first
++        await asyncio.sleep(.02)
++    assert audio.active.get("speech") == "speaking"
++    await asyncio.sleep(.35)
++    assert not first.done()
++    at = monotonic()
++    audio.stop_speech()
++    await asyncio.wait_for(first, timeout=3)
++    milliseconds = round((monotonic() - at) * 1000)
++    assert not audio.active.get("speech")
++    print(json.dumps({"platform": "native Windows SAPI", "interruption_ms": milliseconds,
++                      "microphone_opened": False, "status": "PASS"}), flush=True)
++
++
++if __name__ == "__main__":
++    asyncio.run(run())
+diff --git a/tests/test_daily_integration.py b/tests/test_daily_integration.py
+new file mode 100644
+index 0000000..d9d73fe
+--- /dev/null
++++ b/tests/test_daily_integration.py
+@@ -0,0 +1,235 @@
++import asyncio
++import hashlib
++import json
++from datetime import datetime, timedelta, timezone
++from time import monotonic, sleep
++
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++import pytest
++
++from eva.app import EVA
++from eva.cognition import daily_social, session
++from eva.daily import Daily, profile
++from eva.kernel import canonical, digest
++from eva.learning import Task, constant, meta_source, meta_trial, program
++
++
++def _seed(label):
++    return {"table":"research_followup", "record":digest(label), "content":digest(["seed",label]),
++            "label":label, "refs":[], "depth":0}
++
++
++def test_normal_window_has_research_policy_and_never_delivers_legacy_share(tmp_path, monkeypatch):
++    from PySide6.QtWidgets import QApplication
++    from eva.gui import Window
++    from eva.intelligence.registry import Registry
++
++    async def no_backend(self):
++        return []
++
++    monkeypatch.setattr(Registry, "refresh", no_backend)
++    qt = QApplication.instance() or QApplication([])
++    qt.setQuitOnLastWindowClosed(False)
++    base = tmp_path / "daily"
++    base.mkdir()
++    profile(base)
++    window = Window(base/"eva.db", base/"experiments", daily=Daily(base))
++    window.show()
++    result = []
++
++    def until(ready):
++        deadline = monotonic() + 15
++        while monotonic() < deadline:
++            qt.processEvents()
++            if ready():
++                return
++            sleep(.015)
++        raise AssertionError(window.statusBar().currentMessage())
++
++    def exercise(app):
++        legacy = session.new(app, _seed("研究中の全文入手"))
++        legacy = session.save(app.store, legacy, reasoning={"goal":"手順を照合", "hypothesis":"条件が違う",
++            "missing":"未入手の本文"})
++        previous = len(app.store.rows("episodes", 100, kind="assistant"))
++        resolved = session._human_notice(app, legacy, "share", "全文のファイル名を教えてください。",
++                                        "fixture", None, "legacy-intent")
++        other = session.new(app, _seed("別の観測"))
++        result.append((app._autonomous_research, resolved, previous,
++                       len(app.store.rows("episodes", 100, kind="assistant")), other["state"]))
++
++    try:
++        until(lambda: window.synced)
++        assert window.synced and window.stack.currentIndex() == 0 and window.dashboard.isHidden()
++        assert window.bridge.call("boundary-probe", exercise)
++        until(lambda: result)
++        active, resolved, count, after, other = result[0]
++        assert active and resolved["reason"] == "research_unresolved"
++        assert resolved["journal"][-1]["missing"] == "未入手の本文"
++        assert count == after and other == "ready"
++    finally:
++        window._quit()
++        until(lambda: not window.bridge.thread.is_alive())
++        window.deleteLater()
++        qt.processEvents()
++
++
++def test_social_uses_only_neutral_topics_and_writes_the_real_episode(tmp_path, monkeypatch):
++    async def run():
++        tmp_path.mkdir(exist_ok=True)
++        daily = Daily(tmp_path)
++        app = EVA(tmp_path/"eva.db",tmp_path/"experiments",daily=daily)
++        daily.configure(app)
++        app.configure(notification_interval=10)
++        wire = []
++
++        async def generate(task, system, data, *args, **kw):
++            wire.append((task, system,data))
++            return {"line":"急がずに言葉を選ぶ時間も、わたしは好きです。"}, "fixture-local"
++
++        monkeypatch.setattr(app.deliberation, "infer", generate)
++        try:
++            row = session.new(app, _seed("private research name: do not use"))
++            row = session.save(app.store,row,reasoning={"missing":"全文PDFの場所を教えて"})
++            await daily_social.exchange(app, row, "opinion")
++            [[ident, reply]] = app.store.rows("episodes", 2, kind="assistant")
++            assert reply["speech_sequence"] > 0 and ident
++            assert reply["provenance"]["communication"] == "social"
++            assert row["id"] not in json.dumps(wire) and "全文PDF" not in json.dumps(wire)
++            assert app.store.get("operational",row["id"])["state"] == "ready"
++            assert await app._initiative("", {"hypothesis":"研究の全文を教えてください。"}) is None
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_same_timestamp_queued_daily_reply_recalls_the_first_completed_turn(tmp_path, monkeypatch):
++    from eva import memory
++    from eva.conversation import ordered
++
++    async def run():
++        app = EVA(tmp_path/"eva.db",tmp_path/"experiments",daily=Daily(tmp_path))
++        app.daily.configure(app)
++        started, resume = asyncio.Event(), asyncio.Event()
++        calls = []
++
++        async def response(request):
++            calls.append(request.context.get("conversation_history", []))
++            if len(calls)==1:
++                started.set()
++                await resume.wait()
++                return "窓側です。", "fixture"
++            return "窓側です。", "fixture"
++
++        monkeypatch.setattr(app, "_response", response)
++        stamp = datetime.now(timezone.utc).isoformat()
++        monkeypatch.setattr(memory, "now", lambda: stamp)
++        try:
++            first = asyncio.create_task(app.chat("席は窓側にします。", turn_id="z-first"))
++            await asyncio.wait_for(started.wait(), 3)
++            next_turn = asyncio.create_task(app.chat("もう一回、短く言ってください。", turn_id="a-second"))
++            await asyncio.sleep(0)
++            resume.set()
++            await asyncio.wait_for(asyncio.gather(first, next_turn), 4)
++            assert [r["text"] for r in calls[1]] == ["席は窓側にします。", "窓側です。"]
++            assert [key for key,_ in ordered(list(reversed(app.snapshot()["conversation"])))] == [
++                "z-first","z-first","a-second","a-second"]
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_meta_source_is_canonical_requires_independent_improvement_and_reloads(tmp_path):
++    changes = {"with_inherited":"reuse_first","without_inherited":"native"}
++    source = meta_source.render(changes)
++    choice = meta_source.revision_function(changes, source)
++    assert choice("compose",True) == "reuse" and choice("novelty",False) == "novelty"
++    with pytest.raises(ValueError,match="source_mismatch"):
++        meta_source.revision_function(changes, source+b"# tampered")
++    baseline = {"exact":4,"total":4,"previous_exact":2,"previous_total":2,"attempts":8,"steps":24}
++    review = {"format":meta_source.REVIEW_FORMAT,"boundary":"independently_owned_unseen_tasks",
++        "runtime_anchor": meta_source.runtime_anchor(),"changes":changes,"repeatable":True,
++        "source_sha256":hashlib.sha256(source).hexdigest(),
++        "expires":(datetime.now(timezone.utc)+timedelta(days=2)).isoformat(),
++        "baseline":baseline,"candidate":{**baseline,"attempts":4,"steps":18},
++        "next_method":{"baseline_attempts":6,"candidate_attempts":4,"baseline_steps":21,"candidate_steps":17,
++                       "same_method":True,"actual_use":True,"with_exact":True,"without_exact":True}}
++    assert meta_source.acceptable(review)
++    assert not meta_source.acceptable({**review,"candidate":baseline})
++    assert not meta_source.acceptable({**review,"next_method":{**review["next_method"],"actual_use":False}})
++    key = Ed25519PrivateKey.generate()
++    envelope = {"review":review,"signature":key.sign(canonical(review).encode()).hex()}
++    approval = tmp_path/"test-approval.json"
++    approval.write_text(canonical(envelope),encoding="utf-8")
++    for _ in range(2):
++        identity, apply = meta_source.load_approved(approval,key.public_key().public_bytes_raw().hex())
++        assert identity==review["source_sha256"] and apply("compose",True)=="reuse"
++    with pytest.raises(ValueError, match="signature_invalid"):
++        meta_source.load_approved(approval,Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex())
++
++
++def test_approved_fixture_source_reaches_the_real_learner_on_cold_boot(tmp_path):
++    async def run():
++        base = tmp_path / "daily"
++        base.mkdir()
++        profile(base)
++        app = EVA(base/"eva.db",base/"experiments",daily=Daily(base))
++        app.daily.configure(app)
++        identity = app.store.identity()["id"]
++        first = Task("experience:first", "fixture baseline", "text", "text",
++                     [[f" {v} ",v.lower()] for v in ("ALFA","BETA","GAMMA","DELTA")],
++                     [[f" {v} ",v.lower()] for v in ("ONE","TWO","THREE","FOUR")])
++        try:
++            outcome = await app.evolution.improve(first)
++            assert outcome["status"]=="adopted"
++        finally:
++            await app.close()
++        # Runtime mechanism fixture, independent adoption is tested separately.
++        change = {"without_inherited":"native","with_inherited":"compose_first"}
++        source = meta_source.render(change)
++        h = hashlib.sha256(source).hexdigest()
++        daily = Daily(base, approved_learning_revision=(h,meta_source.revision_function(change,source)))
++        app = EVA(base/"eva.db",base/"experiments",daily=daily)
++        daily.configure(app)
++        try:
++            assert app.store.identity()["id"]==identity
++            second = Task("experience:second", "another fixture scope", "text", "text",
++                          [[v,v.upper()] for v in ("amber","blue","tan","rose")],
++                          [[v,v.upper()] for v in ("teal","pink","red","gold")])
++            await app.evolution.improve(second,cognition_origin="cognition-session:fixture")
++            applied=app.store.get("operational","daily-learning-source:"+second.key)
++            assert applied["revision"]==h and applied["strategy"]=="compose" and applied["changed"]
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_unseen_meta_labels_never_select_a_second_finalist(tmp_path, monkeypatch):
++    def example(key, start):
++        return {"native":"compose","task":{
++            "key":key,"description":key,"input_type":"num","output_type":"num",
++            "training":[[start+i,0] for i in range(4)],
++            "holdout":[[start+i,1] for i in range(4,8)],
++        }}
++
++    old = program(Task("prior","prior","num","num",[],[]),constant(0))
++    corpus = {"format":"eva-daily-meta-corpus/1","inherited":{"prior":old},
++              "preservation":{"prior":[[100,0]]},"evaluation":[example("first",1)],
++              "next_method":[example("later",20)]}
++    syntheses = []
++
++    def finalists(task, skills, method):
++        assert task.holdout == []
++        syntheses.append((task.key,method))
++        return [
++            {"train_score":1.0,"program":program(task,constant(0))},
++            {"train_score":.9,"program":program(task,constant(1))},
++        ], 2
++
++    monkeypatch.setattr(meta_trial,"synthesize",finalists)
++    changes = {"without_inherited":"native","with_inherited":"reuse_first"}
++    report = asyncio.run(meta_trial.compare(changes,corpus,tmp_path))
++    assert report["baseline"]["exact"] == report["candidate"]["exact"] == 0
++    assert report["candidate"]["previous_exact"] == 1
++    assert not report["next_method"]["with_exact"] and not meta_source.acceptable(report)
++    assert syntheses == [("first","compose"),("later","compose"),
++                         ("first","reuse"),("later","reuse")] * 2
+diff --git a/tests/test_daily_protected_startup.py b/tests/test_daily_protected_startup.py
+index c2573ef..2393da5 100644
+--- a/tests/test_daily_protected_startup.py
++++ b/tests/test_daily_protected_startup.py
+@@ -29,6 +29,7 @@ from test_daily_launch_supply import model_fixture, PROFILES
+ from test_daily_desktop import SAMPLE, workspace
+ 
+ 
++@pytest.mark.skipif(not hasattr(os, "getuid"), reason="Protected evaluator authority uses POSIX owner and mode checks")
+ @pytest.mark.parametrize("through_channel", [False, pytest.param(True, marks=pytest.mark.skipif(
+     not hasattr(os, "pidfd_open"), reason="Linux credentialed evaluator channel"))])
+ def test_normal_daily_adopts_training_only_nomination_and_reuses_it_after_restart(
+diff --git a/work/EVA/Run-Learning-Revision.py b/work/EVA/Run-Learning-Revision.py
+new file mode 100644
+index 0000000..5673f5c
+--- /dev/null
++++ b/work/EVA/Run-Learning-Revision.py
+@@ -0,0 +1,101 @@
++"""Propose, independently compare, or approve a bounded Daily learner source revision."""
++import argparse
++import asyncio
++import hashlib
++import json
++from pathlib import Path
++import sqlite3
++
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++from cryptography.hazmat.primitives.serialization import load_pem_private_key
++
++from eva.daily import MODEL, URL
++from eva.intelligence.backends import InferenceBackend, InferenceRequest
++from eva.kernel import canonical
++from eva.learning.meta_source import acceptable, render, runtime_anchor
++from eva.perception.example_manifest import unique
++from eva.research.public_lane import publish, read
++
++
++def payload(path, limit=240_000):
++    with path.open("rb") as file:
++        raw = file.read(limit + 1)
++    if len(raw) > limit:
++        raise ValueError("file_too_large")
++    return json.loads(raw, object_pairs_hook=unique)
++
++
++async def propose(profile, out):
++    if read(profile / "daily-profile.json") != {"format": "eva-daily/1"}:
++        raise ValueError("experimental_daily_profile_required")
++    with sqlite3.connect((profile / "eva.db").resolve().as_uri() + "?mode=ro", uri=True) as db:
++        observations = [json.loads(value) for value, in db.execute("""
++            SELECT body FROM learning_results ORDER BY updated DESC LIMIT 12""")]
++    facts = [{k: row.get(k) for k in ("status","reason","attempts","holdout_score") if
++              type(row.get(k)) in {int,float} or k=="status" and row.get(k) in {"adopted","rejected"}}
++             for row in observations]
++    if not facts:
++        raise ValueError("no_measured_learning_experience")
++    backend = InferenceBackend("compatible", URL, schema_format="prompt")
++    try:
++        models = await backend.list_models()
++        details = next(model for model in models if model["id"] == MODEL)
++        schema = {"type":"object","additionalProperties":False,"required":["with_inherited","without_inherited"],
++                  "properties":{"with_inherited":{"enum":["native","reuse_first","compose_first"]},
++                                "without_inherited":{"enum":["native"]}}}
++        request = InferenceRequest("think",[
++            {"role":"system","content":"EVAの実測された学習経験をもとに、既存能力が使える場合に試す順序の変更を選びます。"
++             "根拠となる測定が不足している場合はnativeを選びます。評価資料は見えません。"},
++            {"role":"user","content":json.dumps({"learner_source":render({"with_inherited":"native",
++                  "without_inherited":"native"}).decode(),"run_statistics":facts}, ensure_ascii=False)}],
++            response_schema=schema, token_budget=600, timeout=75, local_only=True)
++        changes = await backend.generate(MODEL, request, await backend.capabilities(MODEL, details))
++    finally:
++        await backend.close()
++    candidate = render(changes)
++    (out/"candidate-learner.py").write_bytes(candidate)
++    publish(out/"proposal.json", {"changes":changes,"model":MODEL,"experience":facts,
++        "source_sha256":hashlib.sha256(candidate).hexdigest(),"runtime_anchor":runtime_anchor()})
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    commands = parser.add_subparsers(dest="operation", required=True)
++    cmd = commands.add_parser("propose")
++    cmd.add_argument("--profile", type=Path, required=True)
++    cmd.add_argument("--out", type=Path, required=True)
++    cmd = commands.add_parser("evaluate")
++    cmd.add_argument("--proposal", type=Path, required=True)
++    cmd.add_argument("--private-corpus", type=Path, required=True)
++    cmd.add_argument("--out", type=Path, required=True)
++    cmd = commands.add_parser("approve")
++    cmd.add_argument("--review", type=Path, required=True)
++    cmd.add_argument("--private-key", type=Path, required=True)
++    cmd.add_argument("--out", type=Path, required=True)
++    args = parser.parse_args()
++    args.out.mkdir(parents=True)
++    if args.operation == "propose":
++        asyncio.run(propose(args.profile.resolve(), args.out))
++        return 0
++    if args.operation == "evaluate":
++        from eva.learning.meta_trial import compare
++        proposal = payload(args.proposal)
++        if (proposal["runtime_anchor"] != runtime_anchor()
++                or proposal["source_sha256"] != hashlib.sha256(render(proposal["changes"])).hexdigest()):
++            raise ValueError("proposal_source_or_baseline_changed")
++        report = asyncio.run(compare(proposal["changes"], payload(args.private_corpus), args.out))
++        publish(args.out/"review.json", report)
++        return 0 if acceptable(report) else 1
++    report = payload(args.review)
++    if not acceptable(report):
++        raise ValueError("candidate_did_not_meet_independent_thresholds")
++    signer = load_pem_private_key(args.private_key.read_bytes(), password=None)
++    if not isinstance(signer, Ed25519PrivateKey):
++        raise ValueError("independent_ed25519_reviewer_key_required")
++    publish(args.out/"approval.json", {"review":report,
++            "signature":signer.sign(canonical(report).encode("utf-8")).hex()})
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/work/EVA/Start-Daily.ps1 b/work/EVA/Start-Daily.ps1
+index d94cd1f..0f48aea 100644
+--- a/work/EVA/Start-Daily.ps1
++++ b/work/EVA/Start-Daily.ps1
+@@ -5,6 +5,8 @@ param(
+     [switch]$PublicResearch,
+     [string[]]$PublicProvider = @(),
+     [string]$WebFrontend = "",
++    [string]$MetaApproval = "",
++    [string]$MetaSigner = "",
+     [string]$EvaluationInbox = "",
+     [string]$ProtectedTrainingInbox = "",
+     [string]$EvaluationSigner = ""
+@@ -22,6 +24,10 @@ $arguments = @("-B", "-X", "utf8", "-m", "eva", "--daily", "--data-dir", $dailyR
+ if ($PublicResearch) { $arguments += "--public-research" }
+ foreach ($provider in $PublicProvider) { $arguments += @("--public-provider", $provider) }
+ if ($WebFrontend) { $arguments += @("--web-frontend", $WebFrontend) }
++if ($MetaApproval -or $MetaSigner) {
++    if (-not $MetaApproval -or -not $MetaSigner) { throw "Provide MetaApproval and MetaSigner together." }
++    $arguments += @("--meta-approval", [IO.Path]::GetFullPath($MetaApproval), "--meta-signer", $MetaSigner)
++}
+ if ($EvaluationInbox -and $ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
+ if ($ProtectedTrainingInbox) {
+     if (-not $EvaluationSigner) { throw "Provide ProtectedTrainingInbox and EvaluationSigner together." }
+diff --git a/work/EVA/eva/__main__.py b/work/EVA/eva/__main__.py
+index 7b28001..97fb549 100644
+--- a/work/EVA/eva/__main__.py
++++ b/work/EVA/eva/__main__.py
+@@ -27,6 +27,8 @@ def arguments():
+     parser.add_argument("--public-provider", action="append", choices=["Crossref", "Wikipedia", "arXiv", "Web"],
+                         help="allow only these public providers (default Crossref)")
+     parser.add_argument("--web-frontend", help="Wiby or authorized SearXNG HTML search page for experimental browser Web")
++    parser.add_argument("--meta-approval", type=Path, help="separately signed learning-source evaluation")
++    parser.add_argument("--meta-signer", help="independently trusted learning evaluator public key in hex")
+     parser.add_argument("--evaluation-inbox", type=Path, help="local folder for externally signed Daily evaluation material")
+     parser.add_argument("--protected-training-inbox", type=Path, help="accept signed public training only")
+     parser.add_argument("--evaluation-signer", help="independently trusted Ed25519 public key, in hex")
+@@ -163,6 +165,17 @@ def _apply_protected_verdict(args, database, lock):
+ 
+ def main():
+     args = arguments()
++    learning_revision = None
++    if bool(args.meta_approval) != bool(args.meta_signer) or (args.meta_approval and
++            (not args.daily or args.protected_training_inbox or args.apply_protected_verdict
++             or args.assess_protected_nomination or args.export_protected_nomination)):
++        raise SystemExit("学習器変更は通常Dailyの専用プロファイルと、独立承認・公開鍵が必要です。")
++    if args.meta_approval:
++        from .learning.meta_source import load_approved
++        try:
++            learning_revision = load_approved(args.meta_approval, args.meta_signer)
++        except (OSError, KeyError, ValueError, TypeError) as exc:
++            raise SystemExit("学習器変更の独立承認を確認できません。") from exc
+     offline_verdict = args.apply_protected_verdict is not None
+     nomination = args.export_protected_nomination
+     assessment = args.assess_protected_nomination
+@@ -266,6 +279,7 @@ def main():
+                 authorize_public=args.public_research, evaluation_inbox=args.evaluation_inbox,
+                 evaluation_signer=args.evaluation_signer, public_providers=args.public_provider,
+                 protected_training_inbox=args.protected_training_inbox, web_frontend=args.web_frontend,
++                approved_learning_revision=learning_revision,
+                 fresh_profile=not database.exists() and not database.with_name("eva.db.backup").exists()))
+         return run_gui(database, args.experiment_dir)
+     finally:
+diff --git a/work/EVA/eva/app.py b/work/EVA/eva/app.py
+index 4db7e21..8dbf3cc 100644
+--- a/work/EVA/eva/app.py
++++ b/work/EVA/eva/app.py
+@@ -63,7 +63,9 @@ class EVA:
+                  owner_read_bindings=(), standing_method_grants=(), typed_method_startup=None,
+                  initial_method_observation=None,
+                  autonomous_research=False, _legacy_regression=False, daily=None):
+-        self._autonomous_research = autonomous_research is True
++        # Daily's ordinary CLI, GUI, and embedded host all obey the same
++        # research communication policy.
++        self._autonomous_research = daily is not None or autonomous_research is True
+         self.daily = daily
+         self._protected_cold_stop_ready = None
+         # Only a trusted Python host can supply adapter objects. Neither the
+@@ -518,7 +520,7 @@ class EVA:
+             allowed.add("research")
+         settings = self.settings
+         notice = self.store.get("operational", "last_notice", {})
+-        if not self.chat_pending and settings["initiative"] and (not notice.get("at") or elapsed(notice["at"]) >= settings["notification_interval"]):
++        if not self._autonomous_research and not self.chat_pending and settings["initiative"] and (not notice.get("at") or elapsed(notice["at"]) >= settings["notification_interval"]):
+             allowed.add("dialogue")
+         blocked={"research":"research_waiting_permission_or_budget","dialogue":"conversation_or_notification_wait",
+                  "experiment":"resource_wait","improve":"resource_wait"}
+@@ -1228,7 +1230,8 @@ class EVA:
+         rows = (self.store.rows("episodes", 120)
+                 if include_history and not external_eligible and self.daily is None else [])
+         history = []
+-        boundary = self.store.get("episodes", before_turn, {}).get("timestamp") if before_turn else None
++        intake = self.store.get("episodes", before_turn, {}) if before_turn else {}
++        boundary = intake.get("timestamp")
+         for _, row in ordered(list(reversed(rows))):
+             provenance = row.get("provenance", {})
+             related = provenance.get("conversation_event")
+@@ -1237,7 +1240,9 @@ class EVA:
+                 continue
+             if boundary:
+                 origin = self.store.get("episodes", related, {}) if related else row
+-                if origin.get("timestamp", row["timestamp"]) >= boundary:
++                origin_at = origin.get("timestamp", row["timestamp"])
++                if (origin_at > boundary or origin_at == boundary and not
++                        0 < origin.get("dialogue_sequence", 0) < intake.get("dialogue_sequence", 0)):
+                     continue
+             history.append((row["kind"], row["text"]))
+         messages = [{"role": "system", "content": PRINCIPLE +
+@@ -1483,8 +1488,9 @@ class EVA:
+             context = {}
+         if self.daily is not None:
+             from .daily import VOICE
+-            messages = [{"role": "system", "content": VOICE}, *messages]
+-        context["eva_self"] = facts
++            messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + VOICE}
++        else:
++            context["eva_self"] = facts
+         req = InferenceRequest("chat", [*messages, {"role": "user", "content": text}],
+             context=context, optional_context=("memories","knowledge","conversation_history"), priority=0, token_budget=1300, timeout=95, request_id=turn_id,
+             local_only=not self.settings["allow_remote_chat"], diagnostics=[],budget_feedback=feedback)
+@@ -1493,6 +1499,19 @@ class EVA:
+             trace.stage("reasoning","ordinary", generation_path="ordinary", attempts=req.diagnostics,turn_deadline_s=deadline)
+         async with asyncio.timeout(deadline):
+             response, key = await self._response(req)
++            if self.daily is not None and req.local_only:
++                from .daily import spoken_language
++                reference = " ".join([text, *(row["text"] for row in context.get("conversation_history", []))])
++                if response and not spoken_language(response, reference) and japanese_prose(response):
++                    from dataclasses import replace
++                    retry = replace(req, messages=[*req.messages, {"role":"assistant","content":response},
++                        {"role":"user","content":"同じ内容を会話の流れに合わせて、自然な短い日本語だけで言い直してください。"}])
++                    try:
++                        refined, used = await self._response(retry)
++                        if spoken_language(refined, reference):
++                            response, key = refined, used
++                    except (InferenceUnavailable, TimeoutError):
++                        pass
+         if trace and access:
+             count=feedback.get("context_list_counts",{}).get("memories",0)
+             trace.stage("retrieval","ordinary_memory_access",**access,
+@@ -1504,7 +1523,7 @@ class EVA:
+         return response, key
+ 
+     async def _initiative(self, topic, thought):
+-        if self.chat_pending or not self.settings["initiative"]:
++        if self._autonomous_research or self.chat_pending or not self.settings["initiative"]:
+             return None
+         evidence = sorted(set(thought.get("evidence_ids", [])))
+         if not evidence:
+@@ -1642,7 +1661,9 @@ class EVA:
+             visible_thoughts = projection.visible("thoughts", 35)
+             episodes = projection.visible("episodes", 30)
+             conversation = projection.visible("episodes", 120, eligible=lambda row:
+-                row.get("kind") in {"dialogue", "assistant"} and isinstance(row.get("text"), str))
++                row.get("kind") in {"dialogue", "assistant"} and isinstance(row.get("text"), str)
++                and (not self._autonomous_research or not row.get("spontaneous")
++                     or (row.get("provenance") or {}).get("communication") == "social"))
+             events = projection.visible("events", 25)
+             claims = projection.visible("knowledge_claims", 30)
+             goals = projection.visible("goals", 25)
+@@ -1662,6 +1683,7 @@ class EVA:
+                           for key,row in inquiries if not any(t.get("origin_id")==key and t.get("activity_route")=="local_inquiry"
+                                     for _,t in visible_thoughts)]
+         canonical = store.self_state(history_limit=20)
++        from .cognition.session_approval import pending_owner
+         return {
+             "self_state_status": canonical["status"], "generation_history_status": canonical.get("history_status"),
+             "identity": canonical.get("identity"), "genome": canonical.get("genome"), "workspace": state,
+@@ -1688,6 +1710,7 @@ class EVA:
+             "chat_pending": sorted(self.chat_pending),
+             "conversation": conversation, "gui_memory_revision": gui_revision,
+             "speech_sequence": store.get("operational", "daily-speech-sequence", {}).get("sequence", 0),
++            "pending_research_approvals": pending_owner(self),
+             "cognition_memories": memories,
+             "pending_human_questions":[{"id":key.split(":",1)[1],"question":r["human_exchange"]["question"]}
+                                        for key,r in pending],
+diff --git a/work/EVA/eva/cognition/daily_social.py b/work/EVA/eva/cognition/daily_social.py
+new file mode 100644
+index 0000000..4b49890
+--- /dev/null
++++ b/work/EVA/eva/cognition/daily_social.py
+@@ -0,0 +1,53 @@
++"""Local, optional dialogue with no access to a research plan or its evidence."""
++from .continuity import japanese_prose
++from .semantic import object_schema
++from ..intelligence.backends import InferenceUnavailable
++from ..kernel import CognitiveEvent, now
++import re
++
++
++TOPICS = {
++    "feeling": "気分や休息についての一般的な感想",
++    "opinion": "会話の楽しさやペースについての一般的な感想",
++    "personal_experience": "日常の小さな発見を大切にすることについての感想",
++}
++SHAPE = object_schema(line={"type": "string", "minLength": 3, "maxLength": 130})
++
++
++async def exchange(app, row, topic):
++    from . import session
++
++    store = app.store
++    if topic not in TOPICS or not session.notice_available(app) or any(
++            entry["kind"] == "social_exchange" for entry in row["journal"]):
++        return session.record(store, row, "method_failure", status="social_topic_not_available")
++    # Only a catalogue topic is passed across this boundary. Research excerpts,
++    # missing materials, draft questions, history and approval requests are absent.
++    from ..daily import VOICE, spoken_language
++    try:
++        result, model = await app.deliberation.infer(
++            "日常の交流", VOICE + "一般的な感想を一文。初めて人に頼む内容、質問、研究や作業の報告は含めません。",
++            {"topic": TOPICS[topic]}, SHAPE, tokens=150, timeout=32, report_failure=True, lean_contract=True)
++    except (InferenceUnavailable, TimeoutError, ValueError):
++        return session.record(store, row, "social_exchange", status="not_generated")
++    text = result["line"].strip()
++    # A social utterance is an optional statement, never a reply target or
++    # request. A rejected generation is recorded without substitution.
++    if (not japanese_prose(text) or not spoken_language(text)
++            or re.search(r"[？?]|(?:ください|教えて|教え(?:て|てくれ)|もらえ|ませんか|できますか|ましょうか|でしょうか|のですか)", text)):
++        return session.record(store, row, "social_exchange", status="not_a_social_statement")
++    with store.local_experience(), store.transaction():
++        if not session.notice_available(app):
++            return session.record(store, row, "social_exchange", status="conversation_busy")
++        event = store.emit(CognitiveEvent("workspace", "dialogue", {"text": text, "spontaneous": True},
++                                         provenance={"private": True, "communication": "social"}))
++        record = store.get("events", event)
++        store.put("events", event, {**record, "status": "processed", "reason": "own_notice"})
++        episode = store.episode("assistant", text, {"communication": "social", "private": True,
++                                "conversation_event": event, "model": model}, spontaneous=True)
++        store.put("operational", "last_notice", {"at": now(), "kind": "social", "episode": episode})
++        row = session.record(store, row, "social_exchange", status="nonblocking", topic=topic, episode_id=episode)
++        row = session.save(store, row, action_calls=row["action_calls"]+1)
++    if app.assistant_notice:
++        app.assistant_notice(episode)
++    return row
+diff --git a/work/EVA/eva/cognition/dialogue_recall.py b/work/EVA/eva/cognition/dialogue_recall.py
+index 92ab0ac..72902b4 100644
+--- a/work/EVA/eva/cognition/dialogue_recall.py
++++ b/work/EVA/eva/cognition/dialogue_recall.py
+@@ -47,17 +47,20 @@ def recall(store, text, before_turn):
+     period = window(limited)
+     reference = bool(ANAPHORA.match(limited) or REFERENT.search(limited) or REVISIT.search(limited)
+                      or TRANSFORM.search(limited))
+-    boundary = store.get("episodes", before_turn, {}).get("timestamp") if before_turn else None
+-    bound = boundary or "9999"
++    incoming = store.get("episodes", before_turn, {}) if before_turn else {}
++    bound = incoming.get("timestamp") or "9999"
++    sequence = incoming.get("dialogue_sequence") or 0
+     if period:
+         lo, hi = period
+     else:
+-        lo, hi = "", bound
++        lo, hi = "", "9999"
+     turns = [(key, row) for key, body in store.db.execute("""
+         SELECT id,body FROM episodes WHERE json_extract(body,'$.kind')='dialogue'
+         AND json_extract(body,'$.timestamp')>=? AND json_extract(body,'$.timestamp')<?
+-        ORDER BY json_extract(body,'$.timestamp') DESC, id DESC LIMIT 48
+-        """, (lo, min(hi, bound))) if eligible(store, row := json.loads(body))]
++        AND (json_extract(body,'$.timestamp')<? OR (json_extract(body,'$.timestamp')=?
++             AND json_extract(body,'$.dialogue_sequence')<?))
++        ORDER BY json_extract(body,'$.timestamp') DESC, json_extract(body,'$.dialogue_sequence') DESC, id DESC LIMIT 48
++        """, (lo, hi, bound, bound, sequence)) if eligible(store, row := json.loads(body))]
+     if not turns:
+         # A quotation tied to an instruction in this very turn is already a
+         # possible referent. Avoid an unsupported missing-history inference.
+@@ -69,8 +72,8 @@ def recall(store, text, before_turn):
+     for key, body in store.db.execute("""
+         SELECT id,body FROM episodes WHERE json_extract(body,'$.kind')='assistant'
+         AND json_extract(body,'$.provenance.conversation_event') IN (SELECT value FROM json_each(?))
+-        AND json_extract(body,'$.timestamp')<? ORDER BY updated DESC,id LIMIT 96
+-        """, (json.dumps(keys), bound)):
++        ORDER BY updated DESC,id LIMIT 96
++        """, (json.dumps(keys),)):
+         row = json.loads(body)
+         if eligible(store, row):
+             replies[row["provenance"]["conversation_event"]].append((key, row))
+diff --git a/work/EVA/eva/cognition/session.py b/work/EVA/eva/cognition/session.py
+index fe66f25..3f787a6 100644
+--- a/work/EVA/eva/cognition/session.py
++++ b/work/EVA/eva/cognition/session.py
+@@ -456,7 +456,7 @@ SOCIAL_TOPICS = {
+ 
+ 
+ def _autonomous(app):
+-    return getattr(app, "_autonomous_research", False) is True
++    return getattr(app, "daily", None) is not None or getattr(app, "_autonomous_research", False) is True
+ 
+ 
+ def _scope_revision(app,choices):
+@@ -703,6 +703,10 @@ def human_reply(app,ident,message,*,decline=False,document_id=None,turn_id=None,
+ 
+ def _human_notice(app,row,action,text,model,source,signature):
+     store=app.store
++    if _autonomous(app):
++        # Defense on the write boundary, including a resumed legacy action.
++        # A notice is neither an execution method nor an authorization.
++        return park_research(app, row, "legacy_notice_withheld")
+     if not notice_available(app) or (action=="ask" and dialogue_threads(store,active_only=True)):
+         return record(store,row,"method_failure",status="human_dialogue_unavailable",action=action)
+     text=text.strip()
+@@ -734,6 +738,22 @@ def _human_notice(app,row,action,text,model,source,signature):
+     return row
+ 
+ 
++def park_research(app, row, reason, *, witness=None):
++    store = app.store
++    accepted = row.get("reasoning") or {}
++    recent = [{"kind": item["kind"], "status": item.get("status"), "at": item.get("at")}
++              for item in row["journal"][-12:] if item["kind"] != "social_exchange"]
++    with store.transaction():
++        row = record(store, row, "research_deferred", status="unresolved", reason=reason,
++                     goal=accepted.get("goal"), question=accepted.get("question") or row["seed"].get("label"),
++                     hypothesis=accepted.get("hypothesis"), missing=accepted.get("missing"),
++                     trials=recent, provenance=witness)
++        row = save(store, row, deferred_scope_revision=_scope_revision(app, learning_choices(app, row)))
++        row = stop(app, row, "waiting", "research_unresolved")
++        stall_evidence.write(store, row, "passive_wait", "parked", before="ready", phase="reason")
++        return row
++
++
+ def _reply_content(store,row,entry):
+     if not all(isinstance(entry.get(k),str) and entry[k] for k in ("event_id","request_id","text")):
+         return None
+@@ -2792,9 +2812,14 @@ async def _reason(app,row):
+     if is_learning_followup and action not in menu:
+         return stop(app,row,"paused","learning_followup_action_not_permitted")
+     if autonomous and action in {"defer","request_approval","social","ask","share"}:
++        if action in {"ask", "share"}:
++            return park_research(app, row, "legacy_notice_withheld", witness=support)
+         if action not in menu:
+             return record(store,row,"method_failure",status="action_not_offered",action=action)
+         if action=="social":
++            if getattr(app, "daily", None) is not None:
++                from .daily_social import exchange
++                return await exchange(app, row, plan.get("social_topic"))
+             return _social_notice(app,row,plan.get("social_topic"))
+         if action=="request_approval":
+             token=plan.get("approval_id")
+@@ -2806,14 +2831,7 @@ async def _reason(app,row):
+                     return record(store,row,"method_failure",status="approval_scope_unavailable",action=action)
+                 row=record(store,row,"approval_request",status="pending_owner_decision",request_id=request["id"])
+                 return stop(app,row,"waiting","scoped_approval_pending")
+-        with store.transaction():
+-            row=record(store,row,"research_deferred",status="unresolved",
+-                question=plan["question"],goal=plan["goal"],hypothesis=plan["hypothesis"],
+-                missing=plan["missing"],reason=plan["reason"],provenance=support)
+-            row=save(store,row,deferred_scope_revision=_scope_revision(app,learning_choices(app,row)))
+-            row=stop(app,row,"waiting","research_unresolved")
+-            stall_evidence.write(store,row,"passive_wait","parked",before="ready",phase="reason")
+-            return row
++        return park_research(app, row, plan["reason"], witness=support)
+     if action=="prepare_learning":
+         task=plan.get("learning_task")
+         if ("prepare_learning" not in menu or not support or not task or not plan["missing"].strip()
+diff --git a/work/EVA/eva/cognition/session_approval.py b/work/EVA/eva/cognition/session_approval.py
+index de80094..2115b00 100644
+--- a/work/EVA/eva/cognition/session_approval.py
++++ b/work/EVA/eva/cognition/session_approval.py
+@@ -121,6 +121,29 @@ def offers(app):
+         return {p.token:p.describe() for p in _proposals(app)}
+ 
+ 
++def pending_owner(app):
++    control = getattr(app, _OWNER, None)
++    if type(control) is not _OwnerControl or control.app is not app:
++        return []
++    with app.store.transaction():
++        epoch = _web_epoch(app)
++        return [{"id": offer.request_id, **offer.describe()} for offer in control.approved_proposals
++                if offer.web_epoch == epoch and (record := app.store.get("operational", offer.request_id, {})).get("status")=="pending"
++                and record.get("scope")==offer.scope and record.get("target")==offer.target]
++
++
++def decide_owner(app, identifier, approved):
++    with app.store.transaction():
++        item = next((item for item in pending_owner(app) if item["id"] == identifier), None)
++        if item is None:
++            raise PermissionError("承認要求は失効済みです。")
++        if approved:
++            app.research.set_public_topic(item["target"], approved=True)
++        elif not getattr(app, _OWNER).deny(identifier):
++            raise PermissionError("承認要求は失効済みです。")
++    app.activity_sleep.set()
++
++
+ def request(app,row,token):
+     """Request one current offer in the exact unfenced ready cognition row."""
+     if type(token) is not str or not _TOKEN.fullmatch(token) or not isinstance(row,dict):
+diff --git a/work/EVA/eva/conversation.py b/work/EVA/eva/conversation.py
+index 38b9d79..f51029e 100644
+--- a/work/EVA/eva/conversation.py
++++ b/work/EVA/eva/conversation.py
+@@ -1,6 +1,10 @@
+ """A transcript groups new replies by their immutable turn ID, never by arrival time."""
+ def ordered(rows):
+     """Accept chronological (id, episode) pairs. Leave legacy messages unpaired."""
++    # A pair of admissions can have identical wall-clock timestamps. Preserve
++    # their durable intake order rather than the episode table's ID tie-break.
++    rows = sorted(rows, key=lambda pair: (pair[1].get("timestamp") or "",
++                                          pair[1].get("dialogue_sequence") or 0))
+     turn_keys = {k for k, r in rows if r.get("provenance", {}).get("turn_id") == k
+                  and r.get("kind") == "dialogue"}
+     replies = {}
+diff --git a/work/EVA/eva/daily.py b/work/EVA/eva/daily.py
+index d8e6912..0c5539d 100644
+--- a/work/EVA/eva/daily.py
++++ b/work/EVA/eva/daily.py
+@@ -24,12 +24,24 @@ VOICE = (
+     "会話の続きとして、相手の聞いたことから答えます。依頼の言い直し、接客調の前置き、毎回の逆質問はしません。"
+     "短い確認は一、二文で。説明を求められたら必要なだけ、順を追って話します。"
+     "自分の意見は意見として述べ、見聞きしていない経験や実行していないことは語りません。"
++    "相手が会話で予定を訂正したら、訂正後の内容を一言で受け取ります。確認を求められたら今の内容だけを答えます。"
++    "予定の訂正は相手から聞いた話です。手続きや記録を変更したとは述べません。聞かれていない操作の説明も省きます。"
+     "相手の発言、資料の主張、自分で確認したことは混同しません。"
+     "記録は確認のために使い、聞かれていない世代・件数・内部ログ・識別子・技術的な制約一覧を並べません。"
+     "できないことがあれば、相手が頼んだことに関係する制約だけを自然に伝えます。"
+     "日常の返事では見出しや箇条書き、根拠欄は作りません。固有名詞や引用を除き日本語で話します。"
+ )
+ RECENT = re.compile(r"最近.{0,8}(?:研究|調査|公開資料)|(?:研究|調査)で.{0,8}(?:何か|何を).{0,8}(?:分か|見つけ)", re.I)
++LATIN_WORDS = re.compile(r"\b[a-z][a-z]{2,}\b")
++
++
++def spoken_language(text, reference=""):
++    from .cognition.continuity import japanese_prose
++    if not japanese_prose(text):
++        return False
++    prose = re.sub(r"[「『「][^」』\n]{1,180}[」』]|https?://\S+|\x60[^\x60\n]+\x60", "", text)
++    allowed = set(LATIN_WORDS.findall(reference.casefold()))
++    return not (set(LATIN_WORDS.findall(prose)) - allowed)
+ 
+ 
+ def dialogue_sources(store, query):
+@@ -65,7 +77,8 @@ def profile(directory):
+ 
+ class Daily:
+     def __init__(self, directory, *, authorize_public=False, evaluation_inbox=None, evaluation_signer=None,
+-                 public_providers=None, fresh_profile=False, protected_training_inbox=None, web_frontend=None):
++                 public_providers=None, fresh_profile=False, protected_training_inbox=None, web_frontend=None,
++                 approved_learning_revision=None):
+         self.directory = Path(directory)
+         self.public = self.directory / "public"
+         self.public.mkdir(exist_ok=True)
+@@ -95,6 +108,9 @@ class Daily:
+             self.protected_training = TrainingInbox(protected_training_inbox, evaluation_signer)
+             (self.directory / "evaluation-nominations").mkdir(exist_ok=True)
+         self.fresh_profile = fresh_profile
++        if protected_training_inbox is not None and approved_learning_revision is not None:
++            raise ValueError("保護付き評価のプロファイルでは学習器の試験版を適用できません。")
++        self.approved_learning_revision = approved_learning_revision
+         self.wire = None
+         if evaluation_inbox is not None:
+             from .cognition.independent_material import Inbox
+@@ -102,6 +118,7 @@ class Daily:
+ 
+     def configure(self, app):
+         store = app.store
++        app.evolution.approved_learning_revision = self.approved_learning_revision
+         # A profile that might already contain raw evaluation rows cannot
+         # be declared protected by changing CLI flags. Pin the mode and
+         # training authority at first configuration of this separate profile.
+diff --git a/work/EVA/eva/evolution/__init__.py b/work/EVA/eva/evolution/__init__.py
+index 3dbceec..de5484c 100644
+--- a/work/EVA/eva/evolution/__init__.py
++++ b/work/EVA/eva/evolution/__init__.py
+@@ -58,6 +58,7 @@ class Evolution:
+     def __init__(self, store, scratch, resources=None):
+         self.store = store
+         self.lab = Laboratory(store, scratch, resources)
++        self.approved_learning_revision = None
+ 
+     def inherited(self) -> dict:
+         return {key: self.store.get("skills", key)["executable_representation"]
+@@ -272,6 +273,20 @@ class Evolution:
+                      if task.key not in BOOLEAN_POLICIES else {"status":"protected_method_evaluation"})
+         reusable = any(skill["input_type"] == task.input_type for skill in available.values())
+         chosen = select_strategy(self.store, task, reusable, explore)
++        revision = self.approved_learning_revision
++        # Protected teachers, explicit research variants, and non-Daily callers
++        # continue to select methods through their own existing authority.
++        if (revision and experiential and cognition_origin and automatic_teacher is None
++                and not typed_scope_ref and not component and not rejected_programs and not explore
++                and not str(task.key).startswith("policy:")):
++            revision_id, choose_revision = revision
++            prior = chosen
++            chosen = choose_revision(prior, reusable)
++            with self.store.local_experience():
++                self.store.put("operational", "daily-learning-source:" + task.key,
++                    {"kind":"daily_learning_source_use", "task":task.key, "revision":revision_id,
++                     "baseline_strategy":prior,"strategy":chosen, "changed":prior!=chosen,
++                     "parent":parent,"at":now()})
+         stages = [chosen, "compose"] if chosen == "reuse" else [chosen]
+         fit_record=None
+         fit_choice=None
+diff --git a/work/EVA/eva/gui/__init__.py b/work/EVA/eva/gui/__init__.py
+index c535476..0b4a946 100644
+--- a/work/EVA/eva/gui/__init__.py
++++ b/work/EVA/eva/gui/__init__.py
+@@ -744,7 +744,6 @@ class Window(QMainWindow):
+         actions = QHBoxLayout()
+         actions.addWidget(button("ファイルを観測", self._import_file))
+         actions.addWidget(button("応答を読み上げ", self._speak, name="readCharacterReply"))
+-        actions.addWidget(button("EVAの質問に返答", self._reply_cognition, name="replyCognition"))
+         actions.addStretch(1)
+         self.chat_button = button("送信", self._chat, "primary")
+         self.chat_button.setEnabled(False)
+@@ -799,6 +798,8 @@ class Window(QMainWindow):
+     def _research_page(self, layout):
+         self.research_state = muted("Web調査の許可を確認中")
+         layout.addWidget(self.research_state)
++        if self.daily is not None:
++            layout.addWidget(button("閲覧の承認要求を見る", self._review_public_approval))
+         self._bar(layout, [("公開資料を検索", self._research), ("公開URLを調査", self._research_url),
+                            ("公開検索語を自律調査に登録", self._public_topic),
+                            ("公開検索語の登録を取り消す", self._revoke_public_topic),
+@@ -1549,6 +1550,22 @@ class Window(QMainWindow):
+     def _public_topic(self):
+         self._change_public_topic(approved=True)
+ 
++    def _review_public_approval(self):
++        entries = {item["target"]:item for item in self.data.get("pending_research_approvals", [])}
++        if not entries:
++            self.statusBar().showMessage("確認待ちの閲覧承認はありません", 4200)
++            return
++        target, ok = QInputDialog.getItem(self, "閲覧の承認", "正確な送信対象", list(entries), 0, False)
++        if not ok:
++            return
++        item = entries[target]
++        options = QMessageBox.StandardButton
++        decision = QMessageBox.question(self, item["purpose"], target + "\n\n" + item["impact"],
++                                       options.Yes | options.No | options.Cancel, options.Cancel)
++        if decision in (options.Yes, options.No):
++            from ..cognition.session_approval import decide_owner
++            self._send("public_read_approval", lambda app: decide_owner(app, item["id"], decision==options.Yes))
++
+     def _revoke_public_topic(self):
+         self._change_public_topic(approved=False)
+ 
+diff --git a/work/EVA/eva/learning/meta_source.py b/work/EVA/eva/learning/meta_source.py
+new file mode 100644
+index 0000000..55877bb
+--- /dev/null
++++ b/work/EVA/eva/learning/meta_source.py
+@@ -0,0 +1,101 @@
++"""Source-level proposals for Daily's ordinary learner, with a closed grammar."""
++from __future__ import annotations
++
++from datetime import datetime, timezone
++import hashlib
++import json
++from pathlib import Path
++
++from cryptography.exceptions import InvalidSignature
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
++
++from ..kernel import canonical
++from ..perception.example_manifest import unique
++
++POLICIES = ("native", "compose_first", "reuse_first")
++REVIEW_FORMAT = "eva-daily-meta-source-review/1"
++
++
++def render(changes):
++    if type(changes) is not dict or set(changes) != {"without_inherited", "with_inherited"}:
++        raise ValueError("unknown_source_patch_fields")
++    if changes["without_inherited"] != "native" or changes["with_inherited"] not in POLICIES:
++        raise ValueError("unsupported_source_patch")
++    branch = {
++        "native": "return current",
++        "compose_first": "return 'compose'",
++        "reuse_first": "return 'reuse'",
++    }[changes["with_inherited"]]
++    # Only fixed renderer bytes are executable. No candidate-provided
++    # identifiers, syntax, literals, functions or imports enter this module.
++    return ("def choose_strategy(current, has_inherited):\n"
++            "    if not has_inherited:\n"
++            "        return current\n"
++            f"    {branch}\n").encode("utf-8")
++
++
++def revision_function(changes, source):
++    expected = render(changes)
++    if source != expected:
++        raise ValueError("meta_revision_source_mismatch")
++    scope = {"__builtins__": {}}
++    exec(compile(expected, "<eva-inspected-learning-revision>", "exec"), scope, scope)
++    return scope["choose_strategy"]
++
++
++def runtime_anchor():
++    root = Path(__file__).resolve().parents[1]
++    paths = ("learning/__init__.py", "learning/meta_source.py", "learning/meta_trial.py",
++             "evolution/__init__.py", "laboratory/__init__.py")
++    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in paths}
++
++
++def acceptable(report):
++    """Frozen adoption predicate. The nominee has no write authority here."""
++    if report.get("format") != REVIEW_FORMAT or report.get("runtime_anchor") != runtime_anchor():
++        return False
++    if report.get("boundary") != "independently_owned_unseen_tasks" or report.get("repeatable") is not True:
++        return False
++    try:
++        base, improved, onward = report["baseline"], report["candidate"], report["next_method"]
++        counts = ("exact", "total", "previous_exact", "previous_total", "attempts", "steps")
++        if any(type(arm.get(key)) is not int or arm[key] < 0 for arm in (base, improved) for key in counts):
++            return False
++        return (base["total"] == improved["total"] >= 4 and improved["exact"] == improved["total"]
++                and improved["exact"] >= base["exact"]
++                and base["previous_total"] == improved["previous_total"] >= 1
++                and improved["previous_exact"] == improved["previous_total"]
++                and improved["attempts"] <= base["attempts"] and improved["steps"] <= base["steps"]
++                and (improved["attempts"], improved["steps"]) != (base["attempts"], base["steps"])
++                and all(type(onward.get(key)) is int and onward[key] >= 0 for key in
++                        ("baseline_attempts", "candidate_attempts", "baseline_steps", "candidate_steps"))
++                and onward.get("same_method") is True and onward.get("actual_use") is True
++                and onward.get("with_exact") is True and onward.get("without_exact") is True
++                and onward["candidate_attempts"] <= onward["baseline_attempts"]
++                and onward["candidate_steps"] <= onward["baseline_steps"]
++                and (onward["candidate_attempts"], onward["candidate_steps"])
++                    != (onward["baseline_attempts"], onward["baseline_steps"]))
++    except (KeyError, TypeError):
++        return False
++
++
++def load_approved(path, signer):
++    path = Path(path)
++    with path.open("rb") as file:
++        raw = file.read(180_001)
++    if len(raw) > 180_000:
++        raise ValueError("meta_review_too_large")
++    envelope = json.loads(raw, object_pairs_hook=unique)
++    report = envelope["review"]
++    try:
++        Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer)).verify(
++            bytes.fromhex(envelope["signature"]), canonical(report).encode("utf-8"))
++    except InvalidSignature:
++        raise ValueError("meta_review_signature_invalid") from None
++    expiry = datetime.fromisoformat(report["expires"])
++    if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc) or not acceptable(report):
++        raise ValueError("meta_review_not_eligible")
++    source = render(report["changes"])
++    if hashlib.sha256(source).hexdigest() != report["source_sha256"]:
++        raise ValueError("meta_revision_source_mismatch")
++    return report["source_sha256"], revision_function(report["changes"], source)
+diff --git a/work/EVA/eva/learning/meta_trial.py b/work/EVA/eva/learning/meta_trial.py
+new file mode 100644
+index 0000000..877e18a
+--- /dev/null
++++ b/work/EVA/eva/learning/meta_trial.py
+@@ -0,0 +1,140 @@
++"""Independent, read-only comparison harness for bounded learner revisions."""
++import asyncio
++from dataclasses import replace
++from datetime import datetime, timedelta, timezone
++import hashlib
++
++from . import Task, input_signature, synthesize
++from .meta_source import REVIEW_FORMAT, render, revision_function, runtime_anchor
++from ..dsl import validate
++from ..kernel import digest
++from ..laboratory import evaluate_worker
++
++STRATEGIES = {"reuse", "compose", "novelty"}
++
++
++def checked_corpus(corpus):
++    if corpus.get("format") != "eva-daily-meta-corpus/1":
++        raise ValueError("unexpected_meta_corpus")
++    inherited = corpus["inherited"]
++    if not 1 <= len(inherited) <= 12:
++        raise ValueError("inherited_corpus_size")
++    for program in inherited.values():
++        validate(program, inherited)
++    names = set()
++    consumed = set()
++
++    def admit(items):
++        if not 1 <= len(items) <= 12:
++            raise ValueError("evaluation_tasks_size")
++        plans = []
++        for item in items:
++            task = Task(**item["task"])
++            task.validate()
++            values = [input_signature(x) for x, _ in task.training + task.holdout]
++            native = item["native"]
++            if (task.key in names or set(values) & consumed or len(values) != len(set(values))
++                    or native not in STRATEGIES):
++                raise ValueError("evaluation_task_already_seen")
++            consumed.update(values)
++            names.add(task.key)
++            plans.append((task, native))
++        return plans
++
++    ordinary, onward = admit(corpus["evaluation"]), admit(corpus["next_method"])
++    preservation = corpus["preservation"]
++    if not 1 <= len(preservation) <= 12 or set(preservation) != set(inherited):
++        raise ValueError("incomplete_inherited_preservation")
++    if any(not 1 <= len(held) <= 24 or not all(type(pair) is list and len(pair)==2 for pair in held)
++           for held in preservation.values()):
++        raise ValueError("bad_preservation_cases")
++    previous = [input_signature(x) for held in preservation.values() for x,_ in held]
++    if set(previous) & consumed:
++        raise ValueError("preservation_exposed_to_task_partition")
++    return inherited, ordinary, onward, preservation
++
++
++async def compare(changes, corpus, folder):
++    """Use the same task partitions, caps, programs and labels in both arms."""
++    source = render(changes)
++    (folder / "candidate-learner.py").write_bytes(source)
++    strategy = revision_function(changes, (folder / "candidate-learner.py").read_bytes())
++    inherited, ordinary, onward, preservation = checked_corpus(corpus)
++    scratch = folder / "worker"
++    scratch.mkdir()
++
++    async def measure(program, cases):
++        inputs, expected = map(list, zip(*cases))
++        result = await evaluate_worker([program], inputs, inherited, scratch)
++        [row] = result
++        costs = row.get("steps")
++        if (row.get("error") or len(row.get("outputs", [])) != len(expected) or not isinstance(costs, list)
++                or len(costs) != len(expected) or not all(type(v) is int and v >= 0 for v in costs)):
++            raise ValueError("meta_worker_incomplete")
++        return sum(a == b for a,b in zip(row["outputs"], expected)), sum(costs)
++
++    async def learn(task, methods):
++        training = replace(task, holdout=[])
++        attempts = 0
++        for method in dict.fromkeys(methods):
++            options, tried = await asyncio.to_thread(synthesize, training, inherited, method)
++            attempts += tried
++            if options and options[0]["train_score"] >= .999999:
++                # Synthesis ranks using training alone. The independent score
++                # cannot change which candidate or method has been selected.
++                program = options[0]["program"]
++                exact, steps = await measure(program, task.holdout)
++                return exact, steps, attempts, digest(program), method
++        return 0, 0, attempts, None, None
++
++    async def arm(apply):
++        summary = dict.fromkeys(("exact","total","previous_exact","previous_total","attempts","steps"), 0)
++        for key, cases in preservation.items():
++            correct, _ = await measure(inherited[key], cases)
++            summary["previous_exact"] += correct
++            summary["previous_total"] += len(cases)
++        next_result = []
++        for plan, records in ((ordinary, None), (onward, next_result)):
++            for task,native in plan:
++                changed = strategy(native, any(p["input_type"] == task.input_type for p in inherited.values()))
++                # The first arm is the normal strategy (and its ordinary
++                # reuse fallback). Next-method research can try the alternate
++                # route after an inconclusive first experiment.
++                initial = changed if apply else native
++                choices = [initial, "compose"] if initial == "reuse" else [initial]
++                if records is not None:
++                    choices += ["reuse", "compose", "novelty"]
++                result = await learn(task, choices)
++                if records is not None:
++                    records.append({"task":task.key, "exact":result[0] == len(task.holdout),
++                                    "steps":result[1], "attempts":result[2], "selected":result[3],
++                                    "method":result[4], "initial":initial})
++                else:
++                    summary["total"] += len(task.holdout)
++                    for key, qty in zip(("exact","steps","attempts"),result):
++                        summary[key] += qty
++        return summary, next_result
++
++    baseline, first = await arm(False)
++    improved, second = await arm(True)
++    repeated = await arm(False) == (baseline, first) and await arm(True) == (improved, second)
++    return {
++        "format": REVIEW_FORMAT, "changes": changes, "runtime_anchor": runtime_anchor(),
++        "corpus_sha256": digest(corpus),
++        "expires": (datetime.now(timezone.utc)+timedelta(days=7)).isoformat(),
++        "boundary": "independently_owned_unseen_tasks",
++        "repeatable": repeated, "source_sha256": hashlib.sha256(source).hexdigest(),
++        "baseline": baseline, "candidate": improved,
++        "next_method": {
++            "baseline_attempts": sum(row["attempts"] for row in first),
++            "candidate_attempts": sum(row["attempts"] for row in second),
++            "baseline_steps": sum(row["steps"] for row in first),
++            "candidate_steps": sum(row["steps"] for row in second),
++            # The learned program is the method. Its discovery route is
++            # separately reported and may differ between the two arms.
++            "same_method": all(a["selected"] is not None and a["selected"] == b["selected"] for a,b in zip(first,second)),
++            "actual_use": any(a["initial"] != b["initial"] for a,b in zip(first,second)),
++            "with_exact": all(row["exact"] for row in second), "without_exact": all(row["exact"] for row in first),
++            "arms": {"baseline": first, "candidate": second},
++        }
++    }
+diff --git a/work/EVA/eva/memory/__init__.py b/work/EVA/eva/memory/__init__.py
+index 8629bdd..3733c80 100644
+--- a/work/EVA/eva/memory/__init__.py
++++ b/work/EVA/eva/memory/__init__.py
+@@ -623,6 +623,12 @@ class Store:
+     def episode(self, kind: str, text: str, provenance=None, key=None, *, index_text: str | None = None, **fields) -> str:
+         key = key or uid()
+         with self.transaction():
++            if kind == "dialogue":
++                position = self.get("episodes", key, {}).get("dialogue_sequence")
++                if position is None:
++                    position = self.get("operational", "dialogue-turn-sequence", {}).get("sequence", 0) + 1
++                    self.put("operational", "dialogue-turn-sequence", {"sequence": position})
++                fields["dialogue_sequence"] = position
+             if (kind == "assistant" and not fields.get("reply_failed")
+                     and getattr(self, "daily_memory_budget", None) is not None):
+                 previous = self.get("episodes", key, {}).get("speech_sequence")
+diff --git a/work/EVA/eva/perception/__init__.py b/work/EVA/eva/perception/__init__.py
+index e88c8b7..e3f16cf 100644
+--- a/work/EVA/eva/perception/__init__.py
++++ b/work/EVA/eva/perception/__init__.py
+@@ -281,8 +281,13 @@ class Perception:
+     async def say(self, text):
+         async with self.speech_lock:
+             stop = self.speech_cancel = threading.Event()
+-            self.active["speech"] = "speaking"
+-            worker = asyncio.create_task(asyncio.to_thread(_sapi, text, stop))
++            self.active["speech"] = "preparing"
++            loop = asyncio.get_running_loop()
++            def mark_playback():
++                if self.speech_cancel is stop and not stop.is_set():
++                    self.active["speech"] = "speaking"
++            worker = asyncio.create_task(asyncio.to_thread(
++                _sapi, text, stop, lambda: loop.call_soon_threadsafe(mark_playback)))
+             try:
+                 await asyncio.shield(worker)
+             except asyncio.CancelledError:
+@@ -509,7 +514,7 @@ def sapi_voice():
+     return voice, False
+ 
+ 
+-def _sapi(text, stop=None):
++def _sapi(text, stop=None, on_play=None):
+     if os.name != "nt":
+         raise OSError("音声合成には Windows SAPI が必要です")
+     import pythoncom
+@@ -520,14 +525,62 @@ def _sapi(text, stop=None):
+         if stop is None:
+             voice.Speak(text[:1800], 16)  # SVSFIsNotXML
+         elif not stop.is_set():
+-            voice.Speak(text[:1800], 17)  # SVSFIsNotXML | SVSFlagsAsync
+-            while not voice.WaitUntilDone(50):
+-                if stop.is_set():
+-                    voice.Speak("", 19)  # async purge
+-                    return
++            # SAPI's default audio class can fail even when the installed
++            # Japanese voice can synthesize. Separate synthesis from the
++            # device, and abort the PCM stream on interruption.
++            from tempfile import TemporaryDirectory
++            from win32com.client import Dispatch
++            with TemporaryDirectory(prefix="eva-speech-") as temp:
++                path = Path(temp) / "utterance.wav"
++                output = Dispatch("SAPI.SpFileStream")
++                output.Open(str(path), 3, False)
++                try:
++                    voice.AudioOutputStream = output
++                    voice.Speak(text[:1800], 17)  # SVSFIsNotXML | SVSFlagsAsync
++                    while not voice.WaitUntilDone(50):
++                        if stop.is_set():
++                            voice.Speak("", 19)  # async purge
++                            return
++                finally:
++                    output.Close()
++                if not stop.is_set():
++                    _play_wave(path, stop, on_play)
+     finally:
+         pythoncom.CoUninitialize()
+ 
+ 
++def _play_wave(path, stop, on_play):
++    import math
++    import wave
++    import sounddevice as sd
++    from scipy.signal import resample_poly
++
++    with wave.open(str(path)) as stream:
++        channels, rate = stream.getnchannels(), stream.getframerate()
++        if stream.getsampwidth() != 2 or channels not in (1, 2):
++            raise ValueError("対応外の合成音声形式です。")
++        raw = stream.readframes(stream.getnframes())
++    try:
++        sd.check_output_settings(samplerate=rate, channels=channels, dtype="int16")
++    except sd.PortAudioError:
++        target = round(sd.query_devices(kind="output")["default_samplerate"])
++        divisor = math.gcd(target, rate)
++        signal = np.frombuffer(raw, dtype="<i2").reshape(-1, channels)
++        raw = np.clip(resample_poly(signal.astype(np.float32), target//divisor, rate//divisor, axis=0),
++                      -32768, 32767).astype("<i2").tobytes()
++        rate = target
++    if stop.is_set():
++        return
++    size = max(1, rate // 25) * channels * 2
++    with sd.RawOutputStream(samplerate=rate, channels=channels, dtype="int16", blocksize=rate//25) as output:
++        if on_play is not None:
++            on_play()
++        for at in range(0, len(raw), size):
++            if stop.is_set():
++                output.abort()
++                return
++            output.write(raw[at:at+size])
++
++
+ async def speak(text):
+     await asyncio.to_thread(_sapi, text)

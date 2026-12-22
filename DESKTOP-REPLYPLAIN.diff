@@ -1,0 +1,169 @@
+--- a/tests/test_daily_desktop_mascot.py
++++ b/tests/test_daily_desktop_mascot.py
+@@ -24,9 +24,9 @@
+         if text == "音声テスト":
+             voice_tries.append(text)
+             if len(voice_tries) == 1:
+-                return {"reply": "下書き：音声テストの返答案です。"}, "fixture-model"
++                return "下書き：音声テストの返答案です。", "fixture-model"
+         calls.append(("dialogue", app.store.identity()["id"], text))
+-        return {"reply": "応答：" + text}, "fixture-model"
++        return "応答：" + text, "fixture-model"
+ 
+     async def microphone(self, *, cancel=None):
+         calls.append(("mic", self.store.identity()["id"]))
+--- a/tests/test_daily_integration.py
++++ b/tests/test_daily_integration.py
+@@ -117,8 +117,8 @@
+             if len(calls)==1:
+                 started.set()
+                 await resume.wait()
+-                return {"reply": "窓側です。"}, "fixture"
+-            return {"reply": "窓側です。"}, "fixture"
++                return "窓側です。", "fixture"
++            return "窓側です。", "fixture"
+ 
+         monkeypatch.setattr(app, "_response", response)
+         stamp = datetime.now(timezone.utc).isoformat()
+--- a/tests/test_daily_spoken_dialogue.py
++++ b/tests/test_daily_spoken_dialogue.py
+@@ -110,7 +110,6 @@
+ 
+ 
+ def test_daily_retries_mixed_draft_without_publishing_or_reusing_it(tmp_path, monkeypatch):
+-    from eva.cognition.spoken_final import SCHEMA
+     draft = ("こんにちは。お越しください、とwelcoming但不要接客調。简短即可。\n\n"
+              "こんにちは。お話しください。——逆質問は避けるべきなので、もう少し単純に。\n\n"
+              "こんにちは。こちらにおいでいただけて、よかったです。")
+@@ -120,11 +119,11 @@
+         seen = []
+         async def response(req):
+             seen.append(req)
+-            assert req.response_schema == SCHEMA
++            assert req.response_schema is None
+             assert req.token_budget >= 2200
+             assert req.messages[-1]["content"] == "こんにちは"
+             assert draft not in json.dumps(req.messages, ensure_ascii=False)
+-            return {"reply": draft if len(seen) == 1 else "こんにちは。今日はどう？"}, "fixture"
++            return (draft if len(seen) == 1 else "こんにちは。今日はどう？"), "fixture"
+         monkeypatch.setattr(app, "_response", response)
+         try:
+             assert await app.chat("こんにちは") == "こんにちは。今日はどう？"
+@@ -136,7 +135,7 @@
+     asyncio.run(run())
+ 
+ 
+-def test_daily_rejects_repeated_contaminated_or_unstructured_output(tmp_path, monkeypatch):
++def test_daily_rejects_repeated_drafts(tmp_path, monkeypatch):
+     async def run():
+         app = EVA(tmp_path/"eva.db", tmp_path/"experiments", daily=Daily(tmp_path))
+         app.daily.configure(app)
+@@ -144,7 +143,7 @@
+         async def response(req):
+             seen.append(req)
+             return ("下書き：こんにちは。" if len(seen) == 1 else
+-                    {"reply": "推論：穏やかに答える。\nこんにちは。"}), "fixture"
++                    "推論：穏やかに答える。\nこんにちは。"), "fixture"
+         monkeypatch.setattr(app, "_response", response)
+         try:
+             reply = await app.chat("こんにちは")
+@@ -164,3 +163,37 @@
+     assert not final_text("ここで知っていることだけ啦。")
+     assert not final_text("<think>考え中</think>こんにちは。")
+     assert not final_text("こんにちは。\n\nもう少し自然に。\n\nやあ。")
++
++
++def test_lamq_compatible_http_plain_final_is_stored_without_reasoning(tmp_path, monkeypatch):
++    import httpx
++    from eva.intelligence.backends import InferenceBackend
++    final = "こんにちは。ちょうど一息ついていたところです。"
++    async def run():
++        calls = []
++        def handler(request):
++            assert request.url.path == "/v1/chat/completions"
++            packet = json.loads(request.content)
++            calls.append(packet)
++            assert "response_format" not in packet
++            assert packet["messages"][-1]["content"] == "こんにちは"
++            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
++                "content": final, "reasoning_content": "下書き：相手の挨拶にどう答えるか。"}}],
++                "usage": {"prompt_tokens": 300, "completion_tokens": 100}})
++        backend = InferenceBackend("compatible", "http://127.0.0.1:8000/v1",
++                                   transport=httpx.MockTransport(handler), schema_format="prompt",
++                                   reasoning_effort="low")
++        app = EVA(tmp_path/"eva.db", tmp_path/"experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        async def response(req):
++            assert req.response_schema is None
++            return await backend.generate("qwen4-35b-a3b", req, {"structured": False}), "lamq-fixture"
++        monkeypatch.setattr(app, "_response", response)
++        try:
++            assert await app.chat("こんにちは") == final
++            assert len(calls) == 1
++            assert [row["text"] for _, row in app.store.rows("episodes", kind="assistant")] == [final]
++        finally:
++            await app.close()
++            await backend.close()
++    asyncio.run(run())
+--- a/work/EVA/eva/app.py
++++ b/work/EVA/eva/app.py
+@@ -1498,7 +1498,6 @@
+             context["eva_self"] = facts
+         req = InferenceRequest("chat", [*messages, {"role": "user", "content": text}],
+             context=context, optional_context=("memories","knowledge","conversation_history"), priority=0,
+-            response_schema=spoken_final.SCHEMA if self.daily is not None else None,
+             token_budget=2200 if self.daily is not None else 1300, timeout=95, request_id=turn_id,
+             local_only=not self.settings["allow_remote_chat"], diagnostics=[],budget_feedback=feedback)
+         deadline=self.router.turn_deadline(req,110)
+@@ -1507,7 +1506,7 @@
+         async with asyncio.timeout(deadline) as turn_timeout:
+             response, key = await self._response(req)
+             if self.daily is not None:
+-                response = spoken_final.unpack(response)
++                response = spoken_final.final_text(response)
+                 if response is None and req.local_only:
+                     from dataclasses import replace
+                     # Regenerate from the original context, not from the leaked draft.
+@@ -1522,7 +1521,7 @@
+                             raise TimeoutError()
+                         async with asyncio.timeout(time_left - .1):
+                             refined, used = await self._response(retry)
+-                        response, key = spoken_final.unpack(refined), used
++                        response, key = spoken_final.final_text(refined), used
+                     except (InferenceUnavailable, TimeoutError):
+                         pass
+                 if response is None:
+--- a/work/EVA/eva/cognition/spoken_final.py
++++ b/work/EVA/eva/cognition/spoken_final.py
+@@ -1,16 +1,11 @@
+ """Publication boundary for generated Daily dialogue (not research or TTS)."""
+ import re
+ 
+-from .continuity import japanese_prose
++from .continuity import foreign_prose
+ 
+-SCHEMA = {
+-    "type": "object", "additionalProperties": False, "required": ["reply"],
+-    "properties": {"reply": {"type": "string", "minLength": 1, "maxLength": 4000}},
+-}
+ INSTRUCTION = (
+-    "相手にそのまま聞かせる最終回答を一つだけ返してください。"
++    "相手にそのまま聞かせる最終回答を一つだけ、日本語の会話文で返してください。"
+     "考え方のメモ、回答案、書き直しの指示、応答方針の説明は返さないでください。"
+-    '出力は {"reply":"返答本文"} のJSONだけです。'
+ )
+ # Check model-authored meta discussion outside quotations and code. Never trim
+ # individual draft paragraphs or guess which of several answers is the final one.
+@@ -34,11 +29,6 @@
+     if not text or len(text) > 4000 or not draft_free(text):
+         return None
+     prose = _QUOTED.sub("", text).strip()
+-    if prose and not japanese_prose(prose):
++    if prose and foreign_prose(prose):
+         return None
+     return text
+-
+-def unpack(value):
+-    if not isinstance(value, dict) or set(value) != {"reply"}:
+-        return None
+-    return final_text(value["reply"])

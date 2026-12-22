@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from statistics import fmean
+
+import numpy as np
+from sklearn.linear_model import LinearRegression
+
+from ..dsl import SIGNATURES, execute, node, typecheck
+from ..kernel import canonical, digest
+from ..laboratory import score
+
+POLICY_SLOTS = {
+    "policy:activity_rank": ("activity_policy", "outcome_skill_id", 12),
+    "policy:memory_rank": ("memory_processing_policy", "rank_skill_id", 3),
+    "policy:interest_gain": ("interest_policy", "interest_skill_id", 6),
+    "policy:cognition_edge": ("cognition_policy", "edge_skill_id", 6),
+    "policy:method_search": ("learning_policy", "search_skill_id", 6),
+    "policy:recipe_use": ("learning_policy", "recipe_skill_id", 6),
+}
+
+BOOLEAN_POLICIES = frozenset({"policy:cognition_edge", "policy:method_search", "policy:recipe_use"})
+
+
+def input_signature(value):
+    # 1, 1.0, -0.0 and re-serialized graph/list values cannot disguise split overlap.
+    if type(value) in (float,int):
+        return ("num",str(Decimal(str(value)).normalize()) if value else "0")
+    if isinstance(value,list):
+        return ("list",tuple(input_signature(v) for v in value))
+    if isinstance(value,dict):
+        return ("graph",tuple((k,input_signature(v)) for k,v in sorted(value.items())))
+    return ("atom",value)
+
+
+@dataclass(frozen=True)
+class Task:
+    key: str
+    description: str
+    input_type: str
+    output_type: str
+    training: list
+    holdout: list
+
+    def validate(self):
+        if not isinstance(self.key, str) or not 1 <= len(self.key) <= 120 or not isinstance(self.description, str):
+            raise ValueError("学習課題の識別子や説明が無効です")
+        if not (4 <= len(self.training) <= 60 and 4 <= len(self.holdout) <= 60):
+            raise ValueError("学習例と評価例には各4～60件が必要です")
+        for x, y in self.training + self.holdout:
+            if not typecheck(x, self.input_type) or not typecheck(y, self.output_type):
+                raise ValueError("学習例または評価例の型が宣言と一致しません")
+        if {input_signature(x) for x, _ in self.training} & {input_signature(x) for x, _ in self.holdout}:
+            raise ValueError("学習用入力と未知評価用入力が重複しています")
+        if min(len({input_signature(x) for x, _ in group}) for group in (self.training, self.holdout)) < 4:
+            raise ValueError("学習用入力と評価用入力にはそれぞれ異なる入力が4件以上必要です")
+        if self.key.startswith("policy:"):
+            slot = POLICY_SLOTS.get(self.key)
+            if (not slot or self.input_type != "nums" or self.output_type != ("bool" if self.key in BOOLEAN_POLICIES else "num") or
+                    any(len(x) != slot[2] or not 0 <= y <= 1 for x, y in self.training + self.holdout)):
+                raise ValueError("進化対象の方策または特徴量の形式が無効です")
+
+    @property
+    def features(self):
+        return f"{self.input_type}>{self.output_type}"
+
+
+def constant(value, kind="num"):
+    return node("const", kind, value=value)
+
+
+def program(task, ast):
+    return {"input_type": task.input_type, "output_type": task.output_type, "ast": ast}
+
+
+def structure(ast):
+    return (ast["op"], ast["type"], tuple(structure(child) for child in ast.get("args", [])))
+
+
+def affine(feature, predictions, targets):
+    values = np.asarray(predictions).reshape(-1, 1)
+    estimator = LinearRegression().fit(values, targets)
+    slope = round(float(estimator.coef_[0]), 10)
+    offset = round(float(estimator.intercept_), 10)
+    if abs(slope) < 1e-10:
+        return constant(offset)
+    expression = feature if slope == 1 else node("mul", "num", feature, constant(slope))
+    return node("add", "num", expression, constant(offset)) if offset else expression
+
+
+def composed_features(arg, output, skills):
+    """Search bounded chains with inherited behavior and typed primitive adapters."""
+    unary = [(op, params[0], kind) for op, (params, kind) in SIGNATURES.items() if len(params) == 1]
+    agenda = [(arg, frozenset(), 0)]
+    visited = {digest(arg)}
+    for depth in range(1, 4):
+        layer = []
+        for expr, used, _ in agenda:
+            edges = [(node("call", known["output_type"], expr, skill=key), used | {key})
+                     for key, known in skills.items() if key not in used and known["input_type"] == expr["type"]]
+            edges.extend((node(op, target, expr), used) for op, source, target in unary if source == expr["type"])
+            for candidate, dependencies in edges:
+                key = digest(candidate)
+                if key in visited:
+                    continue
+                visited.add(key)
+                if depth >= 2 and dependencies and candidate["type"] == output:
+                    yield candidate
+                layer.append((candidate, dependencies, depth))
+        # Preserve paths with independently learned stages, then admit primitive bridges.
+        agenda = sorted(layer, key=lambda entry: -len(entry[1]))[:40]
+
+
+def _native_features(task, skills, strategy, recipes=()):
+    arg = node("input", task.input_type)
+    for skill_id, known in skills.items():
+        if known["input_type"] == task.input_type and (known["output_type"] == task.output_type
+                                                       or task.output_type == "num"):
+            yield node("call", known["output_type"], arg, skill=skill_id)
+    for recipe in recipes[:8]:
+        yield recipe
+    if skills:
+        yield from composed_features(arg, task.output_type, skills)
+    if strategy == "reuse":
+        return
+    yield arg
+    if task.input_type == "num":
+        yield node("abs", "num", arg)
+        yield node("mul", "num", arg, arg)
+        yield node("mul", "num", node("mul", "num", arg, arg), arg)
+        yield node("sqrt", "num", node("abs", "num", arg))
+        for x, _ in task.training[1:-1:2]:
+            yield node("abs", "num", node("sub", "num", arg, constant(x)))
+    if task.input_type == "nums":
+        item = node("item", "num")
+        yield node("sum", "num", node("map", "nums", arg, node("abs", "num", item)))
+        yield node("mean", "num", node("map", "nums", arg, node("mul", "num", item, item)))
+        yield node("map", "nums", arg, node("abs", "num", item))
+        yield node("map", "nums", arg, node("mul", "num", item, item))
+    if task.input_type == "texts":
+        item = node("item", "text")
+        yield node("map", "texts", arg, node("lower", "text", node("strip", "text", item)))
+        yield node("sum", "num", node("map", "nums", arg, node("text_len", "num", item)))
+    for op, (params, output_type) in SIGNATURES.items():
+        if params == (task.input_type,):
+            first = node(op, output_type, arg)
+            yield first
+            for outer, (outer_params, final_type) in SIGNATURES.items():
+                if outer != op and outer_params == (output_type,) and final_type == task.output_type:
+                    yield node(outer, final_type, first)
+
+
+def features(task, skills, strategy, recipes=()):
+    from .feature_identity import features as compatible_features
+    return compatible_features(task, skills, strategy, recipes)
+
+
+def classifiers(feature, predicted, targets):
+    if feature["type"] == "bool":
+        yield feature
+        yield node("not", "bool", feature)
+        return
+    values = sorted(set(predicted))
+    bounds = [(left + right) / 2 for left, right in zip(values, values[1:])]
+    ranked = sorted(bounds, key=lambda t: -max(
+        sum((x < t) == y for x, y in zip(predicted, targets)),
+        sum((x >= t) == y for x, y in zip(predicted, targets))))
+    for pivot in ranked[:2]:
+        lt = node("lt", "bool", feature, constant(pivot))
+        yield lt
+        yield node("not", "bool", lt)
+
+
+def _finalists(ranking):
+    """Fill the existing frontier with distinct evaluated executables.
+
+    A different fitted feature is not a different experiment if its final
+    typed program is identical. Keep the original first rank and recipe
+    provenance, without semantic simplification or replacing a score.
+    """
+    accepted, seen = [], set()
+    for quality,cost,candidate,*origin in ranking:
+        # Compare the canonical executable itself. Python's set also checks
+        # equality when internal hashes collide; no digest establishes identity.
+        executable = canonical(candidate).encode("utf-8")
+        if executable in seen:
+            continue
+        seen.add(executable)
+        accepted.append({"train_score":quality,"steps":cost,"program":candidate,
+                         "recipe":origin[0] if origin else None})
+        if len(accepted)==6:
+            break
+    return accepted
+
+
+def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=()):
+    inputs, targets = map(list, zip(*task.training))
+    ranking = []
+    concrete = set()
+    attempts = 0
+    if task.key in POLICY_SLOTS and task.key not in BOOLEAN_POLICIES and strategy != "reuse":
+        fitted = LinearRegression().fit(inputs, targets)
+        coeff = [round(float(value), 8) for value in fitted.coef_]
+        offset = round(float(fitted.intercept_), 8)
+        projection = node("dot", "num", node("input", "nums"), constant(coeff, "nums"))
+        candidate = program(task, node("clip01", "num", node("add", "num", projection, constant(offset))))
+        values = [execute(candidate, x, skills) for x in inputs]
+        ranking.append((score([value for value, _ in values], targets), fmean(cost for _, cost in values), candidate))
+        attempts += 1
+    for feature in features(task, skills, strategy, recipes):
+        if attempts >= budget:
+            break
+        if feature["type"] != task.output_type and not (task.output_type == "bool" and feature["type"] == "num"):
+            continue
+        fingerprint = digest(feature)
+        if fingerprint in concrete:
+            continue
+        concrete.add(fingerprint)
+        attempts += 1
+        try:
+            initial = {**program(task, feature), "output_type": feature["type"]}
+            predicted = [execute(initial, x, skills)[0] for x in inputs]
+            if task.output_type == "bool":
+                choices = list(classifiers(feature, predicted, targets))
+            elif task.output_type == "num":
+                choices = [affine(feature, predicted, targets)]
+            else:
+                choices = [feature]
+            for ast in choices:
+                candidate = program(task, ast)
+                evaluated = [execute(candidate, x, skills) for x in inputs]
+                quality = score([value for value, _ in evaluated], targets)
+                ranking.append((quality, fmean(cost for _, cost in evaluated), candidate, feature))
+        except (ValueError, ArithmeticError, LookupError, TypeError):
+            continue
+        if ranking and max(row[0] for row in ranking) >= .999999 and strategy != "novelty":
+            break
+    ranking.sort(key=lambda row: (-row[0], row[1]))
+    return _finalists(ranking), attempts
+
+
+def strategy_inputs(task, has_skills, stagnant):
+    # No expected labels, independent holdout, document content, or PII.
+    return [float(has_skills),float(stagnant),len(task.training)/60,
+            float(task.input_type in {"nums","texts","graph"}),
+            float(task.output_type in {"num","bool"}),float(task.input_type==task.output_type)]
+
+
+def select_strategy(store, task: Task, has_skills, stagnant=False):
+    if task.key not in BOOLEAN_POLICIES:
+        choice, receipt = policy_sample(store, "policy:method_search", strategy_inputs(task,has_skills,stagnant), 0.)
+        if receipt["status"]=="evaluated":
+            return "novelty" if choice==1. else "compose"
+    methods = [row for _, row in store.rows("improvement_methods", 100, features=task.features)]
+    if stagnant:
+        return "novelty"
+    if has_skills:
+        reuse = [row for row in methods if row["strategy"] == "reuse"]
+        if not reuse or reuse[0]["historical_success_rate"] >= .45:
+            return "reuse"
+    return "compose"
+
+
+def _recipe_list(task, metrics, history):
+    if not metrics.get("recipe"):
+        return history
+    recipe = {"task": task.key, "ast": metrics["recipe"], "steps": metrics.get("candidate_steps"),
+              "reused": metrics.get("used_skills", []), "score": metrics.get("holdout_score")}
+    others=[item for item in history if digest(item["ast"]) != digest(recipe["ast"])]
+    return [recipe, *others][:12]
+
+
+def commit_method_recipe(store, key, task, metrics):
+    if metrics.get("recipe"):
+        method=store.get("improvement_methods",key)
+        store.put("improvement_methods",key,{**method,"recipes":_recipe_list(task,metrics,method.get("recipes",[]))})
+
+
+def record_method(store, task, strategy, succeeded, attempts, metrics, *, admit_recipe=True):
+    key = digest([task.features, strategy])
+    historic = store.get("improvement_methods", key, {"evaluation_results": []})
+    previous = historic["evaluation_results"][-29:]
+    previous.append({"task": task.key, "success": bool(succeeded), "attempts": attempts, **metrics})
+    recipes = historic.get("recipes", [])
+    if succeeded and admit_recipe:
+        recipes=_recipe_list(task,metrics,recipes)
+    store.put("improvement_methods", key, {
+        "features": task.features, "applicable_problem_features": [task.features],
+        "strategy": strategy, "required_capabilities": metrics.get("used_skills", []),
+        "historical_success_rate": fmean(row["success"] for row in previous),
+        "historical_cost": fmean(row["attempts"] for row in previous), "evaluation_results": previous,
+        "recipes": recipes,
+    })
+    return key
+
+
+def reusable_recipes(store, task, skills):
+    from ..dsl import validate
+    from .recipe_origin import inspect
+
+    matches = [recipe for _, method in store.rows("improvement_methods", 30, features=task.features)
+               for recipe in method.get("recipes", []) if recipe["task"] != task.key]
+    valid = []
+    for recipe in sorted(matches, key=lambda row: (not bool(row.get("reused")), -row.get("score", 0), row.get("steps") or 0)):
+        ast = recipe["ast"]
+        try:
+            validate({**program(task, ast), "output_type": ast["type"]}, skills)
+        except ValueError:
+            continue
+        # A proven overlap is blocked even for ordinary reuse. Unknown
+        # legacy origins remain operational, not transfer evidence.
+        if inspect(store,task,ast)[0] not in {"overlap","invalid"} and ast not in valid:
+            valid.append(ast)
+    return valid[:8]
+
+
+def policy_sample(store, task_key, values, fallback):
+    """Return the bounded value and what actually happened, not just a default number."""
+    from math import isfinite
+    policy, field, _ = POLICY_SLOTS[task_key]
+    genome = store.genome()
+    key = genome.get(policy, {}).get(field)
+    receipt = {"slot": task_key, "skill_id": key, "genome": genome["genome_id"]}
+    if not key:
+        return fallback, {**receipt, "status": "unconfigured"}
+    try:
+        if key not in genome["inherited_skill_ids"]:
+            raise ValueError("policy skill is not inherited")
+        inherited = {skill_id: store.get("skills", skill_id)["executable_representation"]
+                     for skill_id in genome["inherited_skill_ids"]}
+        value, steps = execute(inherited[key], values, inherited)
+        if task_key in BOOLEAN_POLICIES:
+            if type(value) is not bool:
+                raise ValueError("policy emitted invalid gate")
+            value=float(value)
+        if type(value) not in (int, float) or not isfinite(value):
+            raise ValueError("policy emitted invalid score")
+        score = max(0., min(1., value))
+        return score, {**receipt, "status": "evaluated", "score": score, "steps": steps}
+    except (ValueError, LookupError, ArithmeticError, TypeError, AttributeError) as exc:
+        return fallback, {**receipt, "status": "fallback", "reason": type(exc).__name__}
+
+
+def policy_value(store, task_key, values, fallback):
+    return policy_sample(store, task_key, values, fallback)[0]

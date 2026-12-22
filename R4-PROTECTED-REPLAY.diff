@@ -1,0 +1,234 @@
+--- a/START-R4-CITATION-SELECTION-JA.md
++++ b/START-R4-CITATION-SELECTION-JA.md
+@@ -14,3 +14,8 @@
+ 
+ 診断ファイルにはモデルの選択IDや引用原文を含むため、公開共有前に確認してください。
+ 通常GUIで稼働を続ける場合は、同梱の `Start-R4-Citation-Diagnostics.ps1` を新規展開先で起動でき、別プロファイルを作成します（その経路は許可した公開提供元を使います）。
++
++## ReplayFix
++既存の学習用資料専用モードに合わせ、停止済みの元試行から既登録の公開鍵設定を読み、送信記録を複製先へ読み取り専用で複製する。
++複製側で新規の空の学習資料受領箱を使い、外部評価者・元の受領箱・秘密鍵・評価資料を使用しない。元DBと元送信記録のSHA-256を照合する。
++`R4_RETAINED_TRAINING_BOUNDARY_PRESERVED` が保護の維持を示す。送信履歴や停止条件を検証できない場合は推論を実行しない。合成モードは別試験。
+--- a/tests/test_r4_citation_selection.py
++++ b/tests/test_r4_citation_selection.py
+@@ -126,7 +126,7 @@
+         runner["clone"](source,target)
+     wal.unlink()
+     before=source.read_bytes()
+-    assert runner["clone"](source,target)==runner["sha"](source)
++    assert runner["clone"](source,target)==({source:runner["sha"](source)},None)
+     with sqlite3.connect(target) as db:
+         db.execute("DELETE FROM operational")
+     assert source.read_bytes()==before
+@@ -180,3 +180,83 @@
+         finally:
+             await app.close()
+     asyncio.run(run())
++
++
++def test_retained_protected_launch_preserves_pin_and_capture_through_real_request(tmp_path, monkeypatch, capsys):
++    import runpy
++    import sqlite3
++    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++    from eva.intelligence.registry import Registry
++
++    runner=runpy.run_path(str(Path(__file__).resolve().parents[1]/"work"/"EVA"/"Replay-R4-Citation.py"))
++    source=tmp_path/"stopped"
++    target=tmp_path/"replay"
++    source.mkdir()
++    target.mkdir()
++    pin=Ed25519PrivateKey.generate().public_key().public_bytes_raw().hex()
++
++    async def prepare():
++        daily=Daily(source,protected_training_inbox=source/"original-inbox",evaluation_signer=pin,fresh_profile=True)
++        app=EVA(source/"eva.db",source/"experiments",daily=daily)
++        try:
++            daily.configure(app)
++            row=runner["fixture"](app,daily)
++            row={**row,"id":runner["SESSION"]}
++            row=session.record(app.store,row,"technical_failure",phase="reason",
++                               status="prompt_budget_exceeded",diagnostics=[
++                                   {"error":"PromptBudgetExceeded","failure_stage":"before_http_context_fit",
++                                    "wire_max_tokens":None,"fit_reasons":["protected_input_and_generation_floor_exceed_context"],
++                                    "context_length":8192,"model":MODEL}])
++            assert session._daily_fit_retry(app,row)
++            with daily.wire.db:
++                daily.wire.db.execute("UPDATE coverage SET calls=3")
++        finally:
++            await app.close()
++
++    asyncio.run(prepare())
++    # The exact preserved trace is required, not a blank substitute.
++    wire=source/"evaluation-wire.sqlite"
++    temporary=source/"held-wire.sqlite"
++    wire.rename(temporary)
++    with pytest.raises(ValueError,match="WIRE_CAPTURE_MISSING"):
++        runner["clone"](source/"eva.db",target/"eva.db")
++    temporary.rename(wire)
++    hashes,marker=runner["clone"](source/"eva.db",target/"eva.db")
++    assert marker["training_signer"]==pin and len(hashes)==2
++
++    def mock(request):
++        if request.method=="GET":
++            return httpx.Response(200,json={"data":[{"id":MODEL,"context_length":8192}]})
++        body=json.loads(request.content)
++        pkt=json.loads(body["messages"][-1]["content"])
++        if pkt.get("budget_phase")=="select":
++            result={"action":"defer"}
++        else:
++            result=assessment("defer",source=pkt["sources"][0]["quote_spans"][0]["id"])
++            result.pop("quote")
++        return httpx.Response(200,json={"choices":[{"message":{"content":json.dumps(result)},
++                                                    "finish_reason":"stop"}]})
++
++    original_refresh=Registry.refresh
++    async def refresh(self):
++        self.transports[LAMQ]=httpx.MockTransport(mock)
++        return await original_refresh(self)
++
++    monkeypatch.setattr(Registry,"refresh",refresh)
++    monkeypatch.setenv(citation_diagnostics.FLAG,"1")
++    asyncio.run(runner["run"](target,previous=True,marker=marker))
++    log=capsys.readouterr().out
++    assert "R4_RETAINED_TRAINING_BOUNDARY_PRESERVED" in log
++    end=json.loads(next(l for l in log.splitlines() if l.startswith("{")))
++    assert end["citation"]=="span_selected" and end["submitted_span"] in end["sent_span_ids"]
++    assert not list((target/"replay-empty-training").iterdir())
++    assert not (source/"original-inbox").exists()
++    runner["retained_digest_matches"](hashes)
++    with sqlite3.connect(target/"evaluation-wire.sqlite") as copy:
++        assert copy.execute("SELECT calls FROM coverage").fetchone()[0]>3
++
++    other=tmp_path/"wrong-pin"
++    other.mkdir()
++    _,marker=runner["clone"](source/"eva.db",other/"eva.db")
++    with pytest.raises(PermissionError,match="同じ署名公開鍵"):
++        asyncio.run(runner["run"](other,previous=True,marker={**marker,"training_signer":"a"*64}))
+--- a/work/EVA/Replay-R4-Citation.py
++++ b/work/EVA/Replay-R4-Citation.py
+@@ -6,6 +6,8 @@
+ import os
+ from pathlib import Path
+ import sqlite3
++import re
++from contextlib import closing
+ import tempfile
+ 
+ from eva.app import EVA
+@@ -25,19 +27,29 @@
+         return hashlib.file_digest(f, "sha256").hexdigest()
+ 
+ 
++def check_quiescent(source):
++    wal=source.with_name(source.name+"-wal")
++    if wal.exists() and wal.stat().st_size:
++        raise ValueError("R4_RETAINED_PROFILE_WAL_PRESENT")
++
++
++def retained_digest_matches(hashes):
++    for filename,expected in hashes.items():
++        check_quiescent(filename)
++        if sha(filename)!=expected:
++            raise ValueError("R4_RETAINED_PROFILE_CHANGED")
++
++
+ def clone(source, target):
+     if not source.is_file():
+         raise ValueError("R4_RETAINED_PROFILE_NOT_FOUND")
+     status = public_lane.read(source.with_name("daily-status.json"))
+-    if status.get("stage") != "stopped":
++    if status.get("stage") != "stopped" or source.with_name("eva.lock").exists():
+         raise ValueError("R4_RETAINED_PROFILE_NOT_CONFIRMED_STOPPED")
+-    def no_wal():
+-        wal = source.with_name("eva.db-wal")
+-        if wal.exists() and wal.stat().st_size:
+-            raise ValueError("R4_RETAINED_PROFILE_WAL_PRESENT")
+-    no_wal()
+-    before = sha(source)
+-    with sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True) as src:
++    check_quiescent(source)
++    before={source:sha(source)}
++    marker=None
++    with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as src:
+         original = src.execute("SELECT body FROM operational WHERE id=?", (SESSION,)).fetchone()
+         if not original:
+             raise ValueError("R4_RETAINED_SESSION_NOT_FOUND")
+@@ -46,12 +58,35 @@
+             raise ValueError("R4_RETAINED_SESSION_NOT_AT_BEFORE_RETRY")
+         if row.get("pending") or row.get("inference_inflight"):
+             raise ValueError("R4_RETAINED_SESSION_PENDING")
+-        with sqlite3.connect(target) as dst:
++        protected=src.execute("SELECT body FROM operational WHERE id=?",
++                               ("daily-protected-training-profile",)).fetchone()
++        if protected:
++            marker=json.loads(protected[0])
++            if (type(marker) is not dict or set(marker)!={"format","training_signer"}
++                    or marker["format"]!="eva-daily-protected-training-profile/1"
++                    or type(marker["training_signer"]) is not str
++                    or not re.fullmatch(r"[a-f0-9]{64}",marker["training_signer"])):
++                raise ValueError("R4_RETAINED_TRAINING_PIN_INVALID")
++            wire=source.with_name("evaluation-wire.sqlite")
++            if not wire.is_file() or wire.is_symlink():
++                raise ValueError("R4_RETAINED_WIRE_CAPTURE_MISSING")
++            check_quiescent(wire)
++            before[wire]=sha(wire)
++            with closing(sqlite3.connect(wire.as_uri()+"?mode=ro&immutable=1",uri=True)) as src_wire:
++                with closing(sqlite3.connect(target.with_name(wire.name))) as dst_wire:
++                    src_wire.backup(dst_wire)
++        with closing(sqlite3.connect(target)) as dst:
+             src.backup(dst)
+-    no_wal()
+-    if sha(source) != before:
+-        raise ValueError("R4_RETAINED_PROFILE_CHANGED")
+-    return before
++    retained_digest_matches(before)
++    return before,marker
++
++
++def replay_daily(directory, marker):
++    if marker is None:
++        return Daily(directory)
++    inbox=directory/"replay-empty-training"
++    inbox.mkdir()
++    return Daily(directory, protected_training_inbox=inbox, evaluation_signer=marker["training_signer"])
+ 
+ 
+ def fixture(app, daily):
+@@ -70,11 +105,16 @@
+     return session.new(app,research_origin.event_seed(app.store,key,event))
+ 
+ 
+-async def run(directory, *, previous):
+-    daily = Daily(directory)
++async def run(directory, *, previous, marker=None):
++    daily = replay_daily(directory,marker)
+     app = EVA(directory/"eva.db", directory/"experiments", daily=daily)
+     try:
+         daily.configure(app)
++        if marker is not None and (daily.wire is None or daily.wire.db is None
++                                   or app.registry.before_request != daily.wire.before_request):
++            raise ValueError("R4_RETAINED_WIRE_CAPTURE_UNAVAILABLE")
++        if marker is not None:
++            print("R4_RETAINED_TRAINING_BOUNDARY_PRESERVED",flush=True)
+         enabled=[(key,r.get("url")) for key,r in app.store.rows("intelligence_backends") if r.get("enabled")]
+         if enabled != [(LAMQ,URL)]:
+             raise ValueError("R4_REPLAY_REQUIRES_LOOPBACK_LAMQ_ONLY")
+@@ -122,15 +162,14 @@
+     print(f"EVA_R4_CITATION_LOG={directory/citation_diagnostics.FILENAME}",flush=True)
+     previous=args.mode=="retained"
+     try:
+-        before=clone(ORIGINAL,directory/"eva.db") if previous else None
++        before,marker=clone(ORIGINAL,directory/"eva.db") if previous else ({},None)
+         os.environ[citation_diagnostics.FLAG]="1"
+-        asyncio.run(run(directory,previous=previous))
++        asyncio.run(run(directory,previous=previous,marker=marker))
+     except (OSError,sqlite3.Error,ValueError) as exc:
+         raise SystemExit(str(exc)) from None
+     finally:
+         if previous and "before" in locals():
+-            if sha(ORIGINAL)!=before:
+-                raise SystemExit("R4_RETAINED_PROFILE_CHANGED")
++            retained_digest_matches(before)
+             print("R4_RETAINED_DB_SHA256_UNCHANGED",flush=True)
+ 
+ 

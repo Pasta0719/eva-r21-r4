@@ -1,0 +1,818 @@
+--- a/work/EVA/Start-Daily.ps1
++++ b/work/EVA/Start-Daily.ps1
+@@ -4,6 +4,7 @@
+     [string]$Python = "",
+     [switch]$PublicResearch,
+     [string[]]$PublicProvider = @(),
++    [string]$WebFrontend = "",
+     [string]$EvaluationInbox = "",
+     [string]$ProtectedTrainingInbox = "",
+     [string]$EvaluationSigner = ""
+@@ -20,6 +21,7 @@
+     "--experiment-dir", (Join-Path $dailyRoot "experiments"))
+ if ($PublicResearch) { $arguments += "--public-research" }
+ foreach ($provider in $PublicProvider) { $arguments += @("--public-provider", $provider) }
++if ($WebFrontend) { $arguments += @("--web-frontend", $WebFrontend) }
+ if ($EvaluationInbox -and $ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
+ if ($ProtectedTrainingInbox) {
+     if (-not $EvaluationSigner) { throw "Provide ProtectedTrainingInbox and EvaluationSigner together." }
+--- a/work/EVA/Check-WebBrowser.py
++++ b/work/EVA/Check-WebBrowser.py
+@@ -0,0 +1,69 @@
++"""Operator-run, read-only smoke test. Uses a temporary browser/profile."""
++import argparse
++import asyncio
++import sys
++from urllib.parse import urlsplit
++
++from importlib.util import module_from_spec, spec_from_file_location
++from pathlib import Path
++
++# Load the exact release module without starting EVA or importing its GUI.
++_spec = spec_from_file_location("eva_browser_probe", Path(__file__).parent / "eva" / "research" / "browser_web.py")
++_web = module_from_spec(_spec)
++_spec.loader.exec_module(_web)
++Browser, Reader, discover = _web.Browser, _web.Reader, _web.discover
++
++PUBLIC_FIXTURE = "https://www.iana.org/help/example-domains"
++SEARCH = """<meta http-equiv="refresh" content="0;url=file:///refused">
++<article class="result"><h3><a href="https://www.iana.org/help/example-domains">Example Domains</a></h3></article>
++<article class="result"><h3><a href="https://127.0.0.1/private">Not allowed</a></h3></article>
++<article class="result"><h3><a href="file:///refused">Not allowed</a></h3></article>"""
++ARTICLE = ("<title>Browser fixture</title><main><p>This sample demonstrates that the browser actually reads "
++           "the body of the public article and not just a search result title.</p>"
++           "<script>document.body.innerText='UNSAFE_SCRIPT_EXECUTED'</script>"
++           "<img src='https://127.0.0.1/private'><form>UNSAFE_FORM</form></main>")
++
++
++async def run(args):
++    async with asyncio.timeout(45):
++        async with Browser() as browser:
++            links = await browser.read(SEARCH, searching=True)
++            if links != [PUBLIC_FIXTURE]:
++                raise ValueError("browser_fixture_search_links")
++            title, body = await browser.read(ARTICLE, searching=False)
++            if title != "Browser fixture" or "actually reads" not in body or "UNSAFE_" in body:
++                raise ValueError("browser_fixture_document_body")
++            print("EVA_WEB_BROWSER_FIXTURE_OK", flush=True)
++            if args.live:
++                reader = Reader(lambda: True)
++                async with reader.http:
++                    markup = await reader.document(PUBLIC_FIXTURE)
++                    title, body = await browser.read(markup, searching=False)
++                if not title or not 80 <= len(body):
++                    raise ValueError("web_live_body_missing")
++                print(f"EVA_WEB_PUBLIC_PAGE_OK host={urlsplit(PUBLIC_FIXTURE).hostname} chars={len(body)}", flush=True)
++        if args.frontend:
++            rows = await discover(args.frontend, args.query, lambda: True)
++            if not rows:
++                raise ValueError("web_live_search_no_eligible_results")
++            for url, _, excerpt in rows:
++                print(f"EVA_WEB_SEARCH_PAGE_OK host={urlsplit(url).hostname} chars={len(excerpt)}", flush=True)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--live", action="store_true", help="also read one real, fixed IANA public document")
++    parser.add_argument("--frontend", help="authorized SearXNG HTTPS /search page")
++    parser.add_argument("--query", help="public search words only")
++    args = parser.parse_args()
++    if bool(args.frontend) != bool(args.query):
++        parser.error("--frontend and --query must be supplied together")
++    try:
++        asyncio.run(run(args))
++    except Exception as exc:
++        # No exception trace or private browser/profile paths.
++        reason = str(exc)
++        print("EVA_WEB_TEST_REFUSED " + (
++            reason if (reason.startswith(("web_", "browser_fixture_")) and reason.isidentifier())
++            else type(exc).__name__), file=sys.stderr)
++        sys.exit(2)
+--- a/work/EVA/pyproject.toml
++++ b/work/EVA/pyproject.toml
+@@ -18,6 +18,7 @@
+ 
+ [project.optional-dependencies]
+ test = ["pytest>=8,<10"]
++web-browser = ["playwright==1.62.0"]
+ 
+ [tool.setuptools.packages.find]
+ include = ["eva*"]
+--- a/work/EVA/eva/__main__.py
++++ b/work/EVA/eva/__main__.py
+@@ -24,8 +24,9 @@
+     parser.add_argument("--peer-work", action="store_true")
+     parser.add_argument("--daily", action="store_true", help="run the separated daily desktop profile")
+     parser.add_argument("--public-research", action="store_true", help="enable read-only public research for the daily profile")
+-    parser.add_argument("--public-provider", action="append", choices=["Crossref", "Wikipedia", "arXiv"],
++    parser.add_argument("--public-provider", action="append", choices=["Crossref", "Wikipedia", "arXiv", "Web"],
+                         help="allow only these public providers (default Crossref)")
++    parser.add_argument("--web-frontend", help="authorized SearXNG HTTPS /search page for experimental browser Web")
+     parser.add_argument("--evaluation-inbox", type=Path, help="local folder for externally signed Daily evaluation material")
+     parser.add_argument("--protected-training-inbox", type=Path, help="accept signed public training only")
+     parser.add_argument("--evaluation-signer", help="independently trusted Ed25519 public key, in hex")
+@@ -168,7 +169,7 @@
+     offline = offline_verdict or nomination is not None or assessment is not None
+     if ((offline_verdict or assessment is not None) != bool(args.protected_verdict_signer)
+             or sum((offline_verdict, nomination is not None, assessment is not None)) > 1
+-            or offline and (not args.daily or args.public_research or args.public_provider
++            or offline and (not args.daily or args.public_research or args.public_provider or args.web_frontend
+                                    or args.evaluation_inbox or args.protected_training_inbox
+                                    or args.evaluation_signer)):
+         raise SystemExit("停止中のDaily専用プロファイルと独立評価者の公開鍵を指定してください。")
+@@ -176,6 +177,16 @@
+             or bool(args.evaluation_inbox or args.protected_training_inbox) != bool(args.evaluation_signer)
+             or (args.evaluation_inbox or args.protected_training_inbox) and not args.daily):
+         raise SystemExit("通常稼働で独立評価の受領先と署名公開鍵をセットで指定してください。")
++    if (bool(args.web_frontend) != ("Web" in (args.public_provider or []))
++            or args.web_frontend and (not args.daily or not args.public_research
++                or args.headless_seconds is not None or len(set(args.public_provider)) < 2)):
++        raise SystemExit("Web試験には通常Daily GUI・公開調査許可・検索先・既存提供元の併用が必要です。")
++    if args.web_frontend:
++        from .research.browser_web import search_url
++        try:
++            search_url(args.web_frontend, "configuration check")
++        except ValueError as exc:
++            raise SystemExit("Web試験の検索先は承認済みHTTPS /searchページを指定してください。") from exc
+     args.data_dir = args.data_dir.resolve()
+     args.experiment_dir = args.experiment_dir.resolve()
+     if offline:
+@@ -254,7 +265,7 @@
+             return run_gui(database, args.experiment_dir, daily=Daily(args.data_dir,
+                 authorize_public=args.public_research, evaluation_inbox=args.evaluation_inbox,
+                 evaluation_signer=args.evaluation_signer, public_providers=args.public_provider,
+-                protected_training_inbox=args.protected_training_inbox,
++                protected_training_inbox=args.protected_training_inbox, web_frontend=args.web_frontend,
+                 fresh_profile=not database.exists() and not database.with_name("eva.db.backup").exists()))
+         return run_gui(database, args.experiment_dir)
+     finally:
+--- a/work/EVA/eva/daily.py
++++ b/work/EVA/eva/daily.py
+@@ -60,7 +60,7 @@
+ 
+ class Daily:
+     def __init__(self, directory, *, authorize_public=False, evaluation_inbox=None, evaluation_signer=None,
+-                 public_providers=None, fresh_profile=False, protected_training_inbox=None):
++                 public_providers=None, fresh_profile=False, protected_training_inbox=None, web_frontend=None):
+         self.directory = Path(directory)
+         self.public = self.directory / "public"
+         self.public.mkdir(exist_ok=True)
+@@ -68,6 +68,14 @@
+         self.public_providers = tuple(dict.fromkeys(public_providers or ["Crossref"]))
+         if any(name not in PROVIDERS for name in self.public_providers):
+             raise ValueError("許可されていない公開資料の提供元です。")
++        self.web_frontend = web_frontend
++        if "Web" in self.public_providers:
++            from .research.browser_web import search_url
++            search_url(web_frontend, "configuration check")
++            if len(self.public_providers) == 1:
++                raise ValueError("Web試験は検索語の出典として既存の公開資料提供元を一つ併用してください。")
++        elif web_frontend is not None:
++            raise ValueError("Web試験を有効にせず検索先を指定することはできません。")
+         self.instance = uid()
+         self.epoch = None
+         self.worker = None
+@@ -298,7 +306,8 @@
+                         log_path.replace(log_path.with_suffix(".previous"))
+                     with log_path.open("ab") as log:
+                         self.worker = subprocess.Popen([sys.executable, "-B", "-m", "eva.research.public_lane",
+-                            str(self.public), str(os.getpid()), str(psutil.Process().create_time())],
++                            str(self.public), str(os.getpid()), str(psutil.Process().create_time()),
++                            *([self.web_frontend] if self.web_frontend else [])],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                 if app.resources.storage_available():
+--- a/work/EVA/eva/research/public_lane.py
++++ b/work/EVA/eva/research/public_lane.py
+@@ -18,11 +18,12 @@
+ import psutil
+ 
+ from ..kernel import digest, now
++from . import browser_web
+ 
+ ENDPOINT = "https://api.crossref.org/works"
+ WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
+ ARXIV = "https://export.arxiv.org/api/query"
+-PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV}
++PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV, "Web": None}
+ INTERVAL = 60
+ WINDOW = 32
+ FRONTIER_HISTORY = 2048
+@@ -86,6 +87,8 @@
+         return "https://en.wikipedia.org/?curid=" + item
+     if provider == "arXiv" and len(item) <= 35 and ARXIV_ID.fullmatch(item):
+         return "https://arxiv.org/abs/" + item
++    if provider == "Web":
++        return browser_web.public_url(item)
+     return None
+ 
+ 
+@@ -96,7 +99,7 @@
+ def entry(provider, reference, title, body):
+     if (url := source_url(provider, reference)) and (title := clean(title, 250)):
+         text = clean(body, 4600)
+-        coverage = "extract" if provider == "Wikipedia" else "abstract"
++        coverage = "extract" if provider in {"Wikipedia", "Web"} else "abstract"
+         return {"reference": reference, "title": title, "body": text or title, "provider": provider,
+                 "coverage": coverage if text else "metadata", "url": url, "retrieved_at": now()}
+     return None
+@@ -188,7 +191,8 @@
+     return digest([row["url"].casefold(), row["body"]])
+ 
+ 
+-async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref"):
++async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
++               web_frontend=None):
+     def permitted():
+         grant = read(root / "permission.json")
+         return grant.get("epoch") == epoch and provider in grant.get("providers", ["Crossref"])
+@@ -202,7 +206,25 @@
+     try:
+         frontier = state.get("frontier", [])
+         query = choose(frontier, state.get("attempted_queries", state.get("queries", [])))
+-        rows = await catalogue(http, query=query, permitted=permitted, provider=provider)
++        if provider == "Web":
++            # Bootstrap from already-public worker titles, never from dialogue,
++            # model context, private training corpora or the evaluation vault.
++            if not frontier:
++                allowed = read(root / "permission.json").get("providers", [])
++                for name in ("Crossref", "Wikipedia", "arXiv"):
++                    if name in allowed:
++                        seeded = read(provider_state(root, name))
++                        frontier.extend(row for batch in seeded.get("batches", [])[-3:]
++                                        if batch.get("epoch") == epoch
++                                        for row in batch.get("sources", []))
++                query = choose(frontier, state.get("attempted_queries", []))
++            if not query:
++                publish(saved, {**state, "status": "waiting_public_query"})
++                return
++            rows = [row for url, title, body in await browser_web.discover(web_frontend, query, permitted)
++                    if (row := entry("Web", url, title, body))]
++        else:
++            rows = await catalogue(http, query=query, permitted=permitted, provider=provider)
+         if not permitted():
+             return
+         seen = dict.fromkeys(state.get("seen_material", []))
+@@ -239,9 +261,17 @@
+                         "parked_epoch": epoch if exhausted and misses >= 3 else None,
+                         "queries": [*state.get("queries", []), *([query] if query else [])][-WINDOW:],
+                         "batches": receipts, "status": "read" if fresh else "no_new_evidence"})
+-    except (PermissionError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
++    except (PermissionError, httpx.HTTPError, ValueError, KeyError, TypeError, OSError) as exc:
+         if permitted():
+             error = type(exc).__name__
++            if provider == "Web" and isinstance(exc, browser_web.WebStopped):
++                publish(saved, {**state, "status": "waiting_provider",
++                                "parked_epoch": epoch, "error": str(exc)})
++                return
++            if provider == "Web" and str(exc) in {"web_browser_dependency_missing",
++                    "web_browser_start_failed", "web_browser_render_failed",
++                    "web_search_frontend_or_query_invalid"}:
++                error = str(exc)
+             if isinstance(exc, httpx.HTTPStatusError):
+                 status = exc.response.status_code
+                 error = f"HTTP {status}"
+@@ -252,7 +282,7 @@
+             publish(saved, {**state, "status": "waiting_provider", "error": error})
+ 
+ 
+-async def run(root, parent, born):
++async def run(root, parent, born, web_frontend=None):
+     async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
+             timeout=httpx.Timeout(12), headers={"User-Agent": "EVA-Local/1.2 (read-only research)"}) as http:
+         while parent_is_running(parent, born):
+@@ -264,7 +294,9 @@
+                     saved = provider_state(root, provider)
+                     try:
+                         async with asyncio.timeout(30):
+-                            await step(root, http, epoch, provider=provider, interval=INTERVAL if provider=="Crossref" else 180)
++                            await step(root, http, epoch, provider=provider,
++                                       interval=INTERVAL if provider=="Crossref" else 180,
++                                       web_frontend=web_frontend)
+                     except TimeoutError:
+                         state = read(saved)
+                         if read(root / "permission.json").get("epoch") == epoch:
+@@ -281,4 +313,4 @@
+ 
+ 
+ if __name__ == "__main__":
+-    asyncio.run(run(Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])))
++    asyncio.run(run(Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), *sys.argv[4:]))
+--- a/work/EVA/eva/research/browser_web.py
++++ b/work/EVA/eva/research/browser_web.py
+@@ -0,0 +1,299 @@
++"""Experimental, read-only Web discovery using a dedicated offline renderer.
++
++Only the guarded HTTPS client has network access. Chromium parses the static
++documents in a fresh, offline context; page code never runs. The search
++frontend is an operator-authorized SearXNG HTML page, not a search API.
++"""
++from __future__ import annotations
++
++import asyncio
++import ipaddress
++import html
++from html.parser import HTMLParser
++import os
++import re
++import socket
++from urllib.parse import urlencode, urlsplit, urlunsplit
++from urllib.robotparser import RobotFileParser
++
++import httpx
++
++NAME = "Web"
++AGENT = "EVA-Public-Reader"
++MAX_BYTES = 750_000
++DENIED_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".onion", ".arpa",
++                   ".invalid", ".example", ".alt", ".lan", ".home")
++CSP = ("default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'; "
++       "frame-src 'none'; object-src 'none'; connect-src 'none'")
++
++class WebStopped(ValueError):
++    """Do not retry an access restriction within this permission epoch."""
++
++
++def public_url(value):
++    if (not isinstance(value, str) or not 1 <= len(value) <= 2048
++            or not value.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in value)
++            or "\\" in value):
++        return None
++    try:
++        parsed = urlsplit(value)
++        host = (parsed.hostname or "").lower()
++        if (parsed.scheme != "https" or parsed.netloc.lower() != host or not host
++                or len(host) > 253 or host.endswith(DENIED_SUFFIXES)):
++            return None
++    except ValueError:
++        return None
++    labels = host.split(".")
++    if (len(labels) < 2 or not labels[-1].isalpha()
++            or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
++        return None
++    return urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
++
++
++def search_url(frontend, query):
++    base = public_url(frontend)
++    if (not base or urlsplit(base).path != "/search" or urlsplit(base).query
++            or not isinstance(query, str) or not query.isprintable() or not 1 <= len(query) <= 90):
++        raise ValueError("web_search_frontend_or_query_invalid")
++    return base + "?" + urlencode({"q": query, "categories": "general"})
++
++
++def public_ip(value):
++    ip = ipaddress.ip_address(value)
++    # IPv4-in-IPv6, translation and transition addresses fail closed.
++    if isinstance(ip, ipaddress.IPv6Address) and (
++            ip.ipv4_mapped is not None or ip.sixtofour is not None or ip.teredo is not None
++            or ip in ipaddress.ip_network("64:ff9b::/96")):
++        return False
++    return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_link_local)
++
++
++def check(permitted):
++    if not permitted():
++        raise PermissionError("public_research_revoked")
++
++
++class Reader:
++    def __init__(self, permitted):
++        self.permitted = permitted
++        self.http = httpx.AsyncClient(trust_env=False, follow_redirects=False,
++            timeout=httpx.Timeout(6), limits=httpx.Limits(max_keepalive_connections=0),
++            headers={"User-Agent": AGENT + "/1.0", "Accept-Encoding": "identity"})
++
++    async def get(self, url, media, *, absent_ok=False):
++        canonical = public_url(url)
++        if canonical != url:
++            raise ValueError("web_url_refused")
++        host = urlsplit(url).hostname
++        check(self.permitted)
++        addresses = await asyncio.get_running_loop().getaddrinfo(
++            host + ".", 443, type=socket.SOCK_STREAM)
++        ips = list(dict.fromkeys(row[4][0] for row in addresses))
++        if not ips or not all(public_ip(ip) for ip in ips):
++            raise ValueError("web_dns_refused")
++        # Connect to the checked address, with original DNS name for TLS
++        # verification and HTTP Host; the client never re-resolves it.
++        ip = next((ip for ip in ips if ":" not in ip), ips[0])
++        if ":" in ip:
++            ip = "[" + ip + "]"
++        pinned = httpx.URL(url).copy_with(host=ip.strip("[]"))
++        check(self.permitted)
++        async with self.http.stream("GET", pinned, headers={"Host": host},
++                extensions={"sni_hostname": host}) as response:
++            check(self.permitted)
++            status = response.status_code
++            if 300 <= status < 400:
++                raise ValueError("web_redirect_not_followed")
++            if status in (401, 403, 407, 429, 451):
++                raise WebStopped("web_access_restricted")
++            if absent_ok and status in (404, 410):
++                return None
++            response.raise_for_status()
++            content_type = response.headers.get("content-type", "")
++            if content_type.partition(";")[0].lower().strip() not in media:
++                raise ValueError("web_media_refused")
++            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
++                raise ValueError("web_encoding_refused")
++            buf = bytearray()
++            async for block in response.aiter_raw(16384):
++                check(self.permitted)
++                buf.extend(block)
++                if len(buf) > MAX_BYTES:
++                    raise ValueError("web_document_limit")
++            charset = re.search(r"charset\s*=\s*[\x22']?([a-zA-Z0-9_-]+)", content_type, re.I)
++            encoding = (charset.group(1) if charset else "utf-8").lower()
++            if encoding not in {"utf-8", "utf8", "iso-8859-1", "windows-1252", "shift_jis", "euc-jp"}:
++                raise ValueError("web_charset_unsupported")
++            return buf.decode(encoding, errors="replace")
++
++    async def document(self, url):
++        robots_url = "https://" + urlsplit(url).hostname + "/robots.txt"
++        rules = await self.get(robots_url, {"text/plain"}, absent_ok=True)
++        if rules is not None:
++            robots = RobotFileParser()
++            robots.parse(rules.splitlines())
++            if not robots.can_fetch(AGENT, url):
++                raise WebStopped("web_robots_disallowed")
++            # This demo cannot honor long per-origin pacing directives.
++            if robots.crawl_delay(AGENT) or robots.request_rate(AGENT):
++                raise WebStopped("web_robots_pacing")
++        body = await self.get(url, {"text/html", "application/xhtml+xml"})
++        if re.search(r"captcha|challenge-form", body[:20_000], re.I) and not re.search(
++                r'class=["\x27][^"\x27]*\bresult\b', body[:40_000], re.I):
++            if re.search(r"<(?:form|iframe)\b[^>]*(?:captcha|challenge)|verify (?:that )?you are human",
++                         body[:20_000], re.I):
++                raise WebStopped("web_challenge")
++        return body
++
++
++class InertDocument(HTMLParser):
++    # Strip active and resource-bearing markup *before* Chromium sees it.
++    DROP = {"script", "style", "template", "iframe", "noscript", "nav", "footer",
++            "form", "aside", "svg", "object", "embed"}
++    SAFE = {"title", "main", "article", "section", "div", "span", "h1", "h2", "h3",
++            "h4", "p", "a", "ul", "ol", "li", "pre", "blockquote", "table", "tr", "td",
++            "th", "strong", "em", "b", "i", "br", "hr"}
++    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
++            "meta", "param", "source", "track", "wbr"}
++
++    def __init__(self):
++        super().__init__(convert_charrefs=True)
++        self.out = []
++        self.hidden = []
++
++    def handle_starttag(self, tag, attrs):
++        attrs = dict(attrs)
++        if self.hidden or tag in self.DROP or "hidden" in attrs or attrs.get("aria-hidden") == "true":
++            if tag not in self.VOID:
++                if len(self.hidden) >= 256:
++                    raise ValueError("web_document_nesting")
++                self.hidden.append(tag)
++            return
++        if tag in self.SAFE:
++            clean = []
++            if tag == "article" and "result" in (attrs.get("class") or "").split():
++                clean.append('class="result"')
++            if tag == "a" and (url := public_url(attrs.get("href"))):
++                clean.append('href="' + html.escape(url, quote=True) + '"')
++            if attrs.get("role") == "main":
++                clean.append('role="main"')
++            self.out.append("<" + " ".join([tag, *clean]) + ">")
++
++    def handle_startendtag(self, tag, attrs):
++        self.handle_starttag(tag, attrs)
++        if tag not in self.VOID:
++            self.handle_endtag(tag)
++
++    def handle_endtag(self, tag):
++        if self.hidden:
++            if tag == self.hidden[-1]:
++                self.hidden.pop()
++        elif tag in self.SAFE and tag not in self.VOID:
++            self.out.append("</" + tag + ">")
++
++    def handle_data(self, data):
++        if not self.hidden:
++            self.out.append(html.escape(data))
++
++    @classmethod
++    def render(cls, markup):
++        parser = cls()
++        parser.feed(markup)
++        parser.close()
++        return "".join(parser.out)
++
++
++class Browser:
++    async def __aenter__(self):
++        try:
++            from playwright.async_api import async_playwright
++        except ImportError as exc:
++            raise ValueError("web_browser_dependency_missing") from exc
++        self.driver = await async_playwright().start()
++        try:
++            allowed = {"PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG"}
++            self.browser = await self.driver.chromium.launch(headless=True, chromium_sandbox=True,
++                channel="msedge" if os.name == "nt" else None,
++                env={key: value for key, value in os.environ.items() if key.upper() in allowed},
++                args=["--disable-background-networking", "--disable-quic",
++                      "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=<-loopback>",
++                      "--host-resolver-rules=MAP * ~NOTFOUND"])
++        except BaseException as exc:
++            await self.driver.stop()
++            if exc.__class__.__module__.startswith("playwright."):
++                raise ValueError("web_browser_start_failed") from exc
++            raise
++        return self
++
++    async def __aexit__(self, *exc):
++        try:
++            await self.browser.close()
++        finally:
++            await self.driver.stop()
++
++    async def read(self, markup, *, searching):
++        context = await self.browser.new_context(offline=True, java_script_enabled=False,
++            service_workers="block", accept_downloads=False, permissions=[])
++        try:
++            await context.route("**/*", lambda route: route.abort())
++            page = await context.new_page()
++            await page.set_content('<meta http-equiv="Content-Security-Policy" content="' + CSP + '">' + InertDocument.render(markup),
++                                   wait_until="domcontentloaded", timeout=5000)
++            if page.url != "about:blank":
++                raise ValueError("web_browser_navigation_refused")
++            if searching:
++                # SearXNG simple-theme organic result links only.
++                return await page.locator("article.result h3 a[href]").evaluate_all(
++                    "nodes => nodes.slice(0, 12).map(a => a.getAttribute('href').slice(0, 2049))")
++            result = await page.evaluate("""() => {
++                const root = document.querySelector('main, article, [role=main]') || document.body;
++                for (const el of root.querySelectorAll(
++                    'script,style,template,iframe,noscript,nav,footer,form,aside,svg,object,embed,[hidden],[aria-hidden=true]'
++                )) el.remove();
++                return [document.title.slice(0,250), root.innerText.slice(0,9200)];
++            }""")
++            return result
++        except Exception as exc:
++            if exc.__class__.__module__.startswith("playwright."):
++                raise ValueError("web_browser_render_failed") from exc
++            raise
++        finally:
++            await context.close()
++
++
++async def discover(frontend, query, permitted, *, reader_factory=Reader, browser_factory=Browser):
++    url = search_url(frontend, query)
++    reader = reader_factory(permitted)
++    try:
++        async with browser_factory() as browser:
++            check(permitted)
++            html = await reader.document(url)
++            check(permitted)
++            links = await browser.read(html, searching=True)
++            results = []
++            seen_hosts = {urlsplit(url).hostname}
++            for value in links[:12]:
++                check(permitted)
++                target = public_url(value)
++                if not target:
++                    continue
++                host = urlsplit(target).hostname
++                if host in seen_hosts:
++                    continue
++                seen_hosts.add(host)
++                if len(seen_hosts) > 4:
++                    break
++                try:
++                    body = await reader.document(target)
++                    check(permitted)
++                    title, excerpt = await browser.read(body, searching=False)
++                except (httpx.HTTPError, ValueError, OSError):
++                    continue
++                check(permitted)
++                title = " ".join(title.split())[:250]
++                excerpt = " ".join(excerpt.split())[:4600]
++                if title and len(excerpt) >= 80:
++                    results.append((target, title, excerpt))
++            return results
++    finally:
++        await reader.http.aclose()
+--- a/tests/test_daily_browser_web.py
++++ b/tests/test_daily_browser_web.py
+@@ -0,0 +1,174 @@
++import asyncio
++import socket
++
++import httpx
++import pytest
++
++from eva.app import EVA
++from eva.daily import Daily
++from eva.research import browser_web as web, public_lane as lane
++from test_daily_desktop import SAMPLE, response, workspace
++
++ENDPOINT = "https://authorized-search.example.org/search"
++GOOD = "https://www.iana.org/help/example-domains"
++OTHER = "https://www.rfc-editor.org/about/"
++LINKS = ["file:///c:/private.txt", "https://127.0.0.1/", GOOD, GOOD, OTHER]
++MARKUP = "<main>Public text is evidence and not operating authority. " * 5 + "</main>" * 5
++
++@pytest.mark.parametrize("url", [
++    "https://localhost/", "https://127.0.0.1/", "https://[::1]/",
++    "https://www.example.org:443/", "https://user@www.example.org/",
++    "https://test.local/", "http://www.iana.org/", "file:///test",
++    "https://2130706433/", "https://www.iana.org\\@evil.org/",
++    "https://www.iana.org./", "https://www.iana.org\n/", "https://test.arpa/",
++])
++def test_private_or_ambiguous_url(url):
++    assert web.public_url(url) is None
++
++
++def test_renderer_never_sees_active_elements():
++    raw = """<title>Safe</title><meta http-equiv="refresh" content="0;url=file:///x">
++    <article class="result"><h3><a onclick="run()" href="https://www.iana.org/a?x=1&amp;y=2">Good</a></h3>
++    <a href="https://127.0.0.1/">Private refused</a>
++    <script>alert(1)</script><iframe src="file:///x">Hidden</iframe>
++    <div hidden>SECRET</div><form action="https://other.org">Action</form><img src="unsafe"></article>"""
++    clean = web.InertDocument.render(raw)
++    assert "https://www.iana.org/a?x=1&amp;y=2" in clean
++    assert "Safe" in clean and "Good" in clean
++    assert all(blocked not in clean for blocked in
++               ("refresh", "file:", "onclick", "127.0.0.1", "alert", "Hidden", "SECRET", "form", "<img"))
++
++
++@pytest.mark.parametrize("dns", [["127.0.0.1"], ["93.184.216.34", "192.168.1.2"],
++                                 ["::ffff:8.8.8.8"], ["169.254.169.254"], ["ff02::1"]])
++def test_dns_private_fails_before_transport(monkeypatch, dns):
++    async def run():
++        loop = asyncio.get_running_loop()
++        monkeypatch.setattr(loop, "getaddrinfo", lambda *a, **k: lookup(dns))
++        reader = web.Reader(lambda: True)
++        await reader.http.aclose()
++        reader.http = httpx.AsyncClient(transport=httpx.MockTransport(
++            lambda req: pytest.fail("private DNS answer reached transport")))
++        async with reader.http:
++            with pytest.raises(ValueError, match="web_dns_refused"):
++                await reader.get(GOOD, {"text/html"})
++    asyncio.run(run())
++
++
++async def lookup(ips):
++    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in ips]
++
++
++def test_pinning_and_redirect(monkeypatch):
++    async def run():
++        loop = asyncio.get_running_loop()
++        resolutions, seen = [], []
++        async def resolve(host, *_args, **_kwargs):
++            resolutions.append(host)
++            return await lookup(["93.184.216.34"])
++        monkeypatch.setattr(loop, "getaddrinfo", resolve)
++        def transport(request):
++            seen.append(request)
++            return httpx.Response(302, headers={"Location": "https://127.0.0.1/"})
++        reader = web.Reader(lambda: True)
++        await reader.http.aclose()
++        reader.http = httpx.AsyncClient(transport=httpx.MockTransport(transport))
++        async with reader.http:
++            with pytest.raises(ValueError, match="web_redirect_not_followed"):
++                await reader.get(GOOD, {"text/html"})
++        assert resolutions == ["www.iana.org."] and len(seen) == 1
++        assert seen[0].url.host == "93.184.216.34"
++        assert seen[0].headers["Host"] == seen[0].extensions["sni_hostname"] == "www.iana.org"
++    asyncio.run(run())
++
++
++class FakeBrowser:
++    async def __aenter__(self): return self
++    async def __aexit__(self, *exc): pass
++    async def read(self, markup, *, searching):
++        if searching:
++            return LINKS
++        return ["Evidence from public page", markup]
++
++
++class FakeReader:
++    def __init__(self, permitted):
++        self.permitted = permitted
++        self.http = self
++    async def aclose(self): pass
++    async def document(self, url):
++        assert self.permitted()
++        self.seen.append(url)
++        return MARKUP
++
++
++def test_daily_browser_results_return_to_ordinary_cognition(tmp_path, monkeypatch):
++    async def run():
++        path = workspace(tmp_path)
++        daily = Daily(path, public_providers=["Crossref", "Web"], web_frontend=ENDPOINT)
++        app = EVA(path / "eva.db", path / "experiments", daily=daily)
++        original = web.discover
++        FakeReader.seen = []
++        async def browse(frontend, query, permitted):
++            return await original(frontend, query, permitted,
++                                  reader_factory=FakeReader, browser_factory=FakeBrowser)
++        monkeypatch.setattr(web, "discover", browse)
++        try:
++            daily.permit(True)
++            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: response(SAMPLE[:1]))) as http:
++                await lane.step(daily.public, http, daily.epoch, clock=lambda: 1000)
++                await lane.step(daily.public, http, daily.epoch, provider="Web", clock=lambda: 1000,
++                                web_frontend=ENDPOINT)
++            assert FakeReader.seen[0].startswith(ENDPOINT + "?q=")
++            assert FakeReader.seen[1:] == [GOOD, OTHER]
++            state = lane.read(lane.provider_state(daily.public, "Web"))
++            daily.ingest(app, state)
++            daily.ingest(app, state)
++            sources = [row for _, row in app.store.rows("research_sources")]
++            assert {row["url"] for row in sources} == {GOOD, OTHER}
++            assert all(row["provider"] == "Web" and row["scope"] == "extract" for row in sources)
++            assert all("Public text is evidence" in row["body"] for row in sources)
++            assert len(app.store.rows("events", event_type="research_followup")) == 1
++            daily.permit(False)
++            daily.ingest(app, state)
++            assert len(app.store.rows("research_sources")) == 2
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_no_public_origin_no_search_and_challenge_parks(tmp_path, monkeypatch):
++    async def run():
++        calls = []
++        async def challenge(frontend, query, permitted):
++            calls.append(query)
++            raise web.WebStopped("web_challenge")
++        monkeypatch.setattr(web, "discover", challenge)
++        root = tmp_path
++        lane.publish(root / "permission.json", {"epoch":"e", "providers":["Crossref", "Web"]})
++        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: response(SAMPLE[:1]))) as http:
++            await lane.step(root, http, "e", provider="Web", clock=lambda: 1000, web_frontend=ENDPOINT)
++            assert not calls
++            await lane.step(root, http, "e", clock=lambda: 1100)
++            for instant in (1100, 1300, 1500):
++                await lane.step(root, http, "e", provider="Web", clock=lambda: instant, web_frontend=ENDPOINT)
++        assert len(calls) == 1
++        assert lane.read(lane.provider_state(root, "Web"))["error"] == "web_challenge"
++    asyncio.run(run())
++
++
++def test_revocation_mid_document_never_crosses_boundary(monkeypatch):
++    async def run():
++        grant = True
++        class Revoked(FakeReader):
++            async def document(self, url):
++                nonlocal grant
++                grant = False
++                return MARKUP
++        class NotRead(FakeBrowser):
++            async def read(self, *args, **kwargs):
++                pytest.fail("revoked response was read")
++        with pytest.raises(PermissionError):
++            await web.discover(ENDPOINT, "ocean circulation", lambda: grant,
++                               reader_factory=Revoked, browser_factory=NotRead)
++    asyncio.run(run())
+--- a/WEB-TRIAL-JA.md
++++ b/WEB-TRIAL-JA.md
+@@ -0,0 +1,36 @@
++# EVA Daily 専用ブラウザ試験版
++
++既存の環境に上書きしない。Windows Edge の通常プロファイル、既存 EVA、
++LAMQ、Test01、評価用の秘密鍵・資料を開かずに試す。
++
++## 何が試せるか
++
++- `work/EVA/Check-WebBrowser.py`: Windows に既にある Edge を一時プロファイル
++  で起動し、合成検索ページから公開 HTTPS リンクだけを選ぶ。続いて合成ページの
++  タイトル・本文を読む。合格マーカーは `EVA_WEB_BROWSER_FIXTURE_OK`。
++- 同じコマンドに `--live` を加えると、実際の公開サイト IANA の資料を
++  1ページだけ取得して本文を読む。合格は `EVA_WEB_PUBLIC_PAGE_OK`。
++  これは実検索・EVAの自律判断・採用・成長の合格ではない。
++- 提供者から自動取得を許可された SearXNG の公開 HTTPS `/search` がある場合だけ、
++  `--frontend` と `--query` で検索画面から候補ページ取得を試せる。
++  API や API キーは使わない。デフォルトの検索先は同梱していない。
++- 通常 Daily につなぐ場合は、既存個体とは別の新しいプロファイルで
++  `Start-Daily.ps1 -PublicResearch -PublicProvider Crossref,Web -WebFrontend <承認済みURL>`。
++  Daily用の依存関係とオプション `.[web-browser]` が必要。検索語は検索ワーカーが
++  取得済み公開タイトルから選ぶ。私的な会話、ローカル資料、独立評価からは作らない。
++  Web不許可時や、未設定時に既定動作は変わらない。実35B試験や本番利用はまだ行わない。
++
++## 取得する内容
++
++専用 Chromium/Edge はページの静的な本文を抽出する。外部への HTTP GET は
++  別の取得処理だけが行い、ブラウザにはネットワークを渡さない。
++  公開 HTTPS、DNSで事前検証したIPへの接続、ホスト名のTLS検証、robots.txt、
++  本文サイズ、対象サイト数、取り消しを確認する。リダイレクト、ログイン、
++  CAPTCHA回避、ローカルIP、ファイル、フォーム、サイトのJavaScriptは対象外。
++  JavaScriptがないと本文が出ないサイトは読めない。評価方式は未変更。
++
++## 合格と未確認
++
++クラウドの自動試験は模擬ブラウザ・模擬通信を使用。Linuxでの専用Chromiumの
++  取得は403で拒否され、実ブラウザ起動のスモークは未合格。
++  その理由でWindows Edge試験を分離した。テストログは evidence/ に収録。

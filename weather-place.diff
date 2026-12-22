@@ -1,0 +1,483 @@
+diff --git a/WEATHER-PLACE-RESULTS-JA.md b/WEATHER-PLACE-RESULTS-JA.md
+new file mode 100644
+index 0000000..ba72866
+--- /dev/null
++++ b/WEATHER-PLACE-RESULTS-JA.md
+@@ -0,0 +1,13 @@
++# 天気の地名照合の検証
++
++基点の EVA-R21-Daily-Desktop-MicRecognition.zip は SHA-256 8778717e1bb805a090152b863ba4f4cb7c33e7109b3d212c287aadc73843d2da で照合し、別フォルダーへ展開しました。
++
++修正前は、報告の一文から地名を抽出できず、「東京都練馬区」も区域表の完全一致検索で見つかりませんでした。修正版では天気を示す語の前後を読み、気象庁の市区町村コードから都道府県と正式な自治体名の組を索引に登録します。複数候補が一致しないときや組み合わせが存在しないときは、予報を取得する前に確認します。 [気象庁の区域表](https://www.jma.go.jp/bosai/common/const/area.json)
++
++通常会話の回帰では、一文での依頼、聞き返し後の回答、場所を引き継いだ明後日の予報、川口市、東京都と広島県の府中市を試しました。都道府県を伴わない「府中市」、埼玉県と練馬区の不一致、複数地名が矛盾する依頼では、予報の取得が起きないことも確認しました。
++
++Windowsでは合成WAVをマイクストリームへ渡し、同じKotoba-Whisperと気象庁の実予報で、報告の一文が聞き返しなしで進むことと「明日の天気は？」→「東京都練馬区」の両方を確認しました。東京都府中市と広島県府中市は、音声認識後にそれぞれ別の予報を取得しました。単独の「府中市」の合成音声は認識器が「不中止」としたため、同名の判定そのものは正確な文字入力を用い、実際の区域表に照合して予報を取得しないことを確認しました。物理マイクは未使用です。
++
++回帰試験は70件合格です。PowerShell 5.1で新しい起動コマンドの構文を確認しました。
++
++基点の音声モデル、録音、読み上げの構成は同一です。既存EVAの保存先・LAMQ・Test01への書き込みはありません。証拠、実行コマンド、回答と出典のログは evidence/weather-place にあります。
+diff --git a/WEATHER-PLACE-START-JA.md b/WEATHER-PLACE-START-JA.md
+new file mode 100644
+index 0000000..6960598
+--- /dev/null
++++ b/WEATHER-PLACE-START-JA.md
+@@ -0,0 +1,41 @@
++# EVAの天気・地名修正版を起動する
++
++ZIPと同名のSHA-256ファイルをDownloadsに置きます。既存LAMQを通常どおり起動し、Windows PowerShell 5.1に次のブロックを貼り付けます。Python 3.12とEdgeを使用します。前版の標準手順で取得した同じ日本語モデルがあれば、読み取り専用で再利用できます。
++
++~~~powershell
++$zip = Join-Path $env:USERPROFILE 'Downloads\EVA-R21-Daily-Desktop-WeatherPlace.zip'
++$sha = [IO.Path]::ChangeExtension($zip, '.sha256')
++$expected = ((Get-Content -LiteralPath $sha -TotalCount 1 -ErrorAction Stop).Trim() -split '\s+')[0]
++if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
++    throw 'ZIPのSHA-256が一致しません。'
++}
++$documents = Join-Path $env:USERPROFILE 'Documents'
++$dest = Join-Path $documents ('EVA-WeatherPlace-' + [guid]::NewGuid().ToString('N').Substring(0,8))
++Expand-Archive -LiteralPath $zip -DestinationPath $dest
++$app = Join-Path $dest 'work\EVA'
++& powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $app 'Setup-Daily.ps1') -WebBrowser
++if ($LASTEXITCODE -ne 0) { throw 'EVAのセットアップが完了しませんでした。' }
++$python = Join-Path $app '.venv\Scripts\python.exe'
++$model = $null
++foreach ($old in (Get-ChildItem -LiteralPath $documents -Directory -Filter 'EVA-MicRecognition-*' | Sort-Object LastWriteTime -Descending)) {
++    $candidate = Join-Path $old.FullName 'work\EVA\models\kotoba-ja'
++    $weights = Join-Path $candidate 'model.bin'
++    if ((Test-Path -LiteralPath $weights -PathType Leaf) -and
++        (Get-FileHash -LiteralPath $weights -Algorithm SHA256).Hash -eq '60d2bc2e33de9d43f2745be09caefe1161acab670f6796d4a750d8d848382b36') {
++        $model = $candidate
++        break
++    }
++}
++if (-not $model) {
++    $model = Join-Path $app 'models\kotoba-ja'
++    & $python (Join-Path $app 'Prepare-JapaneseVoice.py') --out $model
++    if ($LASTEXITCODE -ne 0) { throw '日本語音声認識モデルの準備が完了しませんでした。' }
++}
++$launcher = Join-Path $dest 'Start-Desktop-EVA.ps1'
++Write-Host "EVA: $dest"
++& powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $launcher -Python $python -VoiceModel $model
++~~~
++
++立ち絵のマイクをオンにし、「明日の天気を教えて東京都練馬区で検索」と話せます。「明日の天気は？」と聞いてから「東京都練馬区」と答えることもできます。同名の自治体や矛盾する地名には、都道府県と市区町村を聞き返します。
++
++終了は立ち絵を右クリックして「終了」です。再起動には同じ展開先で最後の行を使います。録音診断はこれまでどおり、診断する回に限って最後の行に -VoiceDiagnostics を追加します。
+diff --git a/tests/daily_weather_place_live.py b/tests/daily_weather_place_live.py
+new file mode 100644
+index 0000000..21afacf
+--- /dev/null
++++ b/tests/daily_weather_place_live.py
+@@ -0,0 +1,93 @@
++"""Replay Japanese audio through Daily voice_chat, local Whisper, and real JMA."""
++import argparse
++import asyncio
++from datetime import datetime, timedelta
++import json
++import os
++from pathlib import Path
++
++import sounddevice
++
++from daily_mic_reference import WaveStream, synth
++from eva.app import EVA
++from eva.daily import Daily, profile
++from eva.perception import sapi_voice
++from eva.research.browser_web import WIBY
++from eva.research.jma_dialogue import AREAS_URL, FORECAST_URL, JST
++
++
++async def run(directory, model, output):
++    directory.mkdir()
++    profile(directory)
++    os.environ["EVA_WHISPER_MODEL"] = str(model)
++    daily = Daily(directory,authorize_public=True,public_providers=["Crossref","Web"],web_frontend=WIBY)
++    app = EVA(directory/"eva.db",directory/"experiments",daily=daily)
++    sapi, japanese = sapi_voice()
++    if not japanese:
++        raise RuntimeError("Japanese SAPI synthesizer unavailable")
++    reader = daily.dialogue_forecast
++    request = reader._json
++    urls = []
++    results = []
++    tomorrow = (datetime.now(JST).date()+timedelta(days=1)).isoformat()
++
++    async def observe(url, allowed):
++        urls.append(url)
++        return await request(url, allowed)
++
++    reader._json = observe
++    original = sounddevice.InputStream
++    await app.start()
++    try:
++        for key, phrase, expected, office in (
++            ("single","明日の天気を教えて東京都練馬区で検索","練馬区","130000"),
++            ("ask","明日の天気は？",None,None),
++            ("answer","東京都練馬区","練馬区","130000"),
++            ("tokyo","東京都府中市の明日の天気を教えて","府中市","130000"),
++            ("hiroshima","広島県府中市の明日の天気を教えて","府中市","340000"),
++            ("ambiguous","府中市の明日の天気を教えて",None,None),
++        ):
++            if key == "ask":
++                app.store.put("operational","dialogue-weather",{})
++            samples = synth(sapi,phrase,directory/(key+".wav"),6144)
++
++            class Replay(WaveStream):
++                def __enter__(self):
++                    return self
++
++                def __exit__(self,*args):
++                    pass
++
++            sounddevice.InputStream = lambda **settings: Replay(samples)
++            before = len(urls)
++            answer = await app.voice_chat(turn_id=key)
++            incoming = app.store.get("episodes",key,{})
++            reply = next((row for _,row in app.store.rows("episodes",32,kind="assistant")
++                          if row["provenance"].get("conversation_event")==key),{})
++            sources = reply.get("provenance",{}).get("dialogue_web_sources",[])
++            if office:
++                passed = (len(sources)==1 and sources[0]["location"]==expected
++                          and sources[0]["forecast_date"]==tomorrow
++                          and sources[0]["url"]==FORECAST_URL.format(office))
++            else:
++                passed = "天気ですか" in answer or "市区町村" in answer
++                passed &= not sources and all(url==AREAS_URL for url in urls[before:])
++            results.append({"turn":key,"requested_audio":phrase,"transcribed":incoming.get("text"),
++                            "asr":incoming.get("provenance",{}).get("voice_transcribed",False),
++                            "reply":answer,"sources":sources,"urls":urls[before:],"passed":passed})
++    finally:
++        sounddevice.InputStream = original
++        await app.close()
++    report = {"physical_microphone":False,"audio":"Japanese SAPI PCM as input to the microphone stream",
++              "model":model.name,"expected_date":tomorrow,"results":results}
++    output.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
++    print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
++    return int(not all(row["passed"] and row["asr"] for row in results))
++
++
++if __name__=="__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    for name in ("profile","model","out"):
++        parser.add_argument("--"+name,type=Path,required=True)
++    args = parser.parse_args()
++    raise SystemExit(asyncio.run(run(args.profile.resolve(),args.model.resolve(),args.out.resolve())))
+diff --git a/tests/test_daily_weather_place.py b/tests/test_daily_weather_place.py
+new file mode 100644
+index 0000000..0cf710d
+--- /dev/null
++++ b/tests/test_daily_weather_place.py
+@@ -0,0 +1,112 @@
++import asyncio
++from datetime import datetime, timedelta
++import json
++
++from eva.app import EVA
++from eva.daily import Daily
++from eva.research.browser_web import WIBY
++from eva.research.jma_dialogue import AREAS_URL, FORECAST_URL, JST
++
++
++REGIONS = {
++    "130010":{"name":"東京地方","parent":"130000"},
++    "110010":{"name":"南部","parent":"110000"},
++    "340010":{"name":"南部","parent":"340000"},
++    "290010":{"name":"北部","parent":"290000"},
++}
++AREAS = {
++    "class10s":REGIONS,
++    "class15s":{code[:-1]+"1":{"parent":code} for code in REGIONS},
++    "class20s":{
++        "1312000":{"name":"練馬区","parent":"130011"},
++        "1320600":{"name":"府中市","parent":"130011"},
++        "1120300":{"name":"川口市","parent":"110011"},
++        "3420800":{"name":"府中市","parent":"340011"},
++        "2940200":{"name":"明日香村","parent":"290011"},
++    },
++    "offices":{},
++}
++
++
++def test_forecast_place_from_voice_through_normal_replies(tmp_path, monkeypatch):
++    async def run():
++        daily = Daily(tmp_path,authorize_public=True,public_providers=["Crossref","Web"],web_frontend=WIBY)
++        app = EVA(tmp_path/"eva.db",tmp_path/"experiments",daily=daily)
++        daily.configure(app)
++        outbound = []
++        forecast_areas = {row["parent"]:key for key,row in REGIONS.items()}
++        now = datetime.now(JST)
++        dates = [(now+timedelta(days=i)).isoformat() for i in range(3)]
++        tomorrow = (now.date()+timedelta(days=1)).isoformat()
++        day_after = (now.date()+timedelta(days=2)).isoformat()
++
++        async def fetch(url, allowed):
++            assert allowed()
++            outbound.append(url)
++            if url == AREAS_URL:
++                return json.loads(json.dumps(AREAS))
++            office = url.rsplit("/",1)[-1].split(".")[0]
++            district = forecast_areas[office]
++            return [{"reportDatetime":now.isoformat(),"timeSeries":[{
++                "timeDefines":dates,"areas":[{
++                    "area":{"code":district,"name":REGIONS[district]["name"]},
++                    "weathers":["晴れ","くもり","雨"],
++                }],
++            }]}]
++
++        async def should_not_infer(*args,**kwargs):
++            raise AssertionError("Weather should use the matched forecast or ask for clarification")
++
++        monkeypatch.setattr(daily.dialogue_forecast,"_json",fetch)
++        monkeypatch.setattr(app,"_response",should_not_infer)
++
++        async def say(text, turn):
++            async def recognition(*, conversation):
++                assert conversation
++                return text
++            monkeypatch.setattr(app.perception,"voice_input",recognition)
++            answer = await app.voice_chat(turn_id=turn)
++            incoming = app.store.get("episodes",turn)
++            assert incoming["text"]==text and incoming["provenance"]["voice_transcribed"]
++            records = [r for _,r in app.store.rows("episodes",80,kind="assistant")
++                       if r["provenance"].get("conversation_event")==turn]
++            assert len(records)==1
++            return answer,records[0]["provenance"].get("dialogue_web_sources",[])
++
++        async def check(text, turn, office, prefecture, name, date=tomorrow):
++            answer,sources = await say(text,turn)
++            assert "予報です" in answer and len(sources)==1
++            [source] = sources
++            assert (source["url"],source["prefecture"],source["location"],source["forecast_date"]) == (
++                FORECAST_URL.format(office),prefecture,name,date)
++
++        async def clarify(text, turn):
++            before = len(outbound)
++            answer,sources = await say(text,turn)
++            assert "どこ" in answer or "どの地域" in answer
++            assert not sources
++            assert not any("/data/forecast/" in url for url in outbound[before:])
++
++        def clear_focus():
++            app.store.put("operational","dialogue-weather",{})
++
++        try:
++            await check("明日の天気を教えて東京都練馬区で検索","suffix","130000","東京都","練馬区")
++            await check("東京都練馬区の明日の天気は？","prefix","130000","東京都","練馬区")
++            clear_focus()
++            await clarify("明日の天気は？","ask")
++            await check("東京都練馬区","answer","130000","東京都","練馬区")
++            await check("じゃあ明後日は？","carry","130000","東京都","練馬区",day_after)
++            await check("埼玉県の川口市の明日の天気を教えて","different","110000","埼玉県","川口市")
++            await clarify("府中市の明日の天気は？","ambiguous")
++            await check("広島県、府中市です。","disambiguated","340000","広島県","府中市")
++            await check("明日の天気は東京都府中市で調べて","homonym","130000","東京都","府中市")
++            await clarify("埼玉県練馬区の明日の天気は？","wrong-pair")
++            await clarify("東京都練馬区と埼玉県川口市の明日の天気は？","different-cities")
++            await clarify("東京都練馬区の明日の天気を教えて埼玉県川口市で検索","both-sides")
++            await check("東京都練馬区の明日の天気を教えて練馬区で検索","same","130000","東京都","練馬区")
++            await check("奈良県明日香村の明日の天気を教えて","relative-in-name","290000","奈良県","明日香村")
++            assert outbound.count(AREAS_URL)==1
++        finally:
++            await app.close()
++    asyncio.run(run())
+diff --git a/work/EVA/eva/cognition/dialogue_web.py b/work/EVA/eva/cognition/dialogue_web.py
+index b380766..a8dfb02 100644
+--- a/work/EVA/eva/cognition/dialogue_web.py
++++ b/work/EVA/eva/cognition/dialogue_web.py
+@@ -15,14 +15,25 @@ from ..research import browser_web
+ from ..research.jma_dialogue import JST
+ 
+ WEATHER = re.compile(r"天気|天候|予報|降水|気温|雨(?:は|が)?降")
+-WHEN = re.compile(r"(?P<month>\d{1,2})月(?P<day>\d{1,2})日|(?P<relative>明後日|あさって|明日|あした|今日|きょう)")
++WHEN = re.compile(r"(?P<month>\d{1,2})月(?P<day>\d{1,2})日|"
++                  r"(?P<relative>明後日|あさって|明日|あした|今日|きょう)"
++                  r"(?=$|[\s、。!?！？のはもをでにって]|天気|天候|予報|降水|気温|雨)")
+ RELATIVE = {"今日":0,"きょう":0,"明日":1,"あした":1,"明後日":2,"あさって":2}
+ OTHER_DATE = re.compile(r"昨日|一昨日|しあさって|週末|来週|今週|来月|[\d一二三四五六七八九十]+日後|[月火水木金土日]曜")
+ FOLLOW_DAY = re.compile(r"(?:(?:じゃあ|それなら|では|あと)[、 ]*)?(?:は|も|なら|って|どう|どうですか|はどう|はどうですか)?")
+-PLACE = re.compile(r"[一-龯々ぁ-んァ-ヶー]{1,18}")
++PLACE = re.compile(r"[一-龯々ぁ-んァ-ヶー]{1,32}")
+ PLACE_SHAPE = re.compile(r"[一-龯々]|[ァ-ヶー]{2,}")
+ PLACE_CONTEXT = re.compile(r"([一-龯々ァ-ヶー]+)(?:にいます|にいる|に住ん|へ行|に行|に泊|に着)")
+-ASK_WEATHER = re.compile(r"[?？]|わか|分か|教え|調べ|どう|ですか|かな|(?:天気|予報|気温)(?:は|も)?[。！!]?$")
++ASK_WEATHER = re.compile(r"[?？]|わか|分か|教え|調べ|検索|どう|ですか|かな|(?:天気|予報|気温)(?:は|も)?[。！!]?$")
++LOCATION_LINK = re.compile(r"(?:それとも|または|じゃなくて|ではなくて?|と(?=[\s、]*[一-龯ァ-ヶ]))")
++LOCATION_POLITE = (
++    r"で(?:検索|調べ)(?:して|て)?(?:ください|お願いします)?"
++    r"|教えて(?:ください|くれる|もらえますか)?|検索(?:して(?:ください)?)?|調べて(?:ください)?"
++    r"|お願いします|知りたい(?:です)?|(?:わか|分か)(?:りますか|る)?"
++    r"|どう(?:ですか)?|ですか|です|について|かな|って"
++)
++LOCATION_HEAD = re.compile(rf"^(?>{LOCATION_POLITE}|[ 、,。!?のはをでにもが])+")
++LOCATION_TAIL = re.compile(rf"(?>{LOCATION_POLITE}|[ 、,。!?のはをでにもが])+$")
+ PRIVATE = re.compile(
+     r"[/\\@]|https?:|www\.|[\w.-]+\.(?:com|net|org|jp|txt|pdf|py|ini|json)\b"
+     r"|[A-Za-z]:|(?:api[\s_-]*key|bearer|password|secret|token)\b"
+@@ -93,9 +104,17 @@ def _when(text, today):
+ 
+ 
+ def _place_text(text):
+-    prefix = WEATHER.split(text, maxsplit=1)[0]
+-    prefix = LEAD.sub("", WHEN.sub("", prefix))
+-    return prefix.strip(" 、。?？!！はのにで").removesuffix("って")
++    places = []
++    # Keep both sides of the weather phrase. Only conversational syntax is
++    # removed here; prefecture and municipality are matched together below.
++    for part in WEATHER.split(WHEN.sub(" ", LEAD.sub("", text))):
++        part = LOCATION_HEAD.sub("", part)
++        part = LOCATION_TAIL.sub("", part)
++        for item in LOCATION_LINK.split(part):
++            label = re.sub(r"[\s、,]+", "", LOCATION_TAIL.sub("", LOCATION_HEAD.sub("", item)))
++            if label and label not in places:
++                places.append(label)
++    return tuple(places)
+ 
+ 
+ def _previous_place(app, turn):
+@@ -116,21 +135,24 @@ def weather_request(app, text, turn, today):
+     is_weather = WEATHER.search(text) and ASK_WEATHER.search(text)
+     is_follow = bool(state and WHEN.search(text) and FOLLOW_DAY.fullmatch(
+         WHEN.sub("", text).strip(" 、。?!")))
+-    short_place = re.sub(r"(?:でお願いします|です|で|かな)[。?!]*$", "", text.strip("。?!"))
+-    is_place = bool(state.get("need_place") and PLACE.fullmatch(short_place) and PLACE_SHAPE.search(short_place))
++    places = _place_text(text) if is_weather or state.get("need_place") else ()
++    is_place = bool(state.get("need_place") and places
++                    and all(PLACE.fullmatch(name) and PLACE_SHAPE.search(name) for name in places))
+     if not (is_weather or is_follow or is_place):
+         return None
+     try:
+         if OTHER_DATE.search(text):
+-            return "", None
+-        day = _when(text, today) or (date.fromisoformat(state["day"]) if is_place else today)
++            return (), None
++        location_reply = is_place and not (is_weather or is_follow)
++        day = _when(text, today) or (date.fromisoformat(state["day"]) if location_reply else today)
+     except ValueError:
+-        return "", None
+-    place = (short_place if is_place and not (is_weather or is_follow) else
+-             _place_text(text) if is_weather else "")
+-    if not place:
+-        place = state.get("place") or _previous_place(app, turn)
+-    return place, day
++        return (), None
++    if is_follow:
++        places = ()
++    if not places:
++        previous = state.get("place") or _previous_place(app, turn)
++        places = (previous,) if previous else ()
++    return places, day
+ 
+ 
+ async def _weather(app, text, turn, trace, allowed, provenance, instant):
+@@ -139,24 +161,26 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
+         if app.store.get("operational", "dialogue-weather", {}):
+             app.store.put("operational", "dialogue-weather", {})
+         return None
+-    name, day = request
++    names, day = request
+     if day is None:
+         app.store.put("operational", "dialogue-weather", {})
+         return "何日の天気を知りたいですか？", "public_lookup_clarification"
+-    focus = {"day":day.isoformat(),"place":name,"need_place":not name}
+-    app.store.put("operational", "dialogue-weather", focus)
+-    if not name or not PLACE.fullmatch(name):
+-        app.store.put("operational", "dialogue-weather", {**focus,"place":"","need_place":True})
++    pending_place = {"day":day.isoformat(),"place":"","need_place":True}
++    if not names or not all(PLACE.fullmatch(name) for name in names):
++        app.store.put("operational", "dialogue-weather", pending_place)
+         return "どこの天気ですか？", "public_lookup_clarification"
+     if not allowed():
+         return "いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable"
+     reader = app.daily.dialogue_forecast
+     try:
+         async with asyncio.timeout(10):
+-            place = await reader.place(name, allowed)
+-            if place is None:
+-                app.store.put("operational", "dialogue-weather", {**focus,"place":"","need_place":True})
+-                return "都道府県か市区町村を教えてもらえますか？", "public_lookup_clarification"
++            matches = [await reader.place(name, allowed) for name in names]
++            place = matches[0]
++            if place is None or any(other != place for other in matches):
++                app.store.put("operational", "dialogue-weather", pending_place)
++                return "どの地域ですか？ 都道府県と市区町村を教えてもらえますか？", "public_lookup_clarification"
++            app.store.put("operational", "dialogue-weather", {
++                "day":day.isoformat(),"place":names[0],"need_place":False})
+             forecast, url = await reader.forecast(place, day, instant, allowed)
+             browser_web.check(allowed)
+     except (httpx.HTTPError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
+@@ -168,7 +192,8 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
+     region = forecast["region"]
+     provenance["dialogue_web_sources"] = [{
+         "url":url,"title":f"気象庁 {region}の予報","retrieved_at":now(),"forecast_date":day.isoformat(),
+-        "issued_at":forecast["issued"].isoformat(),"excerpt":forecast["weather"]}]
++        "issued_at":forecast["issued"].isoformat(),"excerpt":forecast["weather"],
++        "location":place.name,"prefecture":place.prefecture}]
+     trace.stage("retrieval", "public_lookup_read", provider="jma", date=day.isoformat(), region=region, source_count=1)
+     return f"{day.month}月{day.day}日、{region}は{forecast['weather']}の予報です。", "public_lookup_jma"
+ 
+diff --git a/work/EVA/eva/research/jma_dialogue.py b/work/EVA/eva/research/jma_dialogue.py
+index ae70518..516f533 100644
+--- a/work/EVA/eva/research/jma_dialogue.py
++++ b/work/EVA/eva/research/jma_dialogue.py
+@@ -10,6 +10,16 @@ JST = timezone(timedelta(hours=9))
+ ROOT = "https://www.jma.go.jp/bosai"
+ AREAS_URL = ROOT + "/common/const/area.json"
+ FORECAST_URL = ROOT + "/forecast/data/forecast/{}.json"
++# The first two digits of a JMA municipality code give its JIS prefecture.
++# Forecast office names are not prefecture names in areas with several offices.
++PREFECTURES = tuple("""
++北海道 青森県 岩手県 宮城県 秋田県 山形県 福島県
++茨城県 栃木県 群馬県 埼玉県 千葉県 東京都 神奈川県
++新潟県 富山県 石川県 福井県 山梨県 長野県 岐阜県 静岡県 愛知県 三重県
++滋賀県 京都府 大阪府 兵庫県 奈良県 和歌山県
++鳥取県 島根県 岡山県 広島県 山口県 徳島県 香川県 愛媛県 高知県
++福岡県 佐賀県 長崎県 熊本県 大分県 宮崎県 鹿児島県 沖縄県
++""".split())
+ 
+ 
+ @dataclass(frozen=True)
+@@ -17,6 +27,7 @@ class Place:
+     name: str
+     office: str
+     district: str
++    prefecture: str | None = None
+ 
+ 
+ class ForecastReader:
+@@ -34,7 +45,7 @@ class ForecastReader:
+     async def place(self, name, permitted):
+         if self._areas is None:
+             self._areas = area_index(await self._json(AREAS_URL, permitted))
+-        return self._areas.get(name)
++        return self._areas.get(re.sub(r"[\s、,]+", "", name))
+ 
+     async def forecast(self, place, day, instant, permitted):
+         if not re.fullmatch(r"[0-9]{6}", place.office):
+@@ -50,17 +61,24 @@ def area_index(data):
+     for district, row in regions.items():
+         place = Place(row["name"], row["parent"], district)
+         choices.setdefault(place.name, set()).add(place)
+-    for town in data["class20s"].values():
++    for code, town in data["class20s"].items():
+         subdivision = data["class15s"].get(town.get("parent"), {})
+         district = subdivision.get("parent")
+         region = regions.get(district)
+         if not region or not town.get("name"):
+             continue
+         name = town["name"]
+-        place = Place(name, region["parent"], district)
++        number = int(code[:2]) if re.fullmatch(r"\d{7}", code) else 0
++        prefecture = PREFECTURES[number-1] if 0 < number <= len(PREFECTURES) else None
++        place = Place(name, region["parent"], district, prefecture)
+         for label in {name, name[:-1] if name[-1] in "市町村区" else name}:
+             if label:
+                 choices.setdefault(label, set()).add(place)
++                if prefecture:
++                    prefixes = {prefecture, prefecture[:-1]} if prefecture != "北海道" else {prefecture}
++                    for prefix in prefixes:
++                        for key in (prefix + label, prefix + "の" + label):
++                            choices.setdefault(key, set()).add(place)
+     # An ambiguous alias never chooses a municipality by order of appearance.
+     index = {name: next(iter(places)) for name, places in choices.items() if len(places) == 1}
+     for office, row in data["offices"].items():

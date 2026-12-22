@@ -1,0 +1,16 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+.env.*
+*.db*
+*.sqlite*
+*.pem
+*.key
+*.bin
+*.log
+local-run.json
+daily-models.json
+broker.json
+**/growth-*/
+**/initial.zip

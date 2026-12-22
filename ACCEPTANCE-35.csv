@@ -1,0 +1,36 @@
+﻿項目,MASTER_SPEC原文,参照実装・試験,確認境界
+1,再起動後の自己同一性維持。,test_daily_growth_cold_inbox.py,合成・冷間
+2,認知イベントによる思考候補生成。,test_cognition.py,参照回帰
+3,異なる経験による関心・目的の変化。,test_cognition.py,関連参照回帰・実モデル保留
+4,意味的重複の検出。,test_cognition.py,関連参照回帰・長期未実測
+5,活動成果による選択方策の変化。,test_cognition.py,関連参照回帰・選択の実運用保留
+6,知識グラフの連想処理。,test_cognition.py,関連参照回帰
+7,知識の矛盾と出典の保持。,test_cognition.py,関連参照回帰・公開資料の現版実機保留
+8,新しい内部処理手順の獲得。,test_daily_growth_cold_inbox.py,合成・通常入口
+9,獲得能力の未知入力への適用。,test_daily_growth_cold_inbox.py,合成・隔離評価ワーカー
+10,獲得能力を利用した次の能力獲得。,test_daily_growth_cold_inbox.py / historical-ab.stdout.log,現版合成・旧版保存証拠再照合
+11,改善方法の学習と再利用。,test_meta_measurement_admission.py / test_daily_integration.py,合成・メタ学習の全領域保留
+12,停滞検出と探索方策の変更。,daily_training_nomination.py / evolution/__init__.py,実装確認・長期対照保留
+13,有効な内部進化候補の採用。,test_daily_growth_cold_inbox.py,合成署名・通常起動
+14,不適切な候補の拒否。,test_daily_growth_cold_inbox.py,無効署名の拒否
+15,世代交代後の記憶維持。,test_daily_growth_cold_inbox.py,冷間記憶継承
+16,進化失敗時の復旧。,test_daily_growth_cold_inbox.py / test_genome_pointer_epoch.py,ロールバック機構
+17,保護領域の維持。,test_daily_growth_cold_inbox.py / test_daily_protected_startup.py,適用ガード確認・実役割対照保留
+18,疑似感情状態の永続化。,test_cognition.py,関連参照回帰・長期保留
+19,感情状態による活動選択への影響。,test_cognition.py,関連参照回帰・実運用保留
+20,自発的対話イベントの生成。,test_daily_integration.py,合成・自発対話ルート
+21,観測権限の遵守。,test_daily_browser_web.py,公開読み取りの機構・追加対照保留
+22,複数推論バックエンドへの接続。,test_lamq_connection.py,単一模擬経路・複数実サービス未実施
+23,モデル能力情報の取得。,test_lamq_connection.py,模擬モデル・実機保留
+24,タスク別モデル選択。,test_cognition.py,関連参照回帰・現版実モデル未実施
+25,構造化出力の検証。,test_lamq_connection.py,模擬・構造化出力
+26,推論失敗時の代替処理。,test_lamq_connection.py,通信障害の限定対照
+27,モデル変更後の自己同一性維持。,test_genome_pointer_epoch.py,同一性参照回帰・実モデル変更未実施
+28,Embeddingモデル変更時の整合性維持。,eva/intelligence/router.py,関連実装・切替対照未実施
+29,資源モードの動的変更。,eva/resources/__init__.py,既存機構・実機資源の対照未実施
+30,分散端末間の記憶同期。,test_sync_restore_lineage.py,参照同期回帰・二実端末未実施
+31,同期イベントの重複排除。,test_sync_restore_lineage.py,回帰・二実端末未実施
+32,推論基盤の接続障害からの復旧。,test_lamq_connection.py,ローカルダミー通信・実LAMQ障害復旧未実施
+33,GUIとバックグラウンド処理の連携。,test_daily_launch_supply.py / test_daily_desktop_mascot.py,Qt通常入口・一部代替
+34,人間からの入力なしでの自律活動。,test_daily_growth_cold_inbox.py / test_autonomous_growth.py,通常スケジューラ・模擬モデル
+35,自律研究結果から新しい認知活動への接続。,test_daily_growth_cold_inbox.py / test_daily_audit_fixes.py,公開資料由来の要求と学習・現版実モデル未実施

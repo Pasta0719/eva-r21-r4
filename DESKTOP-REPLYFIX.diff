@@ -1,0 +1,255 @@
+--- a/tests/test_daily_desktop_mascot.py
++++ b/tests/test_daily_desktop_mascot.py
+@@ -18,9 +18,15 @@
+     qt.setQuitOnLastWindowClosed(False)
+     calls = []
+ 
+-    async def reply(app, text, turn_id, trace=None):
++    voice_tries = []
++    async def reply(app, req):
++        text = req.messages[-1]["content"]
++        if text == "音声テスト":
++            voice_tries.append(text)
++            if len(voice_tries) == 1:
++                return {"reply": "下書き：音声テストの返答案です。"}, "fixture-model"
+         calls.append(("dialogue", app.store.identity()["id"], text))
+-        return "応答：" + text, "fixture-model"
++        return {"reply": "応答：" + text}, "fixture-model"
+ 
+     async def microphone(self, *, cancel=None):
+         calls.append(("mic", self.store.identity()["id"]))
+@@ -33,7 +39,7 @@
+     async def say(self, text):
+         calls.append(("speech", self.store.identity()["id"], text))
+ 
+-    monkeypatch.setattr(EVA, "_ordinary_reply", reply)
++    monkeypatch.setattr(EVA, "_response", reply)
+     monkeypatch.setattr(Perception, "voice_input", microphone)
+     monkeypatch.setattr(Perception, "say", say)
+     directory = tmp_path / "daily"
+@@ -87,6 +93,9 @@
+         assert main.isVisible() and main.dashboard.isVisible() and desktop.isVisible()
+         assert "文字のテスト" in main.transcript.toPlainText()
+         assert "音声テスト" in main.transcript.toPlainText()
++        assert len(voice_tries) == 2
++        assert "下書き" not in main.transcript.toPlainText()
++        assert all("下書き" not in str(call) for call in calls)
+         main.close()
+         assert not main.isVisible() and desktop.isVisible() and main.bridge.thread.is_alive()
+     finally:
+--- a/tests/test_daily_integration.py
++++ b/tests/test_daily_integration.py
+@@ -117,8 +117,8 @@
+             if len(calls)==1:
+                 started.set()
+                 await resume.wait()
+-                return "窓側です。", "fixture"
+-            return "窓側です。", "fixture"
++                return {"reply": "窓側です。"}, "fixture"
++            return {"reply": "窓側です。"}, "fixture"
+ 
+         monkeypatch.setattr(app, "_response", response)
+         stamp = datetime.now(timezone.utc).isoformat()
+--- a/tests/test_daily_spoken_dialogue.py
++++ b/tests/test_daily_spoken_dialogue.py
+@@ -107,3 +107,60 @@
+             await app.close()
+ 
+     asyncio.run(run())
++
++
++def test_daily_retries_mixed_draft_without_publishing_or_reusing_it(tmp_path, monkeypatch):
++    from eva.cognition.spoken_final import SCHEMA
++    draft = ("こんにちは。お越しください、とwelcoming但不要接客調。简短即可。\n\n"
++             "こんにちは。お話しください。——逆質問は避けるべきなので、もう少し単純に。\n\n"
++             "こんにちは。こちらにおいでいただけて、よかったです。")
++    async def run():
++        app = EVA(tmp_path/"eva.db", tmp_path/"experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        seen = []
++        async def response(req):
++            seen.append(req)
++            assert req.response_schema == SCHEMA
++            assert req.token_budget >= 2200
++            assert req.messages[-1]["content"] == "こんにちは"
++            assert draft not in json.dumps(req.messages, ensure_ascii=False)
++            return {"reply": draft if len(seen) == 1 else "こんにちは。今日はどう？"}, "fixture"
++        monkeypatch.setattr(app, "_response", response)
++        try:
++            assert await app.chat("こんにちは") == "こんにちは。今日はどう？"
++            assert len(seen) == 2
++            assert [row["text"] for _, row in app.store.rows("episodes", kind="assistant")] == [
++                "こんにちは。今日はどう？"]
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_daily_rejects_repeated_contaminated_or_unstructured_output(tmp_path, monkeypatch):
++    async def run():
++        app = EVA(tmp_path/"eva.db", tmp_path/"experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        seen = []
++        async def response(req):
++            seen.append(req)
++            return ("下書き：こんにちは。" if len(seen) == 1 else
++                    {"reply": "推論：穏やかに答える。\nこんにちは。"}), "fixture"
++        monkeypatch.setattr(app, "_response", response)
++        try:
++            reply = await app.chat("こんにちは")
++            assert reply == "ごめん、うまく答えをまとめられませんでした。"
++            assert len(seen) == 2
++            assert [row["text"] for _, row in app.store.rows("episodes", kind="assistant")] == [reply]
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_final_reply_preserves_real_prose_and_quoted_discussion():
++    from eva.cognition.spoken_final import final_text
++    assert final_text("最近は、言葉の選び方が気になっています。") == "最近は、言葉の選び方が気になっています。"
++    assert final_text("「逆質問は避けるべき」は、直前に出た言葉です。")
++    assert not final_text("いまは穏やかな感觉が強いです。")
++    assert not final_text("ここで知っていることだけ啦。")
++    assert not final_text("<think>考え中</think>こんにちは。")
++    assert not final_text("こんにちは。\n\nもう少し自然に。\n\nやあ。")
+--- a/work/EVA/eva/app.py
++++ b/work/EVA/eva/app.py
+@@ -1400,7 +1400,8 @@
+                 trace.stage("response","clarification" if bundle.issues and not bundle.rows else "rendered",
+                             nonempty=bool(response.strip()))
+                 self.store.episode("assistant", response, {"model": key, "conversation_event": turn_id,
+-                                   "private": True, **private_turn}, spontaneous=False)
++                                   "private": True, **private_turn}, spontaneous=False,
++                                   **({"reply_failed": True} if key == "unpublished_spoken_reply" else {}))
+                 self.store.put("operational", "self_conversation", bundle.next_self)
+                 doc_ids = private_turn.get("document_ids") or (
+                     [private_turn["document_id"]] if private_turn.get("document_id") else [])
+@@ -1461,7 +1462,7 @@
+             return "current_self_ledger"
+         if key in {"source_relationship_evidence", "static_source_evidence", "source_indexed"}:
+             return "structured_static_evidence"
+-        if key in {"observation_status", "source_status"}:
++        if key in {"observation_status", "source_status", "unpublished_spoken_reply"}:
+             return "evidence_status"
+         if key.startswith("peer:"):
+             return "peer_inference"
+@@ -1488,30 +1489,46 @@
+             context = {}
+         if self.daily is not None:
+             from .daily import VOICE
+-            messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + VOICE}
++            from .cognition import spoken_final
++            if "conversation_history" in context:
++                context["conversation_history"] = [row for row in context["conversation_history"]
++                    if row.get("role") != "assistant" or spoken_final.draft_free(row.get("text"))]
++            messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + VOICE + "\n" + spoken_final.INSTRUCTION}
+         else:
+             context["eva_self"] = facts
+         req = InferenceRequest("chat", [*messages, {"role": "user", "content": text}],
+-            context=context, optional_context=("memories","knowledge","conversation_history"), priority=0, token_budget=1300, timeout=95, request_id=turn_id,
++            context=context, optional_context=("memories","knowledge","conversation_history"), priority=0,
++            response_schema=spoken_final.SCHEMA if self.daily is not None else None,
++            token_budget=2200 if self.daily is not None else 1300, timeout=95, request_id=turn_id,
+             local_only=not self.settings["allow_remote_chat"], diagnostics=[],budget_feedback=feedback)
+         deadline=self.router.turn_deadline(req,110)
+         if trace:
+             trace.stage("reasoning","ordinary", generation_path="ordinary", attempts=req.diagnostics,turn_deadline_s=deadline)
+-        async with asyncio.timeout(deadline):
++        async with asyncio.timeout(deadline) as turn_timeout:
+             response, key = await self._response(req)
+-            if self.daily is not None and req.local_only:
+-                from .daily import spoken_language
+-                reference = " ".join([text, *(row["text"] for row in context.get("conversation_history", []))])
+-                if response and not spoken_language(response, reference) and japanese_prose(response):
++            if self.daily is not None:
++                response = spoken_final.unpack(response)
++                if response is None and req.local_only:
+                     from dataclasses import replace
+-                    retry = replace(req, messages=[*req.messages, {"role":"assistant","content":response},
+-                        {"role":"user","content":"同じ内容を会話の流れに合わせて、自然な短い日本語だけで言い直してください。"}])
++                    # Regenerate from the original context, not from the leaked draft.
++                    if trace:
++                        trace.stage("reasoning","spoken_final_rejected",final_retry=True)
++                    messages = [{**req.messages[0], "content": req.messages[0]["content"]
++                                 + "\n一つの完成した返答だけを選び、短く言い切ってください。"}, *req.messages[1:]]
++                    retry = replace(req, messages=messages, retry_schema=False, retry_length=False)
+                     try:
+-                        refined, used = await self._response(retry)
+-                        if spoken_language(refined, reference):
+-                            response, key = refined, used
++                        time_left = turn_timeout.when() - asyncio.get_running_loop().time()
++                        if time_left <= .2:
++                            raise TimeoutError()
++                        async with asyncio.timeout(time_left - .1):
++                            refined, used = await self._response(retry)
++                        response, key = spoken_final.unpack(refined), used
+                     except (InferenceUnavailable, TimeoutError):
+                         pass
++                if response is None:
++                    if trace:
++                        trace.stage("reasoning","spoken_final_unavailable",final_accepted=False)
++                    return "ごめん、うまく答えをまとめられませんでした。", "unpublished_spoken_reply"
+         if trace and access:
+             count=feedback.get("context_list_counts",{}).get("memories",0)
+             trace.stage("retrieval","ordinary_memory_access",**access,
+--- a/work/EVA/eva/cognition/respond.py
++++ b/work/EVA/eva/cognition/respond.py
+@@ -385,6 +385,10 @@
+                     if bundle.self_state and bundle.self_state.get("status")=="ok" else None)
+             selected, exclusions=evaluate_candidate(bundle,slots,result,current_generation=latest)
+             failure="unbound_or_incomplete_citations"
++            if getattr(app, "daily", None) is not None and not exclusions:
++                from .spoken_final import draft_free
++                if not draft_free(result["summary"]):
++                    exclusions=["unpublished_draft"]
+             if not exclusions:
+                 ids=[r["id"] for r in selected]
+                 sources={r["provider"] for r in selected}
+--- /dev/null
++++ b/work/EVA/eva/cognition/spoken_final.py
+@@ -0,0 +1,44 @@
++"""Publication boundary for generated Daily dialogue (not research or TTS)."""
++import re
++
++from .continuity import japanese_prose
++
++SCHEMA = {
++    "type": "object", "additionalProperties": False, "required": ["reply"],
++    "properties": {"reply": {"type": "string", "minLength": 1, "maxLength": 4000}},
++}
++INSTRUCTION = (
++    "相手にそのまま聞かせる最終回答を一つだけ返してください。"
++    "考え方のメモ、回答案、書き直しの指示、応答方針の説明は返さないでください。"
++    '出力は {"reply":"返答本文"} のJSONだけです。'
++)
++# Check model-authored meta discussion outside quotations and code. Never trim
++# individual draft paragraphs or guess which of several answers is the final one.
++_QUOTED = re.compile(r"```[\s\S]*?```|`[^`\n]+`|「[^」\n]+」|『[^』\n]+』")
++_DRAFT = re.compile(
++    r"</?(?:think|analysis|reasoning|final)\b|"
++    r"(?:^|\n)\s*(?:下書き|回答案|思考過程|推論|最終回答|analysis|draft|final(?: answer)?)\s*[:：]|"
++    r"(?:逆質問|接客調|前置き).{0,12}(?:避け|不要)|"
++    r"(?:もう少し|もっと)(?:単純|簡潔|自然)に(?:[。！!]|しよう|直そ)|"
++    r"(?:[ぁ-ヿ][啦嘛喔](?:[。！!？?]|$)|简短即可|不要接客調|感觉が)",
++    re.IGNORECASE,
++)
++
++def draft_free(text):
++    return isinstance(text, str) and not _DRAFT.search(_QUOTED.sub("", text))
++
++def final_text(text):
++    if not isinstance(text, str):
++        return None
++    text = text.strip()
++    if not text or len(text) > 4000 or not draft_free(text):
++        return None
++    prose = _QUOTED.sub("", text).strip()
++    if prose and not japanese_prose(prose):
++        return None
++    return text
++
++def unpack(value):
++    if not isinstance(value, dict) or set(value) != {"reply"}:
++        return None
++    return final_text(value["reply"])

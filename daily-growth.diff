@@ -1,0 +1,786 @@
+diff --git a/ACCEPTANCE-35.csv b/ACCEPTANCE-35.csv
+new file mode 100644
+index 0000000..60928e4
+--- /dev/null
++++ b/ACCEPTANCE-35.csv
+@@ -0,0 +1,36 @@
++﻿項目,MASTER_SPEC原文,参照実装・試験,確認境界
++1,再起動後の自己同一性維持。,test_daily_growth_cold_inbox.py,合成・冷間
++2,認知イベントによる思考候補生成。,test_cognition.py,参照回帰
++3,異なる経験による関心・目的の変化。,test_cognition.py,関連参照回帰・実モデル保留
++4,意味的重複の検出。,test_cognition.py,関連参照回帰・長期未実測
++5,活動成果による選択方策の変化。,test_cognition.py,関連参照回帰・選択の実運用保留
++6,知識グラフの連想処理。,test_cognition.py,関連参照回帰
++7,知識の矛盾と出典の保持。,test_cognition.py,関連参照回帰・公開資料の現版実機保留
++8,新しい内部処理手順の獲得。,test_daily_growth_cold_inbox.py,合成・通常入口
++9,獲得能力の未知入力への適用。,test_daily_growth_cold_inbox.py,合成・隔離評価ワーカー
++10,獲得能力を利用した次の能力獲得。,test_daily_growth_cold_inbox.py / historical-ab.stdout.log,現版合成・旧版保存証拠再照合
++11,改善方法の学習と再利用。,test_meta_measurement_admission.py / test_daily_integration.py,合成・メタ学習の全領域保留
++12,停滞検出と探索方策の変更。,daily_training_nomination.py / evolution/__init__.py,実装確認・長期対照保留
++13,有効な内部進化候補の採用。,test_daily_growth_cold_inbox.py,合成署名・通常起動
++14,不適切な候補の拒否。,test_daily_growth_cold_inbox.py,無効署名の拒否
++15,世代交代後の記憶維持。,test_daily_growth_cold_inbox.py,冷間記憶継承
++16,進化失敗時の復旧。,test_daily_growth_cold_inbox.py / test_genome_pointer_epoch.py,ロールバック機構
++17,保護領域の維持。,test_daily_growth_cold_inbox.py / test_daily_protected_startup.py,適用ガード確認・実役割対照保留
++18,疑似感情状態の永続化。,test_cognition.py,関連参照回帰・長期保留
++19,感情状態による活動選択への影響。,test_cognition.py,関連参照回帰・実運用保留
++20,自発的対話イベントの生成。,test_daily_integration.py,合成・自発対話ルート
++21,観測権限の遵守。,test_daily_browser_web.py,公開読み取りの機構・追加対照保留
++22,複数推論バックエンドへの接続。,test_lamq_connection.py,単一模擬経路・複数実サービス未実施
++23,モデル能力情報の取得。,test_lamq_connection.py,模擬モデル・実機保留
++24,タスク別モデル選択。,test_cognition.py,関連参照回帰・現版実モデル未実施
++25,構造化出力の検証。,test_lamq_connection.py,模擬・構造化出力
++26,推論失敗時の代替処理。,test_lamq_connection.py,通信障害の限定対照
++27,モデル変更後の自己同一性維持。,test_genome_pointer_epoch.py,同一性参照回帰・実モデル変更未実施
++28,Embeddingモデル変更時の整合性維持。,eva/intelligence/router.py,関連実装・切替対照未実施
++29,資源モードの動的変更。,eva/resources/__init__.py,既存機構・実機資源の対照未実施
++30,分散端末間の記憶同期。,test_sync_restore_lineage.py,参照同期回帰・二実端末未実施
++31,同期イベントの重複排除。,test_sync_restore_lineage.py,回帰・二実端末未実施
++32,推論基盤の接続障害からの復旧。,test_lamq_connection.py,ローカルダミー通信・実LAMQ障害復旧未実施
++33,GUIとバックグラウンド処理の連携。,test_daily_launch_supply.py / test_daily_desktop_mascot.py,Qt通常入口・一部代替
++34,人間からの入力なしでの自律活動。,test_daily_growth_cold_inbox.py / test_autonomous_growth.py,通常スケジューラ・模擬モデル
++35,自律研究結果から新しい認知活動への接続。,test_daily_growth_cold_inbox.py / test_daily_audit_fixes.py,公開資料由来の要求と学習・現版実モデル未実施
+diff --git a/GROWTH-DAILY-JA.md b/GROWTH-DAILY-JA.md
+new file mode 100644
+index 0000000..3c74bf0
+--- /dev/null
++++ b/GROWTH-DAILY-JA.md
+@@ -0,0 +1,39 @@
++# EVA通常稼働の成長経路
++
++基点はWeatherPlace配布版です。同梱のMASTER_SPEC v1.2のSHA-256 cb45cef5ac2f3a3bdbd7fe0b80ef92263430a29dc74ae3d15ea61622a7b32bbc を照合し、分離した作業コピーと試験プロファイルを使用しました。既存個体、音声構成、LAMQ、Test01は操作していません。
++
++## 原因と修正
++
++- A・Bの閉鎖SQLiteで、Aの採用後にBの実行手順がAを依存として持つことと、世代2から3への移行、学習結果と改善方法の各2件を照合しました。旧検証器の再実行結果は historical-ab.stdout.log に保存しました。元の実験全体のBLOCKED判定を維持しています。
++- 保護モードでは、署名済みの訓練資料から固定方式で候補を作り、別CLIで採用するまで待機していました。内部評価だけで採用できる別の入口もあったため、学習予定と採用側にガードを追加しました。保護された候補生成には、既存の学習方式選択、獲得済み能力の呼び出し、停滞時の探索変更を接続しました。
++- 適合候補がない場合や、他の採用で親世代が変わり候補が古くなった場合は、理由を記録して研究セッションを再開します。
++- 通常起動の直前に停止中の正本をロックし、外部から届いた署名済み判定を適用します。個体、親DNA、更新番号、候補、能力集合、期限、署名、単回消費は従来の採用処理で確認します。採用、学習記録、改善方法、世代交代、セッション再開は一つのトランザクションです。認知側へ返すのは判定の要約です。
++
++評価者による訓練資料と独立評価資料の用意、保護された評価側での候補の事前予約は引き続き前提です。評価の起動・停止、署名済み判定の返却、再起動までを無人で統括する監督は未接続です。
++
++## 起動
++
++WindowsでZIPを別フォルダーに展開し、既存のLAMQを通常どおり起動します。評価者から提供された訓練と判定の受領先、独立に照合した公開鍵を指定します。
++
++~~~powershell
++Set-Location -LiteralPath '<展開先>'
++& .\work\EVA\Setup-Daily.ps1 -WebBrowser
++& .\Start-Desktop-EVA.ps1 -Profile (Join-Path $PWD 'protected-daily-profile') -ProtectedTrainingInbox '<署名済み訓練受領ディレクトリ>' -EvaluationSigner '<訓練公開鍵64桁>' -ProtectedVerdictInbox '<署名済み独立判定の受領ディレクトリ>' -ProtectedVerdictSigner '<評価公開鍵64桁>'
++~~~
++
++既存個体のパスやTest01を指定しないでください。評価者は停止中の候補を既存の手順で評価し、公開判定の封筒だけを request ID に続く .verdict.json の名で置きます。次回起動で有効な判定を候補ごとのEVA側操作なしに取り込みます。従来の専用WSLコマンドによる停止中評価・適用も使用できます。評価の入力・正解・秘密鍵は保護評価側に保管します。
++
++## 検証と再開
++
++過去の実験の再照合、現コードの模擬モデルによる通常起動、現コードの実モデルによる成長は別判定です。現環境のLAMQはポート8000が接続拒否でした。専用WSL評価用ディストリビューションの存在を一覧で確認し、起動・予約・保管庫の操作は実施していません。
++
++| 対照 | Aを使用 | Aを除外 |
++| --- | --- | --- |
++| 旧封印A/Bを既存検証器で再照合 | 探索1回、未見16/16、全16件でAを呼出し | 探索3回、未見16/16 |
++| 現版、別題材の合成対照 | 探索1回、未見4/4、実行40ステップ | 探索14回、未見0/4、実行24ステップ |
++
++現版の対照では、学習器が見る訓練例と探索順序を合わせ、Aなしの場合は採用できる適合候補が出なかったため探索最上位の候補を別区画で測りました。その実行ステップ数は不正解の候補の値です。本番の独立評価を代行する証拠としては使いません。署名拒否、適用途中のロック喪失と復旧、再起動後のUUID・記憶・DNA・能力の継承を、同じ合成プロファイルで観測しました。
++
++Windowsの回帰は112件合格、5件スキップ。別選択の参照回帰は41件合格です。初期教育の要否は判定していません。
++
++全章と第23章の項目別照合は SPEC-COVERAGE-JA.md と ACCEPTANCE-35.csv にあります。evidence/daily-growth に未加工ログ、入力ハッシュ、失敗の記録、旧SQLiteの照合結果を収録しました。再現は release/run.json の選択試験と入力ハッシュから行います。実モデルの次回試験は独立資料を別に用意し、通常稼働で選んだ未登録の疑問からA/B/Cまでを同一試行で観測します。
+diff --git a/SPEC-COVERAGE-JA.md b/SPEC-COVERAGE-JA.md
+new file mode 100644
+index 0000000..c5e0983
+--- /dev/null
++++ b/SPEC-COVERAGE-JA.md
+@@ -0,0 +1,38 @@
++# MASTER_SPEC v1.2の全章照合
++
++原本SHA-256は cb45cef5ac2f3a3bdbd7fe0b80ef92263430a29dc74ae3d15ea61622a7b32bbc。第23章の個別項目はACCEPTANCE-35.csvです。機構の試験と実環境での完遂は別に記録します。
++
++| 章 | 今回確認した実装または残る検証 |
++| --- | --- |
++| 0 | 原本・配布物を照合。分離コピーだけを更新。 |
++| 1 | Windowsで検証。専用WSL評価、GPU等の現版受入は未実施。 |
++| 2 | UUIDと世代状態、既存記憶を冷間継承。合成試験。 |
++| 3 | 通常認知から研究、候補、評価結果へ接続。全機構の実機統合は未確認。 |
++| 4 | 実スケジューラで認知セッションを実行。モデルは代替。 |
++| 5 | グラフと関心処理は既存実装。実モデルで長期形成の再実測なし。 |
++| 6 | 目的と資料要求の形成を実スケジューラで確認。モデルは代替。 |
++| 7 | SQLiteの既存経験と能力を冷間照合。全記憶形式の実環境検証は保留。 |
++| 8 | 既存の選択・予算・回復機構。現版の実LAMQは接続拒否。 |
++| 9 | 公開ワーカーと通常研究は既存接続。未知の公開疑問を起点にした実モデルの成長は未証明。 |
++| 10 | 訓練例から型付き手順を獲得し、判定後に継承する通常経路を検証。未知の実世界課題の自発選択は未実施。 |
++| 11 | 署名・親DNA・単回消費・停止時ロックを維持。現版で実機の独立WSL役割と非公開採点の通し試験は未実施。 |
++| 12 | A付きのBの生成と未見評価を対照比較。保護判定から探索方式と回数を継承。改善方法の合成と実モデルでの効果は未証明。 |
++| 13 | 既存の停滞検出を候補生成の方式選択へ接続。Novelty SearchとMAP-Elitesを含む長期回復の実測は未実施。 |
++| 14 | UUID・記憶・能力の冷間継承、世代2・3、ロック喪失時のロールバックを合成試験で確認。 |
++| 15 | 既存の疑似感情構造を継承。通常環境の長期変化は保留。 |
++| 16 | 既存自発対話ルートを継承。現版の実モデルで長期検証なし。 |
++| 17 | 既存範囲認可を継承。実サービスの失効や監視を含む全対照は未完了。 |
++| 18 | 既存の計算資源制御を維持。GPU・別端末での対照は未実施。 |
++| 19 | 同期の参照回帰を実行。実端末2台での継続同期は未実施。 |
++| 20 | 取込み途中のロック喪失による復旧を確認。一般的な自己修復は別要件。 |
++| 21 | GUI回帰とWindows起動スクリプト。実機での連続使用は未実施。 |
++| 22 | 履歴付き冷間起動を機構試験で確認。既存利用個体へ未適用。 |
++| 23 | 35項目と追加対照を個別に確認。全面判定は保留。 |
++| 24 | ソース・設定・スクリプト・試験・証拠を収録。全初期完成条件には実モデル・実環境の未達が残る。 |
++
++## 第23章の追加対照
++
++- ローカルの許可対象、禁止パス、別名、OS拒否、認証待ち、読み取りと索引の区別は今回の差分の外です。実機を含む追加対照の全合格は未確定です。
++- 公開ワーカーと資料要求の機構は検証済み。非公開入力だけを変更し、実サービスで内容、宛先、件数、順序、発火と論理時刻をすべて比較する試験は未了です。
++- 認証済みサービスの明示許可、認証失効、再起動、外部推論・同期・書込みとの分離について、実サービスの通し対照は未実施です。
++- 旧版の実モデルの封印証拠は現版の合格に使っていません。
+diff --git a/Start-Desktop-EVA.ps1 b/Start-Desktop-EVA.ps1
+index e3d0a19..6257339 100644
+--- a/Start-Desktop-EVA.ps1
++++ b/Start-Desktop-EVA.ps1
+@@ -1,5 +1,7 @@
+ [CmdletBinding()]
+-param([string]$Python = "", [switch]$NoWeb, [switch]$VoiceDiagnostics, [string]$VoiceModel = "")
++param([string]$Python = "", [switch]$NoWeb, [switch]$VoiceDiagnostics, [string]$VoiceModel = "",
++      [string]$Profile = "", [string]$ProtectedTrainingInbox = "", [string]$EvaluationSigner = "",
++      [string]$ProtectedVerdictInbox = "", [string]$ProtectedVerdictSigner = "")
+ 
+ $ErrorActionPreference = "Stop"
+ $app = Join-Path $PSScriptRoot "work\EVA"
+@@ -30,15 +32,21 @@ if ($VoiceModel) {
+ $priorSpeech = $env:EVA_DESKTOP_SPEECH
+ $priorDiagnostics = $env:EVA_VOICE_DIAGNOSTICS
+ $priorModel = $env:EVA_WHISPER_MODEL
++$dailyOptions = @{ Python = $Python }
++if ($Profile) { $dailyOptions.Profile = [IO.Path]::GetFullPath($Profile) }
++if ($ProtectedTrainingInbox) { $dailyOptions.ProtectedTrainingInbox = [IO.Path]::GetFullPath($ProtectedTrainingInbox) }
++if ($EvaluationSigner) { $dailyOptions.EvaluationSigner = $EvaluationSigner }
++if ($ProtectedVerdictInbox) { $dailyOptions.ProtectedVerdictInbox = [IO.Path]::GetFullPath($ProtectedVerdictInbox) }
++if ($ProtectedVerdictSigner) { $dailyOptions.ProtectedVerdictSigner = $ProtectedVerdictSigner }
+ Push-Location -LiteralPath $app
+ try {
+     $env:EVA_DESKTOP_SPEECH = "aivis"
+     $env:EVA_VOICE_DIAGNOSTICS = if ($VoiceDiagnostics) { "1" } else { "0" }
+     if ($VoiceModel) { $env:EVA_WHISPER_MODEL = $VoiceModel }
+     if ($NoWeb) {
+-        & (Join-Path $app 'Start-Daily.ps1') -Python $Python
++        & (Join-Path $app 'Start-Daily.ps1') @dailyOptions
+     } else {
+-        & (Join-Path $app 'Start-Daily.ps1') -Python $Python -PublicResearch -PublicProvider Crossref,Web -WebFrontend 'https://wiby.me/'
++        & (Join-Path $app 'Start-Daily.ps1') @dailyOptions -PublicResearch -PublicProvider Crossref,Web -WebFrontend 'https://wiby.me/'
+     }
+     exit $LASTEXITCODE
+ } finally {
+diff --git a/tests/test_daily_growth_cold_inbox.py b/tests/test_daily_growth_cold_inbox.py
+new file mode 100644
+index 0000000..a00f125
+--- /dev/null
++++ b/tests/test_daily_growth_cold_inbox.py
+@@ -0,0 +1,187 @@
++"""Production Daily scheduler and cold CLI with synthetic assessor and model data."""
++import asyncio
++import json
++import os
++from pathlib import Path
++import sys
++import time
++from uuid import uuid4
++
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++import httpx
++import pytest
++
++from eva import __main__, gui
++from eva.app import EVA
++from eva.cognition.daily_training_nomination import DOMAIN, KIND, session_outcome
++from eva.cognition.independent_material import REQUEST
++from eva.daily import Daily, LAMQ
++from eva.evolution import dependencies
++from eva.kernel import canonical, digest
++from eva.laboratory import evaluate_worker
++from eva.learning import Task, synthesize
++from eva.learning.daily_protected_receipt import COORDS, DOMAIN as VERDICT, canonical_receipt
++from eva.learning.daily_verdict_transfer import consume, pack
++from eva.memory import Store
++from eva.research import public_lane
++from test_daily_desktop import SAMPLE, workspace
++from test_daily_launch_supply import LENGTH_SPEC, LENGTH_TASK, model_fixture
++
++
++def test_daily_protected_training_reopens_on_signed_results_and_learns_again(tmp_path, monkeypatch):
++    profile = workspace(tmp_path)
++    training = tmp_path/"training"
++    replies = tmp_path/"replies"
++    training.mkdir()
++    replies.mkdir()
++    trainer = Ed25519PrivateKey.generate()
++    assessor = Ed25519PrivateKey.generate()
++    training_pin = trainer.public_key().public_bytes_raw().hex()
++    verdict_pin = assessor.public_key().public_bytes_raw().hex()
++    db, scratch = profile/"eva.db", profile/"experiments"
++
++    async def nominate(name, pairs, *, fresh, stagnant=False):
++        daily = Daily(profile,protected_training_inbox=training,evaluation_signer=training_pin,fresh_profile=fresh)
++        app = EVA(db,scratch,daily=daily)
++        spec = {**LENGTH_SPEC,"dataset":name,"input_type":"num","criterion":"独立測定値と一致"}
++        task = {**LENGTH_TASK,"dataset":name,"input_type":"num","criterion":spec["criterion"]}
++        daily.configure(app)
++        app.configure(semantic_memory=False,initiative=False)
++        app.resources.pressure = lambda *_: .1
++        app.registry.transports[LAMQ] = httpx.MockTransport(lambda req: model_fixture(req,task))
++        try:
++            if fresh:
++                original = app.store.identity()["id"]
++                app.store.episode("observation","protected growth cold memory",{"private":True})
++                direct = await app.evolution.improve(Task("standalone","fixture","num","num",pairs,[]))
++                assert direct["reason"]=="protected_assessment_required"
++            else:
++                original = app.store.identity()["id"]
++            await app.registry.refresh()
++            daily.permit(True)
++            material = public_lane.source({**SAMPLE[0],"DOI":"10.1234/"+name,
++                "abstract":"Measurements are supplied independently for "+name+" in an alpine field trial."})
++            batch = {"epoch":daily.epoch,"query":name,"at":"fixture","sources":[material]}
++            daily.ingest(app,{"batches":[{**batch,"id":digest(batch)}]})
++            daily.permit(False)
++            for _ in range(28):
++                await app.tick(wait=True)
++                request = next((item for _,item in app.store.rows("operational",48,kind=REQUEST)
++                                if item.get("status")=="pending_independent_material"
++                                and item["task"]["dataset"]==name),None)
++                if request:
++                    break
++            assert request
++            if stagnant:
++                for index in range(12):
++                    app.store.put("history",str(index),{"kind":"experiment","reward":0.,"duplicate":1.})
++            stamp = int(time.time())
++            body = {"format":"eva-daily-training-offer/1","request":request["id"],"owner":original,
++                    "sources":request["sources"],"issued":stamp-1,"expires":stamp+180,
++                    "training":{"format":"eva-observed-examples/1","split":"training","schema":spec,"rows":pairs}}
++            issued = {"offer":body,"signature":trainer.sign(DOMAIN+canonical(body).encode()).hex()}
++            public_lane.publish(training/(request["id"]+".training.json"),issued)
++            await daily.protected_training.poll(app,profile/"evaluation-nominations")
++            row = app.store.get("operational",KIND+":"+request["id"])
++            assert not app.store.rows("experiments",10)
++            return original,row,app.evolution.inherited()
++        finally:
++            await app.close()
++
++    def verdict(row, *, signer=assessor):
++        now = int(time.time())
++        body = {key:row[key] for key in ("scope","owner","parent","epoch","candidate","inventory")}
++        body.update(trial=digest([row["request"],"test-only"]),baseline=None,
++                    format="eva-daily-protected-assessment/1",experiment=str(uuid4()),decision="passed",
++                    holdout_passed=True,prior_capabilities_preserved=True)
++        raw = canonical_receipt(body,{key:body[key] for key in COORDS},issued=now-1,expires=now+120)
++        return pack(row["request"],raw,signer.sign(VERDICT+raw))
++
++    def launch():
++        state = []
++        def observe(database, _scratch, *, daily):
++            store = Store(database)
++            try:
++                state.append((store.identity()["id"], store.genome()))
++            finally:
++                store.close()
++            return 0
++        monkeypatch.setattr(gui,"run_gui",observe)
++        monkeypatch.setattr(sys,"argv",["eva","--daily","--data-dir",str(profile),
++           "--experiment-dir",str(scratch),"--protected-training-inbox",str(training),
++           "--evaluation-signer",training_pin,"--protected-verdict-inbox",str(replies),
++           "--protected-verdict-signer",verdict_pin])
++        assert __main__.main()==0
++        [value] = state
++        return value
++
++    a_cases = [[x,abs(x-2)] for x in (-9,2,-3,7,13,-14)]
++    owner,a,_ = asyncio.run(nominate("first-calibration",a_cases,fresh=True))
++    assert a["status"]=="pending_evaluation" and a["ordinary_training"]["strategy"]=="compose"
++    a_blind = [113,-62,-37,10]
++    measured_a = asyncio.run(evaluate_worker([a["nomination"]["program"]],a_blind,{},scratch))
++    assert measured_a[0]["outputs"] == [abs(x-2) for x in a_blind]
++    path = replies/(a["request"]+".verdict.json")
++    path.write_bytes(verdict(a,signer=trainer))
++    assert launch()[1]["generation"]==1
++    wire = verdict(a)
++    store = Store(db)
++    lease_calls = []
++    def lost():
++        lease_calls.append(1)
++        return len(lease_calls)<3
++    try:
++        with pytest.raises(PermissionError,match="interrupted"):
++            consume(store,scratch,wire,pinned_key=verdict_pin,clock=lambda:int(time.time()),exclusive=lost)
++        assert store.genome()["generation"]==1 and not store.rows("skills") and not store.rows("improvement_methods")
++    finally:
++        store.close()
++    path.write_bytes(wire)
++    identity,first = launch()
++    assert identity==owner and first["generation"]==2
++    assert launch()[1]["genome_id"]==first["genome_id"]
++
++    second_cases = [[x,3*abs(x-2)+14] for x in (-18,-7,0,5,19,26)]
++    _,b,inherited = asyncio.run(nominate("unregistered-follow-on",second_cases,fresh=False))
++    assert b["status"]=="pending_evaluation"
++    prior, = first["inherited_skill_ids"]
++    assert b["ordinary_training"]["strategy"]=="reuse"
++    assert dependencies(b["nomination"]["program"]["ast"])==[prior]
++    visible = Task(b["nomination"]["task"],"held-out fixture","num","num",second_cases,[])
++    absent, absent_attempts = synthesize(visible, {}, "reuse")
++    if not absent or absent[0]["train_score"]<.999:
++        proposals, fallback_attempts = synthesize(visible, {}, "compose")
++        absent_attempts += fallback_attempts
++        absent = proposals
++    blind = [-21,-6,3,24]
++    expected = [3*abs(x-2)+14 for x in blind]
++
++    async def independent_fixture():
++        result = await evaluate_worker([b["nomination"]["program"]],blind,inherited,scratch,record_calls=True)
++        control = await evaluate_worker([absent[0]["program"]],blind,{},scratch,record_calls=True)
++        assert result[0]["outputs"]==expected
++        assert control[0]["outputs"]!=expected
++        assert all(prior in row for row in result[0]["called_skills"])
++        assert absent_attempts > b["attempts"]
++        if target := os.environ.get("R21_GROWTH_MEASUREMENT"):
++            report = {}
++            for label, arm, attempts in (("with_prior",result[0],b["attempts"]),
++                                       ("without_prior",control[0],absent_attempts)):
++                report[label] = {"attempts":attempts,"cases":len(blind),
++                    "exact":sum(x==y for x,y in zip(arm["outputs"],expected)),
++                    "steps":sum(arm["steps"]),"calls_prior":sum(prior in row for row in arm["called_skills"])}
++            Path(target).write_text(json.dumps(report,indent=2),encoding="utf-8")
++    asyncio.run(independent_fixture())
++    (replies/(b["request"]+".verdict.json")).write_bytes(verdict(b))
++    assert launch()[1]["generation"]==3
++    s = Store(db)
++    try:
++        assert s.identity()["id"]==owner and len(s.genome()["inherited_skill_ids"])==2
++        assert len(s.genome()["improvement_method_ids"])==2
++        assert any(r["text"]=="protected growth cold memory" for _,r in s.rows("episodes",80))
++        pending = s.get("operational",REQUEST+":"+b["request"])
++        outcome = session_outcome(s,s.get("operational",pending["session"]))
++        assert outcome["status"]=="adopted" and outcome["holdout_passed"] is True
++        assert not s.rows("experiments",10)
++    finally:
++        s.close()
+diff --git a/work/EVA/Start-Daily.ps1 b/work/EVA/Start-Daily.ps1
+index 0f48aea..a14ae09 100644
+--- a/work/EVA/Start-Daily.ps1
++++ b/work/EVA/Start-Daily.ps1
+@@ -9,7 +9,9 @@ param(
+     [string]$MetaSigner = "",
+     [string]$EvaluationInbox = "",
+     [string]$ProtectedTrainingInbox = "",
+-    [string]$EvaluationSigner = ""
++    [string]$EvaluationSigner = "",
++    [string]$ProtectedVerdictInbox = "",
++    [string]$ProtectedVerdictSigner = ""
+ )
+ 
+ $ErrorActionPreference = "Stop"
+@@ -38,6 +40,13 @@ if ($ProtectedTrainingInbox) {
+     $arguments += @("--evaluation-inbox", [IO.Path]::GetFullPath($EvaluationInbox),
+                     "--evaluation-signer", $EvaluationSigner)
+ }
++if ($ProtectedVerdictInbox -or $ProtectedVerdictSigner) {
++    if (-not $ProtectedTrainingInbox -or -not $ProtectedVerdictInbox -or -not $ProtectedVerdictSigner) {
++        throw "Provide the protected training inbox and both verdict options."
++    }
++    $arguments += @("--protected-verdict-inbox", [IO.Path]::GetFullPath($ProtectedVerdictInbox),
++                    "--protected-verdict-signer", $ProtectedVerdictSigner)
++}
+ Push-Location -LiteralPath $PSScriptRoot
+ try {
+     & $Python @arguments
+diff --git a/work/EVA/eva/__main__.py b/work/EVA/eva/__main__.py
+index 97fb549..77441b7 100644
+--- a/work/EVA/eva/__main__.py
++++ b/work/EVA/eva/__main__.py
+@@ -36,6 +36,7 @@ def arguments():
+     parser.add_argument("--apply-protected-verdict", type=Path, help="consume a signed verdict while Daily is stopped")
+     parser.add_argument("--assess-protected-nomination", help="owner-run stopped assessment in the dedicated WSL evaluator")
+     parser.add_argument("--protected-verdict-signer", help="separately enrolled evaluator public key, in hex")
++    parser.add_argument("--protected-verdict-inbox", type=Path, help="read signed verdicts before starting protected Daily")
+     return parser.parse_args()
+ 
+ 
+@@ -180,8 +181,10 @@ def main():
+     nomination = args.export_protected_nomination
+     assessment = args.assess_protected_nomination
+     offline = offline_verdict or nomination is not None or assessment is not None
+-    if ((offline_verdict or assessment is not None) != bool(args.protected_verdict_signer)
++    cold_inbox = args.protected_verdict_inbox is not None
++    if ((offline_verdict or assessment is not None or cold_inbox) != bool(args.protected_verdict_signer)
+             or sum((offline_verdict, nomination is not None, assessment is not None)) > 1
++            or cold_inbox and (offline or not args.daily or not args.protected_training_inbox)
+             or offline and (not args.daily or args.public_research or args.public_provider or args.web_frontend
+                                    or args.evaluation_inbox or args.protected_training_inbox
+                                    or args.evaluation_signer)):
+@@ -269,6 +272,17 @@ def main():
+             return 0
+         if offline_verdict:
+             return _apply_protected_verdict(args, database, lock)
++        if cold_inbox:
++            import sqlite3
++            from .learning.daily_profile_lease import apply_inbox_before_start
++            try:
++                outcomes = apply_inbox_before_start(database, args.experiment_dir, args.protected_verdict_inbox,
++                    training_signer=args.evaluation_signer, verdict_signer=args.protected_verdict_signer, lock=lock)
++            except (OSError, ValueError, sqlite3.Error):
++                print("EVA_DAILY_VERDICT_INBOX_REFUSED", file=sys.stderr)
++                return 2
++            for outcome in outcomes:
++                print("EVA_DAILY_VERDICT_" + outcome["status"].upper(), flush=True)
+         if args.headless_seconds is not None:
+             asyncio.run(headless(database, args.experiment_dir, args.headless_seconds))
+             return 0
+diff --git a/work/EVA/eva/cognition/daily_training_nomination.py b/work/EVA/eva/cognition/daily_training_nomination.py
+index 0740ca0..4d707a3 100644
+--- a/work/EVA/eva/cognition/daily_training_nomination.py
++++ b/work/EVA/eva/cognition/daily_training_nomination.py
+@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+ 
+ from ..dsl import validate
+ from ..kernel import canonical, digest, now
+-from ..learning import Task, input_signature, synthesize
++from ..learning import Task, input_signature, select_strategy, synthesize
+ from ..perception.example_manifest import parse_table, unique
+ from ..research.public_lane import publish
+ from .independent_material import REQUEST
+@@ -62,6 +62,27 @@ def decode(raw, pin, request, now_seconds):
+                 spec["input_type"], spec["output_type"], rows, [])
+ 
+ 
++def session_outcome(store, session):
++    request_id = session.get("independent_request")
++    if not request_id:
++        return None
++    request = store.get("operational", REQUEST + ":" + request_id, {})
++    row = store.get("operational", KIND + ":" + request_id, {})
++    result = row.get("result") or {}
++    status = result.get("status")
++    if (request.get("session") != session["id"] or status not in {"adopted", "rejected"}
++            or row.get("status") != "protected_assessment_" + status
++            or row["status"] != request.get("status")):
++        return None
++    if status == "adopted":
++        skill = result.get("skill_id")
++        if (skill not in store.genome()["inherited_skill_ids"]
++                or store.get("skills", skill, {}).get("protected_regression_ref") != result.get("receipt_sha256")):
++            return None
++    return {key: result[key] for key in ("status", "generation", "skill_id", "attempts", "strategy",
++            "holdout_passed", "prior_capabilities_preserved") if key in result}
++
++
+ class TrainingInbox:
+     """Process authenticated training-only files; evaluation runs elsewhere."""
+     def __init__(self, inbox, pin):
+@@ -73,9 +94,12 @@ class TrainingInbox:
+ 
+     def _snapshot(self, app, request):
+         s = app.store
++        session = s.get("operational", request["session"], {})
+         if (s.get("operational", REQUEST + ":" + request["id"]) != request
+                 or s.identity()["id"] != request["identity"]
+                 or s.get("operational", "daily-protected-training-authority", {}).get("signer") != self.signer
++                or session.get("state") != "waiting" or session.get("reason") != "pending_independent_material"
++                or session.get("independent_request") != request["id"]
+                 or not request["sources"] or not all(source(s, k) for k in request["sources"])):
+             raise ValueError("training_request_changed")
+         parent = s.genome()["genome_id"]
+@@ -84,6 +108,17 @@ class TrainingInbox:
+             raise ValueError("training_parent_unbound")
+         return parent, epoch, app.evolution.inherited()
+ 
++    @staticmethod
++    def _resume(store, request, result):
++        from .session import record, save
++        status = result["status"]
++        session = store.get("operational", request["session"], {})
++        if (session.get("state") == "waiting" and session.get("reason") == "pending_independent_material"
++                and session.get("independent_request") == request["id"]):
++            store.put("operational", REQUEST + ":" + request["id"], {**request, "status": status})
++            session = record(store, session, "protected_training", status=status, request=request["id"])
++            save(store, session, state="ready", stage="reason", reason=None, pending=None)
++
+     async def poll(self, app, output):
+         """At most one new fit per poll; no later labels can enter through this inlet."""
+         s = app.store
+@@ -97,7 +132,15 @@ class TrainingInbox:
+             prior = s.get("operational", record_id)
+             if prior:
+                 if prior["status"] == "pending_evaluation":
+-                    self._publish(app, output, row, prior)
++                    if not self._publish(app, output, row, prior):
++                        with s.transaction(), s.local_experience():
++                            current = s.get("operational", record_id)
++                            if current == prior and s.get("operational", REQUEST + ":" + ident) == row:
++                                s.put("operational", record_id, {**prior, "status": "training_parent_stale"})
++                                self._resume(s, row, {"status": "training_parent_stale"})
++                elif prior["status"] == "training_no_fit":
++                    with s.transaction(), s.local_experience():
++                        self._resume(s, row, prior)
+                 continue
+             file = self.directory / (ident + ".training.json")
+             try:
+@@ -113,7 +156,20 @@ class TrainingInbox:
+                         raise ValueError("training_previously_assigned_to_private_split")
+             except (OSError, ValueError, KeyError, TypeError, RecursionError, InvalidSignature):
+                 continue
+-            candidates, attempts = await asyncio.to_thread(synthesize, visible, skills)
++            from ..evolution import stagnation
++            stagnant = stagnation([item for _, item in s.rows("history", 12)])
++            compatible = any(skill["input_type"] == visible.input_type for skill in skills.values())
++            first = select_strategy(s, visible, compatible, stagnant)
++            began = time.monotonic()
++            stages = []
++            candidate = None
++            for strategy in (("reuse", "compose") if first == "reuse" else (first,)):
++                candidates, attempts = await asyncio.to_thread(synthesize, visible, skills, strategy)
++                stages.append({"strategy": strategy, "attempts": attempts,
++                               "frontier": [digest(item["program"]) for item in candidates]})
++                if candidates and candidates[0]["train_score"] >= .999:
++                    candidate = candidates[0]["program"]
++                    break
+             if app.closed:
+                 return
+             try:
+@@ -122,10 +178,13 @@ class TrainingInbox:
+                         return
+                     # Expiry and authorization must still hold after synthesis.
+                     decode(raw, self.pin, row, int(time.time()))
+-                    record = {"kind": KIND, "request": ident, "attempts": attempts,
++                    record = {"kind": KIND, "request": ident, "attempts": sum(stage["attempts"] for stage in stages),
++                              "ordinary_training": {"stages": stages, "strategy": strategy, "stagnant": stagnant,
++                                                    "training": digest(visible.training),
++                                                    "milliseconds": round((time.monotonic() - began) * 1000)},
+                               "status": "training_no_fit", "at": now(), "_local_experience": True}
+-                    if candidates and candidates[0]["train_score"] >= .999:
+-                        program = candidates[0]["program"]
++                    if candidate is not None:
++                        program = candidate
+                         validate(program, skills)
+                         nominee = {"task": visible.key, "description": visible.description,
+                                    "input_type": visible.input_type, "output_type": visible.output_type,
+@@ -135,6 +194,8 @@ class TrainingInbox:
+                             scope=digest([NOMINATION_DOMAIN, nominee]), nomination=nominee,
+                             training_offer_sha256=sha256(raw).hexdigest())
+                     s.put("operational", record_id, record)
++                    if candidate is None:
++                        self._resume(s, row, record)
+             except (ValueError, TypeError, KeyError, InvalidSignature):
+                 return
+             if record["status"] == "pending_evaluation":
+@@ -146,7 +207,8 @@ class TrainingInbox:
+         try:
+             parent, epoch, skills = self._snapshot(app, row)
+         except ValueError:
+-            return
++            return False
+         if (parent, epoch, digest(skills)) != (record["parent"], record["epoch"], record["inventory"]):
+-            return
++            return False
+         publish(output / (row["id"] + ".json"), {"format": "eva-daily-training-nomination/1", **record})
++        return True
+diff --git a/work/EVA/eva/cognition/session.py b/work/EVA/eva/cognition/session.py
+index 3f787a6..13e84e0 100644
+--- a/work/EVA/eva/cognition/session.py
++++ b/work/EVA/eva/cognition/session.py
+@@ -2271,6 +2271,10 @@ async def _reason(app,row):
+         if not prior:
+             return stop(app,row,"paused","learning_continuation_evidence_unavailable")
+         packet["prior_independent_learning"]=prior
++    if getattr(getattr(app, "daily", None), "protected_training", None) is not None:
++        from .daily_training_nomination import session_outcome
++        if outcome := session_outcome(store, row):
++            packet["protected_learning_outcome"] = outcome
+     if summary:
+         packet["verified_learning_summary"]=summary
+         # Capabilities inside canonical self-context normally include user
+diff --git a/work/EVA/eva/evolution/__init__.py b/work/EVA/eva/evolution/__init__.py
+index de5484c..0fe5d06 100644
+--- a/work/EVA/eva/evolution/__init__.py
++++ b/work/EVA/eva/evolution/__init__.py
+@@ -65,6 +65,8 @@ class Evolution:
+                 for key in self.store.genome()["inherited_skill_ids"]}
+ 
+     def next_task(self, *, explore=False, key=None, include_diagnostics=True):
++        if self.store.get("operational", "daily-protected-training-profile"):
++            return None
+         available = [Task(**item["task"]) for _, item in self.store.rows("operational", 60, kind="dataset")
+                      if item["task"]["key"] != "telemetry:cpu"]
+         if include_diagnostics:
+@@ -216,6 +218,9 @@ class Evolution:
+         from ..memory.genome_scope import local_only
+         if source_check is not None:
+             source_check()
++        if self.store.get("operational", "daily-protected-training-profile"):
++            return {"task": task.key, "status": "blocked", "holdout_score": None,
++                    "reason": "protected_assessment_required"}
+         cost_factory = getattr(self,"cost_admission",None)
+         cost_admitted = cost_factory() if cost_factory is not None else None
+         founder_capture = getattr(self,"_preview_founder_setback",None)
+@@ -889,8 +894,9 @@ class Evolution:
+ 
+         if typed_method and method not in previous["improvement_method_ids"]:
+             raise ValueError("typed_method_not_inherited_at_capability_commit")
+-        if protected and (not self.store.db.in_transaction or method is not None
+-                          or typed_method or not task.key.startswith("experience:")):
++        if self.store.get("operational", "daily-protected-training-profile") and not protected:
++            raise PermissionError("daily_protected_assessment_required")
++        if protected and (not self.store.db.in_transaction or typed_method or not task.key.startswith("experience:")):
+             raise PermissionError("daily_protected_commit_invalid")
+         executable = candidate["proposed_structure"]
+         validate(executable, self.inherited())
+@@ -909,7 +915,7 @@ class Evolution:
+             "parent_genome_ids": [previous["genome_id"]], "cognitive_graph": graph,
+             "inherited_skill_ids": list(dict.fromkeys([*previous["inherited_skill_ids"], skill_id])),
+             "improvement_method_ids": list(dict.fromkeys([*previous["improvement_method_ids"], *([method] if method is not None else [])])),
+-            "learning_policy": (previous["learning_policy"] if typed_method or protected else
++            "learning_policy": (previous["learning_policy"] if typed_method or (protected and method is None) else
+                                    {**previous["learning_policy"], signature: method}),
+             "validation_results": validation}
+         if task.key in POLICY_SLOTS:
+diff --git a/work/EVA/eva/learning/daily_profile_lease.py b/work/EVA/eva/learning/daily_profile_lease.py
+index 0b98373..723c08c 100644
+--- a/work/EVA/eva/learning/daily_profile_lease.py
++++ b/work/EVA/eva/learning/daily_profile_lease.py
+@@ -1,5 +1,6 @@
+ """Hold the ordinary Daily profile lock across one stopped assessment handoff."""
+ from contextlib import contextmanager
++import json
+ from pathlib import Path
+ import os
+ import sqlite3
+@@ -80,6 +81,69 @@ def consume_locked(database, scratch, wire, *, pinned_key, held, clock=None):
+         store.close()
+ 
+ 
++def apply_inbox_before_start(database, scratch, inbox, *, training_signer, verdict_signer, lock):
++    """Import only signed replies for pending nominations while Daily is closed."""
++    from .daily_protected_receipt import _hex
++    from .daily_verdict_transfer import LIMIT
++    from ..cognition.daily_training_nomination import KIND
++    from ..perception.example_manifest import unique
++
++    if not _hex(training_signer) or not _hex(verdict_signer):
++        raise PermissionError("daily_inbox_signer_invalid")
++    if not lock.isLocked():
++        raise PermissionError("daily_profile_lock_changed")
++    if not database.exists():
++        return []
++    parent = _stamp(database.parent, directory=True)
++    lockfile = database.parent / "eva.lock"
++    marker = _stamp(lockfile)
++
++    def held():
++        try:
++            return (lock.isLocked() and _stamp(database.parent, directory=True) == parent
++                    and _stamp(lockfile) == marker)
++        except OSError:
++            return False
++
++    _require_clean(database)
++    db = sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
++    try:
++        db.row_factory = sqlite3.Row
++        db.execute("PRAGMA query_only=ON")
++        db.execute("PRAGMA trusted_schema=OFF")
++        Store._verify(db)
++        store = Store.__new__(Store)
++        store.db = db
++        if store.get("operational", "daily-protected-training-profile") != {
++                "format": "eva-daily-protected-training-profile/1", "training_signer": training_signer}:
++            raise PermissionError("daily_inbox_wrong_training_profile")
++        requests = [row.get("request") for _, row in store.rows("operational", 48, kind=KIND)
++                    if row.get("status") == "pending_evaluation"]
++    finally:
++        db.close()
++    outcomes = []
++    for request in requests:
++        if not _hex(request):
++            continue
++        candidate = Path(inbox) / (request + ".verdict.json")
++        try:
++            _stamp(candidate)
++            with candidate.open("rb") as stream:
++                wire = stream.read(LIMIT + 1)
++            if len(wire) > LIMIT or json.loads(wire, object_pairs_hook=unique).get("request") != request:
++                raise ValueError("daily_inbox_request_mismatch")
++            outcome = consume_locked(database, scratch, wire, pinned_key=verdict_signer, held=held)
++        except FileNotFoundError:
++            continue
++        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error):
++            outcomes.append({"request": request, "status": "refused"})
++        else:
++            outcomes.append({"request": request, "status": outcome["status"]})
++    if not held():
++        raise PermissionError("daily_profile_lock_changed")
++    return outcomes
++
++
+ def assess_while_stopped(database, scratch, request, *, pinned_key, transport):
+     """Trusted operator entry; the isolated transport is not selected by EVA.
+ 
+diff --git a/work/EVA/eva/learning/daily_protected_adoption.py b/work/EVA/eva/learning/daily_protected_adoption.py
+index 17b371f..2b3982e 100644
+--- a/work/EVA/eva/learning/daily_protected_adoption.py
++++ b/work/EVA/eva/learning/daily_protected_adoption.py
+@@ -5,7 +5,7 @@ import re
+ 
+ from eva.evolution import Evolution
+ from eva.kernel import canonical, digest, now as timestamp
+-from eva.learning import Task, input_signature, typecheck
++from eva.learning import Task, input_signature, record_method, typecheck
+ from eva.learning.daily_protected_receipt import verify
+ 
+ from eva.cognition.daily_training_nomination import NOMINATION_DOMAIN
+@@ -91,17 +91,39 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
+         generation = store.genome()["generation"]
+         result = {"status": "rejected", "generation": generation, "task": nomination.task,
+                   "receipt_sha256": verdict["receipt_sha256"], "_local_experience": True}
++        task = Task(nomination.task, nomination.description, nomination.input_type,
++                    nomination.output_type, nomination.training, [])
++        measured = (pending or {}).get("ordinary_training", {})
++        method = None
++        if measured:
++            stages = measured.get("stages") or []
++            strategy = measured.get("strategy")
++            attempts = pending.get("attempts")
++            if (type(attempts) is not int or not 1 <= attempts <= 80 or not 1 <= len(stages) <= 2
++                    or measured.get("training") != digest(task.training)
++                    or strategy not in {"reuse", "compose", "novelty"}
++                    or stages[-1].get("strategy") != strategy
++                    or verdict["candidate"] not in stages[-1].get("frontier", ())):
++                raise PermissionError("daily_protected_training_trace_invalid")
++            from eva.evolution import dependencies
++            result["attempts"] = attempts
++            result["strategy"] = strategy
++            method = record_method(store, task, strategy, verdict["decision"] == "passed", attempts,
++                {"evaluation_scope": "protected_signed_verdict", "receipt_sha256": result["receipt_sha256"],
++                 "used_skills": dependencies(nomination.program["ast"])}, admit_recipe=False)
+         if verdict["decision"] == "passed":
+-            task = Task(nomination.task, nomination.description, nomination.input_type,
+-                        nomination.output_type, nomination.training, [])
+             ref = verdict["receipt_sha256"]
+             cand = {"id": digest(["daily-protected-candidate/1", verdict["trial"], verdict["candidate"]]),
+                     "target_capability": task.key, "parent_genome_id": head,
+                     "identified_problem": task.description, "proposed_structure": nomination.program,
+                     "experiment_ids": [ref], "compatibility": True, "_local_experience": True}
+             result.update(status="adopted", generation=evolution._commit_capability(
+-                store.genome(), task, cand, None, protected=True,
++                store.genome(), task, cand, method, protected=True,
+                 regression={"protected_regression_ref": ref}))
++            history = store.get("generation_history", store.genome()["genome_id"])
++            result["skill_id"] = history["skills"][0]
++        result.update(holdout_passed=verdict["holdout_passed"],
++                      prior_capabilities_preserved=verdict["prior_capabilities_preserved"])
+         head = store.genome()["genome_id"]
+         final_epoch = epoch + (result["status"] == "adopted")
+         if (store.genome_pointer_epoch(owner, head) != final_epoch
+@@ -114,6 +136,9 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
+             status = "protected_assessment_" + result["status"]
+             store.put("operational", pending_key, {**pending, "status": status, "result": result})
+             store.put("operational", request_key, {**request, "status": status})
++            store.put("learning_results", digest(["daily-protected-result", verdict["trial"]]),
++                      {**result, "request": daily_request,
++                       "evaluation_scope": "protected_signed_verdict", "recorded_at": timestamp()})
+             session = record(store, session, "protected_assessment", status=status, proof=result["receipt_sha256"])
+             save(store, session, state="ready", stage="reason", reason=None, pending=None)
+         return result

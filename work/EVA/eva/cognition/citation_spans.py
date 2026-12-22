@@ -1,0 +1,78 @@
+"""Turn-local citation choices for ordinary public-research reasoning."""
+import re
+
+from .grounding import CitationError
+from .resolution_phases import STR
+from .semantic import array_schema, object_schema
+
+MODE = "public_original_spans_v1"
+MAX_PRIMARY_SPANS = 3
+GUIDE = ("sourceは今回提示されたquote_spansの原文片IDだけ。1件ならO1.1、"
+         "複数なら主根拠から最大3件を半角カンマで連記（例O1.1,O2.1）。"
+         "原文や資料IDだけは返さない。根拠なしは空文字。目録IDは引用不可。")
+COMPARE = "comparison_sourcesも別の原文片IDだけ。"
+
+
+def _chunks(text):
+    for sentence in re.split(r"(?<=。|！|？)|(?<=[.!?])\s+|\n+", text):
+        sentence = sentence.strip()
+        while len(sentence) > 110:
+            end = sentence.rfind(" ", 65, 111)
+            if end < 0:
+                end = 110
+            yield sentence[:end].strip()
+            sentence = sentence[end:].lstrip()
+        if sentence:
+            yield sentence
+
+
+def project(packet, schema, *, comparing):
+    """The parent packet row is omitted or sent as a unit by the budgeter."""
+    out = {**packet, "citation_mode": MODE}
+    registry = {}
+    for section, field in (("sources", "text"), ("memories", "record")):
+        if section not in packet:
+            continue
+        out[section] = []
+        for row in packet[section]:
+            original = row.get(field)
+            if not isinstance(original, str) or (section == "memories" and not row.get("record_id")):
+                out[section].append(row)
+                continue
+            spans = []
+            for index, text in enumerate(_chunks(original), 1):
+                token = f'{row["id"]}.{index}'
+                entry = (section, row["id"], original, text)
+                if token in registry:
+                    raise ValueError("duplicate_citation_span")
+                registry[token] = entry
+                spans.append({"id":token,"text":text})
+            out[section].append({**{k:v for k,v in row.items() if k != field}, "quote_spans":spans})
+    properties = {k:v for k,v in schema["properties"].items() if k != "quote"}
+    properties["source"] = STR(48)
+    if comparing:
+        properties["comparison_sources"] = array_schema(object_schema(source=STR(14)), 2)
+    return out, {**schema, "properties":properties,
+                 "required":[k for k in schema["required"] if k != "quote"]}, registry
+
+
+def resolve(token, registry, offered, current):
+    entry = registry.get(token.strip())
+    if entry is None:
+        raise CitationError("invalid_unknown_citation_span_id")
+    section, parent, original, quote = entry
+    if parent not in offered.get(section, ()):
+        raise CitationError("invalid_citation_span_not_supplied")
+    if current.get(parent, {}).get("text") != original:
+        raise CitationError("source_changed")
+    return parent, quote
+
+
+def selections(value):
+    """Bounded ordered list. No extraction from prose, normalization or fallback."""
+    tokens = tuple(part.strip() for part in value.split(","))
+    if len(tokens) == 1:
+        return tokens
+    if len(tokens) > MAX_PRIMARY_SPANS or any(not token for token in tokens) or len(set(tokens)) != len(tokens):
+        raise CitationError("invalid_citation_span_list")
+    return tokens

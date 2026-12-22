@@ -1,0 +1,263 @@
+--- a/work/EVA/eva/app.py
++++ b/work/EVA/eva/app.py
+@@ -1255,6 +1255,9 @@
+             if recalled:
+                 context["conversation_history"] = recalled
+                 messages[0]["content"] += "会話履歴は実際の発言です。訂正があれば新しい発言を優先し、相手の説明を事実と断定しません。"
++                if status == "voice_repair":
++                    messages[0]["content"] += ("今回の発言は、直前の聞き違いの訂正です。"
++                        "言い直した内容を採用し、聞き直さず、直前の質問の本題に短く答えてください。")
+             elif status:
+                 messages[0]["content"] += "参照先の会話を特定できていません。話題を一言で確認し、過去の出来事や回答を作らないでください。"
+             if audit is not None:
+--- a/work/EVA/eva/cognition/dialogue_recall.py
++++ b/work/EVA/eva/cognition/dialogue_recall.py
+@@ -43,6 +43,30 @@
+     return tuple(value.astimezone(timezone.utc).isoformat() for value in (at, at + timedelta(days=length)))
+ 
+ 
++_UNCLEAR = re.compile(r"聞き取|聞こえ|聞き違|聞き間違|読み取|文字起こし|聞き取り|部分.{0,14}曖昧")
++_QUOTED_TERM = re.compile(r"[「『]([^「」『』\n]{1,40})[」』]")
++_REPAIR = re.compile(
++    r"^(?:(?:いや|違(?:う|います)|そうじゃなくて|だから|ごめん(?:なさい)?|あの|えっと|正しくは)[、，,。\s]*)+"
++    r"(?P<replacement>[^？?！!。]{1,34}?)"
++    r"(?:の(?:こと|話)(?:でした|です|だよ|ね)|って(?:言いました|言った|ことです)|でした|です|だよ)[。！!\s]*$"
++)
++
++def _voice_repair(text, turns, replies, incoming):
++    if not incoming.get("provenance", {}).get("voice_transcribed") or not turns or not _REPAIR.fullmatch(text.strip()):
++        return None
++    key, prior = turns[0]
++    if not prior.get("provenance", {}).get("voice_transcribed") or not replies[key]:
++        return None
++    last = replies[key][0][1]["text"]
++    terms = list(dict.fromkeys(x for x in _QUOTED_TERM.findall(last) if x in prior["text"]))
++    if not _UNCLEAR.search(last) or len(terms) != 1 or terms[0] in text:
++        return None
++    # Keep the original question, but remove the contradicted word and the
++    # previous assistant's speculation from the model-facing dialogue.
++    original = prior["text"][:800].replace(terms[0], "（聞き違いの箇所）")
++    return [{"role": "user", "text": original}], "voice_repair"
++
++
+ def recall(store, text, before_turn):
+     limited = EDITORIAL.sub("", text.strip())
+     period = window(limited)
+@@ -79,6 +103,10 @@
+         if eligible(store, row):
+             replies[row["provenance"]["conversation_event"]].append((key, row))
+ 
++    if not period:
++        if repaired := _voice_repair(text, turns, replies, incoming):
++            return repaired
++
+     # Topic matching includes actual answers. Recency breaks ties for topical
+     # lookups, while deixis and answer transformations refer to the latest turn.
+     scores = {key: max([topic_score(limited, row["text"]),
+--- a/work/EVA/eva/cognition/respond.py
++++ b/work/EVA/eva/cognition/respond.py
+@@ -290,6 +290,49 @@
+     return (status+separator+answer if answer else status),route
+ 
+ 
++_RECENT_RESEARCH_QUESTION = re.compile(
++    r"(?:最近|直近|このところ|ここ数日|今|いま).{0,30}(?:研究|調査|調べ).{0,28}(?:内容|テーマ|話題|何)"
++    r"|(?:最近|直近|このところ|今|いま).{0,12}(?:何|どんなこと).{0,24}(?:調べ|研究|調査)"
++)
++
++def _recorded_public_research(app, query):
++    if not _RECENT_RESEARCH_QUESTION.search(query):
++        return None
++    from ..kernel import elapsed
++    from .research_origin import source
++    from ..perception.documents import evaluation_provenance
++
++    events = app.store.rows("events", 48, event_type="research_followup")
++    events.sort(key=lambda pair: pair[1].get("timestamp", ""), reverse=True)
++    for _, event in events:
++        origin = event.get("provenance") or {}
++        at = event.get("timestamp")
++        batch = origin.get("public_batch")
++        if not isinstance(batch, str) or not at or evaluation_provenance(app.store, origin):
++            continue
++        try:
++            recent = elapsed(at) <= 30 * 86400
++        except (TypeError, ValueError):
++            continue
++        if not recent:
++            continue
++        receipt = app.store.get("operational", "daily-research:" + batch, {})
++        accepted = receipt.get("sources", [])
++        # The event may be local/private; only dereference its independently
++        # identified public source IDs, never project its text or questions.
++        for key in event.get("content", {}).get("source_ids", [])[:5]:
++            if key not in accepted:
++                continue
++            row = source(app.store, key)
++            if not row or not row.get("daily_public") or evaluation_provenance(app.store, row):
++                continue
++            title = row.get("title")
++            if isinstance(title, str) and title.strip():
++                title = re.sub(r"[「」『』<>]", "", " ".join(title.split()))[:100]
++                if title.strip():
++                    return f"最近の公開資料で確認できるのは「{title}」です。そこから先の進捗までは、この記録では分かりません。"
++    return "最近の公開調査の記録は見つかりませんでした。"
++
+ async def _synthesize_content(app, bundle, turn_id, trace):
+     spoken = getattr(app, "daily", None) is not None and not detailed_reply(bundle.query)
+     substantive=[r for r in bundle.rows if r["provider"] in
+@@ -301,6 +344,8 @@
+     if not substantive:
+         trace.stage("reasoning","evidence_status")
+         if spoken:
++            if recent := _recorded_public_research(app, bundle.query):
++                return recent, "observation_status"
+             return (bundle.issues[0] if bundle.issues else "いまは確認できる情報が見つかりません。"),"observation_status"
+         return "\n".join(bundle.issues) or "照合できる根拠が見つかりません。","observation_status"
+     # Balance different required providers before filling remaining budget.
+@@ -430,6 +475,9 @@
+             return ("答える途中でわたしの状態が変わったので、前の状態のことは今の話として答えられません。"
+                     if spoken else "回答中に個体状態が変化しました。古い状態での説明は保留します。"),"observation_status"
+     if spoken:
++        if recent := _recorded_public_research(app, bundle.query):
++            trace.stage("response","recorded_public_research",generated=False)
++            return recent, "observation_status"
+         # No raw diagnostic records as a substitute for a validated answer.
+         # Keep failure and evidence receipts in the operator trace.
+         if recall:
+--- a/work/EVA/eva/cognition/self_model.py
++++ b/work/EVA/eva/cognition/self_model.py
+@@ -108,6 +108,16 @@
+                 r"次に|今後|これから|したい|学びたい|身に[つ付]けたい",chunk) and not re.search(
+                 r"獲得済|学んだ|実績|経緯|以前|これまで|身に[つ付]けた(?:こと|能力|手順|技能)",chunk):
+             found.discard("acquisition")
++        if ("limitations" in found and re.search("できな", chunk)
++                and not re.search(FACETS["limitations"].replace("|できな", ""), chunk)):
++            # An unrelated question mark elsewhere in a spoken turn does not
++            # turn the owner's "たぶんできない" into a question about EVA.
++            addressed = re.search(r"(?:エヴァ|EVA|あなた|君|きみ|そちら|お前).{0,20}(?:できな|苦手|限界|弱点|課題|不得意|不足|足りな|未習得)", chunk, re.I)
++            asked = re.search(r"(?:何|どの|どんな|教え|知りたい|ある(?:の|か)?$|ですか$|ますか$|なの$|ないの$)|(?:限界|弱点|苦手|課題)(?:は|も)?$", chunk)
++            linked = bool(ANAPHORA.match(text) and set(previous)&{"capabilities","limitations","failures","acquisition"})
++            technical = re.search(r"未習得|継承.{0,8}(?:不足|欠け)|評価.{0,8}(?:不足|欠け)", chunk)
++            if not (addressed or asked or linked or technical):
++                found.discard("limitations")
+         if "limitations" in found and "acquisition" not in found:
+             found.discard("capabilities")
+         if "lineage" in found or "acquisition" in found:
+--- a/work/EVA/eva/cognition/spoken_final.py
++++ b/work/EVA/eva/cognition/spoken_final.py
+@@ -38,7 +38,7 @@
+ def draft_free(text):
+     return isinstance(text, str) and not _DRAFT.search(_QUOTED.sub("", text))
+ 
+-_UNLOCALIZED = re.compile(r"是否|如其親|感觉|[组饭样说听]|[ぁ-ヿ][啦嘛喔](?:[。！!？?]|$)")
++_UNLOCALIZED = re.compile(r"是否|如其親|感觉|[一-龯々]吗[、。！？?\s]|[组饭样说听]|[ぁ-ヿ][啦嘛喔](?:[。！!？?]|$)")
+ _LATIN = re.compile(r"(?<![A-Za-z0-9_])[a-z]{3,}(?![A-Za-z0-9_])")
+ 
+ def final_text(text, reference=""):
+--- a/tests/test_daily_conversation_repair.py
++++ b/tests/test_daily_conversation_repair.py
+@@ -0,0 +1,103 @@
++import asyncio
++import json
++
++from eva.app import EVA
++from eva.cognition.self_model import requested
++from eva.daily import Daily
++
++
++def test_voice_repair_and_casual_limitation_replay(tmp_path, monkeypatch):
++    async def run():
++        app = EVA(tmp_path/"eva.db", tmp_path/"experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        original = "そうだな、ビューファンドを食べようかなって思って、何食べるといいと思う?"
++        correction = "いや、あの、夕飯、夜ご飯のことです"
++        casual = ("え、そんなことできたんだ?いやなんだけどね、あの、あいにく全然なんか、"
++                  "何もないというか、あの、めんどくさがりなので、たぶんできない。")
++        calls = []
++
++        async def respond(req):
++            calls.append(req)
++            text = req.messages[-1]["content"]
++            if text == original:
++                return "「ビューファンド」の部分は聞き取れませんでした。", "fixture"
++            if text == correction:
++                packet = json.dumps(req.context, ensure_ascii=False)
++                assert "ビューファンド" not in packet
++                assert "何食べるといいと思う" in packet
++                return "夜ご飯なら、うどんはどう？", "fixture"
++            if text == casual:
++                return "じゃあ無理に作らなくていいよ。そのまま食べられるものにしよう。", "fixture"
++            return "そのまま食べるのはどう？", "fixture"
++
++        try:
++            monkeypatch.setattr(app, "_response", respond)
++            await app.chat(original, turn_id="original", from_microphone=True)
++            assert await app.chat(correction, turn_id="correction", from_microphone=True) == "夜ご飯なら、うどんはどう？"
++            assert app.store.get("episodes","original")["text"] == original
++            assert app.store.get("episodes","correction")["text"] == correction
++            await app.chat("家にあるのがリンゴ2つだけです", from_microphone=True)
++            assert (await app.chat(casual, from_microphone=True)).startswith("じゃあ無理に")
++            assert calls[-1].response_schema is None
++        finally:
++            await app.close()
++    asyncio.run(run())
++
++
++def test_eva_limitation_is_not_the_speakers_limitation():
++    user = "え、そんなことできたんだ?いやなんだけどね、あの、あいにく全然なんか、何もないというか、あの、めんどくさがりなので、たぶんできない。"
++    assert "limitations" not in requested(user)[0]
++    assert "limitations" in requested("EVAができないことは何ですか？")[0]
++    assert "limitations" in requested("苦手なことは何？")[0]
++    assert "limitations" in requested("それはできないの？", ("capabilities",))[0]
++
++
++def test_correction_is_tied_to_an_actual_voice_clarification():
++    from eva.cognition.dialogue_recall import _voice_repair
++    from eva.cognition.spoken_final import final_text
++    incoming = {"provenance": {"voice_transcribed": True}}
++    turns = [("prior", {**incoming, "text": "週末は美術館じゃなくて、水角館へどう行こうか？"})]
++    replies = {"prior": [("reply", {"text": "「水角館」の部分が聞き取れませんでした。"})]}
++    answer, mode = _voice_repair("違います、あの、水族館の話です", turns, replies, incoming)
++    assert mode == "voice_repair"
++    assert answer == [{"role":"user", "text":"週末は美術館じゃなくて、（聞き違いの箇所）へどう行こうか？"}]
++    assert _voice_repair("違います、あの、水族館の話です", turns, replies, {}) is None
++    assert _voice_repair("別の話もしよう", turns, replies, incoming) is None
++    ordinary = {"prior": [("reply", {"text": "「水角館」へ行く計画ですね。"})]}
++    assert _voice_repair("違います、あの、水族館の話です", turns, ordinary, incoming) is None
++    assert final_text("店名的吗、それとも料理の名前でしょうか。") is None
++    assert final_text("「是店名吗？」は中国語で店名か尋ねています。")
++
++
++def test_recent_research_uses_verified_title_if_model_explanation_fails(tmp_path, monkeypatch):
++    from eva.kernel import digest, now
++    from eva.research import public_lane
++
++    async def run():
++        app = EVA(tmp_path/"eva.db", tmp_path/"experiments", daily=Daily(tmp_path))
++        app.daily.configure(app)
++        app.daily.permit(True)
++        safe_title = "沿岸湿地の再生と水鳥の生息地"
++        row = public_lane.source({"DOI":"10.1234/wetland","title":[safe_title],
++             "abstract":"沿岸湿地で水鳥の生息地を比較した調査です。"})
++        row["retrieved_at"] = now()
++        group = {"epoch":app.daily.epoch,"query":"coastal wetlands","at":now(),"sources":[row]}
++        async def unsupported(_req):
++            return {"summary": "記録にない結論です。", "citations": ["UNKNOWN"]}, "fixture"
++        monkeypatch.setattr(app.router, "generate", unsupported)
++        monkeypatch.setattr(app.router, "ranked", lambda _req: [("fixture", {"backend_id":"fixture"})])
++        query = "まあいいやあなたが最近研究している内容ってなんですか"
++        try:
++            empty = await app.chat(query, from_microphone=True)
++            assert "公開調査の記録" in empty and safe_title not in empty
++            app.daily.ingest(app, {"batches":[{**group,"id":digest(group)}]})
++            result = await app.chat(query, from_microphone=True)
++            assert safe_title in result and "公開資料" in result
++            assert "調査中" not in result and "記録にない結論" not in result
++            key, original = app.store.rows("research_sources", 1)[0]
++            app.store.put("research_sources",key,{**original,"body":"変更済み"})
++            corrupted = await app.chat(query, from_microphone=True)
++            assert safe_title not in corrupted
++        finally:
++            await app.close()
++    asyncio.run(run())

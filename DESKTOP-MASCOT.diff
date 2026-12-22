@@ -1,0 +1,669 @@
+--- /dev/null
++++ b/DESKTOP-MASCOT-JA.md
+@@ -0,0 +1,25 @@
++# EVA Daily デスクトップ立ち絵・音声の修正版
++
++元の統合版: SHA-256 `9ff485cd1bb8f941ce16226f4272eafee98fb6a6d821c25214075584ced8f8e2`。
++今回のZIPはそのコピーです。別フォルダに展開し、旧版を上書きしないでください。
++
++1. LAMQは稼働中のままにして、直前の試験用Dailyだけを正常終了します。
++2. 展開先で Windows PowerShell から `.\Start-Desktop-EVA.ps1` を実行します。
++   先にセットアップした統合版のPythonと依存関係を使うので、通常は入れ直し不要です。
++   Wiby/Crossref公開研究も有効です。公開研究なしで試す場合は `-NoWeb` を指定します。
++3. 独立した立ち絵が画面右下に出ます。立ち絵をクリックするか「話す」を押し、発話します。
++   話しかけたその応答は、同じEVAが生成して自動で読み上げます。
++4. 文字は「文字」、確認画面は「管理画面」。立ち絵はドラッグできます。
++   終わるときは立ち絵上の右クリックか通知領域からEVAを正常終了します。
++   同じ展開先を使う限り、この版の新しい個体を引き継ぎます。
++
++音声入力は、設定済みモデル、EVA_WHISPER_MODEL、プロファイル内の voice-model、
++Windowsの旧Mascot v3.2/v3.1の配布フォルダ、Hugging Faceの既存ローカルキャッシュの順に探します。
++旧Mascot v3.2の faster-whisper-small のファイルをWindowsで読み取り確認済みです。
++実行時にモデルの再取得は行いません。認識モデルがなければ文字会話を続けられ、
++クリック時のみ理由が表示されます。自動録音や常時録音はしません。
++読み上げ側は統合版のWindows SAPI経路を維持し、AivisSpeechへの切り替えはこの差分に含めていません。
++
++試験はLinuxの実Qt（オフスクリーン）で、モデル応答・マイク・スピーカーを代用しています。
++実際のWindowsでの配置、実マイク・スピーカーの音声往復はこの版では未実施です。
++旧版の試験証跡と今回のログは別です。
+--- a/INTEGRATED-START-JA.md
++++ b/INTEGRATED-START-JA.md
+@@ -22,7 +22,7 @@
+ 
+ ## キャラクター・音声
+ 
+-起動時はキャラクターの会話画面です。認知観測、研究、設定は「管理画面」にあります。「感覚」でローカルの faster-whisper モデル（`model.bin` があるフォルダー）を指定し、「EVAに話しかける」を押して発話します。録音はボタン操作で開始します。読み上げにはWindows SAPIの音声を使います。「読み上げ停止」または新しい発話で中断できます。自動読み上げは「設定」で有効にします。同じEVAが文字入力・音声入力を処理し、保存された応答・自発発言のIDを使って読み上げます。
++この修正版の起動時は、デスクトップの独立した立ち絵が先に出ます。音声モデルは既存の旧Mascot用を自動検出します。実行はルートの `Start-Desktop-EVA.ps1` も利用でき、詳細は `DESKTOP-MASCOT-JA.md` を参照してください。認知観測、研究、設定は「管理画面」にあります。「感覚」でローカルの faster-whisper モデル（`model.bin` があるフォルダー）を指定し、「EVAに話しかける」を押して発話します。録音はボタン操作で開始します。読み上げにはWindows SAPIの音声を使います。「読み上げ停止」または新しい発話で中断できます。自動読み上げは「設定」で有効にします。同じEVAが文字入力・音声入力を処理し、保存された応答・自発発言のIDを使って読み上げます。
+ 
+ ```powershell
+ .\Status-Daily.ps1
+--- /dev/null
++++ b/Start-Desktop-EVA.ps1
+@@ -0,0 +1,34 @@
++[CmdletBinding()]
++param([string]$Python = "", [switch]$NoWeb)
++
++$ErrorActionPreference = "Stop"
++$app = Join-Path $PSScriptRoot "work\EVA"
++if (-not $Python) {
++    $ownPython = Join-Path $app ".venv\Scripts\python.exe"
++    if (Test-Path -LiteralPath $ownPython -PathType Leaf) {
++        $Python = $ownPython
++    } else {
++        foreach ($folder in (Get-ChildItem -LiteralPath $HOME -Directory -Filter 'EVA-Daily-Unified-*' |
++                Sort-Object LastWriteTime -Descending)) {
++            $candidate = Join-Path $folder.FullName 'work\EVA\.venv\Scripts\python.exe'
++            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
++                $Python = $candidate
++                break
++            }
++        }
++    }
++}
++if (-not $Python) { throw 'Daily Python environment missing; run work\EVA\Setup-Daily.ps1 once.' }
++if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Specified Python not found.' }
++
++Push-Location -LiteralPath $app
++try {
++    if ($NoWeb) {
++        & (Join-Path $app 'Start-Daily.ps1') -Python $Python
++    } else {
++        & (Join-Path $app 'Start-Daily.ps1') -Python $Python -PublicResearch -PublicProvider Crossref,Web -WebFrontend 'https://wiby.me/'
++    }
++    exit $LASTEXITCODE
++} finally {
++    Pop-Location
++}
+--- /dev/null
++++ b/tests/test_daily_desktop_mascot.py
+@@ -0,0 +1,115 @@
++"""Exercise the production startup, independent view and one Daily cognition."""
++import time
++
++from PySide6.QtCore import Qt
++from PySide6.QtTest import QTest
++from PySide6.QtWidgets import QApplication
++
++from eva import gui
++from eva.app import EVA
++from eva.daily import Daily, profile
++from eva.perception import Perception, local_voice_model
++from eva.research.public_lane import read
++
++
++def test_desktop_startup_same_identity_for_text_microphone_and_readback(tmp_path, monkeypatch):
++    qt = QApplication.instance() or QApplication([])
++    qt.setQuitOnLastWindowClosed(False)
++    calls = []
++
++    async def reply(app, text, turn_id, trace=None):
++        calls.append(("dialogue", app.store.identity()["id"], text))
++        return "応答：" + text, "fixture-model"
++
++    async def microphone(self):
++        calls.append(("mic", self.store.identity()["id"]))
++        return "音声テスト"
++
++    async def say(self, text):
++        calls.append(("speech", self.store.identity()["id"], text))
++
++    monkeypatch.setattr(EVA, "_ordinary_reply", reply)
++    monkeypatch.setattr(Perception, "voice_input", microphone)
++    monkeypatch.setattr(Perception, "say", say)
++    directory = tmp_path / "daily"
++    directory.mkdir()
++    profile(directory)
++    daily = Daily(directory)
++    main = gui.Window(directory / "eva.db", directory / "experiments", daily=daily)
++
++    def wait(condition):
++        end = time.monotonic() + 15
++        while time.monotonic() < end:
++            qt.processEvents()
++            if condition():
++                return
++            QTest.qWait(15)
++        raise AssertionError((calls, main.statusBar().currentMessage(), desktop.status.text()))
++
++    try:
++        main.show_startup()
++        desktop = main.desktop_mascot
++        assert desktop.isWindow() and desktop.parent() is None and desktop.isVisible()
++        assert desktop.windowFlags() & Qt.WindowType.FramelessWindowHint
++        assert not main.isVisible() and desktop.portrait.isVisible()
++        assert not desktop.mic.isEnabled()
++        wait(lambda: main.synced and desktop.mic.isEnabled())
++        assert calls == []
++        identity = main.data["identity"]["id"]
++        assert not desktop.text_row.isVisible()
++        desktop.toggle_text()
++        assert desktop.text_row.isVisible()
++        desktop.entry.setText("文字のテスト")
++        desktop.send.click()
++        wait(lambda: desktop.reply.text() == "応答：文字のテスト" and not main.chat_inflight)
++        assert not main.isVisible()
++        QTest.mouseClick(desktop.portrait, Qt.MouseButton.LeftButton)
++        wait(lambda: calls and calls[-1] == ("speech", identity, "応答：音声テスト"))
++        assert calls == [
++            ("dialogue", identity, "文字のテスト"),
++            ("mic", identity),
++            ("dialogue", identity, "音声テスト"),
++            ("speech", identity, "応答：音声テスト"),
++        ]
++        assert desktop.reply.text() == "応答：音声テスト"
++        main._show_management()
++        assert main.isVisible() and main.dashboard.isVisible() and desktop.isVisible()
++        assert "文字のテスト" in main.transcript.toPlainText()
++        assert "音声テスト" in main.transcript.toPlainText()
++        main.close()
++        assert not main.isVisible() and desktop.isVisible() and main.bridge.thread.is_alive()
++    finally:
++        main._quit()
++        wait(lambda: not main.bridge.thread.is_alive())
++        main.deleteLater()
++        qt.processEvents()
++
++    assert not desktop.isVisible()
++    assert read(directory / "daily-status.json")["stage"] == "stopped"
++
++
++def test_local_voice_model_reuses_explicit_or_saved_cache_without_network(tmp_path):
++    profile_dir = tmp_path / "profile"
++    fallback = tmp_path / ".cache/huggingface/hub/models--Systran--faster-whisper-small"
++    cached = fallback / "snapshots" / ("2" * 40)
++    cached.mkdir(parents=True)
++    (fallback / "refs").mkdir()
++    (fallback / "refs/main").write_text("2" * 40)
++    assert local_voice_model({}, profile_dir, {}, tmp_path) is None
++    (cached / "model.bin").touch()
++    (cached / "config.json").touch()
++    assert local_voice_model({}, profile_dir, {}, tmp_path) == cached
++    existing = tmp_path / "previous-model"
++    existing.mkdir()
++    (existing / "model.bin").touch()
++    assert local_voice_model({}, profile_dir, {"EVA_WHISPER_MODEL": str(existing)}, tmp_path) == existing
++    assert local_voice_model({"whisper_path": str(existing)}, profile_dir, {}, tmp_path) == existing
++
++
++def test_local_voice_model_reuses_the_old_windows_mascot_download(tmp_path):
++    old = tmp_path / 'Downloads/EVA-Mascot-v3.2/models/models--Systran--faster-whisper-small'
++    model = old / 'snapshots' / '536b0662742c02347bc0e980a01041f333bce120'
++    model.mkdir(parents=True)
++    (model / 'config.json').touch()
++    (model / 'model.bin').touch()
++    assert local_voice_model({}, tmp_path / 'fresh', {}, tmp_path) == model
+--- a/work/EVA/eva/gui/__init__.py
++++ b/work/EVA/eva/gui/__init__.py
+@@ -516,6 +516,7 @@
+         self.archive_inspector = None
+         self.daily = daily
+         self._speech_cursor = None
++        self._desktop_voice_turn = None
+         self._speech_queue = []
+         self._speech_reading = False
+         self._speech_playing = False
+@@ -528,6 +529,7 @@
+         self.bridge.notice.connect(self._notice)
+         self.bridge.stopped.connect(self._stopped)
+         self.bridge.peer_status.connect(lambda text: self.peer_line.setText(text))
++        self.desktop_mascot = None
+         self._build()
+         self._tray()
+         self.refresh_timer = QTimer(self)
+@@ -604,6 +606,23 @@
+         self.navigation.setCurrentRow(0)
+         self.statusBar().showMessage("起動中")
+ 
++    def show_startup(self):
++        if self.daily is None:
++            self.show()
++            return
++        if self.desktop_mascot is None:
++            from .desktop_mascot import DesktopMascot
++            self.desktop_mascot = DesktopMascot(self)
++            self.desktop_mascot.set_ready(self.entry.isEnabled())
++        self.desktop_mascot.show_desktop()
++
++    def _show_management(self):
++        if self.daily is not None and self.dashboard.isHidden():
++            self._toggle_dashboard()
++        self.showNormal()
++        self.raise_()
++        self.activateWindow()
++
+     def _toggle_dashboard(self):
+         show = self.dashboard.isHidden()
+         self.dashboard.setVisible(show)
+@@ -629,7 +648,12 @@
+         pause.triggered.connect(self._pause)
+         quit_action = QAction("EVAを終了", self)
+         quit_action.triggered.connect(self._quit)
+-        for action in (show, pause, quit_action):
++        menu.addAction(show)
++        if self.daily is not None:
++            management = QAction("管理画面を開く", self)
++            management.triggered.connect(self._show_management)
++            menu.addAction(management)
++        for action in (pause, quit_action):
+             menu.addAction(action)
+         self.tray.setContextMenu(menu)
+         self.tray.activated.connect(lambda cause: self._restore()
+@@ -1084,13 +1108,16 @@
+                 self.entry.setEnabled(True)
+                 self.chat_button.setEnabled(True)
+                 self.voice_button.setEnabled(True)
+-                self.entry.setFocus()
++                if self.desktop_mascot is not None:
++                    self.desktop_mascot.set_ready(True)
++                if self.isVisible():
++                    self.entry.setFocus()
+             latest = data.get("speech_sequence", 0)
+             if revision is None or changed and not initial:
+                 self._stop_speech()
+             if self._speech_cursor is None or not data["settings"].get("voice_auto"):
+                 self._speech_cursor = latest
+-            elif revision is not None and not self.chat_inflight:
++            if revision is not None and not self.chat_inflight:
+                 self._next_speech()
+         return True
+ 
+@@ -1183,9 +1210,14 @@
+         if name == self._pending_search:
+             self._pending_search = None
+         if name.startswith("chat:"):
+-            self.chat_inflight.discard(name.split(":", 1)[1])
++            failed_turn = name.split(":", 1)[1]
++            self.chat_inflight.discard(failed_turn)
++            if self._desktop_voice_turn == failed_turn:
++                self._desktop_voice_turn = None
+             self.chat_button.setEnabled(len(self.chat_inflight) < 8)
+         self.statusBar().showMessage(error, 12000)
++        if getattr(self, "desktop_mascot", None) is not None and name.startswith("chat:"):
++            self.desktop_mascot.show_error(error)
+         if name == "startup":
+             self.indicator.setText("● 起動に失敗")
+             QMessageBox.critical(self, "EVA 起動エラー", error)
+@@ -1216,7 +1248,12 @@
+                      "thinking" if thought or self.chat_inflight or data.get("daily_status", {}).get("activity") == "cognition_session"
+                      else "rest")
+             self.mascot.set_phase(phase)
+-            self.mascot_status.setText({"rest": "休止", "listening": "聴取中", "thinking": "思考中", "speaking": "発話中"}[phase])
++            phase_label = {"rest": "休止", "listening": "聴取中", "thinking": "思考中", "speaking": "発話中"}[phase]
++            self.mascot_status.setText(phase_label)
++            desk = getattr(self, "desktop_mascot", None)
++            if desk is not None:
++                desk.portrait.set_phase(phase)
++                desk.set_status(phase_label if phase != "rest" else "話しかけられます" if running else "自律活動は一時停止中")
+         self.dna_line.setText(f"第 {genome['generation']} 世代    DNA {genome['genome_id']}")
+         self.dna_line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+         web = data.get("public_research", {})
+@@ -1326,6 +1363,15 @@
+                  if r.get("kind") in {"dialogue","assistant"} and isinstance(r.get("text"),str)]
+         pending_ids = data.get("chat_pending", [])
+         pending_ids = [x for x in pending_ids if isinstance(x,str)] if isinstance(pending_ids,list) else []
++        voice_turn = getattr(self, "_desktop_voice_turn", None)
++        if voice_turn and not self.chat_inflight and voice_turn not in pending_ids:
++            answer = next(((key, row) for key, row in turns
++                           if row["kind"] == "assistant" and not row.get("spontaneous")
++                           and row.get("provenance", {}).get("conversation_event") == voice_turn), None)
++            if answer is not None:
++                self._desktop_voice_turn = None
++                if not answer[1].get("reply_failed") and not data["settings"].get("voice_auto"):
++                    self._speech_queue.append((answer[0], digest(answer[1]["text"])))
+         fingerprint = digest([turns, pending_ids])
+         if fingerprint != self.chat_cache:
+             self.last_reply = ""
+@@ -1348,6 +1394,9 @@
+             scrollbar = self.transcript.verticalScrollBar()
+             scrollbar.setValue(scrollbar.maximum())
+             self.chat_cache = fingerprint
++            desk = getattr(self, "desktop_mascot", None)
++            if desk is not None:
++                desk.update_reply(self.last_reply)
+ 
+     def _forecast_controls(self, recording):
+         self.forecast_review.setEnabled(recording)
+@@ -1426,26 +1475,34 @@
+             self._chat()
+ 
+     def _chat(self):
+-        text = self.entry.toPlainText().strip()
++        if self._submit_chat(self.entry.toPlainText().strip()):
++            self.entry.clear()
++
++    def _submit_chat(self, text):
+         if not text or len(self.chat_inflight) >= 8:
+-            return
++            return False
+         if self.daily is not None:
+             self._stop_speech()
+         turn = uid()
+-        if self._send("chat:"+turn, lambda app: app.chat(text, turn_id=turn)):
+-            self.chat_inflight.add(turn)
+-            self.entry.clear()
+-            self.chat_button.setEnabled(len(self.chat_inflight) < 8)
+-            self._refresh()
+-
+-    def _voice_chat(self):
++        if not self._send("chat:"+turn, lambda app: app.chat(text, turn_id=turn)):
++            return False
++        self.chat_inflight.add(turn)
++        self.chat_button.setEnabled(len(self.chat_inflight) < 8)
++        self._refresh()
++        return True
++
++    def _voice_chat(self, *, desktop=False):
+         if self.chat_inflight:
+-            return
++            return False
+         self._stop_speech()
+         turn = uid()
+-        if self._send("chat:" + turn, lambda app: app.voice_chat(turn_id=turn)):
+-            self.chat_inflight.add(turn)
+-            self.statusBar().showMessage("4秒間、話しかけてください", 4500)
++        if not self._send("chat:" + turn, lambda app: app.voice_chat(turn_id=turn)):
++            return False
++        self.chat_inflight.add(turn)
++        if desktop:
++            self._desktop_voice_turn = turn
++        self.statusBar().showMessage("4秒間、話しかけてください", 4500)
++        return True
+ 
+     def _cancel_chat(self):
+         if self.chat_inflight:
+@@ -1464,6 +1521,7 @@
+                 self._next_speech()
+ 
+     def _stop_speech(self):
++        self._desktop_voice_turn = None
+         self._speech_generation += 1
+         self._speech_ignore_before = max(self._speech_ignore_before, self.data.get("speech_sequence", 0))
+         self._speech_cursor = max(self._speech_cursor or 0, self._speech_ignore_before)
+@@ -1838,6 +1896,9 @@
+         self._refresh()
+ 
+     def _restore(self):
++        if self.desktop_mascot is not None:
++            self.show_startup()
++            return
+         self.showNormal()
+         self.raise_()
+         self.activateWindow()
+@@ -1856,11 +1917,18 @@
+             QApplication.instance().quit()
+ 
+     def closeEvent(self, event: QCloseEvent):
++        if not self.really_closing and self.desktop_mascot is not None:
++            self.hide()
++            self.show_startup()
++            event.ignore()
++            return
+         if not self.really_closing and self.data.get("settings", {}).get("tray") and self.tray.isVisible():
+             self.hide()
+             event.ignore()
+             return
+         self.really_closing = True
++        if self.desktop_mascot is not None:
++            self.desktop_mascot.close()
+         if self.observer is not None:
+             self.observer.close()
+         if self.archive_inspector is not None:
+@@ -1881,5 +1949,5 @@
+     qt.setQuitOnLastWindowClosed(False)
+     qt.setStyleSheet(STYLE)
+     window = Window(database, scratch, daily=daily) if daily is not None else Window(database, scratch)
+-    window.show()
++    window.show_startup()
+     return qt.exec()
+--- /dev/null
++++ b/work/EVA/eva/gui/desktop_mascot.py
+@@ -0,0 +1,166 @@
++"""A desktop view of the existing Daily window and its single Bridge."""
++from time import monotonic
++
++from PySide6.QtCore import QEvent, Qt
++from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QVBoxLayout, QWidget
++
++from .daily_mascot import Mascot
++
++
++class DesktopMascot(QWidget):
++    def __init__(self, owner):
++        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
++        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
++        self.setWindowTitle("EVA")
++        self.setWindowIcon(owner.windowIcon())
++        self.setObjectName("evaDesktopMascot")
++        self.owner = owner
++        self.positioned = False
++        self.press = None
++        self.offset = None
++        self.dragging = False
++        self.error_until = 0
++        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
++        self.customContextMenuRequested.connect(self.context_menu)
++        outer = QVBoxLayout(self)
++        outer.setContentsMargins(3, 3, 3, 3)
++        outer.setSpacing(3)
++        self.portrait = Mascot(self)
++        self.portrait.setCursor(Qt.CursorShape.PointingHandCursor)
++        self.portrait.setToolTip("クリックして話す／ドラッグで移動")
++        self.portrait.installEventFilter(self)
++        outer.addWidget(self.portrait, alignment=Qt.AlignmentFlag.AlignHCenter)
++        controls = QFrame(self)
++        controls.setObjectName("evaDesktopControls")
++        self.setStyleSheet("""
++            QFrame#evaDesktopControls { background:#1c292d; border:1px solid #446660; border-radius:12px; }
++            QLabel { color:#e9eff0; background:transparent; }
++            QPushButton { padding:3px 8px; }
++            QLineEdit { padding:4px 6px; }
++        """)
++        panel = QVBoxLayout(controls)
++        panel.setContentsMargins(8, 7, 8, 7)
++        panel.setSpacing(4)
++        self.status = QLabel("接続中…")
++        self.status.setTextFormat(Qt.TextFormat.PlainText)
++        self.status.setWordWrap(True)
++        panel.addWidget(self.status)
++        self.reply = QLabel()
++        self.reply.setTextFormat(Qt.TextFormat.PlainText)
++        self.reply.setWordWrap(True)
++        self.reply.setMaximumWidth(289)
++        panel.addWidget(self.reply)
++        self.reply.hide()
++        self.text_row = QWidget()
++        entry_line = QHBoxLayout(self.text_row)
++        entry_line.setContentsMargins(0, 0, 0, 0)
++        self.entry = QLineEdit()
++        self.entry.setPlaceholderText("EVAに話しかける")
++        self.entry.setMaxLength(4000)
++        self.entry.returnPressed.connect(self.send_text)
++        entry_line.addWidget(self.entry, 1)
++        self.send = QPushButton("送信")
++        self.send.clicked.connect(self.send_text)
++        entry_line.addWidget(self.send)
++        panel.addWidget(self.text_row)
++        self.text_row.hide()
++        buttons = QHBoxLayout()
++        self.mic = QPushButton("話す")
++        self.mic.clicked.connect(self.talk)
++        buttons.addWidget(self.mic)
++        for title, callback in (("文字", self.toggle_text), ("停止", owner._stop_speech),
++                                ("管理画面", owner._show_management)):
++            button = QPushButton(title)
++            button.clicked.connect(callback)
++            buttons.addWidget(button)
++        panel.addLayout(buttons)
++        outer.addWidget(controls)
++        self.setFixedWidth(310)
++        self.set_ready(False)
++
++    def toggle_text(self):
++        self.text_row.setVisible(self.text_row.isHidden())
++        if self.text_row.isVisible():
++            self.entry.setFocus()
++
++    def context_menu(self, point):
++        menu = QMenu(self)
++        menu.addAction("管理画面", self.owner._show_management)
++        menu.addAction("応答を読み上げる", self.owner._speak)
++        menu.addAction("EVAを正常終了", self.owner._quit)
++        menu.exec(self.mapToGlobal(point))
++
++    def set_status(self, message):
++        if monotonic() >= self.error_until:
++            self.status.setText(message)
++
++    def show_error(self, message):
++        self.status.setText(str(message)[:180])
++        self.error_until = monotonic() + 12
++
++    def set_ready(self, enabled):
++        self.entry.setEnabled(enabled)
++        self.send.setEnabled(enabled)
++        self.mic.setEnabled(enabled)
++
++    def show_desktop(self):
++        if not self.positioned:
++            self.adjustSize()
++            screen = QApplication.primaryScreen()
++            if screen:
++                rect = screen.availableGeometry()
++                self.move(max(rect.left(), rect.right() - self.width() - 22),
++                          max(rect.top(), rect.bottom() - self.height() - 90))
++            self.positioned = True
++        self.show()
++        self.raise_()
++
++    def update_reply(self, text):
++        short = text[:140].strip()
++        if len(text) > 140:
++            short += "…"
++        self.reply.setText(short)
++        self.reply.setVisible(bool(short))
++
++    def send_text(self):
++        if self.owner._submit_chat(self.entry.text().strip()):
++            self.error_until = 0
++            self.entry.clear()
++            self.status.setText("会話中…")
++
++    def talk(self):
++        if self.owner._voice_chat(desktop=True):
++            self.error_until = 0
++            self.status.setText("4秒間、話しかけてください")
++
++    def eventFilter(self, source, event):
++        if source is self.portrait:
++            kind = event.type()
++            if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
++                self.press = event.globalPosition().toPoint()
++                self.offset = self.press - self.pos()
++                self.dragging = False
++                return True
++            if kind == QEvent.Type.MouseMove and self.press is not None and event.buttons() & Qt.MouseButton.LeftButton:
++                point = event.globalPosition().toPoint()
++                if (point - self.press).manhattanLength() >= QApplication.startDragDistance():
++                    self.dragging = True
++                if self.dragging:
++                    self.move(point - self.offset)
++                return True
++            if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton and self.press is not None:
++                self.press = self.offset = None
++                if not self.dragging and self.mic.isEnabled():
++                    self.talk()
++                return True
++        return super().eventFilter(source, event)
++
++    def closeEvent(self, event):
++        if self.owner.really_closing:
++            event.accept()
++        elif self.owner.tray.isVisible() or self.owner.isVisible():
++            self.hide()
++            event.ignore()
++        else:
++            self.owner._quit()
++            event.ignore()
+--- a/work/EVA/eva/perception/__init__.py
++++ b/work/EVA/eva/perception/__init__.py
+@@ -22,6 +22,38 @@
+ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+ AUDIO_EXT = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aac"}
+ VIDEO_EXT = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
++
++
++def local_voice_model(config, profile, environ=None, home=None):
++    """Discover already installed model files; never fetch an unknown model."""
++    environ = os.environ if environ is None else environ
++    home = Path.home() if home is None else Path(home)
++    for value in (config.get("whisper_path"), environ.get("EVA_WHISPER_MODEL"), Path(profile) / "voice-model"):
++        if value and (model := Path(value).expanduser()).is_absolute() and (model / "model.bin").is_file():
++            return model.resolve()
++    hf_home = Path(environ.get("HF_HOME") or home / ".cache" / "huggingface")
++    hub = Path(environ.get("HF_HUB_CACHE") or hf_home / "hub")
++    old_mascot = [home / "Downloads" / version / "models"
++                  for version in ("EVA-Mascot-v3.2", "EVA-Mascot-v3.1")]
++    for root in (*old_mascot, hub):
++        if not root.is_absolute():
++            continue
++        for size in ("small", "base", "tiny", "medium", "large-v3-turbo", "large-v3", "large-v2"):
++            cache = root / ("models--Systran--faster-whisper-" + size)
++            try:
++                with (cache / "refs" / "main").open("rb") as stream:
++                    head = stream.read(81).decode("ascii").strip()
++            except (OSError, UnicodeError):
++                head = ""
++            if len(head) == 40 and all(c in "0123456789abcdef" for c in head):
++                current = cache / "snapshots" / head
++                if (current / "model.bin").is_file() and (current / "config.json").is_file():
++                    return current.resolve()
++            ready = [p for p in (cache / "snapshots").glob("*")
++                     if (p / "model.bin").is_file() and (p / "config.json").is_file()]
++            if len(ready) == 1:
++                return ready[0].resolve()
++    return None
+ 
+ 
+ def _jpeg(frame, width=900):
+@@ -238,12 +270,15 @@
+         result, _ = await self.router.generate(request)
+         return result
+ 
++    def _local_voice_model(self, config):
++        return local_voice_model(config, self.store.path.parent)
++
+     async def transcribe(self, path_or_array):
+         config = self.store.get("operational", "audio", {})
+-        path = str(config.get("whisper_path", "")).strip()
+-        if not path or not Path(path).is_dir() or not (Path(path) / "model.bin").is_file():
+-            raise ValueError("感覚画面でローカルの faster-whisper モデルフォルダーを指定してください")
+-        return await asyncio.to_thread(self._transcribe, path, path_or_array, config.get("language"))
++        path = self._local_voice_model(config)
++        if path is None:
++            raise ValueError("ローカル音声認識モデルが見つかりません。文字では会話できます。")
++        return await asyncio.to_thread(self._transcribe, str(path), path_or_array, config.get("language"))
+ 
+     async def voice_input(self):
+         # Explicit push-to-talk authorizes a single capture. It does not
+@@ -257,15 +292,17 @@
+             pass
+         async with self.locks["microphone"]:
+             config = self.store.get("operational", "audio", {})
+-            model = Path(str(config.get("whisper_path") or "").strip())
+-            if not (model / "model.bin").is_file() or not config.get("whisper_path"):
+-                raise ValueError("感覚画面でローカルの faster-whisper モデルフォルダーを指定してください")
++            model = self._local_voice_model(config)
++            if model is None:
++                raise ValueError("ローカル音声認識モデルが見つかりません。文字では会話できます。")
+             self.active["microphone"] = "対話を録音中"
+             try:
+                 device = self.store.get("permissions", "microphone", {}).get("device")
+                 audio = await asyncio.to_thread(self._microphone, device)
++                if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
++                    raise PermissionError("音声認識の設定が変わりました")
+                 text = await self.transcribe(audio)
+-                if self.store.get("operational", "audio", {}) != config:
++                if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
+                     raise PermissionError("音声認識の設定が変わりました")
+                 text = " ".join(line.split("] ", 1)[-1].strip() for line in text.splitlines()).strip()
+                 if not text:

@@ -1,0 +1,187 @@
+--- a/work/EVA/eva/research/browser_web.py
++++ b/work/EVA/eva/research/browser_web.py
+@@ -2,7 +2,7 @@
+ 
+ Only the guarded HTTPS client has network access. Chromium parses the static
+ documents in a fresh, offline context; page code never runs. The search
+-frontend is an operator-authorized SearXNG HTML page, not a search API.
++frontend is an opt-in Wiby or authorized SearXNG HTML page, not a search API.
+ """
+ from __future__ import annotations
+ 
+@@ -19,6 +19,7 @@
+ import httpx
+ 
+ NAME = "Web"
++WIBY = "https://wiby.me/"
+ AGENT = "EVA-Public-Reader"
+ MAX_BYTES = 750_000
+ DENIED_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".onion", ".arpa",
+@@ -52,8 +53,12 @@
+ 
+ def search_url(frontend, query):
+     base = public_url(frontend)
++    if not isinstance(query, str) or not query.isprintable() or not 1 <= len(query) <= 90:
++        raise ValueError("web_search_frontend_or_query_invalid")
++    if base == WIBY:
++        return base + "?" + urlencode({"q": query})
+     if (not base or urlsplit(base).path != "/search" or urlsplit(base).query
+-            or not isinstance(query, str) or not query.isprintable() or not 1 <= len(query) <= 90):
++            or urlsplit(base).hostname == "wiby.me"):
+         raise ValueError("web_search_frontend_or_query_invalid")
+     return base + "?" + urlencode({"q": query, "categories": "general"})
+ 
+@@ -174,6 +179,8 @@
+             if tag == "article" and "result" in (attrs.get("class") or "").split():
+                 clean.append('class="result"')
+             if tag == "a" and (url := public_url(attrs.get("href"))):
++                if "tlink" in (attrs.get("class") or "").split():
++                    clean.append('class="tlink"')
+                 clean.append('href="' + html.escape(url, quote=True) + '"')
+             if attrs.get("role") == "main":
+                 clean.append('role="main"')
+@@ -242,8 +249,9 @@
+             if page.url != "about:blank":
+                 raise ValueError("web_browser_navigation_refused")
+             if searching:
+-                # SearXNG simple-theme organic result links only.
+-                return await page.locator("article.result h3 a[href]").evaluate_all(
++                # Organic result links only; no buttons, forms or pagination.
++                selector = "a.tlink[href]" if searching == "wiby" else "article.result h3 a[href]"
++                return await page.locator(selector).evaluate_all(
+                     "nodes => nodes.slice(0, 12).map(a => a.getAttribute('href').slice(0, 2049))")
+             result = await page.evaluate("""() => {
+                 const root = document.querySelector('main, article, [role=main]') || document.body;
+@@ -269,7 +277,7 @@
+             check(permitted)
+             html = await reader.document(url)
+             check(permitted)
+-            links = await browser.read(html, searching=True)
++            links = await browser.read(html, searching="wiby" if public_url(frontend) == WIBY else True)
+             results = []
+             seen_hosts = {urlsplit(url).hostname}
+             for value in links[:12]:
+--- a/work/EVA/Check-WebBrowser.py
++++ b/work/EVA/Check-WebBrowser.py
+@@ -26,6 +26,9 @@
+ 
+ async def run(args):
+     async with asyncio.timeout(45):
++        if args.frontend and not args.live:
++            await check_search(args)
++            return
+         async with Browser() as browser:
+             links = await browser.read(SEARCH, searching=True)
+             if links != [PUBLIC_FIXTURE]:
+@@ -43,17 +46,21 @@
+                     raise ValueError("web_live_body_missing")
+                 print(f"EVA_WEB_PUBLIC_PAGE_OK host={urlsplit(PUBLIC_FIXTURE).hostname} chars={len(body)}", flush=True)
+         if args.frontend:
+-            rows = await discover(args.frontend, args.query, lambda: True)
+-            if not rows:
+-                raise ValueError("web_live_search_no_eligible_results")
+-            for url, _, excerpt in rows:
+-                print(f"EVA_WEB_SEARCH_PAGE_OK host={urlsplit(url).hostname} chars={len(excerpt)}", flush=True)
++            await check_search(args)
++
++
++async def check_search(args):
++    rows = await discover(args.frontend, args.query, lambda: True)
++    if not rows:
++        raise ValueError("web_live_search_no_eligible_results")
++    for url, _, excerpt in rows:
++        print(f"EVA_WEB_SEARCH_PAGE_OK host={urlsplit(url).hostname} chars={len(excerpt)}", flush=True)
+ 
+ 
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--live", action="store_true", help="also read one real, fixed IANA public document")
+-    parser.add_argument("--frontend", help="authorized SearXNG HTTPS /search page")
++    parser.add_argument("--frontend", help="https://wiby.me/ or authorized SearXNG HTTPS /search page")
+     parser.add_argument("--query", help="public search words only")
+     args = parser.parse_args()
+     if bool(args.frontend) != bool(args.query):
+--- a/work/EVA/eva/__main__.py
++++ b/work/EVA/eva/__main__.py
+@@ -26,7 +26,7 @@
+     parser.add_argument("--public-research", action="store_true", help="enable read-only public research for the daily profile")
+     parser.add_argument("--public-provider", action="append", choices=["Crossref", "Wikipedia", "arXiv", "Web"],
+                         help="allow only these public providers (default Crossref)")
+-    parser.add_argument("--web-frontend", help="authorized SearXNG HTTPS /search page for experimental browser Web")
++    parser.add_argument("--web-frontend", help="Wiby or authorized SearXNG HTML search page for experimental browser Web")
+     parser.add_argument("--evaluation-inbox", type=Path, help="local folder for externally signed Daily evaluation material")
+     parser.add_argument("--protected-training-inbox", type=Path, help="accept signed public training only")
+     parser.add_argument("--evaluation-signer", help="independently trusted Ed25519 public key, in hex")
+--- a/tests/test_daily_browser_web.py
++++ b/tests/test_daily_browser_web.py
+@@ -102,10 +102,11 @@
+         return MARKUP
+ 
+ 
+-def test_daily_browser_results_return_to_ordinary_cognition(tmp_path, monkeypatch):
++@pytest.mark.parametrize("endpoint", [ENDPOINT, web.WIBY])
++def test_daily_browser_results_return_to_ordinary_cognition(tmp_path, monkeypatch, endpoint):
+     async def run():
+         path = workspace(tmp_path)
+-        daily = Daily(path, public_providers=["Crossref", "Web"], web_frontend=ENDPOINT)
++        daily = Daily(path, public_providers=["Crossref", "Web"], web_frontend=endpoint)
+         app = EVA(path / "eva.db", path / "experiments", daily=daily)
+         original = web.discover
+         FakeReader.seen = []
+@@ -118,8 +119,8 @@
+             async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: response(SAMPLE[:1]))) as http:
+                 await lane.step(daily.public, http, daily.epoch, clock=lambda: 1000)
+                 await lane.step(daily.public, http, daily.epoch, provider="Web", clock=lambda: 1000,
+-                                web_frontend=ENDPOINT)
+-            assert FakeReader.seen[0].startswith(ENDPOINT + "?q=")
++                                web_frontend=endpoint)
++            assert FakeReader.seen[0].startswith(endpoint + "?q=")
+             assert FakeReader.seen[1:] == [GOOD, OTHER]
+             state = lane.read(lane.provider_state(daily.public, "Web"))
+             daily.ingest(app, state)
+@@ -172,3 +173,13 @@
+             await web.discover(ENDPOINT, "ocean circulation", lambda: grant,
+                                reader_factory=Revoked, browser_factory=NotRead)
+     asyncio.run(run())
++
++def test_wiby_uses_only_html_root_and_preserves_safe_result_markers():
++    assert web.search_url(web.WIBY, "ocean circulation") == "https://wiby.me/?q=ocean+circulation"
++    for endpoint in ("https://wiby.me/json", "https://wiby.me/search", "https://wiby.me/?q=x"):
++        with pytest.raises(ValueError):
++            web.search_url(endpoint, "ocean circulation")
++    clean = web.InertDocument.render(f'''<a class="tlink other" href="{GOOD}" onclick="x">OK</a>
++    <a class="tlink" href="file:///test">Refused</a><a class="more" href="{OTHER}">More</a>''')
++    assert clean.count('class="tlink"') == 1
++    assert "onclick" not in clean and "file:" not in clean and 'class="more"' not in clean
+--- a/WEB-TRIAL-JA.md
++++ b/WEB-TRIAL-JA.md
+@@ -11,9 +11,12 @@
+ - 同じコマンドに `--live` を加えると、実際の公開サイト IANA の資料を
+   1ページだけ取得して本文を読む。合格は `EVA_WEB_PUBLIC_PAGE_OK`。
+   これは実検索・EVAの自律判断・採用・成長の合格ではない。
+-- 提供者から自動取得を許可された SearXNG の公開 HTTPS `/search` がある場合だけ、
+-  `--frontend` と `--query` で検索画面から候補ページ取得を試せる。
+-  API や API キーは使わない。デフォルトの検索先は同梱していない。
++- `--frontend https://wiby.me/ --query "ocean circulation"` で Wiby の公開 HTML 検索ページを使用する。
++  `--live` なしでは、前回合格した合成・IANA試験を繰り返さない。
++  検索結果から別サイトの本文まで取得すれば `EVA_WEB_SEARCH_PAGE_OK`。
++  Wibyは古い軽量サイトが中心の小さな検索エンジンで、検索語によっては対象がない。
++  自動取得を許可された SearXNG の公開 HTTPS `/search` も従来通り使える。
++  いずれも検索 API・API キーは使用しない。
+ - 通常 Daily につなぐ場合は、既存個体とは別の新しいプロファイルで
+   `Start-Daily.ps1 -PublicResearch -PublicProvider Crossref,Web -WebFrontend <承認済みURL>`。
+   Daily用の依存関係とオプション `.[web-browser]` が必要。検索語は検索ワーカーが
+@@ -34,3 +37,13 @@
+ クラウドの自動試験は模擬ブラウザ・模擬通信を使用。Linuxでの専用Chromiumの
+   取得は403で拒否され、実ブラウザ起動のスモークは未合格。
+   その理由でWindows Edge試験を分離した。テストログは evidence/ に収録。
++
++## Wiby 追加版の実行証跡
++
++- 既存ZIPのWindows Edge検証結果: 合成検索画面 PASS / IANA実ページ PASS (776文字)。
++- Wibyの公式OpenSearch定義でHTMLの検索URLを確認。robots.txtはHTTP 200で検索ルートは一般ルールの拒否対象外。
++- Wiby検索HTMLを一度取得し、製品の静的HTML処理で公開HTTPSの候補リンク8件を確認。
++- 差分回帰25件合格。通常の研究レーンへの取り込みは模擬ブラウザ・模擬通信で確認。
++- クラウドでは製品の直結DNSとサンドボックス付きChromium起動が成立しなかった。
++  Wiby検索→結果本文の専用Edgeによる通しはWindowsでの確認対象。
++- 実35Bでの自律判断・能力採用・成長をこの試験の成果として扱わない。

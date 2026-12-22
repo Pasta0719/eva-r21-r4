@@ -1,0 +1,390 @@
+"""Windows desktop operating profile and one-way public research ingress."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+
+import psutil
+
+from .kernel import CognitiveEvent, digest, now, uid
+from .research import SENTENCE
+from .research.public_lane import PROVIDERS, material_id, provider_state, publish, read, source_url
+
+LAMQ = "daily-lamq"
+URL = "http://127.0.0.1:8000/v1"
+MODEL = "qwen4-35b-a3b"
+VOICE = (
+    "丁寧だけど堅すぎない、声に出して自然な日本語で話してください。一人称は必要なときに「わたし」。"
+    "会話の続きとして、相手の聞いたことから答えます。依頼の言い直し、接客調の前置き、毎回の逆質問はしません。"
+    "短い確認は一、二文で。説明を求められたら必要なだけ、順を追って話します。"
+    "自分の意見は意見として述べ、見聞きしていない経験や実行していないことは語りません。"
+    "相手が会話で予定を訂正したら、訂正後の内容を一言で受け取ります。確認を求められたら今の内容だけを答えます。"
+    "予定の訂正は相手から聞いた話です。手続きや記録を変更したとは述べません。聞かれていない操作の説明も省きます。"
+    "相手の発言、資料の主張、自分で確認したことは混同しません。"
+    "記録は確認のために使い、聞かれていない世代・件数・内部ログ・識別子・技術的な制約一覧を並べません。"
+    "できないことがあれば、相手が頼んだことに関係する制約だけを自然に伝えます。"
+    "日常の返事では見出しや箇条書き、根拠欄は作りません。固有名詞や引用を除き日本語で話します。"
+)
+RECENT = re.compile(r"最近.{0,8}(?:研究|調査|公開資料)|(?:研究|調査)で.{0,8}(?:何か|何を).{0,8}(?:分か|見つけ)", re.I)
+LATIN_WORDS = re.compile(r"\b[a-z][a-z]{2,}\b")
+
+
+def spoken_language(text, reference=""):
+    from .cognition.continuity import japanese_prose
+    if not japanese_prose(text):
+        return False
+    prose = re.sub(r"[「『「][^」』\n]{1,180}[」』]|https?://\S+|\x60[^\x60\n]+\x60", "", text)
+    allowed = set(LATIN_WORDS.findall(reference.casefold()))
+    return not (set(LATIN_WORDS.findall(prose)) - allowed)
+
+
+def dialogue_sources(store, query):
+    from .cognition.proposal_checks import source_terms
+    from .cognition.research_origin import excerpts, source
+
+    terms = source_terms(query)
+    recent = RECENT.search(query)
+    ranked = []
+    for key, _ in store.rows("research_sources", 60, daily_public=True):
+        if row := source(store, key):
+            cited_terms = source_terms(row["title"] + " " + row.get("query", ""))
+            overlap = len(terms & cited_terms)
+            if overlap >= 2:
+                ranked.append((overlap, key, row["claim_ids"]))
+            elif recent:
+                ranked.append((0, key, row["claim_ids"]))
+    ranked.sort(key=lambda item: -item[0])
+    matching = [item for item in ranked if item[0]]
+    selected = (matching or ranked)[:3]
+    return excerpts(store, [key for _, key, _ in selected], query,
+                    claim_ids=[claim for _, _, ids in selected for claim in ids], limit=3)
+
+
+def profile(directory):
+    marker = directory / "daily-profile.json"
+    if read(marker) == {"format": "eva-daily/1"}:
+        return
+    if any(directory.iterdir()):
+        raise PermissionError("通常稼働版には新しい保存先を指定してください。既存の保存領域は利用しません。")
+    publish(marker, {"format": "eva-daily/1"})
+
+
+class Daily:
+    def __init__(self, directory, *, authorize_public=False, evaluation_inbox=None, evaluation_signer=None,
+                 public_providers=None, fresh_profile=False, protected_training_inbox=None, web_frontend=None,
+                 approved_learning_revision=None):
+        self.directory = Path(directory)
+        self.public = self.directory / "public"
+        self.public.mkdir(exist_ok=True)
+        self.authorize_public = authorize_public
+        self.public_providers = tuple(dict.fromkeys(public_providers or ["Crossref"]))
+        if any(name not in PROVIDERS for name in self.public_providers):
+            raise ValueError("許可されていない公開資料の提供元です。")
+        self.web_frontend = web_frontend
+        from .research.jma_dialogue import ForecastReader
+        self.dialogue_forecast = ForecastReader()
+        if "Web" in self.public_providers:
+            from .research.browser_web import search_url
+            search_url(web_frontend, "configuration check")
+            if len(self.public_providers) == 1:
+                raise ValueError("Web試験は検索語の出典として既存の公開資料提供元を一つ併用してください。")
+        elif web_frontend is not None:
+            raise ValueError("Web試験を有効にせず検索先を指定することはできません。")
+        self.instance = uid()
+        self.epoch = None
+        self.worker = None
+        self.restart_after = 0.
+        self.backup_status = "not_attempted"
+        if protected_training_inbox is not None and evaluation_inbox is not None:
+            raise ValueError("評価用データ受領と学習用データ専用受領は併用できません。")
+        self.inbox = None
+        self.protected_training = None
+        if protected_training_inbox is not None:
+            from .cognition.daily_training_nomination import TrainingInbox
+            self.protected_training = TrainingInbox(protected_training_inbox, evaluation_signer)
+            (self.directory / "evaluation-nominations").mkdir(exist_ok=True)
+        self.fresh_profile = fresh_profile
+        if protected_training_inbox is not None and approved_learning_revision is not None:
+            raise ValueError("保護付き評価のプロファイルでは学習器の試験版を適用できません。")
+        self.approved_learning_revision = approved_learning_revision
+        self.wire = None
+        if evaluation_inbox is not None:
+            from .cognition.independent_material import Inbox
+            self.inbox = Inbox(evaluation_inbox, evaluation_signer)
+
+    def configure(self, app):
+        store = app.store
+        # A profile that might already contain raw evaluation rows cannot
+        # be declared protected by changing CLI flags. Pin the mode and
+        # training authority at first configuration of this separate profile.
+        protected_mode = self.protected_training is not None
+        protected_marker = "daily-protected-training-profile"
+        configured_profile = store.get("operational", protected_marker)
+        marker = ({"format": "eva-daily-protected-training-profile/1",
+                   "training_signer": self.protected_training.signer} if protected_mode else None)
+        if (configured_profile is not None and configured_profile != marker
+                or protected_mode and configured_profile is None and
+                (not self.fresh_profile or store.get("operational", "daily-configured"))):
+            raise PermissionError("学習用資料専用モードには、同じ署名公開鍵と専用プロファイルが必要です。")
+        if protected_mode and hasattr(app,"experience_learning"):
+            app.experience_learning.app=app
+        app.evolution.approved_learning_revision = self.approved_learning_revision
+        if marker is not None and configured_profile is None:
+            store.put("operational", protected_marker, marker)
+        from .cognition.daily_wire_exposure import WireExposure
+        path = self.directory / "evaluation-wire.sqlite"
+        if self.inbox is not None or self.protected_training is not None or path.exists():
+            try:
+                self.wire = WireExposure(path, store.identity()["id"], fresh=self.fresh_profile)
+            except (sqlite3.Error, OSError):
+                self.wire = None
+            if self.wire is not None:
+                app.registry.before_request = self.wire.before_request
+        store.daily_memory_budget = min(128, max(4, app.resources.budget().storage_limit_mib // 4)) * 1024**2
+        store.daily_index_bytes = None
+        app.router.foreground_endpoint_priority = True
+        app.registry.report_local_recovery = True
+        store.db.execute("CREATE INDEX IF NOT EXISTS daily_episode_date ON episodes("
+                         "json_extract(body,'$.kind'),json_extract(body,'$.timestamp'))")
+        store.db.execute("CREATE INDEX IF NOT EXISTS daily_episode_reply ON episodes("
+                         "json_extract(body,'$.provenance.conversation_event'))")
+        if not store.get("operational", "daily-configured"):
+            with store.transaction():
+                for key, old in store.rows("intelligence_backends"):
+                    store.put("intelligence_backends", key, {**old, "enabled": False})
+                app.registry.configure("compatible", URL, key=LAMQ, schema_format="prompt",
+                                       reasoning_effort="low", generation_timeout=240, generation_tokens=6144)
+                route = digest([LAMQ, MODEL])
+                store.put("operational", "inference", {"auto": False, "routes": dict.fromkeys(
+                    ("chat", "think", "extract", "research"), route)})
+                app.configure(tray=True)
+                store.put("operational", "daily-configured", {"at": now()})
+                with store.local_experience():
+                    store.episode("observation", f"通常稼働を開始しました。現在の世代は第{store.genome()['generation']}世代です。"
+                                  f"自己同一性の照合結果は{store.self_state()['status']}です。",
+                                  {"origin": "native_runtime", "individual": store.identity()["id"]})
+        # Availability is measured per process. A cached online flag can race
+        # the first dialogue after a cold restart while no backend is ready yet.
+        with store.transaction():
+            store.put("operational", "daily-protected-training-authority",
+                      {"signer": self.protected_training.signer if self.protected_training else None})
+            store.put("operational", "daily-evaluation-authority",
+                      {"signer": self.inbox.signer if self.inbox else None})
+            from .intelligence import daily_models
+            daily_models.configure(app)
+            if backend := store.get("intelligence_backends", LAMQ):
+                store.put("intelligence_backends", LAMQ, {**backend, "status": "unknown"})
+            for key, model in store.rows("model_registry", 60, backend_id=LAMQ):
+                store.put("model_registry", key, {**model, "availability": False})
+        if self.authorize_public:
+            web = store.get("permissions", "web", {})
+            store.put("permissions", "web", {**web, "enabled": True})
+
+    def permit(self, enabled):
+        if bool(self.epoch) != enabled:
+            self.epoch = uid() if enabled else None
+            publish(self.public / "permission.json", {"epoch": self.epoch, "providers": self.public_providers})
+
+    def stopped_requested(self):
+        return read(self.directory / "daily-stop.json").get("instance") == self.instance
+
+    def status(self, app, stage):
+        store = app.store
+        latest = read(self.public / "state.json")
+        return {"format": "eva-daily/1", "instance": self.instance, "pid": os.getpid(), "at": now(),
+                "stage": stage, "identity": store.identity()["id"], "generation": store.genome()["generation"],
+                "skills": len(store.genome()["inherited_skill_ids"]),
+                "activity": store.get("operational", "activity_dispatch", {}).get("decision"),
+                "backup": self.backup_status,
+                "evaluation": {"inbox_enabled": self.inbox is not None,
+                    "ingress": store.get("operational", "daily-evaluation-ingress", {})},
+                "backends": [{"kind": row["kind"], "status": row.get("status")} for _, row in
+                             store.rows("intelligence_backends") if row.get("enabled")],
+                "public": {"enabled": bool(self.epoch), "status": latest.get("status") if self.epoch else "disabled",
+                           "error": latest.get("error") if self.epoch else None,
+                           "providers": {name: {k: v for k, v in read(provider_state(self.public, name)).items()
+                                               if k in {"status", "error", "next", "empty_streak"}}
+                                         for name in self.public_providers} if self.epoch else {}}}
+
+    def backup_allowed(self, app):
+        estimated = app.store.size()
+        archive_cap = app.resources.budget().storage_limit_mib * 1024**2
+        return (app.resources.storage_available() and estimated <= archive_cap
+                and app.resources.telemetry["disk_free_gib"] * 1024**3 > estimated + .15 * 1024**3)
+
+    def monitor(self, app):
+        store = app.store
+        def size(path):
+            try:
+                return path.stat().st_size
+            except OSError:
+                return None
+        def recent_count(table):
+            return store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        from .intelligence.daily_models import KEY
+        backend_id = KEY if store.get("operational","inference",{}).get("multi") else LAMQ
+        trace = [row["phases"]["response"].get("elapsed_ms") for _, row in store.rows("dialogue_traces", 10)]
+        record = {"at": now(), "instance": self.instance, "identity": store.identity()["id"],
+                  "db_bytes": size(store.path), "wal_bytes": size(Path(str(store.path) + "-wal")),
+                  "backup_bytes": size(store.backup_path), "backup_state": self.backup_status,
+                  "log_bytes": size(self.directory / "eva.log"), "worker_log_bytes": size(self.public / "worker.log"),
+                  "rss_bytes": psutil.Process().memory_info().rss, "source_limit_mib": app.resources.budget().storage_limit_mib,
+                  "derived_index_bytes": getattr(store, "daily_index_bytes", None),
+                  "derived_index_limit": getattr(store, "daily_memory_budget", None),
+                  "episodes": recent_count("episodes"), "skills": len(store.genome()["inherited_skill_ids"]),
+                  "learning_proofs": recent_count("learning_results"), "recent_dialogue_ms": trace,
+                  "backend_health": store.get("operational", "daily-backend-health:" + backend_id, {}),
+                  "public_health": {k: v for k,v in read(self.public / "state.json").items()
+                                    if k in {"status", "empty_streak", "failures", "error", "next"}}}
+        log = self.directory / "daily-health.jsonl"
+        if (size(log) or 0) > 1_000_000:
+            log.replace(log.with_suffix(".previous"))
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def backup(self, app):
+        if not self.backup_allowed(app):
+            self.backup_status = "budget_wait"
+            return
+        try:
+            app.store.checkpoint()
+            app.store.backup()
+            self.backup_status = "saved"
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            self.backup_status = type(exc).__name__
+
+    def ingest(self, app, state):
+        store = app.store
+        for group in state.get("batches", [])[-32:]:
+            if not isinstance(group, dict) or group.get("epoch") != self.epoch or not self.epoch:
+                continue
+            body = {key: val for key, val in group.items() if key != "id"}
+            if digest(body) != group.get("id"):
+                continue
+            receipt = "daily-research:" + group["id"]
+            if store.get("operational", receipt):
+                continue
+            sources, claims = [], []
+            with store.local_experience(), store.transaction():
+                for row in group.get("sources", [])[:5]:
+                    if not isinstance(row, dict):
+                        continue
+                    title, abstract = row.get("title"), row.get("body")
+                    provider = row.get("provider")
+                    item = row.get("doi") if provider == "Crossref" else row.get("reference")
+                    url = source_url(provider, item)
+                    if (provider not in self.public_providers or not url or not isinstance(title, str)
+                            or not 0 < len(title) <= 250 or not isinstance(abstract, str)
+                            or not 0 < len(abstract) <= 4600 or not isinstance(row.get("retrieved_at"), str)
+                            or row.get("coverage") not in {"abstract", "metadata", "extract"}
+                            or row.get("url") != url):
+                        continue
+                    key = digest([row["url"], abstract])
+                    existing = store.get("research_sources", key)
+                    if not existing:
+                        provenance = {"source_id": key, "url": row["url"], "provider": provider,
+                                      "retrieved_at": row["retrieved_at"], "scope": row["coverage"]}
+                        citations = []
+                        if row["coverage"] in {"abstract", "extract"}:
+                            passages = [s.strip() for s in SENTENCE.split(abstract) if 20 <= len(s.strip()) <= 420]
+                            if not passages:
+                                passages = [abstract[:400]]
+                            for passage in passages[:2]:
+                                citations.append(app.research.knowledge.claim(
+                                    title[:100], "資料の記述", passage, kind="inference", confidence=.42,
+                                    provenance=provenance, evidence=passage, scope=provider + "の引用", compare=False))
+                        store.put("research_sources", key, {**row, **provenance, "claim_ids": citations,
+                                                           "query": group["query"], "daily_public": True,
+                                                           "public_material": material_id(row)})
+                        store.episode("research_source", title + "\n" + abstract[:2800], provenance, key=key)
+                        sources.append(key)
+                        claims.extend(citations)
+                if sources:
+                    query = group["query"].strip()
+                    question = f"{query} の資料どうしは、条件や結論がどこで一致するか？" if query else (
+                        "取得した公開資料には、どんな共通点や未確認の条件があるか？")
+                    store.emit(CognitiveEvent("research", "research_followup", {"question": question,
+                        "source_ids": sources, "claim_ids": claims,
+                        "public_search_witness": {"scope": group.get("question_scope"),
+                                                  "evidence": group.get("query_evidence", [])}},
+                        related_memory_ids=sources,
+                        provenance={"provider": store.get("research_sources", sources[0])["provider"],
+                                    "public_batch": group["id"]}))
+                    store.put("operational", receipt, {"sources": sources, "at": now()})
+            if sources:
+                app.activity_sleep.set()
+
+    async def run(self, app):
+        self.epoch = None
+        publish(self.public / "permission.json", {"epoch": None})
+        clock = asyncio.get_running_loop().time
+        while not app.closed:
+            enabled = (app.settings["background_enabled"]
+                       and app.store.get("permissions", "web", {}).get("enabled") is True)
+            self.permit(enabled)
+            if enabled:
+                if (self.worker is None or self.worker.poll() is not None) and clock() >= self.restart_after:
+                    self.restart_after = clock() + 30
+                    log_path = self.public / "worker.log"
+                    if log_path.exists() and log_path.stat().st_size > 1_500_000:
+                        log_path.replace(log_path.with_suffix(".previous"))
+                    with log_path.open("ab") as log:
+                        self.worker = subprocess.Popen([sys.executable, "-B", "-m", "eva.research.public_lane",
+                            str(self.public), str(os.getpid()), str(psutil.Process().create_time()),
+                            *([self.web_frontend] if self.web_frontend else [])],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                if app.resources.storage_available():
+                    for name in self.public_providers:
+                        self.ingest(app, read(provider_state(self.public, name)))
+            publish(self.directory / "daily-status.json", self.status(app, "running"))
+            await asyncio.sleep(2)
+
+    async def material_inbox(self, app):
+        from .cognition.independent_material import REQUEST, refresh, visible_examples
+        while not app.closed:
+            if self.inbox is not None:
+                try:
+                    await self.inbox.poll(app, self.directory / "evaluation-material")
+                    refresh(app)
+                except OSError as exc:
+                    app.store.put("operational", "daily-evaluation-ingress",
+                                  {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
+            from .cognition.independent_material import request_page
+            requests, self.request_cursor = request_page(app.store, REQUEST, getattr(self,"request_cursor",""))
+            if self.protected_training is not None:
+                try:
+                    await self.protected_training.poll(app, self.directory / "evaluation-nominations")
+                except OSError as exc:
+                    app.store.put("operational", "daily-evaluation-ingress",
+                                  {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
+            if self.inbox is not None or self.protected_training is not None:
+                exposure = None
+                if self.wire is not None and requests:
+                    try:
+                        exposure = self.wire.snapshot(requests, visible_examples(app.store))
+                    except (ValueError, sqlite3.Error):
+                        pass
+                publish(self.directory / "evaluation-exposure.json", exposure or {"status": "incomplete"})
+            if requests:
+                publish(self.directory / "evaluation-requests.json", {"format": "eva-evaluation-requests/1",
+                    "requests": requests})
+            await asyncio.sleep(10)
+
+    async def close(self, app):
+        self.permit(False)
+        if self.wire is not None:
+            self.wire.close()
+        if self.worker is not None and self.worker.poll() is None:
+            self.worker.terminate()
+            try:
+                await asyncio.to_thread(self.worker.wait, 5)
+            except subprocess.TimeoutExpired:
+                self.worker.kill()
+                await asyncio.to_thread(self.worker.wait, 5)

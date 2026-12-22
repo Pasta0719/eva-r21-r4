@@ -1,0 +1,171 @@
+--- a/work/EVA/eva/gui/__init__.py
++++ b/work/EVA/eva/gui/__init__.py
+@@ -11,7 +11,7 @@
+ from pathlib import Path
+ 
+ from PySide6.QtCore import QObject, Qt, QTimer, Signal
+-from PySide6.QtGui import QAction, QCloseEvent, QColor, QPixmap
++from PySide6.QtGui import QAction, QCloseEvent, QColor, QKeySequence, QPixmap, QShortcut
+ from PySide6.QtWidgets import (
+     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+     QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
+@@ -555,12 +555,6 @@
+         self.identity = muted("認知中枢を起動中")
+         self.identity.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+         side.addWidget(logo)
+-        if self.daily is not None:
+-            from .daily_mascot import Mascot
+-            self.mascot = Mascot(sidebar)
+-            self.mascot_status = muted("休止")
+-            side.addWidget(self.mascot)
+-            side.addWidget(self.mascot_status)
+         side.addWidget(self.identity)
+         self.navigation = QListWidget()
+         for _, text in PAGES:
+@@ -570,6 +564,9 @@
+         self.pause_button = button("一時停止", self._pause)
+         side.addWidget(self.pause_button)
+         side.addWidget(button("認知観測を開く", self._observe, name="openCognitiveObserver"))
++        self.dashboard = sidebar
++        if self.daily is not None:
++            self.dashboard.hide()
+         outer.addWidget(sidebar)
+         content = QWidget()
+         column = QVBoxLayout(content)
+@@ -583,11 +580,14 @@
+         self.indicator = QLabel("● 起動中")
+         self.indicator.setObjectName("status")
+         top.addWidget(self.indicator)
++        if self.daily is not None:
++            self.dashboard_button = button("管理画面", self._toggle_dashboard, name="characterDashboard")
++            top.addWidget(self.dashboard_button)
+         column.addLayout(top)
+         self.stack = QStackedWidget()
+         column.addWidget(self.stack, 1)
+         outer.addWidget(content, 1)
+-        builders = (self._chat_page, self._cognition_page, self._memory_page, self._research_page,
++        builders = (self._character_chat_page if self.daily is not None else self._chat_page, self._cognition_page, self._memory_page, self._research_page,
+                     self._evolution_page, self._state_page, self._senses_page, self._models_page,
+                     self._resources_page, self._devices_page, self._settings_page)
+         for builder in builders:
+@@ -604,6 +604,14 @@
+         self.navigation.setCurrentRow(0)
+         self.statusBar().showMessage("起動中")
+ 
++    def _toggle_dashboard(self):
++        show = self.dashboard.isHidden()
++        self.dashboard.setVisible(show)
++        self.dashboard_button.setText("対話に戻る" if show else "管理画面")
++        if not show:
++            self.navigation.setCurrentRow(0)
++            self.entry.setFocus()
++
+     def _observe(self):
+         if self.observer is None:
+             self.observer = ObservationWindow(self.bridge, self.bridge.db, self)
+@@ -694,6 +702,61 @@
+         row.addWidget(button("対話を中断", self._cancel_chat))
+         layout.addLayout(row)
+ 
++    def _character_chat_page(self, layout):
++        from .daily_mascot import Mascot
++
++        self.chat_models = muted("推論基盤を確認中")
++        layout.addWidget(self.chat_models)
++        row = QHBoxLayout()
++        character = QFrame()
++        character.setObjectName("characterConversation")
++        character.setMaximumWidth(320)
++        portrait = QVBoxLayout(character)
++        portrait.addStretch(1)
++        self.mascot = Mascot(character)
++        self.mascot_status = muted("接続中…")
++        self.mascot_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
++        portrait.addWidget(self.mascot, alignment=Qt.AlignmentFlag.AlignHCenter)
++        portrait.addWidget(self.mascot_status)
++        self.voice_button = button("EVAに話しかける", self._voice_chat, name="characterMicrophone")
++        self.voice_button.setEnabled(False)
++        portrait.addWidget(self.voice_button)
++        portrait.addWidget(button("読み上げ停止", self._stop_speech))
++        portrait.addStretch(1)
++        row.addWidget(character, 1)
++
++        pane = QWidget()
++        conversation = QVBoxLayout(pane)
++        conversation.setContentsMargins(0, 0, 0, 0)
++        self.transcript = QTextBrowser()
++        self.transcript.setOpenExternalLinks(False)
++        self.transcript.setMinimumHeight(240)
++        conversation.addWidget(self.transcript, 1)
++        self.entry = QPlainTextEdit()
++        self.entry.setPlaceholderText("EVAにメッセージを送る")
++        self.entry.setMaximumHeight(110)
++        self.entry.setMinimumHeight(72)
++        self.entry.setEnabled(False)
++        conversation.addWidget(self.entry)
++        self.chat_observation_state = muted("ファイル観測なし")
++        self.chat_observation_state.setTextFormat(Qt.TextFormat.PlainText)
++        conversation.addWidget(self.chat_observation_state)
++        actions = QHBoxLayout()
++        actions.addWidget(button("ファイルを観測", self._import_file))
++        actions.addWidget(button("応答を読み上げ", self._speak, name="readCharacterReply"))
++        actions.addWidget(button("EVAの質問に返答", self._reply_cognition, name="replyCognition"))
++        actions.addStretch(1)
++        self.chat_button = button("送信", self._chat, "primary")
++        self.chat_button.setEnabled(False)
++        actions.addWidget(self.chat_button)
++        actions.addWidget(button("対話を中断", self._cancel_chat))
++        conversation.addLayout(actions)
++        row.addWidget(pane, 3)
++        layout.addLayout(row, 1)
++        shortcut = QShortcut(QKeySequence("Ctrl+Return"), self.entry)
++        shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
++        shortcut.activated.connect(self._chat)
++
+     def _cognition_page(self, layout):
+         self.current = muted("起動中")
+         layout.addWidget(self.current)
+@@ -1016,6 +1079,11 @@
+             self.statusBar().showMessage("画面更新を再開しました", 3500)
+         self._paint_error_signature = None
+         if getattr(self, "daily", None) is not None:
++            if not self.entry.isEnabled() and data["identity"] and data["genome"]:
++                self.entry.setEnabled(True)
++                self.chat_button.setEnabled(True)
++                self.voice_button.setEnabled(True)
++                self.entry.setFocus()
+             latest = data.get("speech_sequence", 0)
+             if revision is None or changed and not initial:
+                 self._stop_speech()
+--- a/work/EVA/eva/gui/daily_mascot.py
++++ b/work/EVA/eva/gui/daily_mascot.py
+@@ -27,14 +27,16 @@
+         super().__init__(parent)
+         self.setObjectName("characterPortrait")
+         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-        self.setMinimumHeight(132)
++        self.setMinimumSize(244, 244)
+         self.phase = "rest"
+         self.started = monotonic()
+         art = Path(__file__).with_name("assets") / "eva-portrait.webp"
+         pixels = cv2.imdecode(np.frombuffer(art.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+-        self.scale = 168 / pixels.shape[1]
+-        self.src = cv2.cvtColor(cv2.resize(pixels, (168, 168), interpolation=cv2.INTER_AREA), cv2.COLOR_BGRA2RGBA)
+-        self.y, self.x = np.mgrid[:168, :168].astype(np.float32)
++        self.resolution = 288
++        self.scale = self.resolution / pixels.shape[1]
++        size = (self.resolution, self.resolution)
++        self.src = cv2.cvtColor(cv2.resize(pixels, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGRA2RGBA)
++        self.y, self.x = np.mgrid[:self.resolution, :self.resolution].astype(np.float32)
+         self.fields = []
+         for cx, cy, rx, ry, px, py in BONES:
+             weight = self._mask(cx, cy, rx, ry)
+@@ -75,6 +77,6 @@
+         if self.phase == "speaking":
+             y -= (self.y - 282 * self.scale) * self.mouth * (.5 + math.sin(elapsed * 19) * .24)
+         frame = cv2.remap(self.src, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+-        image = QImage(frame.data, 168, 168, frame.strides[0], QImage.Format.Format_RGBA8888).copy()
+-        self.setPixmap(QPixmap.fromImage(image).scaled(145, 150, Qt.AspectRatioMode.KeepAspectRatio,
++        image = QImage(frame.data, self.resolution, self.resolution, frame.strides[0], QImage.Format.Format_RGBA8888).copy()
++        self.setPixmap(QPixmap.fromImage(image).scaled(244, 244, Qt.AspectRatioMode.KeepAspectRatio,
+                                                        Qt.TransformationMode.SmoothTransformation))

@@ -1,0 +1,18 @@
+{
+  "owner": "<owner>",
+  "training_pin": "<issuer>",
+  "verdict_pin": "<verdict>",
+  "independent_station": true,
+  "lamq35": true,
+  "initial_sha256": "<sha256>",
+  "parent": "<parent>",
+  "seconds": 1200,
+  "assessment_wait": 300,
+  "cycles": 36,
+  "public_research": true,
+  "public_providers": [
+    "Crossref",
+    "Wikipedia",
+    "arXiv"
+  ]
+}

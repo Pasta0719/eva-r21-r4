@@ -1,0 +1,322 @@
+"""A signed evaluator inbox for evidence-bound Daily research requests."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from ..kernel import canonical, digest, now
+from ..learning import Task, input_signature
+from ..perception import file_access
+from ..perception.documents import chunks, evaluation_only
+from ..perception.example_manifest import parse_selected_table, parse_table, unique
+from .research_origin import source
+
+REQUEST = "daily-evaluation-request"
+TICKET = "daily-evaluation-ticket"
+SPLITS = ("training", "holdout", "replay")
+
+
+def experience_request(app,diagnosis,origin,brief,missing):
+    """Re-use a grounded public seed and the same waiting state as prepare_learning."""
+    from . import session, research_origin, session_search
+    from ..dsl import TYPES
+    store=app.store
+    if (getattr(getattr(app,"daily",None),"protected_training",None) is None
+            or not store.get("operational","daily-protected-training-profile")
+            or not isinstance(brief,dict) or not isinstance(missing,str) or not missing.strip()):
+        return None
+    limits=dict(dataset=64,criterion=160,operation=160,collection=220,input_type=8,output_type=8)
+    if (brief.keys()!=limits.keys() or not all(type(brief[k]) is str and brief[k].strip()
+            and len(brief[k])<=limit for k,limit in limits.items())
+            or brief["input_type"] not in TYPES or brief["output_type"] not in TYPES):return None
+    task={**brief,"dataset":session_search.normalized(brief["dataset"])}
+    if not task["dataset"]:return None
+    with store.transaction(),store.local_experience():
+        # References must still exist in the original activity. Model-supplied IDs are never used.
+        actual=next((item for table,key,item in app.experience_learning._contexts()
+                     if table==diagnosis["origin_table"] and key==diagnosis["origin_id"] and item==origin),None)
+        if not actual:return None
+        ids=[x for x in actual["refs"] if isinstance(x,str) and source(store,x)]
+        seed=research_origin.event_seed(store,diagnosis["id"],{"content":{
+            "question":actual["aim"],"source_ids":ids}})
+        if not seed or not seed["refs"]:return None
+        seed["origin_source_ids"]=sorted({x["document_id"] for x in seed["refs"]})
+        ident="cognition-session:"+digest([seed["table"],seed["record"],seed["content"]])
+        if store.get("operational",ident):return None
+        row=session.new(app,seed)
+        row=session.save(store,row,reasoning={"question":actual["aim"]},learning_preparation=task)
+        key=request(store,row,task,missing,protected=True)
+        if not key:raise ValueError("experience_source_changed")
+        row=session.save(store,row,independent_request=key)
+        session.stop(app,row,"waiting","pending_independent_material")
+        return key
+
+
+def request(store, row, task, missing, *, protected=False):
+    seed = row["seed"]
+    cited = sorted(set(seed.get("origin_source_ids", [])))
+    if not cited or any(not source(store, item) for item in cited):
+        return None
+    identifier = digest([row["id"], task, cited, "protected_training/1"] if protected
+                        else [row["id"], task, cited])
+    key = REQUEST + ":" + identifier
+    if not store.get("operational", key):
+        store.put("operational", key, {"kind": REQUEST, "id": identifier, "session": row["id"],
+            "identity": store.identity()["id"], "task": task, "sources": cited,
+            "question": row["reasoning"].get("question") or seed.get("label"), "missing": missing,
+            "required": ["training"] if protected else list(SPLITS), "status": "pending_independent_material",
+            "resume_when": "protected_assessment" if protected else "matched_signed_material_fully_indexed",
+            "at": now()})
+    return identifier
+
+
+def request_page(store, kind, cursor):
+    # A bounded exposure snapshot must cover exactly the published page.
+    rows=store.db.execute("""SELECT id,body FROM operational WHERE id>?
+        AND json_extract(body,'$.kind')=? ORDER BY id LIMIT 49""",(cursor,kind)).fetchall()
+    if not rows and cursor:
+        return request_page(store,kind,"")
+    return [json.loads(body) for _,body in rows[:48]], rows[47][0] if len(rows)>48 else ""
+
+
+def reserved(store, identifier):
+    return store.get("operational", TICKET + ":" + identifier, {})
+
+
+def usable(store, identifier, *, at=None):
+    row = reserved(store, identifier)
+    authority = store.get("operational", "daily-evaluation-authority", {})
+    return (row.get("state") == "ready" and row["expiry"] > (time.time() if at is None else at)
+            and authority.get("signer") == row.get("signer")
+            and row["identity"] == store.identity()["id"]
+            and all(source(store, ref) for ref in row["research_sources"]))
+
+
+def visible_examples(store):
+    seen = set()
+    for ext in (".json", ".csv"):
+        rows = store.rows("observed_documents", 513, ext=ext)
+        if len(rows) == 513:
+            raise ValueError("evaluation_exposure_inventory_incomplete")
+        for _, answer in rows:
+            if (answer.get("status") not in {"read", "processing", "complete"}
+                    or not 0 < answer.get("characters", 0) <= 32000 or evaluation_only(store, answer)):
+                continue
+            try:
+                parts = list(chunks(store, answer))
+                if any(part is None for part in parts):
+                    continue
+                parsed = parse_selected_table("".join(part["text"] for part in parts), ext)
+                if parsed and parsed[1] == "training":
+                    seen.update(digest(input_signature(pair[0])) for pair in parsed[2])
+            except (file_access.ReadDenied, ValueError, UnicodeError, TypeError, RecursionError):
+                continue
+    return seen
+
+
+def register_bundle(store, raw, signer, *, at=None, wire=None):
+    """Verify permission and reserve one exact set before any import."""
+    if not 0 < len(raw) <= 120_000:
+        raise ValueError("evaluation_bundle_size")
+    signed = json.loads(raw, object_pairs_hook=unique)
+    value = signed["manifest"]
+    key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer))
+    try:
+        key.verify(bytes.fromhex(signed["signature"]), canonical(value).encode())
+    except InvalidSignature:
+        raise ValueError("evaluation_signature_invalid") from None
+    if value.get("format") != "eva-independent-daily/1":
+        raise ValueError("evaluation_bundle_format")
+    identifier = value["request"]
+    wants = store.get("operational", REQUEST + ":" + identifier, {})
+    if not wants or wants.get("resume_when") == "protected_assessment" or value["identity"] != wants["identity"] or value["identity"] != store.identity()["id"]:
+        raise ValueError("evaluation_request_unbound")
+    if store.get("operational", "daily-evaluation-authority", {}).get("signer") != signer:
+        raise ValueError("evaluation_signer_unconfigured")
+    if value["research_sources"] != wants["sources"] or not all(source(store, ref) for ref in wants["sources"]):
+        raise ValueError("evaluation_research_provenance")
+    expiry = datetime.fromisoformat(value["expires"])
+    if expiry.tzinfo is None or expiry <= datetime.fromtimestamp(time.time() if at is None else at, timezone.utc):
+        raise ValueError("evaluation_expired")
+    if value.get("non_exposure_attested") is not True:
+        raise ValueError("evaluation_exposure_unattested")
+    provenance = value["provenance"]
+    if (set(provenance) != set(SPLITS) or any(not isinstance(v, str) or not 8 <= len(v.strip()) <= 300
+                                            for v in provenance.values())
+            or len(set(v.strip().casefold() for v in provenance.values())) != 3):
+        raise ValueError("evaluation_split_provenance")
+    material = {}
+    inputs = set()
+    for split in SPLITS:
+        body = (canonical(value["material"][split]) + "\n").encode()
+        check = parse_table(body.decode())
+        if not check or check[1] != split:
+            raise ValueError("evaluation_split_invalid")
+        spec, _, rows = check
+        if (any(spec[k] != wants["task"][k] for k in ("dataset", "criterion", "input_type", "output_type"))
+                or (material and digest(spec) != material["training"]["spec"])):
+            raise ValueError("evaluation_task_unbound")
+        row_keys = [digest(input_signature(row[0])) for row in rows]
+        if len(set(row_keys)) != len(row_keys) or any(item in inputs for item in row_keys):
+            raise ValueError("evaluation_split_overlap")
+        inputs.update(row_keys)
+        material[split] = {"body": body, "sha": hashlib.sha256(body).hexdigest(),
+                           "spec": digest(spec), "inputs": row_keys, "rows": rows}
+    spec = value["material"]["training"]["schema"]
+    Task(identifier, spec["criterion"], spec["input_type"], spec["output_type"],
+         material["training"]["rows"], material["holdout"]["rows"]).validate()
+    comparison = value.get("comparison")
+    if comparison is not None:
+        origin = comparison["provenance"]
+        if (not isinstance(origin, str) or not 8 <= len(origin.strip()) <= 300
+                or origin.strip().casefold() in {s.strip().casefold() for s in provenance.values()}):
+            raise ValueError("comparison_source_unbound")
+        body = (canonical(comparison["data"]) + "\n").encode()
+        parsed = parse_table(body.decode())
+        if not parsed or parsed[0] != spec or parsed[1] != "holdout" or len(parsed[2]) < 4:
+            raise ValueError("comparison_material_invalid")
+        row_keys = [digest(input_signature(row[0])) for row in parsed[2]]
+        if len(set(row_keys)) != len(row_keys) or inputs.intersection(row_keys):
+            raise ValueError("comparison_material_overlaps")
+        material["comparison"] = {"body": body, "sha": hashlib.sha256(body).hexdigest(),
+                                  "inputs": row_keys, "provenance": origin, "rows": parsed[2]}
+    binding = digest(value)
+    receipt_id = TICKET + ":" + identifier
+    with store.local_experience(), store.transaction():
+        prior = store.get("operational", receipt_id, {})
+        if prior:
+            if prior["binding"] != binding:
+                raise ValueError("evaluation_request_already_reserved")
+            return prior, material
+        if "exposure_check" in value:
+            from .daily_wire_exposure import CHECK
+            if value["exposure_check"] != CHECK or wire is None or wire.identity != wants["identity"]:
+                raise ValueError("evaluation_wire_inventory_unbound")
+            if wire.rejects(row[0] for key, group in material.items() if key != "training" for row in group["rows"]):
+                raise ValueError("evaluation_wire_previously_observed")
+        for fingerprint in material["training"]["inputs"]:
+            prior_input = store.get("operational", "daily-evaluation-input:" + fingerprint, {})
+            if prior_input.get("split") in {"holdout", "replay", "comparison"}:
+                raise ValueError("protected_material_cannot_be_training")
+        exposed = visible_examples(store)
+        for split in [*("holdout", "replay"), *(["comparison"] if comparison is not None else [])]:
+            item = material[split]
+            if exposed.intersection(item["inputs"]) or store.rows("observed_documents", 1, sha256=item["sha"]):
+                raise ValueError("evaluation_material_previously_observed")
+            # IDs prevent reuse across different requests and manifests, even
+            # when rows are reordered or wrapped under another dataset name.
+            for fingerprint in item["inputs"]:
+                if store.get("operational", "daily-evaluation-input:" + fingerprint):
+                    raise ValueError("evaluation_material_already_reserved")
+        for split in material:
+            for fingerprint in material[split]["inputs"]:
+                store.put("operational", "daily-evaluation-input:" + fingerprint, {"request": identifier, "split": split})
+        receipt = {"kind": TICKET, "id": identifier, "state": "staging", "binding": binding,
+                   "signer": signer, "session": wants["session"], "identity": wants["identity"],
+                   "research_sources": wants["sources"], "expiry": expiry.timestamp(), "provenance": provenance,
+                   "documents": {split: {"id": digest([identifier, split]), "sha": material[split]["sha"]}
+                                 for split in SPLITS}, "at": now()}
+        if comparison is not None:
+            receipt["comparison"] = {"id": digest([identifier, "comparison"]),
+                **{k: material["comparison"][k] for k in ("sha", "provenance")}}
+        store.put("operational", receipt_id, receipt)
+    return receipt, material
+
+
+async def accept(app, raw, signer, staging):
+    store = app.store
+    receipt, material = register_bundle(store, raw, signer, wire=getattr(getattr(app, "daily", None), "wire", None))
+    if receipt["state"] == "ready":
+        return
+    identifier = receipt["id"]
+    staging.mkdir(exist_ok=True)
+    artifacts = {**receipt["documents"], **({"comparison": receipt["comparison"]} if "comparison" in receipt else {})}
+    for split, entry in artifacts.items():
+        recorded = store.get("observed_documents", entry["id"], {})
+        if (recorded.get("status") in {"read", "complete"} and recorded.get("sha256") == entry["sha"]
+                and recorded.get("independent_ticket") == identifier):
+            continue
+        target = staging / (entry["id"] + ".json")
+        temp = target.with_suffix(".pending")
+        with temp.open("wb") as handle:
+            handle.write(material[split]["body"])
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(target)
+        if split == "comparison":
+            # This witness never enters the episode/chunk/index store.
+            continue
+        await app.perception.import_file(target, job_id=entry["id"], expected_sha256=entry["sha"],
+                                         independent_ticket=identifier)
+    app.activity_sleep.set()
+
+
+def refresh(app):
+    from . import session
+    store = app.store
+    rows=store.db.execute("""SELECT id,body FROM operational WHERE id>?
+        AND json_extract(body,'$.kind')=? AND json_extract(body,'$.state')='staging'
+        ORDER BY id LIMIT 41""",(getattr(app,"_ticket_cursor",""),TICKET)).fetchall()
+    app._ticket_cursor=rows[39][0] if len(rows)>40 else ""
+    for key, body in rows[:40]:
+        row=json.loads(body)
+        if row["expiry"] <= time.time():
+            store.put("operational", key, {**row, "state": "expired"})
+            continue
+        records = [store.get("observed_documents", entry["id"], {}) for entry in row["documents"].values()]
+        if any(record.get("status") != "complete" for record in records):
+            continue
+        if any(record.get("sha256") != entry["sha"] or record.get("independent_ticket") != row["id"]
+               for record, entry in zip(records, row["documents"].values())):
+            continue
+        with store.transaction():
+            store.put("operational", key, {**row, "state": "ready", "at": now()})
+            request_key = REQUEST + ":" + row["id"]
+            wants = store.get("operational", request_key)
+            store.put("operational", request_key, {**wants, "status": "independent_material_registered"})
+            current = store.get("operational", row["session"], {})
+            if current.get("independent_request") == row["id"] and current.get("reason") == "pending_independent_material":
+                current = session.record(store, current, "resumed", status="independent_material_registered")
+                session.save(store, current, state="ready", reason=None)
+        app.activity_sleep.set()
+
+
+class Inbox:
+    def __init__(self, directory, signer):
+        self.directory = Path(directory).absolute()
+        if not re.fullmatch("[a-fA-F0-9]{64}", signer or ""):
+            raise ValueError("独立評価の署名公開鍵には32バイトの16進表記を指定してください。")
+        self.signer = signer.casefold()
+        self.seen = {}
+
+    async def poll(self, app, staging):
+        policy = file_access.policy(app.store)
+        root = policy.local(self.directory, scope="manual")
+        file_access.directory(root)
+        paths=sorted(root.glob("*.evidence.json"))
+        start=getattr(self,"cursor",0) % max(1,len(paths))
+        self.cursor=start+32 if start+32<len(paths) else 0
+        for path in paths[start:start+32]:
+            try:
+                stamp = path.stat()
+                version = (stamp.st_mtime_ns, stamp.st_size)
+                if self.seen.get(path) == version:
+                    continue
+                raw, witness = file_access.read(path, policy, mode="manual", root=None, limit=120_000)
+                await app.perception._recheck_file(witness)
+                await accept(app, raw, self.signer, staging)
+            except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as exc:
+                app.store.put("operational", "daily-evaluation-ingress", {"at": now(),
+                    "status": "rejected_or_unavailable", "reason": type(exc).__name__ if isinstance(exc, OSError)
+                    else str(exc)[:120]})
+                if isinstance(exc, OSError):
+                    continue
+            self.seen[path] = version

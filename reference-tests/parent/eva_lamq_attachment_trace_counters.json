@@ -1,0 +1,15 @@
+{
+  "sha256": "097b64568e1f616e52aaed64e2c4eb2e88bf9a2a4b88da6e073d83797cc44638",
+  "old_status": "diagnostic_turn_limit",
+  "old_scheduler_polls": 45,
+  "old_elapsed_seconds": 641.39,
+  "requested_seconds": 900,
+  "self_started_questions": 3,
+  "linked_replies": 2,
+  "last_question_pending": true,
+  "attachment_linked": true,
+  "model_reported_attachment_unobserved": true,
+  "attachment_reply_citation": "H2",
+  "completion_cause": "stop",
+  "prompt_tokens": 2477
+}

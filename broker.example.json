@@ -1,0 +1,11 @@
+{
+  "owner": "<owner>",
+  "training_pin": "<issuer>",
+  "verdict_pin": "<verdict>",
+  "authority": "<authority>",
+  "run": "C:\\EVA\\growth-<id>",
+  "operator_sid": "<operator_sid>",
+  "learner_sid": "<learner_sid>",
+  "linux_user": "eva_station",
+  "distro": "Ubuntu"
+}

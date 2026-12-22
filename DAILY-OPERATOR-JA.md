@@ -1,0 +1,56 @@
+# EVA Daily 修正版の使い方
+
+新しいフォルダーにZIPを展開し、Windows PowerShellで展開先の `work\EVA` に移動します。Python 3.12を使用します。LAMQを既存手順で起動し、Windowsの `http://127.0.0.1:8000/v1/models` に `qwen4-35b-a3b` が表示されることを確認します。
+
+```powershell
+.\Setup-Daily.ps1
+.\Start-Daily.ps1 -PublicResearch
+```
+
+既定の保存先は展開した `work\EVA\daily-profile` です。別の新規プロファイルには `-Profile` で絶対パスを指定します。同じパスを起動・停止・状態確認のすべてに使用します。既存個体・Test01のフォルダーは指定しません。
+
+```powershell
+.\Status-Daily.ps1
+.\Stop-Daily.ps1
+.\Status-Daily.ps1
+# stage が stopped になったら、同じ保存先から冷間再開
+.\Start-Daily.ps1
+```
+
+公開検索はCrossrefが既定です。追加で許可する場合は `-PublicProvider Crossref,Wikipedia,arXiv` を指定します。公開側の実行、検索語、取得資料は受領済みの公開情報と公開側の時間・履歴から決まります。私的な対話や独立資料は検索ワーカーに渡しません。各提供元とも固定宛先の読み取りのみです。この別プロセスは同じOSユーザーで動きます。
+
+## 独立評価資料の受け入れ
+
+通常の公開研究が根拠を引用し、学習不足と計画を形成したとき、プロファイルに `evaluation-requests.json` が現れます。適格な資料が届くまで該当の研究だけを保留します。他の研究や対話は継続できます。
+
+独立評価者の判断で事前に信頼したEd25519公開鍵を、16進64文字で指定します。受領ディレクトリは現在のプロファイルとは別の、利用者が管理するローカルフォルダーです。署名秘密鍵や評価専用の元資料は、独立評価者の権限下に置きます。
+
+```powershell
+.\Start-Daily.ps1 -PublicResearch `
+  -EvaluationInbox 'D:\EVA-Evaluation-Delivery' `
+  -EvaluationSigner '<独立評価者の公開鍵の16進表記>'
+```
+
+EVAは研究への紐付け、個体、期限、署名、分割、重複を確認し、すべての登録が揃ってから通常の認知セッションを再開します。訓練、評価、再利用は既存の型付きDSL・独立評価の経路を使います。比較用の別資料も届いていれば、Bの実行にAが使われたか、同じ探索条件でAを除くと結果が変わるかを記録します。同点・負の結果・依存不明では成長への正の寄与を認定しません。
+
+### 人による毎回の資料入力を省く
+
+同梱の `work/operator/daily_evaluation_supply.py` は独立評価者側で動かします。承認済みコーパスがあれば、研究依頼の来歴と型・課題が一致する素材を予約し、署名して受領先に発行します。前に使った評価例を再発行しません。ファイル交換は利用者が許可した経路を使います。初回準備には信頼できる評価者、来歴を審査済みのコーパス、評価者専用台帳が必要です。該当しない依頼やコーパス枯渇時については独立側で補充・審査が必要になります。EVAの回答から独立評価の正解を生成する経路は設けていません。
+
+```powershell
+# 独立評価者の端末・権限で実行。作業ディレクトリはZIPルート
+$env:PYTHONPATH = (Resolve-Path '.\work\EVA').Path
+python .\work\operator\daily_evaluation_supply.py --watch `
+  --requests '<認可された依頼ファイル>' --pool '<独立評価者専用コーパス>' `
+  --inbox '<EVAへ受け渡す場所>' --ledger '<独立評価者専用のSQLite>' `
+  --private-key '<独立評価者のPEM秘密鍵>'
+```
+
+コーパスの `catalogue.json` は `approved_files` に `*.dataset.json` とSHA-256の対応を持ちます。各素材は `research_anchors`（根拠となるEVAの出典ID）、`non_exposure_attested: true`、`provenance`（分割ごとに異なる出所）、`material`（既存の `eva-observed-examples/1` の3分割）、任意の `comparison`（分割と独立した出所の評価表）を持ちます。素材の審査と鍵を通常稼働用フォルダーに移す必要はありません。供給者とEVAが同一OSユーザーで鍵を共有する状態では、OS権限で分離できません。
+
+## 運転の観察
+
+- `daily-status.json` は稼働・許可・依頼受付・バックアップの状態、`daily-health.jsonl` はDB、WAL、バックアップ、ログ、RSS、索引、最近の対話所要時間、復旧回数の記録です。
+- `public/state*.json` に提供元ごとの休止や次回試行時刻を記録します。公開資料が増えないときは待機し、同一資料から追跡イベントを量産しません。
+- ソースと検証結果は `CONTENTS.sha256` で確認できます。独立評価の元データやEVAの試験DBは配布ZIPに入れていません。
+- キャラクターと音声には途中の変更も含みます。今回優先したのは成長・履歴・研究重複で、旧音声との互換性や実マイクでの通し会話の判定は継続作業です。

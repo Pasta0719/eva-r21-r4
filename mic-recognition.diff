@@ -1,0 +1,1216 @@
+diff --git a/MIC-RESULTS-JA.md b/MIC-RESULTS-JA.md
+new file mode 100644
+index 0000000..2a1e532
+--- /dev/null
++++ b/MIC-RESULTS-JA.md
+@@ -0,0 +1,36 @@
++# 聞き取り修正の検証結果
++
++基点は EVA-R21-Daily-Desktop-ConversationWeb.zip です。SHA-256 d08f73233334a7cd586907f15c9b9a4c3a72a6fe75a1213deb4704456fdd019f を照合して分離しました。既存EVA・既存プロファイル・LAMQ・Test01への書き込みはありません。
++
++## 何を確認したか
++
++- 日本語の合成WAVを割り当てた録音ストリームで、直後に発話が始まる「練馬区」の波形を旧版が取りこぼすことを確認しました。新版で同じ波形を保持できました。実際に報告された録音の原因は、当時のWAVがないため未確定です。
++- 音量だけの判定からローカルの音声区間検出へ変更しました。検出前約0.51秒を循環バッファーに取り、発話後の音を約0.64秒保持します。認識器側で再度音を切らず、前後の余白を含む同じPCMを渡します。無音と一定のトーンでは認識を起動しませんでした。 [faster-whisperの音声区間検出](https://github.com/SYSTRAN/faster-whisper#vad-filter)
++- 再生開始側から録音を取り消し、再生完了後の約0.55秒はマイクを開きません。録音が中断されたターンは、サンプルや認識結果が遅れて返っても会話へ送りません。読み上げとの重複を故障注入で検証しました。「では、ご視聴ありがとうございました。」を実際に発音した合成WAVは認識されます。
++- 診断を有効にした時だけ、調整前の音と認識に渡したfloat32のPCMをローカルに保存します。試験では保存したasr.wavと認識器への入力の全サンプルが一致しました。
++
++## 同じWAVでのモデル比較
++
++日本語合成音声5文を使用。大小文字や表記を推測で変更せず、比較時だけUnicode正規化と空白・句読点除去を行いました。時間はこのPCでCPU int8、3スレッド、初回を除く中央値です。
++
++| モデル | 文字誤り率 | 認識時間 | 「練馬区」 | 「武蔵野市」 |
++| --- | ---: | ---: | --- | --- |
++| 現行のWhisper small | 16.3% | 約1.13秒 | 練り幕 | むさしのし |
++| Whisper base | 25.6% | 約0.38秒 | ネリマーク | むさしのし |
++| Kotoba-Whisper v2.0 | 0.0% | 約4.49秒 | 練馬区 | 武蔵野市 |
++
++起動手順では精度を優先してKotoba-Whisperを明示指定します。モデルの重みはZIPに含めず、公開元の固定リビジョンとファイルごとのSHA-256を照合して、新規展開先だけに取得します。 [Kotoba-Whisperのモデルカード](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-faster)
++
++## 未実施
++
++人が物理マイクの前で普通の声で話す合格試験、および実際の部屋でスピーカー音がマイクに入る条件での検証は未実施です。
++
++## Windowsでの音声波形リプレイ
++
++立ち絵の通常起動に、日本語の合成WAVをマイクストリームの入口から入力しました。文字を投入せず、実際の音声区間検出とKotoba-Whisperを通しています。
++
++- 「明日の天気を教えて」→「練馬区」を認識し、場所の聞き返しと翌日の公式予報をAivisSpeechで再生しました。
++- 「武蔵野市の明日の天気を教えて」も認識・取得・再生まで通りました。「今日は散歩に行きました」も音声として正しく入り、実35Bの返信とAivisSpeechの再生を確認しました。この雑談返信には日本語以外の語が混ざる例が残っています。
++- 4件の再生が完了し、マイクストリームの再生中の開始は0件でした。物理マイクの回り込みはこの試験に含めていません。
++
++Windows回帰は69件合格です。生ログと音声比較結果は evidence/mic-recognition にあります。初回の回帰では旧方式を差し替えるテストが残っていたため、共有録音経路に合わせて差し替え箇所を更新しました。PowerShell 5.1で起動ブロックの構文を確認し、分離展開先から日本語モデルを指定した立ち絵の起動と正常停止を検証しました。固定日本語モデルのSHA-256も照合しました。
+diff --git a/MIC-START-JA.md b/MIC-START-JA.md
+new file mode 100644
+index 0000000..75a6620
+--- /dev/null
++++ b/MIC-START-JA.md
+@@ -0,0 +1,38 @@
++# EVAの聞き取り修正版
++
++更新ZIPと同名のSHA-256ファイルをDownloadsに置き、既存のLAMQを起動しておきます。Windows PowerShell 5.1に次を貼り付けます。Python 3.12とEdgeを使用します。初回だけ新しいフォルダーに依存関係と日本語向け音声認識モデルを取得します。モデルの大きさは約1.52 GBです。認識はローカルで行います。
++
++~~~powershell
++$zip = Join-Path $env:USERPROFILE 'Downloads\EVA-R21-Daily-Desktop-MicRecognition.zip'
++$sha = [IO.Path]::ChangeExtension($zip, '.sha256')
++$expected = ((Get-Content -LiteralPath $sha -TotalCount 1 -ErrorAction Stop).Trim() -split '\s+')[0]
++if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
++    throw 'ZIPのSHA-256が一致しません。'
++}
++$dest = Join-Path (Join-Path $env:USERPROFILE 'Documents') ('EVA-MicRecognition-' + [guid]::NewGuid().ToString('N').Substring(0,8))
++Expand-Archive -LiteralPath $zip -DestinationPath $dest
++$app = Join-Path $dest 'work\EVA'
++& powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File (Join-Path $app 'Setup-Daily.ps1') -WebBrowser
++if ($LASTEXITCODE -ne 0) { throw 'EVAのセットアップが完了しませんでした。' }
++$python = Join-Path $app '.venv\Scripts\python.exe'
++$model = Join-Path $app 'models\kotoba-ja'
++& $python (Join-Path $app 'Prepare-JapaneseVoice.py') --out $model
++if ($LASTEXITCODE -ne 0) { throw '日本語音声認識モデルの準備が完了しませんでした。' }
++$launcher = Join-Path $dest 'Start-Desktop-EVA.ps1'
++Write-Host "EVA: $dest"
++& powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $launcher -Python $python -VoiceModel $model
++~~~
++
++立ち絵を左クリックしてマイクをオンにし、普通の声で「明日の天気を教えて」と話します。場所を聞かれたら、読み上げが終わってから「練馬区」と答えます。対象日の予報の読み上げまで確認してください。別の地名を含む質問と、普段の雑談も声で試せます。終了は立ち絵を右クリックして「終了」です。再起動は同じ展開先で最後の行を実行します。
++
++## 録音診断
++
++診断する回だけ、起動コマンドの最後に -VoiceDiagnostics を追加します。立ち絵のマイク表示に「録音診断」が加わります。通常起動は診断がオフです。診断中に認識へ進んだ発話は、新しい展開先の work\EVA\daily-profile\voice-diagnostics に最大24件残ります。
++
++- captured.wav は選ばれた発話区間のマイク音です。
++- asr.wav は認識器に渡す直前の音をサンプル単位で保存したものです。
++- capture.json には音声区間の位置、ピーク、モデルフォルダーが入ります。
++
++語頭・語尾が入っているか、読み上げ音が混ざっていないかは、まずこの2つのWAVを聞いて確かめられます。WAVはローカルに残るため、必要なものだけ手元で保管してください。診断を止めるにはEVAを終了し、-VoiceDiagnostics なしで起動します。
++
++同じ音声をモデル間で比較するには、work\EVA\Compare-VoiceModels.py を使います。入力は [{"id":"take1","wav":"診断フォルダー/asr.wav","expected":"実際に話した文"}] 形式のUTF-8 JSONで、wavはJSONのフォルダーからの相対パスです。--current と --candidate でモデルフォルダーを指定します。--manifest と --out は入力マニフェストと新しい結果JSONです。
+diff --git a/Start-Desktop-EVA.ps1 b/Start-Desktop-EVA.ps1
+index ae54281..e3d0a19 100644
+--- a/Start-Desktop-EVA.ps1
++++ b/Start-Desktop-EVA.ps1
+@@ -1,5 +1,5 @@
+ [CmdletBinding()]
+-param([string]$Python = "", [switch]$NoWeb)
++param([string]$Python = "", [switch]$NoWeb, [switch]$VoiceDiagnostics, [string]$VoiceModel = "")
+ 
+ $ErrorActionPreference = "Stop"
+ $app = Join-Path $PSScriptRoot "work\EVA"
+@@ -20,11 +20,21 @@ if (-not $Python) {
+ }
+ if (-not $Python) { throw 'Daily Python environment missing; run work\EVA\Setup-Daily.ps1 once.' }
+ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Specified Python not found.' }
++if ($VoiceModel) {
++    $VoiceModel = (Resolve-Path -LiteralPath $VoiceModel).Path
++    if (-not (Test-Path -LiteralPath (Join-Path $VoiceModel 'model.bin') -PathType Leaf)) {
++        throw 'The specified VoiceModel folder does not contain model.bin.'
++    }
++}
+ 
+ $priorSpeech = $env:EVA_DESKTOP_SPEECH
++$priorDiagnostics = $env:EVA_VOICE_DIAGNOSTICS
++$priorModel = $env:EVA_WHISPER_MODEL
+ Push-Location -LiteralPath $app
+ try {
+     $env:EVA_DESKTOP_SPEECH = "aivis"
++    $env:EVA_VOICE_DIAGNOSTICS = if ($VoiceDiagnostics) { "1" } else { "0" }
++    if ($VoiceModel) { $env:EVA_WHISPER_MODEL = $VoiceModel }
+     if ($NoWeb) {
+         & (Join-Path $app 'Start-Daily.ps1') -Python $Python
+     } else {
+@@ -33,5 +43,7 @@ try {
+     exit $LASTEXITCODE
+ } finally {
+     $env:EVA_DESKTOP_SPEECH = $priorSpeech
++    $env:EVA_VOICE_DIAGNOSTICS = $priorDiagnostics
++    $env:EVA_WHISPER_MODEL = $priorModel
+     Pop-Location
+ }
+diff --git a/tests/daily_mic_reference.py b/tests/daily_mic_reference.py
+new file mode 100644
+index 0000000..a38c0cd
+--- /dev/null
++++ b/tests/daily_mic_reference.py
+@@ -0,0 +1,95 @@
++"""Run the native neural detector on controlled Japanese SAPI speech, not a microphone."""
++import argparse
++import json
++from pathlib import Path
++from threading import Event
++from time import perf_counter
++
++import numpy as np
++from scipy.io import wavfile
++from scipy.signal import resample_poly
++from win32com.client import Dispatch
++
++from eva.perception import live_audio, sapi_voice
++
++
++class WaveStream:
++    def __init__(self, samples):
++        self.samples = samples
++        self.offset = 0
++
++    def read(self, count):
++        block = self.samples[self.offset:self.offset+count]
++        self.offset += count
++        return np.pad(block,(0,count-len(block)))[:,None],False
++
++
++def synth(voice, text, path, lead):
++    stream = Dispatch("SAPI.SpFileStream")
++    stream.Open(str(path),3,False)
++    try:
++        voice.AudioOutputStream = stream
++        voice.Speak(text,16)
++    finally:
++        stream.Close()
++    rate,audio = wavfile.read(path)
++    if audio.ndim > 1:
++        audio = audio.mean(axis=1)
++    audio = resample_poly(audio.astype(np.float32)/32768,live_audio.RATE,rate)
++    indices = np.flatnonzero(np.abs(audio)>.006)
++    # Add a precisely known lead, and preserve very weak original edges.
++    audio = audio[max(0,indices[0]-96):indices[-1]+97]
++    return np.pad(audio*.13,(lead,live_audio.RATE))
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--out",type=Path,required=True)
++    opts = parser.parse_args()
++    root = opts.out.resolve()
++    root.mkdir()
++    voice, is_japanese = sapi_voice()
++    assert is_japanese
++    print(voice.Voice.GetDescription(),flush=True)
++    cases = (
++        ("weather","明日の天気を教えて",6144),
++        ("prompt-start","練馬区",192),
++        ("other-region","武蔵野市",5120),
++        ("other-weather","武蔵野市の明日の天気を教えて",6144),
++        ("small-talk","今日は散歩に行きました。",6144),
++        ("spoken-phrase","では、ご視聴ありがとうございました。",6144),
++    )
++    capture_report = []
++    manifest = []
++    for name,text,lead in cases:
++        audio = synth(voice,text,root/(name+"-sapi.wav"),lead)
++        wavfile.write(root/(name+"-source.wav"),live_audio.RATE,audio)
++        stream = WaveStream(audio)
++        began = perf_counter()
++        take = live_audio.capture(stream,Event(),live_audio.detector())
++        row = {"id":name,"expected":text,"result":bool(take),
++               "replay_after_synthesis_ms":round((perf_counter()-began)*1000,1)}
++        capture_report.append(row)
++        if take is None:
++            continue
++        physical_begin = stream.offset-len(take.audio)
++        row["leading_source_samples_discarded"] = max(0,physical_begin-lead)
++        row["captured_samples"] = len(take.audio)
++        row["voice_bounds_samples"] = [take.first_voice,take.last_voice]
++        use = root / name
++        use.mkdir()
++        wavfile.write(use/"asr.wav",live_audio.RATE,take.recognizer_audio())
++        (use/"capture.json").write_text(json.dumps(row,ensure_ascii=False),encoding="utf-8")
++        manifest.append({"id":name,"wav":f"{name}/asr.wav","expected":text})
++    t = np.arange(16000,dtype=np.float32)/16000
++    for name,data in (("silence",np.zeros(16000,np.float32)),("steady-tone",.03*np.sin(t*(2*np.pi*440)))):
++        taken = live_audio.capture(WaveStream(data),Event(),live_audio.detector())
++        capture_report.append({"id":name,"result":bool(taken)})
++    (root/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding="utf-8")
++    print(json.dumps(capture_report,ensure_ascii=False,indent=2),flush=True)
++    if len(manifest)!=len(cases) or any(row["result"] for row in capture_report[-2:]):
++        raise SystemExit(1)
++
++
++if __name__=="__main__":
++    main()
+diff --git a/tests/daily_mic_waveform_live.py b/tests/daily_mic_waveform_live.py
+new file mode 100644
+index 0000000..890a397
+--- /dev/null
++++ b/tests/daily_mic_waveform_live.py
+@@ -0,0 +1,156 @@
++"""Native Qt, Whisper, JMA and local TTS with WAV replay in place of the microphone."""
++import argparse
++from collections import deque
++import json
++import os
++from pathlib import Path
++import threading
++from time import monotonic, sleep
++import wave
++
++from PySide6.QtCore import QTimer
++from PySide6.QtWidgets import QApplication
++from scipy.io import wavfile
++import sounddevice
++
++from eva import perception
++from eva.daily import Daily, profile
++from eva.gui import STYLE, Window
++from eva.research.browser_web import WIBY
++from eva.research.public_lane import publish, read
++from daily_mic_reference import WaveStream
++
++
++def run(base, model, sources, output):
++    base.mkdir()
++    profile(base)
++    os.environ["EVA_WHISPER_MODEL"] = str(model)
++    os.environ["EVA_VOICE_DIAGNOSTICS"] = "1"
++    os.environ["EVA_DESKTOP_SPEECH"] = "aivis"
++    qt = QApplication([])
++    qt.setQuitOnLastWindowClosed(False)
++    qt.setStyleSheet(STYLE)
++    daily = Daily(base,authorize_public=True,public_providers=["Crossref","Web"],web_frontend=WIBY)
++    window = Window(base/"eva.db",base/"experiments",daily=daily)
++    window.show_startup()
++    mascot = window.desktop_mascot
++    names = ("weather","prompt-start","other-weather","small-talk")
++    pending = deque(wavfile.read(sources/(name+"-source.wav"))[1] for name in names)
++    input_open = []
++    heard = []
++    playing = threading.Event()
++    collision = []
++    real_play = perception._play_wave
++    real_input = sounddevice.InputStream
++
++    class Replay(WaveStream):
++        def __init__(self, **settings):
++            if playing.is_set():
++                collision.append(len(input_open))
++            input_open.append(monotonic())
++            super().__init__(pending.popleft())
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self,*args):
++            pass
++
++        def read(self,count):
++            sleep(count/16000)
++            return super().read(count)
++
++    def playback(path,stop,on_play):
++        with wave.open(str(path),"rb") as stream:
++            seconds = stream.getnframes()/stream.getframerate()
++        def began():
++            playing.set()
++            on_play()
++        try:
++            real_play(path,stop,began)
++            if playing.is_set() and not stop.is_set():
++                heard.append({"seconds":seconds,"finished":monotonic()})
++        finally:
++            playing.clear()
++
++    sounddevice.InputStream = Replay
++    perception._play_wave = playback
++    original_listened = mascot.listened
++
++    def listen_once(*values):
++        original_listened(*values)
++        mascot.stop_listening()
++
++    mascot.listened = listen_once
++    started = monotonic()
++    wait_at = None
++    launched = 0
++    failure = None
++    errors = []
++
++    window.bridge.failure.connect(lambda name, error: errors.append(str(error))
++                                  if name in {"daily_speak","desktop_listen"} else None)
++
++    def tick():
++        nonlocal launched,wait_at,failure
++        try:
++            if launched==len(names) and len(heard)==len(names) and not window._speech_playing:
++                publish(base/"daily-stop.json",{"instance":daily.instance})
++                return
++            if monotonic()-started>285 or wait_at and monotonic()-wait_at>105:
++                failure = "deadline"
++                publish(base/"daily-stop.json",{"instance":daily.instance})
++                return
++            if errors:
++                failure = errors[-1]
++                publish(base/"daily-stop.json",{"instance":daily.instance})
++                return
++            if window.synced and mascot.ready and launched==len(heard) and launched<len(names):
++                if wait_at is not None and window._speech_playing:
++                    QTimer.singleShot(220,tick)
++                    return
++                mascot.mic = True
++                mascot.maybe_listen()
++                if mascot.capture is not None:
++                    launched += 1
++                    wait_at = monotonic()
++            if mascot.mic and mascot.capture is None:
++                mascot.stop_listening()
++        except Exception as err:
++            failure = repr(err)
++            publish(base/"daily-stop.json",{"instance":daily.instance})
++            return
++        QTimer.singleShot(220,tick)
++
++    QTimer.singleShot(300,tick)
++    try:
++        qt.exec()
++    finally:
++        sounddevice.InputStream = real_input
++        perception._play_wave = real_play
++    answers = []
++    for _,row in reversed(window.data.get("conversation", [])):
++        source = row.get("provenance",{})
++        if row["kind"] in {"dialogue","assistant"} and not row.get("spontaneous"):
++            answers.append({"kind":row["kind"],"text":row["text"],
++                            "voice_transcribed":source.get("voice_transcribed",False),
++                            "sources":source.get("dialogue_web_sources",[])})
++    status = read(base/"daily-status.json")
++    report = {"input":"SAPI waveform through microphone stream replacement","platform":qt.platformName(),
++              "physical_microphone":False,"failure":failure,"status":status.get("stage"),
++              "playback":heard,"collisions_during_playback":collision,"turns":answers,"errors":errors}
++    publish(output,report)
++    print(json.dumps(report,ensure_ascii=False,indent=2),flush=True)
++    users = [row for row in answers if row["kind"]=="dialogue"]
++    verified_forecasts = [row for row in answers if row["sources"]]
++    return int(failure is not None or len(heard)!=4 or collision or len(users)!=4
++               or len(verified_forecasts)!=2 or users[1]["text"].strip("。")!="練馬区"
++               or not all(row["voice_transcribed"] for row in users))
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    for value in ("profile","model","sources","out"):
++        parser.add_argument("--"+value,type=Path,required=True)
++    args = parser.parse_args()
++    raise SystemExit(run(*((getattr(args,name).resolve()) for name in ("profile","model","sources","out"))))
+diff --git a/tests/test_daily_aivis.py b/tests/test_daily_aivis.py
+index 688fd3b..8cc1ab1 100644
+--- a/tests/test_daily_aivis.py
++++ b/tests/test_daily_aivis.py
+@@ -51,8 +51,8 @@ def test_daily_reply_uses_aivis_and_old_speaker(tmp_path, monkeypatch):
+             audio.append((file.getframerate(), file.getnframes()))
+     monkeypatch.setattr(perception, "_play_wave", play)
+     async def run():
+-        p = SimpleNamespace(active={}, speech_lock=asyncio.Lock(), speech_cancel=None)
+-        await perception.Perception.say(p, "おかえり")
++        p = perception.Perception(None,None,None,None)
++        await p.say("おかえり")
+         assert p.active == {} and p.speech_cancel is None
+     asyncio.run(run())
+     assert audio == [(24000, 2400)]
+diff --git a/tests/test_daily_desktop.py b/tests/test_daily_desktop.py
+index 4ebe7d8..e4b51d4 100644
+--- a/tests/test_daily_desktop.py
++++ b/tests/test_daily_desktop.py
+@@ -143,11 +143,15 @@ def test_profile_cold_identity_and_shared_voice_and_public_experience(tmp_path,
+             model.mkdir()
+             (model / "model.bin").touch()
+             app.store.put("operational", "audio", {"whisper_path": str(model), "language": "ja"})
+-            monkeypatch.setattr(app.perception, "_microphone", lambda dev: [0.0])
++            import numpy as np
++            from eva.perception.live_audio import Utterance
+ 
+-            async def transcript(audio, *, conversation, segmented):
+-                assert conversation and not segmented
+-                assert audio == [0.0]
++            voiced = Utterance(np.zeros(16000,dtype=np.float32),0,8000)
++            monkeypatch.setattr(app.perception, "_microphone_utterance", lambda dev, cancel: voiced)
++
++            async def transcript(audio, *, conversation, segmented, speech_bounds):
++                assert conversation and segmented and speech_bounds == (0.,.5)
++                assert np.array_equal(audio,voiced.audio)
+                 return "[0.1–1.4 秒] 川の濁りが気になります。"
+ 
+             async def reply(text, turn_id, trace=None):
+diff --git a/tests/test_daily_desktop_mascot.py b/tests/test_daily_desktop_mascot.py
+index f0edeb5..7abf89c 100644
+--- a/tests/test_daily_desktop_mascot.py
++++ b/tests/test_daily_desktop_mascot.py
+@@ -143,6 +143,7 @@ def test_classic_microphone_waits_for_voice_and_honors_cancel(monkeypatch):
+     from types import SimpleNamespace
+ 
+     import numpy as np
++    from eva.perception import live_audio
+ 
+     cancel = Event()
+ 
+@@ -159,22 +160,20 @@ def test_classic_microphone_waits_for_voice_and_honors_cancel(monkeypatch):
+             pass
+ 
+         def read(self, size):
+-            return (wave[:size] * next(samples)).reshape(-1, 1), False
++            return np.full((size,1),next(samples),dtype=np.float32), False
+ 
+     monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(InputStream=Stream))
+-    wave = np.sin(np.arange(800, dtype=np.float32) * .2)
+-    # Same previously missed gain: loud-enough for the new detector, much
+-    # lower than the 0.018 RMS required by the shipped Classic build.
+-    assert np.std(wave * .005) < .018
+-    samples = iter([.0004] * 9 + [.005] * 5 + [.0004] * 12)
+-    audio = Perception._microphone_utterance(7, cancel)
+-    assert audio is not None
+-    assert len(audio) == (8 + 2 + 12) * 800
+-    assert .035 < np.max(np.abs(audio)) < .05
+-    # Do not turn steady background, or idle silence, into an utterance.
+-    for ambient in (0., .0004, .004, .04):
+-        samples = iter([ambient] * 300)
+-        assert Perception._microphone_utterance(7, cancel) is None
++    # An injected speech decision lets the endpoint policy be checked independently.
++    monkeypatch.setattr(live_audio, "detector", lambda: lambda audio: .03 < audio[-1] < .06)
++    samples = iter([.01]*9 + [.025] + [.04]*4 + [.025] + [.01]*10)
++    clip = Perception._microphone_utterance(7, cancel)
++    assert clip is not None
++    assert len(clip.audio) == (8+2+10)*live_audio.FRAME
++    assert np.count_nonzero(clip.audio == np.float32(.025)) == 2*live_audio.FRAME
++    assert clip.first_voice >= 6*live_audio.FRAME
++    assert len(clip.audio)-clip.last_voice == 10*live_audio.FRAME
++    samples = iter([.01]*live_audio.IDLE_LIMIT)
++    assert Perception._microphone_utterance(7, cancel) is None
+     samples = iter([])
+     cancel.set()
+     assert Perception._microphone_utterance(7, cancel) is None
+@@ -184,6 +183,8 @@ def test_whisper_live_dialogue_uses_ja_and_one_segmenter_without_changing_other_
+     import sys
+     from types import SimpleNamespace
+     from threading import Event
++    import numpy as np
++    from eva.perception.live_audio import Utterance
+ 
+     async def run():
+         calls = []
+@@ -199,7 +200,8 @@ def test_whisper_live_dialogue_uses_ja_and_one_segmenter_without_changing_other_
+         app = EVA(tmp_path / "eva.db", tmp_path / "experiments", daily=Daily(tmp_path))
+         p = app.perception
+         monkeypatch.setattr(p, "_local_voice_model", lambda config: tmp_path / "cached-model")
+-        monkeypatch.setattr(p, "_microphone_utterance", lambda device, cancel: [0.1])
++        monkeypatch.setattr(p, "_microphone_utterance",
++                            lambda device, cancel: Utterance(np.zeros(32000,dtype=np.float32),1600,16000))
+         monkeypatch.setattr(p, "_microphone", lambda device: [0.1])
+         try:
+             assert await p.voice_input(cancel=Event(), conversation=True) == "夕飯のこと"
+@@ -208,12 +210,10 @@ def test_whisper_live_dialogue_uses_ja_and_one_segmenter_without_changing_other_
+             app.store.put("operational", "audio", {"language": "en"})
+             await p.voice_input(cancel=Event(), conversation=True)
+             assert calls == [
+-                {"language": "ja", "beam_size": 5, "vad_filter": True, "vad_parameters": {"min_speech_duration_ms": 120,
+-                    "min_silence_duration_ms": 400, "speech_pad_ms": 240}, "condition_on_previous_text": False},
+-                {"language": "ja", "beam_size": 5, "vad_filter": True, "condition_on_previous_text": False},
++                {"language": "ja", "beam_size": 5, "vad_filter": False,"temperature":0.0,"condition_on_previous_text": False},
++                {"language": "ja", "beam_size": 5, "vad_filter": False,"temperature":0.0,"condition_on_previous_text": False},
+                 {"language": None, "beam_size": 3, "vad_filter": True},
+-                {"language": "en", "beam_size": 5, "vad_filter": True, "vad_parameters": {"min_speech_duration_ms": 120,
+-                    "min_silence_duration_ms": 400, "speech_pad_ms": 240}, "condition_on_previous_text": False},
++                {"language": "en", "beam_size": 5, "vad_filter": False,"temperature":0.0,"condition_on_previous_text": False},
+             ]
+         finally:
+             await app.close()
+@@ -236,7 +236,7 @@ def test_voice_transcript_requires_acoustic_support_not_a_phrase_blacklist(monke
+         def __init__(self, *_a, **_kw):
+             pass
+         def transcribe(self, audio, **opts):
+-            assert opts["vad_filter"]
++            assert opts["vad_filter"] is False
+             return iter(queued), None
+     mod = ModuleType("faster_whisper")
+     mod.WhisperModel = Whisper
+diff --git a/tests/test_daily_mic_diagnostics.py b/tests/test_daily_mic_diagnostics.py
+new file mode 100644
+index 0000000..4c26b07
+--- /dev/null
++++ b/tests/test_daily_mic_diagnostics.py
+@@ -0,0 +1,111 @@
++import asyncio
++from pathlib import Path
++from threading import Event
++from time import monotonic
++
++import numpy as np
++from scipy.io import wavfile
++
++from eva.app import EVA
++from eva.daily import Daily
++from eva.perception import live_audio
++
++
++def _app(folder):
++    return EVA(folder/"eva.db",folder/"experiments",daily=Daily(folder))
++
++
++def _clip():
++    t = np.arange(16000,dtype=np.float32)
++    return live_audio.Utterance(.012*np.sin(t*.1),2048,8192)
++
++
++def test_diagnostics_is_opt_in_and_wav_equals_asr_input(tmp_path, monkeypatch):
++    async def run():
++        monkeypatch.delenv("EVA_VOICE_DIAGNOSTICS",raising=False)
++        for enabled in [False,True]:
++            if enabled:
++                monkeypatch.setenv("EVA_VOICE_DIAGNOSTICS","1")
++            folder = tmp_path/str(enabled)
++            folder.mkdir()
++            app = _app(folder)
++            speech = _clip()
++            tool = app.perception
++            monkeypatch.setattr(tool,"_local_voice_model",lambda _: Path("test-model"))
++            monkeypatch.setattr(tool,"_microphone_utterance",lambda *_: speech)
++
++            async def decode(audio, **options):
++                assert options["speech_bounds"] == speech.bounds
++                if enabled:
++                    [diagnostic] = (folder/"voice-diagnostics").glob("*/asr.wav")
++                    rate, recorded = wavfile.read(diagnostic)
++                    assert rate == live_audio.RATE and np.array_equal(recorded,audio)
++                    assert np.array_equal(wavfile.read(diagnostic.with_name("captured.wav"))[1],speech.audio)
++                return "公園です"
++
++            monkeypatch.setattr(tool,"transcribe",decode)
++            try:
++                assert await tool.voice_input(conversation=True) == "公園です"
++                assert (folder/"voice-diagnostics").exists() == enabled
++            finally:
++                await app.close()
++    asyncio.run(run())
++
++
++def test_playback_cancels_inflight_capture_and_rearms_after_tail(tmp_path, monkeypatch):
++    from eva import perception
++
++    async def run():
++        monkeypatch.delenv("EVA_DESKTOP_SPEECH",raising=False)
++        app = _app(tmp_path)
++        tool = app.perception
++        live = Event()
++        cancelled = Event()
++        played = Event()
++        finish_playback = Event()
++        starts = []
++        monkeypatch.setattr(tool,"_local_voice_model",lambda _:Path("fixture"))
++
++        def capture(index, stop):
++            starts.append(monotonic())
++            if len(starts)==1:
++                live.set()
++                if stop.wait(3):
++                    cancelled.set()
++                # Even if the driver delivered a last block, it is stale.
++                return _clip()
++            return None
++
++        def playback(text, stop, on_play):
++            assert text == "EVAからの発言です"
++            assert cancelled.wait(2)
++            on_play()
++            played.set()
++            finish_playback.wait(3)
++
++        async def disallowed(*args, **kwargs):
++            raise AssertionError("cancelled capture must not reach ASR")
++
++        monkeypatch.setattr(tool,"_microphone_utterance",capture)
++        monkeypatch.setattr(tool,"transcribe",disallowed)
++        monkeypatch.setattr(perception,"_sapi",playback)
++        try:
++            heard = asyncio.create_task(app.voice_chat(turn_id="interrupted"))
++            assert await asyncio.to_thread(live.wait,2)
++            speaking = asyncio.create_task(tool.say("EVAからの発言です"))
++            assert await asyncio.to_thread(played.wait,2)
++            assert await heard == ""
++            again = asyncio.create_task(app.voice_chat(turn_id="tail"))
++            await asyncio.sleep(.08)
++            assert len(starts)==1 and not again.done()
++            finish_playback.set()
++            await speaking
++            after = monotonic()
++            assert await again == ""
++            assert starts[1]-after >= .49
++            assert not app.store.get("episodes","interrupted") and not app.store.get("episodes","tail")
++        finally:
++            finish_playback.set()
++            await app.close()
++
++    asyncio.run(run())
+diff --git a/work/EVA/Compare-VoiceModels.py b/work/EVA/Compare-VoiceModels.py
+new file mode 100644
+index 0000000..8031526
+--- /dev/null
++++ b/work/EVA/Compare-VoiceModels.py
+@@ -0,0 +1,92 @@
++"""Offline comparison on identical 16 kHz recognizer WAV files."""
++import argparse
++import hashlib
++import json
++from pathlib import Path
++from statistics import median
++from time import perf_counter
++import unicodedata
++
++import numpy as np
++from scipy.io import wavfile
++
++from eva.perception import Perception
++
++
++def terms(text):
++    return "".join(c for c in unicodedata.normalize("NFKC", text)
++                   if not c.isspace() and not unicodedata.category(c).startswith("P"))
++
++
++def distance(a, b):
++    prev = list(range(len(b)+1))
++    for i, c in enumerate(a, 1):
++        now = [i]
++        for j, d in enumerate(b, 1):
++            now.append(min(prev[j]+1, now[-1]+1, prev[j-1]+(c!=d)))
++        prev = now
++    return prev[-1]
++
++
++def input_set(manifest):
++    inputs = []
++    for row in json.loads(manifest.read_text(encoding="utf-8-sig")):
++        path = manifest.parent / row["wav"]
++        rate,samples = wavfile.read(path)
++        if rate != 16000 or samples.ndim != 1 or not 0 < samples.size <= rate*30:
++            raise ValueError(f"16 kHz mono WAV required: {path.name}")
++        if samples.dtype != np.float32 or not np.isfinite(samples).all():
++            raise ValueError(f"Recognizer float32 WAV required: {path.name}")
++        meta_path = path.with_name("capture.json")
++        bounds = None
++        if meta_path.exists():
++            bounds = tuple(n/rate for n in json.loads(meta_path.read_text(encoding="utf-8"))["voice_bounds_samples"])
++        inputs.append((row["id"],row["expected"],hashlib.sha256(path.read_bytes()).hexdigest(),samples,bounds))
++    if not inputs:
++        raise ValueError("No comparison inputs")
++    return inputs
++
++
++def measure(model, inputs, repeats):
++    worker = Perception(None,None,None,None)
++    results = []
++    for repetition in range(repeats+1):
++        for key, expected, sha, audio, bounds in inputs:
++            began = perf_counter()
++            transcript = worker._transcribe(str(model),audio,"ja",conversation=True,
++                                           segmented=True,speech_bounds=bounds)
++            milliseconds = round((perf_counter()-began)*1000,1)
++            text = " ".join(line.partition("] ")[-1].strip() for line in transcript.splitlines())
++            results.append({"id":key,"wav_sha256":sha,"expected":expected,"observed":text,
++                            "edits":distance(terms(expected),terms(text)),"reference_chars":len(terms(expected)),
++                            "ms":milliseconds,"repetition":repetition})
++    cold = results[0]["ms"]
++    warm = [r for r in results if r["repetition"]>0]
++    edits = sum(r["edits"] for r in warm)
++    chars = sum(r["reference_chars"] for r in warm)
++    with (model/"model.bin").open("rb") as handle:
++        model_hash = hashlib.file_digest(handle,"sha256").hexdigest()
++    return {"label":model.name,"model_sha256":model_hash,
++            "first_call_ms":cold,"median_warm_ms":median(r["ms"] for r in warm),
++            "cer":edits/chars if chars else None,"warm_exact":sum(r["edits"]==0 for r in warm),
++            "warm_trials":len(warm),"runs":results}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--manifest",type=Path,required=True)
++    parser.add_argument("--current",type=Path,required=True)
++    parser.add_argument("--candidate",type=Path,required=True)
++    parser.add_argument("--out",type=Path,required=True)
++    parser.add_argument("--repeat",type=int,choices=range(1,6),default=3)
++    args = parser.parse_args()
++    inputs = input_set(args.manifest)
++    report = {"decode":{"device":"cpu","compute_type":"int8","language":"ja","threads":3},
++              "current":measure(args.current.resolve(),inputs,args.repeat),
++              "candidate":measure(args.candidate.resolve(),inputs,args.repeat)}
++    with args.out.open("x",encoding="utf-8") as handle:
++        json.dump(report,handle,ensure_ascii=False,indent=2)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/work/EVA/Prepare-JapaneseVoice.py b/work/EVA/Prepare-JapaneseVoice.py
+new file mode 100644
+index 0000000..9ec231b
+--- /dev/null
++++ b/work/EVA/Prepare-JapaneseVoice.py
+@@ -0,0 +1,49 @@
++"""Install the pinned Kotoba-Whisper comparison model inside this release."""
++import argparse
++import hashlib
++import os
++from pathlib import Path
++
++REPO = "kotoba-tech/kotoba-whisper-v2.0-faster"
++REVISION = "f44edd35eaeb2274e85ac7b31fb2c6f59ff1c4bc"
++FILES = {
++    "config.json":"a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9",
++    "model.bin":"60d2bc2e33de9d43f2745be09caefe1161acab670f6796d4a750d8d848382b36",
++    "preprocessor_config.json":"7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
++    "tokenizer.json":"f70c9740a90657b489cf05b0fa0605c1d497db542f11a70a8cc80a025c94c7d8",
++    "vocabulary.json":"c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
++}
++
++
++def verified(target):
++    for name, expected in FILES.items():
++        path = target/name
++        if not path.is_file() or path.is_symlink():
++            return False
++        with path.open("rb") as stream:
++            if hashlib.file_digest(stream,"sha256").hexdigest() != expected:
++                return False
++    return True
++
++
++def main():
++    args = argparse.ArgumentParser(description=__doc__)
++    args.add_argument("--out",type=Path,default=Path(__file__).resolve().parent/"models"/"kotoba-ja")
++    target = args.parse_args().out.resolve()
++    if verified(target):
++        print(target)
++        return
++    if target.exists() and any(path.name not in {*FILES,".cache"} for path in target.iterdir()):
++        raise SystemExit("Use a folder dedicated to the Kotoba-Whisper download.")
++    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
++    os.environ["HF_HUB_DISABLE_XET"] = "1"
++    os.environ["HF_HOME"] = str(target/".cache"/"huggingface")
++    from huggingface_hub import snapshot_download
++    snapshot_download(REPO,revision=REVISION,token=False,local_dir=target,allow_patterns=list(FILES),max_workers=3)
++    if not verified(target):
++        raise SystemExit("Japanese speech model checksum mismatch.")
++    print(target)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/work/EVA/eva/app.py b/work/EVA/eva/app.py
+index 1955843..d627dfc 100644
+--- a/work/EVA/eva/app.py
++++ b/work/EVA/eva/app.py
+@@ -1332,6 +1332,8 @@ class EVA:
+ 
+     async def voice_chat(self, *, turn_id=None):
+         text = await self.perception.voice_input(conversation=self.daily is not None)
++        if not text:
++            return ""
+         return await self.chat(text, turn_id=turn_id, from_microphone=True)
+ 
+     async def _chat_turn(self, text, *, turn_id=None, from_microphone=False):
+diff --git a/work/EVA/eva/gui/__init__.py b/work/EVA/eva/gui/__init__.py
+index 1c47c48..8fc2a55 100644
+--- a/work/EVA/eva/gui/__init__.py
++++ b/work/EVA/eva/gui/__init__.py
+@@ -1540,7 +1540,7 @@ class Window(QMainWindow):
+         self.chat_inflight.add(turn)
+         if desktop:
+             self._desktop_voice_turn = turn
+-        self.statusBar().showMessage("4秒間、話しかけてください", 4500)
++        self.statusBar().showMessage("マイクに向かって話してください", 4500)
+         return True
+ 
+     def _cancel_chat(self):
+diff --git a/work/EVA/eva/gui/desktop_mascot.py b/work/EVA/eva/gui/desktop_mascot.py
+index 0f577d3..511dedc 100644
+--- a/work/EVA/eva/gui/desktop_mascot.py
++++ b/work/EVA/eva/gui/desktop_mascot.py
+@@ -1,5 +1,6 @@
+ """EVA Mascot v3.2 desktop presentation, connected to the Daily Bridge."""
+ from math import sin
++import os
+ from threading import Event
+ from time import monotonic
+ 
+@@ -25,6 +26,7 @@ class DesktopMascot(QWidget):
+         self.dragging = False
+         self.ready = False
+         self.mic = False
++        self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
+         self.capture = None
+         self.phase = "rest"
+         self.reply = None
+@@ -64,7 +66,10 @@ class DesktopMascot(QWidget):
+         painter.drawEllipse(width - 22, 12, 10, 10)
+         painter.setPen(QColor("#eeeeee"))
+         painter.setFont(QFont("Yu Gothic UI", 9))
+-        painter.drawText(8, 22, ("MIC ON" if self.mic else "MIC OFF") + " / EVA")
++        label = ("MIC ON" if self.mic else "MIC OFF") + " / EVA"
++        if self.voice_diagnostics:
++            label += " / 録音診断"
++        painter.drawText(8, 22, label)
+         if self.caption and (self.phase == "speaking" or monotonic() < self.caption_until):
+             painter.setPen(Qt.PenStyle.NoPen)
+             painter.setBrush(QColor(15, 32, 32, 230))
+diff --git a/work/EVA/eva/perception/__init__.py b/work/EVA/eva/perception/__init__.py
+index a637384..2a8e8cc 100644
+--- a/work/EVA/eva/perception/__init__.py
++++ b/work/EVA/eva/perception/__init__.py
+@@ -4,6 +4,7 @@ import asyncio
+ import hashlib
+ import io
+ import json
++import logging
+ import os
+ import tempfile
+ import threading
+@@ -15,6 +16,7 @@ from ..memory import MONITOR_PERMISSION_EPOCH, MONITOR_PERMISSION_NAMES
+ from . import file_access
+ from .documents import PACKAGE, TEXT_EXT, TEXT_LIMIT, decode_text, display_name, save_chunks, update_status
+ from .example_manifest import evaluation_split
++from . import live_audio
+ 
+ SENSORS = MONITOR_PERMISSION_NAMES
+ PERMISSION_REVISION = MONITOR_PERMISSION_EPOCH
+@@ -83,6 +85,9 @@ class Perception:
+         self.whisper_lock = threading.Lock()
+         self.speech_lock = asyncio.Lock()
+         self.speech_cancel = None
++        self.dialogue_capture = None
++        self.speech_quiet_until = 0.
++        self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
+ 
+     def allowed(self, sensor):
+         return sensor in SENSORS and self.store.get("permissions", sensor, {}).get("enabled", False)
+@@ -262,61 +267,7 @@ class Perception:
+ 
+     @staticmethod
+     def _microphone_utterance(index, stop):
+-        """Detect an utterance relative to input noise without storing raw audio."""
+-        from collections import deque
+-
+-        import numpy as np
+-        import sounddevice as sd
+-
+-        pre = deque(maxlen=8)
+-        levels = deque(maxlen=40)
+-        blocks = []
+-        consecutive = silence = 0
+-        if stop.is_set():
+-            return None
+-        with sd.InputStream(samplerate=16000, channels=1, dtype="float32", device=index) as stream:
+-            for frame in range(700):
+-                if stop.is_set():
+-                    return None
+-                raw, overflow = stream.read(800)
+-                if overflow:
+-                    pre.clear()
+-                    levels.clear()
+-                    blocks.clear()
+-                    consecutive = silence = 0
+-                    continue  # Never join speech across dropped audio.
+-                audio = raw[:, 0].copy()
+-                if not np.isfinite(audio).all():
+-                    continue
+-                # Remove device DC bias from the envelope (not the captured
+-                # audio). Calibrate against recent quieter frames, not 1.8%
+-                # of full scale irrespective of the device's gain.
+-                rms = float(np.std(audio, dtype=np.float64))
+-                if not blocks:
+-                    levels.append(rms)
+-                baseline = float(np.percentile(levels, 20)) if len(levels) >= 4 else 0.
+-                threshold = max(.0010, baseline * (1.6 if blocks else 2.5),
+-                                baseline + (.0004 if blocks else .0008))
+-                voiced = len(levels) >= 4 and rms > threshold
+-                if not blocks:
+-                    pre.append(audio)
+-                    consecutive = consecutive + 1 if voiced else 0
+-                    if consecutive >= 3:
+-                        blocks.extend(pre)
+-                    elif frame >= 299:
+-                        return None
+-                else:
+-                    blocks.append(audio)
+-                    silence = 0 if voiced else silence + 1
+-                    if silence >= 12 or len(blocks) >= 400:
+-                        if len(blocks) < 7 or stop.is_set():
+-                            return None
+-                        result = np.concatenate(blocks)
+-                        # Restore gain for quiet devices before the existing
+-                        # local Whisper VAD. Never boost idle-only windows.
+-                        peak = float(np.max(np.abs(result)))
+-                        return result * min(8., .20 / max(.025, peak)) if peak < .20 else result
+-        return None
++        return live_audio.record(index, stop)
+ 
+     async def describe(self, frames):
+         content = [{"type": "text", "text": "入力を時刻順に観察し、日本語で確認できた内容だけを記述します。"
+@@ -331,7 +282,7 @@ class Perception:
+     def _local_voice_model(self, config):
+         return local_voice_model(config, self.store.path.parent)
+ 
+-    async def transcribe(self, path_or_array, *, conversation=False, segmented=False):
++    async def transcribe(self, path_or_array, *, conversation=False, segmented=False, speech_bounds=None):
+         config = self.store.get("operational", "audio", {})
+         path = self._local_voice_model(config)
+         if path is None:
+@@ -340,7 +291,7 @@ class Perception:
+         # for live Daily dialogue, not for imported or monitored media.
+         language = config.get("language") or ("ja" if conversation else None)
+         return await asyncio.to_thread(self._transcribe, str(path), path_or_array, language,
+-                                       conversation=conversation, segmented=segmented)
++                                       conversation=conversation, segmented=segmented, speech_bounds=speech_bounds)
+ 
+     async def voice_input(self, *, cancel=None, conversation=False):
+         # Microphone access starts only after a click; no persistent permission changes.
+@@ -350,46 +301,63 @@ class Perception:
+             raise RuntimeError("マイクは別の観測に使われています")
+         if not self.resources.storage_available():
+             raise OSError("音声対話の保存容量上限に達しました")
+-        self.stop_speech()
+-        async with self.speech_lock:
+-            pass
+         async with self.locks["microphone"]:
++            if not conversation:
++                self.stop_speech()
++            async with self.speech_lock:
++                delay = self.speech_quiet_until - asyncio.get_running_loop().time()
++                if conversation and delay > 0:
++                    await asyncio.sleep(delay)
++            stop = cancel or threading.Event()
++            if stop.is_set():
++                return ""
+             config = self.store.get("operational", "audio", {})
+             model = self._local_voice_model(config)
+             if model is None:
+                 raise ValueError("ローカル音声認識モデルが見つかりません。文字では会話できます。")
+             self.active["microphone"] = "対話を録音中"
++            if conversation:
++                self.dialogue_capture = stop
+             try:
+                 device = self.store.get("permissions", "microphone", {}).get("device")
+-                if cancel is None:
+-                    audio = await asyncio.to_thread(self._microphone, device)
+-                else:
+-                    worker = asyncio.create_task(asyncio.to_thread(self._microphone_utterance, device, cancel))
++                if conversation:
++                    worker = asyncio.create_task(asyncio.to_thread(self._microphone_utterance, device, stop))
+                     try:
+-                        audio = await asyncio.shield(worker)
++                        captured = await asyncio.shield(worker)
+                     except asyncio.CancelledError:
+-                        cancel.set()
++                        stop.set()
+                         await asyncio.gather(worker, return_exceptions=True)
+                         raise
+-                    if audio is None or cancel.is_set():
++                    if captured is None or stop.is_set():
+                         return ""
++                    audio = captured.recognizer_audio()
++                else:
++                    audio = await asyncio.to_thread(self._microphone, device)
+                 if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
+                     raise PermissionError("音声認識の設定が変わりました")
+-                if cancel is not None:
+-                    self.active["microphone"] = "認識中"
+                 if conversation:
+-                    text = await self.transcribe(audio, conversation=True, segmented=cancel is not None)
++                    self.active["microphone"] = "認識中"
++                    if self.voice_diagnostics:
++                        try:
++                            await asyncio.to_thread(live_audio.save_diagnostic, self.store.path.parent, captured, audio, model)
++                        except OSError:
++                            logging.getLogger(__name__).warning("音声診断を保存できませんでした", exc_info=True)
++                    if stop.is_set():
++                        return ""
++                    text = await self.transcribe(audio, conversation=True, segmented=True, speech_bounds=captured.bounds)
+                 else:
+                     text = await self.transcribe(audio)
+-                if cancel is not None and cancel.is_set():
++                if stop.is_set():
+                     return ""
+                 if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
+                     raise PermissionError("音声認識の設定が変わりました")
+                 text = " ".join(line.split("] ", 1)[-1].strip() for line in text.splitlines()).strip()
+-                if not text and cancel is None:
++                if not text and not conversation and cancel is None:
+                     raise ValueError("発話を認識できませんでした")
+                 return text
+             finally:
++                if self.dialogue_capture is stop:
++                    self.dialogue_capture = None
+                 self.active["microphone"] = "待機" if self.allowed("microphone") else "停止"
+ 
+     def stop_speech(self):
+@@ -398,6 +366,8 @@ class Perception:
+ 
+     async def say(self, text):
+         async with self.speech_lock:
++            if self.dialogue_capture is not None:
++                self.dialogue_capture.set()
+             stop = self.speech_cancel = threading.Event()
+             self.active["speech"] = "preparing"
+             loop = asyncio.get_running_loop()
+@@ -418,10 +388,11 @@ class Perception:
+                 await asyncio.gather(worker, return_exceptions=True)
+                 raise
+             finally:
++                self.speech_quiet_until = loop.time() + .55
+                 self.speech_cancel = None
+                 self.active.pop("speech", None)
+ 
+-    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False):
++    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None):
+         from faster_whisper import WhisperModel
+ 
+         with self.whisper_lock:
+@@ -430,16 +401,17 @@ class Perception:
+                 self.whisper_path = path
+             segments, _ = self.whisper.transcribe(str(audio) if isinstance(audio, Path) else audio,
+                 language=language or None, beam_size=5 if conversation else 3,
+-                vad_filter=True,
+-                **({"vad_parameters": {"min_speech_duration_ms": 120,
+-                                       "min_silence_duration_ms": 400, "speech_pad_ms": 240}}
+-                   if conversation and segmented else {}),
++                vad_filter=not (conversation and segmented),
++                **({"temperature":0.0} if conversation and segmented else {}),
+                 **({"condition_on_previous_text": False} if conversation else {}))
+             pieces = []
+             for segment in segments:
+                 if conversation and (getattr(segment, "no_speech_prob", 0.) >= .55
+                                      and getattr(segment, "avg_logprob", 0.) <= -.60):
+                     continue
++                if speech_bounds is not None and (
++                        segment.start > speech_bounds[1] + .15 or segment.end < speech_bounds[0] - .15):
++                    continue
+                 pieces.append(f"[{segment.start:.1f}–{segment.end:.1f} 秒] {segment.text.strip()}")
+                 if len(pieces) >= 250:
+                     break
+diff --git a/work/EVA/eva/perception/live_audio.py b/work/EVA/eva/perception/live_audio.py
+new file mode 100644
+index 0000000..62f9628
+--- /dev/null
++++ b/work/EVA/eva/perception/live_audio.py
+@@ -0,0 +1,129 @@
++"""Bounded streaming capture for local Japanese dialogue."""
++from collections import deque
++from dataclasses import dataclass
++from datetime import datetime, timezone
++import json
++from pathlib import Path
++from uuid import uuid4
++
++import numpy as np
++
++RATE = 16000
++FRAME = 1024
++PRE_ROLL = 8
++POST_ROLL = 10
++IDLE_LIMIT = 14 * RATE // FRAME
++TURN_LIMIT = 20 * RATE // FRAME
++
++
++@dataclass(frozen=True)
++class Utterance:
++    audio: np.ndarray
++    first_voice: int
++    last_voice: int
++
++    def recognizer_audio(self):
++        return normalized(self.audio)
++
++    @property
++    def bounds(self):
++        return self.first_voice / RATE, self.last_voice / RATE
++
++
++def normalized(audio):
++    centered = np.asarray(audio - audio.mean(dtype=np.float64), dtype=np.float32)
++    peak = float(np.max(np.abs(centered)))
++    # Make a quiet microphone usable while preserving the shape of weak
++    # consonants. Nothing is trimmed, and absolute silence remains silent.
++    return np.asarray(centered * min(8., .25 / max(peak, .03)), dtype=np.float32) if peak < .25 else centered
++
++
++def detector():
++    from faster_whisper.vad import VadOptions, get_speech_timestamps, get_vad_model
++
++    options = VadOptions(threshold=.45, min_speech_duration_ms=48,
++                         min_silence_duration_ms=96, speech_pad_ms=0)
++    # Load the ONNX session before opening the device, so cold initialization
++    # cannot overrun the input buffer at the start of a turn.
++    get_vad_model()
++
++    def voiced(audio):
++        window = normalized(audio)
++        return any(span["end"] > len(window) - FRAME//2
++                   for span in get_speech_timestamps(window, vad_options=options))
++    return voiced
++
++
++def capture(stream, stop, voiced):
++    context = deque(maxlen=16)
++    before = deque(maxlen=PRE_ROLL)
++    kept = []
++    first_voice = last_voice = streak = quiet = 0
++    for frame in range(IDLE_LIMIT + TURN_LIMIT):
++        if stop.is_set():
++            return None
++        raw, overflow = stream.read(FRAME)
++        raw = raw[:,0].astype(np.float32, copy=True)
++        if overflow or len(raw) != FRAME or not np.isfinite(raw).all():
++            # An interrupted voice cannot be submitted as an intact turn.
++            if kept or streak:
++                return None
++            before.clear()
++            context.clear()
++            continue
++        before.append(raw)
++        context.append(raw)
++        heard = voiced(np.concatenate(context))
++        if not kept:
++            streak = streak + 1 if heard else 0
++            if streak >= 2:
++                kept.extend(before)
++                first_voice = (len(kept) - streak) * FRAME
++                last_voice = len(kept) * FRAME
++            elif frame >= IDLE_LIMIT - 1:
++                return None
++        else:
++            kept.append(raw)
++            if heard:
++                last_voice = len(kept) * FRAME
++                quiet = 0
++            else:
++                quiet += 1
++            if quiet >= POST_ROLL:
++                if not stop.is_set():
++                    return Utterance(np.concatenate(kept), first_voice, last_voice)
++                return None
++            if len(kept) >= TURN_LIMIT:
++                return None
++    return None
++
++
++def record(index, stop):
++    if stop.is_set():
++        return None
++    import sounddevice as sd
++
++    voiced = detector()
++    with sd.InputStream(samplerate=RATE, channels=1, dtype="float32", device=index) as stream:
++        return capture(stream, stop, voiced)
++
++
++def save_diagnostic(profile, captured, audio, model):
++    """Write exactly the ASR float samples plus the unadjusted capture."""
++    from scipy.io import wavfile
++
++    directory = Path(profile) / "voice-diagnostics"
++    directory.mkdir(mode=0o700, exist_ok=True)
++    if sum(1 for _ in directory.glob("*/asr.wav")) >= 24:
++        return
++    date = datetime.now(timezone.utc)
++    clip = directory / (date.strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:10])
++    clip.mkdir(mode=0o700)
++    wavfile.write(clip / "asr.wav", RATE, audio)
++    wavfile.write(clip / "captured.wav", RATE, captured.audio)
++    (clip / "capture.json").write_text(json.dumps({
++        "at":date.isoformat(), "sample_rate":RATE, "samples":len(audio),
++        "voice_bounds_samples":[captured.first_voice,captured.last_voice],
++        "model_folder":model.name, "device_peak":float(np.max(np.abs(captured.audio))),
++        "asr_peak":float(np.max(np.abs(audio))),
++    }, ensure_ascii=False, indent=2), encoding="utf-8")

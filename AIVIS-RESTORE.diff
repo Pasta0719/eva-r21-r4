@@ -1,0 +1,428 @@
+--- a/DESKTOP-MASCOT-JA.md
++++ b/DESKTOP-MASCOT-JA.md
+@@ -18,7 +18,11 @@
+ 旧Mascot v3.2の faster-whisper-small のファイルをWindowsで読み取り確認済みです。
+ 実行時にモデルの再取得は行いません。認識モデルがなければ文字会話を続けられ、
+ クリック時のみ理由が表示されます。自動録音や常時録音はしません。
+-読み上げ側は統合版のWindows SAPI経路を維持し、AivisSpeechへの切り替えはこの差分に含めていません。
++読み上げは `Start-Desktop-EVA.ps1` から自動でローカルの AivisSpeech を使います。
++既に動いていれば再利用し、未起動なら既存の音声モデルを確認してからCPUで起動します。
++旧 v3.2 の voice.json、なければ旧 v3.1 の設定を読み取り、話者を引き継ぎます。
++Windows標準音声への自動切り替えはしません。接続に失敗した場合は立ち絵に理由が出ます。
++合成経路は [AivisSpeech Engine公式資料](https://github.com/Aivis-Project/AivisSpeech-Engine#%E9%9F%B3%E5%A3%B0%E5%90%88%E6%88%90-api-%E3%82%92%E4%BD%BF%E3%81%86) と旧マスコットの処理に準拠しています。
+ 
+ 試験はLinuxの実Qt（オフスクリーン）で、モデル応答・マイク・スピーカーを代用しています。
+ 実際のWindowsでの配置、実マイク・スピーカーの音声往復はこの版では未実施です。
+--- a/INTEGRATED-START-JA.md
++++ b/INTEGRATED-START-JA.md
+@@ -22,7 +22,7 @@
+ 
+ ## キャラクター・音声
+ 
+-この修正版の起動時は、デスクトップの独立した立ち絵が先に出ます。音声モデルは既存の旧Mascot用を自動検出します。実行はルートの `Start-Desktop-EVA.ps1` も利用でき、詳細は `DESKTOP-MASCOT-JA.md` を参照してください。認知観測、研究、設定は「管理画面」にあります。「感覚」でローカルの faster-whisper モデル（`model.bin` があるフォルダー）を指定し、「EVAに話しかける」を押して発話します。録音はボタン操作で開始します。読み上げにはWindows SAPIの音声を使います。「読み上げ停止」または新しい発話で中断できます。自動読み上げは「設定」で有効にします。同じEVAが文字入力・音声入力を処理し、保存された応答・自発発言のIDを使って読み上げます。
++この修正版の起動時は、デスクトップの独立した立ち絵が先に出ます。音声モデルは既存の旧Mascot用を自動検出します。実行はルートの `Start-Desktop-EVA.ps1` も利用でき、詳細は `DESKTOP-MASCOT-JA.md` を参照してください。認知観測、研究、設定は「管理画面」にあります。「感覚」でローカルの faster-whisper モデル（`model.bin` があるフォルダー）を指定し、「EVAに話しかける」を押して発話します。録音はボタン操作で開始します。ルートの `Start-Desktop-EVA.ps1` で起動すれば、読み上げは旧マスコットのローカルAivisSpeechを使います。「読み上げ停止」または新しい発話で中断できます。自動読み上げは「設定」で有効にします。同じEVAが文字入力・音声入力を処理し、保存された応答・自発発言のIDを使って読み上げます。
+ 
+ ```powershell
+ .\Status-Daily.ps1
+--- a/Start-Desktop-EVA.ps1
++++ b/Start-Desktop-EVA.ps1
+@@ -21,8 +21,10 @@
+ if (-not $Python) { throw 'Daily Python environment missing; run work\EVA\Setup-Daily.ps1 once.' }
+ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Specified Python not found.' }
+ 
++$priorSpeech = $env:EVA_DESKTOP_SPEECH
+ Push-Location -LiteralPath $app
+ try {
++    $env:EVA_DESKTOP_SPEECH = "aivis"
+     if ($NoWeb) {
+         & (Join-Path $app 'Start-Daily.ps1') -Python $Python
+     } else {
+@@ -30,5 +32,6 @@
+     }
+     exit $LASTEXITCODE
+ } finally {
++    $env:EVA_DESKTOP_SPEECH = $priorSpeech
+     Pop-Location
+ }
+--- /dev/null
++++ b/evidence/aivis-restore/TEST-SCOPE.txt
+@@ -0,0 +1 @@
++Linux offscreen Qt regression: 48 passed. Synthetic AivisSpeech HTTP responses/WAV and playback sink; no actual Windows voice playback or live mic. Previous wider regression logs are historical.
+--- /dev/null
++++ b/evidence/aivis-restore/aivis-regression.log
+@@ -0,0 +1,8 @@
++................................................                         [100%]
++=============================== warnings summary ===============================
++../daily-independent-audit/out/dependencies/urllib3/contrib/socks.py:50
++  /workspace/scratch/d8f651f7829b/daily-independent-audit/out/dependencies/urllib3/contrib/socks.py:50: DependencyWarning: SOCKS support in urllib3 requires the installation of optional dependencies: specifically, PySocks.  For more information, see https://urllib3.readthedocs.io/en/latest/advanced-usage.html#socks-proxies
++    warnings.warn(
++
++-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
++48 passed, 1 warning in 11.53s
+--- /dev/null
++++ b/evidence/aivis-restore/windows-inventory.txt
+@@ -0,0 +1,9 @@
++STANDARD_NATIVE_ENGINE_PRESENT=1
++SHORTCUT_TARGET_PRESENT=1
++
++  Length Version
++  ------ -------
++46307020 
++DAILY_PYTHON_PRESENT=1
++
++Existing local aivmx files: 2. Old Mascot v3.2 has no saved speaker; v3.1 voice.json contains a custom selection. Windows service was not started during read-only inventory.
+--- /dev/null
++++ b/tests/test_daily_aivis.py
+@@ -0,0 +1,110 @@
++import asyncio
++import io
++import json
++import threading
++import wave
++from pathlib import Path
++from types import SimpleNamespace
++
++import httpx
++import pytest
++
++import eva.perception as perception
++from eva.perception import aivis
++
++
++def test_daily_reply_uses_aivis_and_old_speaker(tmp_path, monkeypatch):
++    monkeypatch.setenv("EVA_DESKTOP_SPEECH", "aivis")
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    cfg = tmp_path / "Downloads/EVA-Mascot-v3.2/voice.json"
++    cfg.parent.mkdir(parents=True)
++    cfg.write_text('{"speaker": 23, "speedScale": 1.2}')
++    data = io.BytesIO()
++    with wave.open(data, "wb") as wav:
++        wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
++        wav.writeframes(b"\0\0" * 2400)
++    paths = []
++    def handle(req):
++        assert req.url.host == "127.0.0.1" and req.url.port == 10101
++        paths.append(req.url.path)
++        if req.url.path == "/engine_manifest":
++            return httpx.Response(200, json={"name": "AivisSpeech Engine"})
++        if req.url.path == "/speakers":
++            return httpx.Response(200, json=[{"styles": [{"id": 17}, {"id": 23}]}])
++        assert req.method == "POST" and req.url.params["speaker"] == "23"
++        if req.url.path == "/audio_query":
++            assert req.url.params["text"] == "おかえり"
++            return httpx.Response(200, json={"speedScale": 1.0, "accent_phrases": []})
++        assert req.url.path == "/synthesis"
++        assert json.loads(req.content)["speedScale"] == 1.2
++        return httpx.Response(200, content=data.getvalue())
++
++    voice = aivis.Voice(httpx.MockTransport(handle))
++    monkeypatch.setattr(aivis, "VOICE", voice)
++    monkeypatch.setattr(voice, "_start", lambda: pytest.fail("existing engine should be reused"))
++    monkeypatch.setattr(perception, "_sapi", lambda *a: pytest.fail("must not switch to SAPI"))
++    audio = []
++    def play(path, stop, on_play):
++        assert not stop.is_set()
++        on_play()
++        with wave.open(str(path), "rb") as file:
++            audio.append((file.getframerate(), file.getnframes()))
++    monkeypatch.setattr(perception, "_play_wave", play)
++    async def run():
++        p = SimpleNamespace(active={}, speech_lock=asyncio.Lock(), speech_cancel=None)
++        await perception.Perception.say(p, "おかえり")
++        assert p.active == {} and p.speech_cancel is None
++    asyncio.run(run())
++    assert audio == [(24000, 2400)]
++    assert paths == ["/engine_manifest", "/speakers", "/audio_query", "/synthesis"]
++    assert json.loads(cfg.read_text())["speaker"] == 23
++
++
++@pytest.mark.parametrize("response", [
++    httpx.Response(303, headers={"location": "https://example.com/"}),
++    httpx.Response(200, json={"name": "Unrelated Service"}),
++])
++def test_no_utterance_sent_to_unverified_engine(response):
++    paths = []
++    def handle(req):
++        paths.append(req.url.path)
++        return response
++    voice = aivis.Voice(httpx.MockTransport(handle))
++    with pytest.raises((ValueError, OSError)):
++        voice.render("secret utterance", threading.Event(), None, lambda *_: pytest.fail())
++    assert paths == ["/engine_manifest"]
++
++
++def test_stopped_speech_and_missing_old_speaker():
++    def handle(req):
++        pytest.fail("Cancelled speech must never send requests")
++    aivis.Voice(httpx.MockTransport(handle)).render(
++        "cancel", stop_set(), None, lambda *_: pytest.fail())
++    with pytest.raises(ValueError):
++        aivis.style([{"styles": [{"id": 2}]}], {"speaker": 87})
++
++
++def stop_set():
++    event = threading.Event()
++    event.set()
++    return event
++
++
++def test_close_terminates_only_owned_process(monkeypatch):
++    calls = []
++    voice = aivis.Voice()
++    voice.close()
++    assert calls == []
++    voice = aivis.Voice()
++    voice.process = SimpleNamespace(poll=lambda: None, terminate=lambda: calls.append("owned"),
++                                    wait=lambda **kw: calls.append(kw["timeout"]))
++    voice.close()
++    assert calls == ["owned", 3]
++
++
++def test_installed_engine_discovery(tmp_path):
++    parent = tmp_path / "Programs/AivisSpeech/AivisSpeech-Engine"
++    parent.mkdir(parents=True)
++    engine = parent / "run.exe"
++    engine.touch()
++    assert aivis.engine_path({"LOCALAPPDATA": str(tmp_path)}) == engine
+--- a/work/EVA/eva/gui/__init__.py
++++ b/work/EVA/eva/gui/__init__.py
+@@ -1216,7 +1216,7 @@
+                 self._desktop_voice_turn = None
+             self.chat_button.setEnabled(len(self.chat_inflight) < 8)
+         self.statusBar().showMessage(error, 12000)
+-        if getattr(self, "desktop_mascot", None) is not None and name.startswith("chat:"):
++        if getattr(self, "desktop_mascot", None) is not None and (name.startswith("chat:") or name == "daily_speak"):
+             self.desktop_mascot.show_error(error)
+         if name == "startup":
+             self.indicator.setText("● 起動に失敗")
+@@ -1950,4 +1950,7 @@
+     qt.setStyleSheet(STYLE)
+     window = Window(database, scratch, daily=daily) if daily is not None else Window(database, scratch)
+     window.show_startup()
++    if daily is not None and os.environ.get("EVA_DESKTOP_SPEECH") == "aivis":
++        from ..perception.aivis import warm
++        warm()
+     return qt.exec()
+--- a/work/EVA/eva/perception/__init__.py
++++ b/work/EVA/eva/perception/__init__.py
+@@ -323,8 +323,13 @@
+             def mark_playback():
+                 if self.speech_cancel is stop and not stop.is_set():
+                     self.active["speech"] = "speaking"
+-            worker = asyncio.create_task(asyncio.to_thread(
+-                _sapi, text, stop, lambda: loop.call_soon_threadsafe(mark_playback)))
++            on_play = lambda: loop.call_soon_threadsafe(mark_playback)
++            if os.environ.get("EVA_DESKTOP_SPEECH") == "aivis":
++                from .aivis import VOICE
++                task = asyncio.to_thread(VOICE.render, text, stop, on_play, _play_wave)
++            else:
++                task = asyncio.to_thread(_sapi, text, stop, on_play)
++            worker = asyncio.create_task(task)
+             try:
+                 await asyncio.shield(worker)
+             except asyncio.CancelledError:
+@@ -589,6 +594,7 @@
+ def _play_wave(path, stop, on_play):
+     import math
+     import wave
++    import numpy as np
+     import sounddevice as sd
+     from scipy.signal import resample_poly
+ 
+--- /dev/null
++++ b/work/EVA/eva/perception/aivis.py
+@@ -0,0 +1,194 @@
++"""Desktop speech output via the user's installed, local AivisSpeech Engine."""
++from __future__ import annotations
++
++import atexit
++import json
++import math
++import os
++import socket
++import subprocess
++import tempfile
++import threading
++import time
++from pathlib import Path
++
++import httpx
++
++BASE = "http://127.0.0.1:10101"
++PORT = 10101
++MAX_WAV = 24 * 1024 * 1024
++
++
++def mascot_voice(home):
++    for version in ("EVA-Mascot-v3.2", "EVA-Mascot-v3.1"):
++        path = Path(home) / "Downloads" / version / "voice.json"
++        try:
++            with path.open("rb") as f:
++                raw = f.read(8193)
++        except FileNotFoundError:
++            continue
++        if len(raw) > 8192:
++            raise ValueError("旧EVAの音声設定が大きすぎます。")
++        try:
++            value = json.loads(raw)
++        except (UnicodeError, ValueError):
++            raise ValueError("旧EVAの音声設定を読み取れません。") from None
++        if not isinstance(value, dict):
++            raise ValueError("旧EVAの音声設定が不正です。")
++        return value
++    return {}
++
++
++def engine_path(environ):
++    for var, extra in (("LOCALAPPDATA", ("Programs",)), ("ProgramFiles", ()), ("ProgramW6432", ())):
++        if root := environ.get(var):
++            base = Path(root)
++            if base.is_absolute():
++                path = base.joinpath(*extra, "AivisSpeech", "AivisSpeech-Engine", "run.exe")
++                if path.is_file():
++                    return path
++    return None
++
++
++def style(speakers, config):
++    try:
++        ids = [st["id"] for person in speakers for st in person["styles"] if type(st["id"]) is int]
++    except (TypeError, KeyError):
++        raise ValueError("AivisSpeechの話者一覧を読めません。") from None
++    if not ids:
++        raise ValueError("AivisSpeechに使える既存音声がありません。")
++    selected = config.get("speaker")
++    if selected is None:
++        return ids[0]  # Same default as the original desktop mascot.
++    if type(selected) is not int or selected not in ids:
++        raise ValueError("旧EVAの話者がAivisSpeechの一覧にありません。")
++    return selected
++
++
++class Voice:
++    def __init__(self, transport=None):
++        self.transport = transport
++        self.lock = threading.Lock()
++        self.closed = threading.Event()
++        self.process = None
++
++    def client(self):
++        return httpx.Client(base_url=BASE, trust_env=False, follow_redirects=False, transport=self.transport)
++
++    @staticmethod
++    def _query(client, route, **kwargs):
++        return client.request("POST" if kwargs else "GET", route, timeout=5 if not kwargs else 30,
++                              **kwargs).raise_for_status().json()
++
++    def speakers(self, client):
++        manifest = self._query(client, "/engine_manifest")
++        if not isinstance(manifest, dict) or "aivis" not in str(manifest.get("name", "")).casefold():
++            raise ValueError("10101番のサービスはAivisSpeechではありません。")
++        return self._query(client, "/speakers")
++
++    def _start(self):
++        with self.lock:
++            if self.closed.is_set():
++                return
++            if self.process is not None and self.process.poll() is None:
++                return
++            # A listener we could not verify must not be replaced or stopped.
++            with socket.socket() as sock:
++                sock.settimeout(.3)
++                if sock.connect_ex(("127.0.0.1", PORT)) == 0:
++                    return
++            path = engine_path(os.environ)
++            if os.name != "nt" or path is None:
++                raise OSError("インストール済みのAivisSpeech Engineが見つかりません。")
++            appdata = os.environ.get("APPDATA")
++            if not appdata or not any((Path(appdata) / "AivisSpeech-Engine" / "Models").glob("*.aivmx")):
++                raise OSError("既存のAivisSpeech音声モデルを確認できません。")
++            self.process = subprocess.Popen(
++                [str(path), "--host", "127.0.0.1", "--port", str(PORT),
++                 "--no-use_gpu", "--cpu_num_threads", "4"],
++                cwd=path.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                creationflags=subprocess.CREATE_NO_WINDOW,
++            )
++
++    def ready(self, client, stop):
++        deadline = time.monotonic() + 75
++        launched = False
++        while not self.closed.is_set() and not stop.is_set():
++            try:
++                return self.speakers(client)
++            except httpx.ConnectError:
++                if not launched:
++                    self._start()
++                    launched = True
++                if self.process is not None and self.process.poll() is not None:
++                    raise OSError("AivisSpeech Engineが起動直後に終了しました。") from None
++                if time.monotonic() >= deadline:
++                    raise OSError("AivisSpeech Engineの起動がタイムアウトしました。") from None
++                stop.wait(.25)
++        return None
++
++    def warm(self):
++        try:
++            with self.client() as client:
++                self.ready(client, self.closed)
++        except (OSError, httpx.HTTPError, ValueError):
++            # The voice action will surface its own error without blocking GUI startup.
++            pass
++
++    def render(self, text, stop, on_play, play):
++        try:
++            with self.client() as client:
++                speakers = self.ready(client, stop)
++                if speakers is None or stop.is_set():
++                    return
++                config = mascot_voice(Path.home())
++                speaker = style(speakers, config)
++                payload = self._query(client, "/audio_query", params={"text": text[:1000], "speaker": speaker})
++                if not isinstance(payload, dict):
++                    raise ValueError("AivisSpeechの音声設定応答が不正です。")
++                for key in ("speedScale", "volumeScale", "intonationScale"):
++                    value = config.get(key)
++                    if type(value) in (int, float) and 0 <= value <= 4 and math.isfinite(value):
++                        payload[key] = value
++                if stop.is_set():
++                    return
++                with tempfile.TemporaryDirectory(prefix="eva-aivis-") as tmp:
++                    path = Path(tmp) / "speech.wav"
++                    with client.stream("POST", "/synthesis", params={"speaker": speaker}, json=payload,
++                                       timeout=45) as response:
++                        response.raise_for_status()
++                        length = 0
++                        with path.open("wb") as out:
++                            for chunk in response.iter_bytes(chunk_size=65536):
++                                if stop.is_set():
++                                    return
++                                length += len(chunk)
++                                if length > MAX_WAV:
++                                    raise ValueError("AivisSpeechの音声が長すぎます。")
++                                out.write(chunk)
++                    if not stop.is_set():
++                        play(path, stop, on_play)
++        except httpx.HTTPError:
++            # HTTP exceptions can contain the conversation text inside an encoded URL.
++            raise OSError("AivisSpeechのローカル音声合成に失敗しました。") from None
++
++    def close(self):
++        self.closed.set()
++        with self.lock:
++            process = self.process
++            if process is not None and process.poll() is None:
++                try:
++                    process.terminate()
++                    process.wait(timeout=3)
++                except subprocess.TimeoutExpired:
++                    process.kill()
++                except ProcessLookupError:
++                    pass
++
++
++VOICE = Voice()
++atexit.register(VOICE.close)
++
++
++def warm():
++    threading.Thread(target=VOICE.warm, name="eva-aivis-warmup", daemon=True).start()

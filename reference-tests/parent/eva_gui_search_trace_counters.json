@@ -1,0 +1,14 @@
+{
+  "origin": "Windows ordinary GUI export; first session; minimal non-private projection",
+  "status_sequence": [
+    "provisional_grounded",
+    "new_evidence",
+    "provisional_grounded",
+    "new_evidence",
+    "provisional_grounded",
+    "no_new_evidence",
+    "unbound_proposal",
+    "repeated_intent"
+  ],
+  "missing_was_distinct_from_plan": true
+}
