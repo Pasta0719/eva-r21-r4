@@ -371,7 +371,7 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
     rules={
         "recall":search_contract.WIRE_GUIDE if packet.get("research_policy") else "search_plan: terms=原語、scope=documents/memory/both。filesはdocumentsのみ。compareは2語以上。linesは1資料・terms空・12行以内。",
         "calculate":"calculation_goalに求める量。式やコマンドは書かない。",
-        "prepare_learning":"不足の根拠を引用しlearning_taskに操作・採点条件・各分割の取得計画を記す。",
+        "prepare_learning":"不足の根拠を引用しlearning_taskに操作・採点条件・各分割の取得計画を記す。"+session_prompt.PREPARE_LEARNING_GUIDE,
         "learn":"提示教材が仮説の検証に適合するときだけlearn。採点例や正解は生成しない。",
         "public":"許可済み公開題材のみ。",
         "ask":"人しか補えない不足をhuman_messageに。",
@@ -2466,7 +2466,10 @@ async def _reason(app,row):
         missing_splits=[[k for k in ("training","holdout","replay") if not g.get(k)] for g in matching[:3]]
         if not matching:
             missing_splits=[["training","holdout","replay"]]
-        packet["learning_preparation"]={**prep,"eligible_sources_available":bool(choices),
+        packet["learning_preparation"]={**prep,
+            **({"criterion_acceptance":row["learning_task_acceptance"]}
+               if row.get("learning_task_acceptance") else {}),
+            "eligible_sources_available":bool(choices),
             "received_splits_by_schema":splits,"missing_splits_by_schema":missing_splits,
             "evidence_policy":"不足があれば許可済み資料の探索、具体的な協力依頼、別の検証方法を検討。独立評価を省略しない。"}
     if autonomous and not is_learning_followup:
@@ -2609,6 +2612,8 @@ async def _reason(app,row):
           if "parent_learning_result" in packet else "")
         +("比較の補助根拠はcomparison_sourcesに原文とID。" if comparing else "")
     )
+    if "prepare_learning" in menu:
+        instructions+=session_prompt.PREPARE_LEARNING_GUIDE
     if preview_compact:
         instructions=_preview_reason_instructions(menu,packet,comparing,fresh_attachment)
         send_packet=_preview_reason_projection(packet)
@@ -2960,10 +2965,18 @@ async def _reason(app,row):
         task={**task,"dataset":search_contract.normalized(task["dataset"])}
         if task == (row.get("learning_preparation") or {}):
             return record(store,row,"no_progress",status="equivalent_learning_preparation",action=action)
+        acceptance=session_prompt.criterion_acceptance(task)
         with store.transaction():
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
                        missing=plan["missing"],provenance=support,model=model)
-            row=save(store,row,learning_preparation=task)
+            # Record why independent supply will or will not accept this
+            # triple, so non-acceptance is visible next session instead of
+            # silent waiting. Acceptance itself stays with the independent
+            # side; this is feedback only.
+            row=record(store,row,"learning_task_acceptance",status=acceptance["status"],
+                       acceptance=acceptance)
+            row=save(store,row,learning_preparation=task,
+                     learning_task_acceptance=acceptance)
             if getattr(app,"daily",None) is not None and row["seed"].get("origin_source_ids"):
                 from .independent_material import request
                 identifier = request(store,row,task,plan["missing"],
