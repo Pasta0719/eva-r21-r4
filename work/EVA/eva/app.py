@@ -7,6 +7,7 @@ import re
 import time
 from collections import deque
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from traceback import walk_tb
 
@@ -19,7 +20,7 @@ from .cognition.self_model import ANAPHORA
 from .cognition.context import acquire as acquire_context, intent as context_intent, document_anchor
 from .cognition.respond import synthesize
 from .cognition import Workspace
-from .cognition import action_queue, center, resolution, resumption, session
+from .cognition import action_queue, center, resolution, resumption, session, signal_adapter
 from .cognition import graph_runtime
 from .cognition.source_inquiry import SourceInquiry
 from .cognition.observation_review import ObservationReview
@@ -570,6 +571,76 @@ class EVA:
         if wait and self.workers:
             await asyncio.gather(*tuple(self.workers.values()), return_exceptions=True)
 
+    def _signal_scan_shadow(self):
+        """Hook 1 (shadow only): periodic deterministic scan of EVA's own
+        structured logs, recording signal candidates and a scan summary.
+
+        No session is admitted or fired from here, and no evaluation
+        criterion, independent-material request, or authority boundary is
+        touched. A scan failure must not stop the cognition loop: it is
+        recorded as kind="signal_scan", status="error" and the scan
+        watermark advances so a persistent failure cannot retry (and
+        spam error records) on every tick.
+        """
+        if signal_adapter.MODE != "shadow":
+            return
+        store = self.store
+        moment = datetime.now(timezone.utc)
+        state = {}
+        entries_total = None
+        try:
+            state = store.get("operational", "signal-adapter-state", {}) or {}
+            sessions = [row for _, row in store.rows(
+                "operational", 400, kind="cognition_session")]
+            entries_total = sum(
+                len(s.get("journal") or []) for s in sessions
+                if isinstance(s, dict))
+            if not signal_adapter.should_scan(state, entries_total, moment):
+                return
+            config = signal_adapter.Config(
+                multipliers=state.get("multipliers") or {})
+            result = signal_adapter.scan(
+                sessions,
+                {k: v for k, v in store.rows("skills", 200)},
+                {k: v for k, v in store.rows("interests", 100)},
+                {k: v for k, v in store.rows("knowledge_claims", 200)},
+                moment=moment, config=config,
+                known_candidate_ids={k for k, _ in store.rows(
+                    "operational", 200, kind="signal_candidate")})
+            with store.local_experience(), store.transaction():
+                for candidate in result["candidates"]:
+                    if not store.get("operational", candidate["id"]):
+                        store.put("operational", candidate["id"], candidate)
+                store.put("operational",
+                          "signal-scan:" + digest(result["summary"]),
+                          result["summary"])
+                store.put("operational", "signal-adapter-state", {
+                    **state, "kind": "signal_adapter_state",
+                    "mode": signal_adapter.MODE,
+                    "last_scan_at": moment.isoformat(),
+                    "journal_entries_seen": entries_total})
+        except Exception as exc:  # never stop the cognition loop
+            logger.warning("signal shadow scan failed: %s",
+                           type(exc).__name__)
+            try:
+                record = {
+                    "kind": "signal_scan", "mode": signal_adapter.MODE,
+                    "status": "error", "at": moment.isoformat(),
+                    "error_type": type(exc).__name__,
+                }
+                with store.local_experience(), store.transaction():
+                    store.put("operational",
+                              "signal-scan:" + digest(record), record)
+                    store.put("operational", "signal-adapter-state", {
+                        **state, "kind": "signal_adapter_state",
+                        "mode": signal_adapter.MODE,
+                        "last_scan_at": moment.isoformat(),
+                        **({"journal_entries_seen": entries_total}
+                           if entries_total is not None else {}),
+                        "last_scan_status": "error"})
+            except Exception:
+                logger.warning("signal shadow scan error record failed")
+
     async def _session_tick(self, *, wait):
         stop_ready = self._protected_cold_stop_ready
         if stop_ready is not None and stop_ready():
@@ -608,6 +679,9 @@ class EVA:
                     if not self._start_local_method_review() and not graph_runtime.start(self):
                         self.store.put("operational","activity_dispatch",{"decision":"waiting_for_model","at":now()})
                 else:
+                    # Shadow signal scan (hook 1 only): record candidates
+                    # and a scan summary; never admit/fire a session here.
+                    self._signal_scan_shadow()
                     row=session.next_session(self)
                     method_started=not row and self._start_local_method_review()
                     if not row and not method_started:

@@ -1,0 +1,797 @@
+"""Deterministic signal adapter: failure mining, compression, learning
+progress, and a curiosity channel over EVA's own structured logs.
+
+Design contract (EVA_信号アダプタ設計.md, spec section 11 stage 1):
+
+- Signal computation is deterministic code only. No model judgement, no
+  network, no text interpretation. Only structured fields are read
+  (journal kind/status/action, session counters, skill AST shape,
+  interest fractions, contradiction links). Journal free text (quotes,
+  questions, dataset names) is never read, so evaluation material and
+  private wording cannot leak into a candidate record.
+- The adapter allocates *attention*: it emits candidate records and,
+  when a threshold is crossed, a session seed compatible with
+  ``session.new()``. It never writes a learning task, a criterion, or a
+  research question. Verbalising a candidate into a task remains EVA's
+  judgement inside the fired session; producing no candidate is a
+  recorded outcome, not a failure.
+- Infrastructure failures (inference unavailable, budget, format) are
+  counted separately and never mined as capability gaps.
+- Thresholds adapt only on the false-positive rate (the signal was
+  wrong), never on candidate yield, so exploration is not optimised
+  away. The curiosity/combination channel has a reserved admission
+  quota and is exempt from yield-based adjustment.
+
+This module is pure: callers pass plain dict rows (as stored in the
+SQLite JSON tables) and receive plain dicts. Persistence and session
+admission live in the integration hooks (see INTEGRATION.md).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+
+try:  # Real repository: reuse the kernel's canonical digest/now.
+    from ..kernel import digest, now
+except ImportError:  # Standalone draft/tests: identical definitions.
+    def digest(value) -> str:
+        canonical = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                               allow_nan=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+
+SCHEMA_VERSION = 1
+# Shadow introduction (stage 0): scans record candidates and summaries
+# only. There is deliberately no admission/firing caller in this stage;
+# enabling admission is a later operator decision based on shadow
+# evidence, never a switch EVA can flip itself.
+MODE = "shadow"
+SEED_TABLE = "signal_candidate"
+CANDIDATE_KIND = "signal_candidate"
+STATE_KIND = "signal_adapter_state"
+SCAN_KIND = "signal_scan"
+
+# --- Journal outcome taxonomy -------------------------------------------
+# Capability-relevant failures: repeated occurrences may indicate a
+# missing or weak capability, a missing search/grounding method, etc.
+FAILURE_KINDS = {"method_failure", "no_progress", "execution_failure"}
+FAILURE_STATUSES = {
+    "no_local_match", "no_new_information", "repeated_intent",
+    "duplicate_information", "not_tied_to_retrieved_source",
+    "not_tied_to_new_information", "unscoped_interpretation",
+    "criterion_not_witnessed_in_quote", "unbound_proposal",
+    "learning_preparation_requires_grounded_gap",
+    "no_distinct_grounded_question",
+    "criterion_triple_outside_approved_references",
+}
+# Environment failures: counted for operations visibility, never mined.
+INFRA_KINDS = {"technical_failure", "format_failure"}
+INFRA_STATUSES = {
+    "generation_incomplete", "prompt_budget_exceeded",
+    "inference_unavailable", "action_not_offered",
+}
+SUCCESS_KINDS = {"skill_result", "measured_result", "public_result"}
+SUCCESS_STATUSES = {"records_retrieved", "criterion_witnessed_provisional",
+                    "quote_bound_interpretation_provisional", "reproduced",
+                    "proposed_not_evaluated"}
+# A session counts as "resolved" for a family when any of these appear
+# after the failures in the same session.
+RESOLUTION_KINDS = SUCCESS_KINDS | {"learning_preparation", "related_activity"}
+
+
+@dataclass(frozen=True)
+class Config:
+    """All thresholds in one versioned place. Changing a value is a
+    mechanism change by the operator, never by EVA itself."""
+    version: int = 1
+    window_days: int = 14          # recent window for every signal
+    prior_days: int = 14           # comparison window (learning progress)
+    max_sessions_scanned: int = 400
+    # failure mining
+    failure_min_count: int = 5
+    failure_min_sessions: int = 3
+    failure_score_threshold: float = 3.0
+    # costly success (optimisation candidates)
+    costly_min_sessions: int = 3
+    costly_min_mean_cost: float = 9.0   # reason+action calls, budget max 13
+    costly_score_threshold: float = 2.0
+    # compression (MDL over skill ASTs)
+    compression_min_occurrences: int = 3
+    compression_min_skills: int = 2
+    compression_min_subtree_nodes: int = 3
+    compression_min_saving_nodes: int = 8
+    # learning progress
+    progress_min_attempts: int = 8      # in each of recent/prior windows
+    progress_min_delta: float = 0.15
+    progress_band: tuple = (0.15, 0.85)  # middle band of recent success rate
+    # curiosity channel
+    curiosity_min_uncertainty: float = 0.7
+    curiosity_min_strength: float = 0.4
+    curiosity_stale_days: int = 7
+    # admission / firing
+    admission_cooldown_hours: float = 6.0
+    curiosity_quota_every: int = 4       # >=1 of every N admissions
+    refire_min_new_evidence: int = 5     # new failures before re-firing
+    scan_interval_minutes: int = 30
+    scan_min_new_entries: int = 50
+    # threshold adaptation (false-positive driven only)
+    adapt_min_outcomes: int = 8
+    adapt_fp_raise_rate: float = 0.5
+    adapt_fp_lower_rate: float = 0.1
+    adapt_step: float = 1.25
+    adapt_multiplier_bounds: tuple = (0.5, 4.0)
+    # per-signal-type threshold multipliers, adapted deterministically
+    multipliers: dict = field(default_factory=dict)
+
+    def threshold(self, signal_type: str, base: float) -> float:
+        return base * float(self.multipliers.get(signal_type, 1.0))
+
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _family(session: dict, entry: dict) -> str:
+    """Coarse, structured-only task family. Deliberately not semantic:
+    semantic grouping is EVA's judgement inside the fired session."""
+    task = session.get("learning_preparation") or {}
+    if task.get("input_type") and task.get("output_type"):
+        return f"learn:{task['input_type']}->{task['output_type']}"
+    action = entry.get("action")
+    if action:
+        return f"action:{action}"
+    seed_table = (session.get("seed") or {}).get("table") or "unknown"
+    return f"seed:{seed_table}:{entry.get('kind') or 'unknown'}"
+
+
+def classify_entry(entry: dict) -> str:
+    """failure | infra_failure | success | neutral (deterministic)."""
+    kind, status = entry.get("kind"), entry.get("status")
+    if kind in INFRA_KINDS or status in INFRA_STATUSES:
+        return "infra_failure"
+    if kind in SUCCESS_KINDS or status in SUCCESS_STATUSES:
+        return "success"
+    if kind in FAILURE_KINDS or status in FAILURE_STATUSES:
+        return "failure"
+    if kind == "retrieval" and status not in (None, "records_retrieved"):
+        return "failure"
+    if kind == "interpretation" and entry.get("citation"):
+        return "failure"
+    return "neutral"
+
+
+def normalise_sessions(sessions: list[dict]) -> list[dict]:
+    """Project session rows to structured attempts. Free text is dropped
+    here, at the boundary, so nothing downstream can read it."""
+    out = []
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        journal = [e for e in session.get("journal") or []
+                   if isinstance(e, dict)]
+        entries = []
+        for index, entry in enumerate(journal):
+            entries.append({
+                "index": index,
+                "at": _parse_time(entry.get("at")),
+                "kind": entry.get("kind"),
+                "status": entry.get("status"),
+                "action": entry.get("action"),
+                "outcome": classify_entry(entry),
+                "family": _family(session, entry),
+            })
+        out.append({
+            "id": session.get("id"),
+            "seed_table": (session.get("seed") or {}).get("table"),
+            "state": session.get("state"),
+            "reason_calls": _int(session.get("reason_calls")),
+            "action_calls": _int(session.get("action_calls")),
+            "failed_intents": len(session.get("failed_intents") or []),
+            "entries": entries,
+            "resolved": any(e["kind"] in RESOLUTION_KINDS for e in entries),
+        })
+    return out
+
+
+def _int(value) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _in_window(at, start, end) -> bool:
+    return at is not None and start <= at < end
+
+
+def _candidate(signal_type, cluster_key, score, threshold, evidence,
+               label, experience, diversity=None):
+    fingerprint = digest([signal_type, cluster_key,
+                          evidence.get("evidence_bucket", 0)])
+    return {
+        "id": "signal-candidate:" + fingerprint,
+        "kind": CANDIDATE_KIND,
+        "mode": MODE,
+        "schema_version": SCHEMA_VERSION,
+        "signal_type": signal_type,
+        "cluster_key": cluster_key,
+        "score": round(score, 4),
+        "threshold": round(threshold, 4),
+        "evidence": evidence,
+        "diversity": diversity or {},
+        "label": label[:160],
+        "experience": experience[:600],
+        "state": "pending",
+        "created_at": now(),
+    }
+
+
+# --- Signal 1: failure mining + costly success --------------------------
+
+def failure_candidates(sessions, moment, config: Config) -> list[dict]:
+    start = moment - timedelta(days=config.window_days)
+    clusters: dict[tuple, dict] = {}
+    family_attempts: Counter = Counter()
+    infra = 0
+    for session in sessions:
+        for entry in session["entries"]:
+            if not _in_window(entry["at"], start, moment):
+                continue
+            if entry["outcome"] == "infra_failure":
+                infra += 1
+                continue
+            if entry["outcome"] in ("failure", "success"):
+                family_attempts[entry["family"]] += 1
+            if entry["outcome"] != "failure":
+                continue
+            key = (entry["kind"], entry["status"], entry["family"])
+            cluster = clusters.setdefault(key, {
+                "count": 0, "sessions": set(), "unresolved_sessions": set(),
+                "first_at": entry["at"], "last_at": entry["at"],
+                "seed_tables": set(),
+            })
+            cluster["count"] += 1
+            cluster["sessions"].add(session["id"])
+            if not session["resolved"]:
+                cluster["unresolved_sessions"].add(session["id"])
+            cluster["first_at"] = min(cluster["first_at"], entry["at"])
+            cluster["last_at"] = max(cluster["last_at"], entry["at"])
+            if session["seed_table"]:
+                cluster["seed_tables"].add(session["seed_table"])
+
+    threshold = config.threshold("failure", config.failure_score_threshold)
+    out = []
+    for (kind, status, family), c in sorted(clusters.items(),
+                                            key=lambda kv: str(kv[0])):
+        n_sessions = len(c["sessions"])
+        if c["count"] < config.failure_min_count:
+            continue
+        if n_sessions < config.failure_min_sessions:
+            continue
+        attempts = max(family_attempts[family], c["count"])
+        rate = c["count"] / attempts
+        unresolved_ratio = len(c["unresolved_sessions"]) / n_sessions
+        score = (min(c["count"], 20) / 5 + min(n_sessions, 10) / 5
+                 + unresolved_ratio + rate)
+        if score < threshold:
+            continue
+        cluster_key = f"failure:{kind}:{status}:{family}"
+        evidence = {
+            "count": c["count"], "sessions": n_sessions,
+            "session_ids": sorted(s for s in c["sessions"] if s)[:10],
+            "family_attempts": attempts, "failure_rate": round(rate, 4),
+            "unresolved_ratio": round(unresolved_ratio, 4),
+            "first_at": c["first_at"].isoformat(),
+            "last_at": c["last_at"].isoformat(),
+            "window_days": config.window_days,
+            "infra_failures_in_window": infra,
+            # Re-firing requires materially new evidence, not the same
+            # cluster rescanned (see refire_min_new_evidence).
+            "evidence_bucket": c["count"] // config.refire_min_new_evidence,
+        }
+        label = (f"繰り返す失敗の型 {kind}/{status}（{family}）: "
+                 f"直近{config.window_days}日に{c['count']}回・{n_sessions}セッション")
+        experience = (
+            f"信号アダプタの集計（決定論的計算、結論ではない）: {family} で "
+            f"{kind}/{status} が{c['count']}回、{n_sessions}セッションに現れ、"
+            f"未解決セッション割合は{unresolved_ratio:.0%}、同種試行中の失敗割合は"
+            f"{rate:.0%}。共通する不足があるか、単なる偶然か、信号の誤検知かは"
+            "未判定。候補を出すことは必須ではない。")
+        out.append(_candidate("failure", cluster_key, score, threshold,
+                              evidence, label, experience,
+                              diversity={
+                                  "seed_tables": sorted(c["seed_tables"]),
+                                  "novelty": 1.0 if len(c["seed_tables"]) > 1
+                                             else 0.5,
+                              }))
+    return out
+
+
+def costly_success_candidates(sessions, moment, config: Config) -> list[dict]:
+    start = moment - timedelta(days=config.window_days)
+    by_family: dict[str, list[dict]] = defaultdict(list)
+    for session in sessions:
+        if not session["resolved"]:
+            continue
+        recent = [e for e in session["entries"]
+                  if _in_window(e["at"], start, moment)]
+        if not recent:
+            continue
+        cost = session["reason_calls"] + session["action_calls"]
+        families = {e["family"] for e in recent
+                    if e["outcome"] in ("failure", "success")}
+        for family in families:
+            by_family[family].append({
+                "id": session["id"], "cost": cost,
+                "failed_intents": session["failed_intents"],
+            })
+    threshold = config.threshold("costly_success",
+                                 config.costly_score_threshold)
+    out = []
+    for family, rows in sorted(by_family.items()):
+        costly = [r for r in rows if r["cost"] >= config.costly_min_mean_cost]
+        if len(costly) < config.costly_min_sessions:
+            continue
+        mean_cost = sum(r["cost"] for r in costly) / len(costly)
+        score = min(len(costly), 10) / 5 + min(mean_cost, 13) / 6.5
+        if score < threshold:
+            continue
+        evidence = {
+            "sessions": len(costly), "mean_cost_calls": round(mean_cost, 2),
+            "session_ids": sorted(r["id"] for r in costly if r["id"])[:10],
+            "window_days": config.window_days,
+            "evidence_bucket": len(costly) // config.refire_min_new_evidence,
+        }
+        label = (f"成功だが高コストな型（{family}）: "
+                 f"{len(costly)}セッション、平均{mean_cost:.1f}回呼び出し")
+        experience = (
+            f"信号アダプタの集計: {family} は成功に至るが推論・行動呼び出しが"
+            f"平均{mean_cost:.1f}回（上限13回）と多い。手順の短縮や既存能力の"
+            "再利用で安くできるかは未判定。候補を出すことは必須ではない。")
+        out.append(_candidate("costly_success", f"costly:{family}", score,
+                              threshold, evidence, label, experience))
+    return out
+
+
+# --- Signal 2: compression (MDL over skill ASTs) ------------------------
+
+def _subtree_key(node, abstract_consts=True):
+    """Canonical shape of an AST subtree; constants abstracted so the
+    same procedure with different literals counts as one pattern."""
+    if not isinstance(node, dict):
+        return None
+    op, kind = node.get("op"), node.get("type")
+    if not isinstance(op, str) or not isinstance(kind, str):
+        return None
+    if op == "const" and abstract_consts:
+        return ("const", kind)
+    if op == "call":
+        # A call is already a macro use; its identity matters.
+        return ("call", kind, node.get("skill"))
+    args = node.get("args") or []
+    children = tuple(_subtree_key(a, abstract_consts) for a in args)
+    if any(c is None for c in children):
+        return None
+    return (op, kind, children)
+
+
+def _subtree_size(key) -> int:
+    if len(key) < 3 or not isinstance(key[2], tuple):
+        return 1
+    return 1 + sum(_subtree_size(c) for c in key[2])
+
+
+def _collect_subtrees(node, skill_id, found):
+    key = _subtree_key(node)
+    if key is not None and _subtree_size(key) >= 2:
+        found[key].append(skill_id)
+    if isinstance(node, dict):
+        for arg in node.get("args") or []:
+            _collect_subtrees(arg, skill_id, found)
+
+
+def compression_candidates(skills, config: Config) -> list[dict]:
+    """Repeated AST subtrees across adopted skills. Saving estimate is
+    in description-length nodes: extracting a subtree of size s seen k
+    times costs s (definition) + k (call sites) instead of k*s."""
+    found: dict[tuple, list[str]] = defaultdict(list)
+    for skill_id, skill in sorted((skills or {}).items()):
+        program = (skill or {}).get("executable_representation") or {}
+        _collect_subtrees(program.get("ast"), skill_id, found)
+    out = []
+    for key, owners in sorted(found.items(), key=lambda kv: str(kv[0])):
+        occurrences = len(owners)
+        distinct_skills = sorted(set(owners))
+        size = _subtree_size(key)
+        if occurrences < config.compression_min_occurrences:
+            continue
+        if len(distinct_skills) < config.compression_min_skills:
+            continue
+        if size < config.compression_min_subtree_nodes:
+            continue
+        saving = occurrences * size - (size + occurrences)
+        if saving < config.compression_min_saving_nodes:
+            continue
+        # Keep only maximal patterns: drop a pattern fully contained in
+        # another candidate with at least the same saving. (Simple v1
+        # filter; exact MDL set cover is out of scope.)
+        shape = _shape_text(key)
+        evidence = {
+            "occurrences": occurrences, "skills": distinct_skills[:10],
+            "subtree_nodes": size, "saving_nodes": saving,
+            "shape": shape[:200],
+            "evidence_bucket": occurrences // config.refire_min_new_evidence,
+        }
+        score = min(saving, 60) / 10
+        label = (f"スキル群に繰り返す部分構造 {shape[:60]}: "
+                 f"{occurrences}回・{len(distinct_skills)}スキル、"
+                 f"記述長削減の推定{saving}ノード")
+        experience = (
+            "信号アダプタの集計: 獲得済みスキルのASTに同じ部分構造が"
+            f"{occurrences}回現れる。共通能力として切り出す価値があるか、"
+            "偶然の一致かは未判定。候補を出すことは必須ではない。")
+        out.append(_candidate("compression",
+                              "compression:" + digest(key)[:16],
+                              score, config.compression_min_saving_nodes / 10,
+                              evidence, label, experience,
+                              diversity={"combination": True}))
+    # Maximal-pattern filter by saving, deterministic order.
+    out.sort(key=lambda c: (-c["evidence"]["saving_nodes"], c["cluster_key"]))
+    kept, covered = [], set()
+    for cand in out:
+        skills_set = set(cand["evidence"]["skills"])
+        if skills_set and skills_set <= covered and kept:
+            continue
+        kept.append(cand)
+        covered |= skills_set
+    return kept
+
+
+def _shape_text(key) -> str:
+    if len(key) < 3 or not isinstance(key[2], tuple):
+        return str(key[0])
+    inner = ",".join(_shape_text(c) for c in key[2])
+    return f"{key[0]}({inner})" if inner else str(key[0])
+
+
+# --- Signal 3: learning progress ----------------------------------------
+
+def progress_candidates(sessions, moment, config: Config) -> list[dict]:
+    recent_start = moment - timedelta(days=config.window_days)
+    prior_start = recent_start - timedelta(days=config.prior_days)
+    stats: dict[str, dict[str, list[int]]] = defaultdict(
+        lambda: {"recent": [0, 0], "prior": [0, 0]})  # [success, attempts]
+    for session in sessions:
+        for entry in session["entries"]:
+            if entry["outcome"] not in ("failure", "success"):
+                continue
+            if _in_window(entry["at"], recent_start, moment):
+                bucket = stats[entry["family"]]["recent"]
+            elif _in_window(entry["at"], prior_start, recent_start):
+                bucket = stats[entry["family"]]["prior"]
+            else:
+                continue
+            bucket[1] += 1
+            if entry["outcome"] == "success":
+                bucket[0] += 1
+    out = []
+    lo, hi = config.progress_band
+    for family, s in sorted(stats.items()):
+        (r_ok, r_n), (p_ok, p_n) = s["recent"], s["prior"]
+        if r_n < config.progress_min_attempts or p_n < config.progress_min_attempts:
+            continue
+        recent_rate, prior_rate = r_ok / r_n, p_ok / p_n
+        delta = recent_rate - prior_rate
+        if delta < config.progress_min_delta or not lo <= recent_rate <= hi:
+            continue
+        score = delta * 4 + min(r_n, 20) / 10
+        evidence = {
+            "recent_success": r_ok, "recent_attempts": r_n,
+            "recent_rate": round(recent_rate, 4),
+            "prior_success": p_ok, "prior_attempts": p_n,
+            "prior_rate": round(prior_rate, 4),
+            "delta": round(delta, 4),
+            "window_days": config.window_days,
+            "evidence_bucket": r_n // config.refire_min_new_evidence,
+        }
+        label = (f"伸びている領域（{family}）: 成功率"
+                 f"{prior_rate:.0%}→{recent_rate:.0%}")
+        experience = (
+            f"信号アダプタの集計: {family} の成功率が直近{config.window_days}日で"
+            f"{recent_rate:.0%}（その前{prior_rate:.0%}）と中間帯で伸びている。"
+            "学習進捗の定義（MASTER_SPEC 5.4: 同一課題群の移動平均差）に基づく"
+            "集計であり、次に何を研究するかは未判定。")
+        out.append(_candidate("learning_progress", f"progress:{family}",
+                              score, config.progress_min_delta * 4,
+                              evidence, label, experience))
+    return out
+
+
+# --- Curiosity / diversity channel --------------------------------------
+# Not scored by expected capability yield. Reserved admission quota.
+
+def curiosity_candidates(interests, claims, skills, moment,
+                         config: Config) -> list[dict]:
+    out = []
+    stale_before = moment - timedelta(days=config.curiosity_stale_days)
+    for interest_id, row in sorted((interests or {}).items()):
+        if not isinstance(row, dict):
+            continue
+        uncertainty, strength = row.get("uncertainty"), row.get("strength")
+        if not (isinstance(uncertainty, (int, float))
+                and isinstance(strength, (int, float))):
+            continue
+        if uncertainty < config.curiosity_min_uncertainty:
+            continue
+        if strength < config.curiosity_min_strength:
+            continue
+        last = _parse_time(row.get("last_activity"))
+        gain = row.get("recent_information_gain")
+        stale = last is None or last < stale_before
+        if not stale and not (isinstance(gain, (int, float)) and gain >= 0.5):
+            continue
+        evidence = {
+            "interest_id": interest_id,
+            "uncertainty": uncertainty, "strength": strength,
+            "last_activity": row.get("last_activity"),
+            "recent_information_gain": gain,
+            "evidence_bucket": 0,
+        }
+        label = "未解決のまま残る関心（不確実性が高い）"
+        experience = (
+            "信号アダプタの集計: 強さと不確実性がともに高い関心が、しばらく"
+            "活動のないまま残っている。研究効率とは無関係に、未知性と長期的"
+            "関心の観点で注意を向ける候補。候補を出すことは必須ではない。")
+        out.append(_candidate("curiosity", f"curiosity:interest:{interest_id}",
+                              uncertainty + strength, 1.0, evidence, label,
+                              experience,
+                              diversity={"unknownness": uncertainty,
+                                         "long_term_interest": strength}))
+    for claim_id, row in sorted((claims or {}).items()):
+        if not isinstance(row, dict):
+            continue
+        contradictions = [c for c in row.get("contradictions") or []
+                          if isinstance(c, str)]
+        if not contradictions:
+            continue
+        evidence = {"claim_id": claim_id,
+                    "contradiction_ids": contradictions[:10],
+                    "evidence_bucket": len(contradictions)
+                    // config.refire_min_new_evidence}
+        label = "既存知識との矛盾が未解決のまま残っている"
+        experience = (
+            "信号アダプタの集計: 矛盾リンクを持つ知識主張が未解決である。"
+            "どちらが正しいか、条件の違いかは未判定。候補を出すことは"
+            "必須ではない。")
+        out.append(_candidate("curiosity", f"curiosity:contradiction:{claim_id}",
+                              1.0 + min(len(contradictions), 5) / 5, 1.0,
+                              evidence, label, experience,
+                              diversity={"contradiction": True}))
+    out.extend(_combination_candidates(skills or {}))
+    return out
+
+
+def _combination_candidates(skills: dict) -> list[dict]:
+    """Type-compatible skill pairs that have never been combined.
+    Deterministic and bounded; pairs already linked by a dependency in
+    either direction are excluded."""
+    items = sorted(skills.items())
+    combined = set()
+    for skill_id, skill in items:
+        for dep in (skill or {}).get("dependencies") or []:
+            combined.add(frozenset((skill_id, dep)))
+    out = []
+    for a_id, a in items:
+        for b_id, b in items:
+            if a_id == b_id or frozenset((a_id, b_id)) in combined:
+                continue
+            if (a or {}).get("output_type") != (b or {}).get("input_type"):
+                continue
+            if not (a or {}).get("output_type"):
+                continue
+            pair = tuple(sorted((a_id, b_id)))
+            evidence = {"skills": list(pair),
+                        "via_type": a["output_type"], "evidence_bucket": 0}
+            label = "既存能力の未試行の組み合わせ（型が接続可能）"
+            experience = (
+                "信号アダプタの集計: 出力型と入力型が接続可能な獲得済み能力の"
+                "組が、まだ組み合わされた記録がない。新しい可能性になるかは"
+                "未判定。候補を出すことは必須ではない。")
+            out.append(_candidate(
+                "curiosity", "curiosity:combination:" + digest(pair)[:16],
+                1.0, 1.0, evidence, label, experience,
+                diversity={"combination": True}))
+            return out  # one combination candidate per scan; quota-bound
+    return out
+
+
+# --- Scan orchestration --------------------------------------------------
+
+def scan(sessions, skills=None, interests=None, claims=None, *,
+         moment=None, config: Config = Config(),
+         known_candidate_ids=frozenset()) -> dict:
+    """One deterministic scan. Returns new candidates plus a summary
+    record (the summary is evidence even when nothing fires)."""
+    moment = moment or datetime.now(timezone.utc)
+    normalised = normalise_sessions(list(sessions)[:config.max_sessions_scanned])
+    candidates = (
+        failure_candidates(normalised, moment, config)
+        + costly_success_candidates(normalised, moment, config)
+        + compression_candidates(skills or {}, config)
+        + progress_candidates(normalised, moment, config)
+        + curiosity_candidates(interests or {}, claims or {}, skills or {},
+                               moment, config)
+    )
+    fresh = [c for c in candidates if c["id"] not in known_candidate_ids]
+    start = moment - timedelta(days=config.window_days)
+    infra = sum(1 for s in normalised for e in s["entries"]
+                if e["outcome"] == "infra_failure"
+                and _in_window(e["at"], start, moment))
+    summary = {
+        "kind": SCAN_KIND, "mode": MODE, "status": "ok",
+        "schema_version": SCHEMA_VERSION,
+        "at": moment.isoformat(), "config_version": config.version,
+        "sessions_scanned": len(normalised),
+        "infra_failures_in_window": infra,
+        "candidates_found": len(candidates),
+        "candidates_new": len(fresh),
+        "by_signal_type": dict(Counter(c["signal_type"] for c in fresh)),
+    }
+    return {"candidates": fresh, "summary": summary}
+
+
+def should_scan(state: dict, journal_entries_total: int, moment,
+                config: Config = Config()) -> bool:
+    """Bound scan cost: at most every scan_interval_minutes, and only
+    when enough new journal entries accumulated since the watermark."""
+    last = _parse_time((state or {}).get("last_scan_at"))
+    if last is not None and moment - last < timedelta(
+            minutes=config.scan_interval_minutes):
+        return False
+    seen = _int((state or {}).get("journal_entries_seen"))
+    return journal_entries_total - seen >= config.scan_min_new_entries or last is None
+
+
+# --- Admission (firing) --------------------------------------------------
+
+def seed_for(candidate: dict) -> dict:
+    """Seed compatible with session.new(). No origin_source_ids: signal
+    evidence is EVA's own log, not a public source, and provenance must
+    not be fabricated. Consequence (by design): prepare_learning in a
+    signal session records learning_preparation but does not create an
+    independent-material request until stage 2 supplies a route for
+    experience-derived tasks."""
+    return {
+        "table": SEED_TABLE,
+        "record": candidate["id"],
+        "content": digest([candidate["cluster_key"],
+                           candidate["evidence"].get("evidence_bucket", 0)]),
+        "label": candidate["label"],
+        "experience": candidate["experience"],
+        "refs": [],
+        "depth": 0,
+        "signal_type": candidate["signal_type"],
+        "cluster_key": candidate["cluster_key"],
+    }
+
+
+def choose_next(pending, state, moment, config: Config = Config()):
+    """Pick at most one pending candidate to admit, honouring cooldown,
+    the curiosity quota, and a same-family repeat penalty. Returns
+    (candidate, new_state) or (None, state). Pure and deterministic."""
+    state = dict(state or {})
+    pending = [c for c in pending if c.get("state") == "pending"]
+    if not pending:
+        return None, state
+    last = _parse_time(state.get("last_admission_at"))
+    if last is not None and moment - last < timedelta(
+            hours=config.admission_cooldown_hours):
+        return None, state
+    admissions = _int(state.get("admissions_total"))
+    curiosity_due = (admissions + 1) % config.curiosity_quota_every == 0
+    recent_families = list(state.get("recent_cluster_keys") or [])[-3:]
+
+    def rank(c):
+        quota_bonus = 1.0 if (curiosity_due
+                              and c["signal_type"] == "curiosity") else 0.0
+        repeat_penalty = 1.0 if c["cluster_key"] in recent_families else 0.0
+        age_days = 0.0
+        created = _parse_time(c.get("created_at"))
+        if created is not None:
+            age_days = min((moment - created).total_seconds() / 86400, 30)
+        # Aging prevents indefinite starvation of low-score candidates
+        # (spec section 10: audit unexplored clusters), capped so it
+        # cannot dominate indefinitely.
+        return (-(quota_bonus - repeat_penalty
+                  + min(age_days, 30) / 30 + c["score"] / 10),
+                c["cluster_key"])
+
+    chosen = min(pending, key=rank)
+    state.update({
+        "admissions_total": admissions + 1,
+        "last_admission_at": moment.isoformat(),
+        "recent_cluster_keys": [*recent_families, chosen["cluster_key"]][-6:],
+    })
+    return chosen, state
+
+
+# --- Outcome recording and threshold adaptation -------------------------
+
+def classify_outcome(session_row: dict) -> str:
+    """candidate_produced | false_positive | no_candidate.
+
+    false_positive requires EVA's explicit declaration (a journal entry
+    kind=signal_review, status=false_positive, written by the session
+    hook when EVA chooses that verdict). It is never inferred from a
+    zero outcome: no_candidate is exploration data, not an error."""
+    journal = [e for e in session_row.get("journal") or []
+               if isinstance(e, dict)]
+    if any(e.get("kind") == "signal_review"
+           and e.get("status") == "false_positive" for e in journal):
+        return "false_positive"
+    if any(e.get("kind") in RESOLUTION_KINDS for e in journal):
+        return "candidate_produced"
+    if session_row.get("learning_preparation"):
+        return "candidate_produced"
+    return "no_candidate"
+
+
+def outcome_record(candidate: dict, session_row: dict, stop_reason: str) -> dict:
+    return {
+        "candidate_id": candidate["id"],
+        "signal_type": candidate["signal_type"],
+        "cluster_key": candidate["cluster_key"],
+        "session_id": session_row.get("id"),
+        "outcome": classify_outcome(session_row),
+        "stop_reason": stop_reason,
+        "reason_calls": _int(session_row.get("reason_calls")),
+        "action_calls": _int(session_row.get("action_calls")),
+        "at": now(),
+    }
+
+
+def adapt_thresholds(config: Config, outcomes: list[dict]):
+    """Adjust per-signal multipliers on false-positive rate only.
+
+    Returns (new_config, changes). Curiosity is exempt: its value is
+    unknownness/diversity, not yield. no_candidate never raises a
+    threshold. Multipliers are bounded and every change is returned
+    for recording; EVA cannot call this on itself."""
+    multipliers = dict(config.multipliers)
+    changes = []
+    by_type: dict[str, list[str]] = defaultdict(list)
+    for outcome in outcomes:
+        if outcome.get("signal_type") == "curiosity":
+            continue
+        by_type[outcome.get("signal_type")].append(outcome.get("outcome"))
+    lo, hi = config.adapt_multiplier_bounds
+    for signal_type, results in sorted(by_type.items()):
+        recent = results[-max(config.adapt_min_outcomes, 20):]
+        if len(recent) < config.adapt_min_outcomes:
+            continue
+        fp_rate = recent.count("false_positive") / len(recent)
+        current = float(multipliers.get(signal_type, 1.0))
+        if fp_rate > config.adapt_fp_raise_rate:
+            new = min(current * config.adapt_step, hi)
+        elif fp_rate < config.adapt_fp_lower_rate:
+            new = max(current / config.adapt_step, lo)
+        else:
+            continue
+        if not math.isclose(new, current):
+            multipliers[signal_type] = round(new, 4)
+            changes.append({
+                "signal_type": signal_type, "from": current, "to": round(new, 4),
+                "false_positive_rate": round(fp_rate, 4),
+                "outcomes_considered": len(recent), "at": now(),
+            })
+    return replace(config, multipliers=multipliers), changes
