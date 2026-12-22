@@ -44,6 +44,50 @@ def has_term(term, text):
     return term in text
 
 
+class TermFeedback:
+    """Bounded near-miss accounting for a terms-mode search.
+
+    Navigation diagnostics only: observing a term in a window never makes
+    that window retrieved, and the summary carries term indexes (positions
+    in the model's own conditions.terms), never source text. It exists so a
+    zero-result search can say *which* form of miss happened -- a term seen
+    nowhere, terms seen but never in one window, or a full window that was
+    already read / cut off -- instead of an undifferentiated no_local_match
+    the model cannot act on within its action budget.
+    """
+
+    def __init__(self, terms):
+        self.terms = list(terms)
+        self.seen = set()
+        self.best = 0
+        self.windows = 0
+
+    def observe(self, hits):
+        if not self.terms:
+            return
+        self.windows += 1
+        self.seen.update(hits)
+        # First window reaching the maximum wins, so the summary is
+        # deterministic for a given scan order.
+        if len(hits) > self.best:
+            self.best = len(hits)
+            self.best_missing = [i for i, t in enumerate(self.terms)
+                                 if t not in hits]
+
+    def summary(self):
+        if not self.terms:
+            return None
+        seen_idx = [i for i, t in enumerate(self.terms) if t in self.seen]
+        return {"term_count": len(self.terms),
+                "best_window_term_count": self.best,
+                "missing_in_best_window": getattr(
+                    self, "best_missing", list(range(len(self.terms)))),
+                "terms_seen_somewhere": seen_idx,
+                "terms_seen_nowhere": [i for i in range(len(self.terms))
+                                       if i not in seen_idx],
+                "windows_observed": self.windows}
+
+
 class SearchPlanError(ValueError):
     """A refused plan with bounded diagnostics and no raw model arguments."""
 

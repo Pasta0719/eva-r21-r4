@@ -75,7 +75,7 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
     A match is navigation, not entailment. No query leaves the local store.
     """
     store=app.store
-    from .session_search import normalized, content_key, has_term
+    from .session_search import normalized, content_key, has_term, TermFeedback
     from . import research_origin
     direct = conditions is not None
     terms = conditions["terms"] if direct else []
@@ -108,6 +108,9 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
     used_ids=set(seen_ids)
     ambiguous=set()
     partial_terms={}
+    # Near-miss accounting for terms mode only; compare already reports
+    # comparison_missing_terms and lines reports requested line gaps.
+    feedback=TermFeedback(terms if direct and mode=="terms" else [])
     joint_public_match=False
 
     def coverage(name,hits):
@@ -134,6 +137,8 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
             return
         plain=normalized(exact["text"])
         hits={t for t in terms if has_term(t,plain)}
+        if direct and mode=="terms" and (not targets or normalized(exact["file"]) in targets):
+            feedback.observe(hits)
         if exact.get("origin")=="stored_public_research":
             coverage(normalized(exact["file"]),hits)
         if direct and ((mode=="terms" and not hits.issuperset(terms))
@@ -220,10 +225,16 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
                   if r.get("origin")=="stored_public_research" and r.get("document_id")==key
                   and r.get("sha256")==body_sha and type(r.get("offset")) is int
                   and type(r.get("end_offset")) is int and 0<=r["offset"]<r["end_offset"]<=len(body)]
-            if mode=="terms" and len(targets)>1:
+            if mode=="terms" and (len(targets)>1 or not targets or title in targets):
                 for lo,hi in seen:
                     plain=normalized(body[lo:hi])
-                    coverage(title,{t for t in terms if has_term(t,plain)})
+                    seen_hits={t for t in terms if has_term(t,plain)}
+                    coverage(title,seen_hits)
+                    # Already-read ranges are excluded from the scan below;
+                    # observing them lets feedback distinguish "full window
+                    # exists but was read" from "terms never co-occur".
+                    if not targets or title in targets:
+                        feedback.observe(seen_hits)
             if mode=="lines":
                 first,last=conditions["lines"]
                 offsets=[0,*[m.end() for m in re.finditer(r"\n",body)],len(body)]
@@ -310,8 +321,15 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
                         continue
                     # Reject unrelated probes before reading the reference from SQLite.
                     plain=normalized(part)
-                    if mode=="terms" and not all(has_term(t,plain) for t in terms) or (
-                            mode=="compare" and not any(has_term(t,plain) for t in terms)):
+                    hits={t for t in terms if has_term(t,plain)}
+                    if mode=="terms" and not hits.issuperset(terms):
+                        # Windows reaching consider() are observed there;
+                        # observe only the near misses rejected here, and
+                        # only inside the named-file scope.
+                        if not targets or normalized(doc["filename"]) in targets:
+                            feedback.observe(hits)
+                        continue
+                    if mode=="compare" and not hits:
                         continue
                     consider({"document_id":doc["id"],"sha256":doc["sha256"],
                               "chunk_id":f"{prefix}:{i:08d}","offset":offset,
@@ -391,6 +409,8 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
     for rec in memory_rows:
         text=rec.get("text","")
         h=content_key(text)
+        if direct and mode=="terms" and rec["id"] not in known and h not in known_text:
+            feedback.observe({t for t in terms if has_term(t,normalized(text))})
         if rec["id"] not in known and h not in known_text and (
                 all(has_term(t,normalized(text)) for t in terms) if direct else related(query,text)>=.19):
             known_text.add(h)
@@ -406,6 +426,8 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
             "status":"named_sources_match_different_terms","mode":"terms",
             "matches":[{"file":name,"term_indexes":[i for i,term in enumerate(terms) if term in matches]}
                        for name,matches in sorted(partial_terms.items())]}
+    if direct and mode=="terms":
+        trace["term_feedback"]=feedback.summary()
     trace["retrieved"]=[{k:r.get(k) for k in ("document_id","sha256","chunk_id","file","line","end_line",
                                                "offset","end_offset")} for r in picked]
     trace["memory_ids"]=[r["id"] for r in episodes]
