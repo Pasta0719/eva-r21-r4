@@ -65,6 +65,89 @@ PREPARE_LEARNING_GUIDE = (
 )
 
 
+def search_feedback_guide(review):
+    """Actionable reading of a zero-result search receipt.
+
+    Mechanism disclosure only, like the criterion guide: the retrieval
+    conditions themselves are unchanged, and which alternative to take
+    (drop a term, compare, read lines, narrow scope) stays EVA's judgement.
+    Term indexes refer to positions in conditions.terms.
+    """
+    if not isinstance(review, dict):
+        return ""
+    if review.get("status") not in {"no_local_match", "duplicate_information"}:
+        return ""
+    parts = []
+    feedback = review.get("term_feedback") or {}
+    if feedback.get("terms_seen_nowhere"):
+        parts.append(
+            "検索語の一部は調べた範囲のどこにも無かった"
+            "（term_feedback.terms_seen_nowhereはconditions.termsの位置）。"
+            "その語を外すか言い換えるか、目録IDで資料を指定してlinesで読む。")
+    elif feedback and feedback.get("best_window_term_count", 0) < feedback.get("term_count", 0):
+        parts.append(
+            "語はそれぞれ見つかったが、全語が同じ抜粋に揃わなかった。"
+            "compare（documents・検索語2件以上）で別原文を比べるか、"
+            "1資料と対応する語だけに絞る。")
+    elif feedback:
+        parts.append(
+            "全語を含む抜粋はあったが新規取得にならなかった"
+            "（既読・重複・上限の可能性）。linesで未読範囲を読むか、"
+            "別の資料・別の語にする。")
+    reasons = {item.get("reason") for item in
+               review.get("known_without_usable_excerpt") or []
+               if isinstance(item, dict)}
+    if "ambiguous_snapshot" in reasons:
+        parts.append(
+            "同名の資料が衝突して除外された。filesの名前ではなく"
+            "目録ID（catalogue_id）で1件を指定する。")
+    if "explicit_not_observed" in reasons or review.get("explicit_not_observed"):
+        parts.append("指定した名前の資料は目録に無い。目録にある名前か目録IDを使う。")
+    if review.get("truncated"):
+        parts.append("探索上限で打ち切られた。filesやscopeを絞って再検索する。")
+    if not parts:
+        return ""
+    parts.append("同じsearch_planは繰り返さない。取得0件を進展とみなさない。")
+    return "".join(parts)
+
+
+# Per-code repair guidance for a citation that did not bind. The binding
+# rules are unchanged; this only tells EVA which form failed, since the
+# interpretation journal entry carrying the code is not resent to the model.
+CITATION_FEEDBACK_GUIDES = {
+    "invalid_citation_span_not_supplied":
+        "前回の引用は今回提示されていない原文片だった。提示されたquote_spansのIDだけから選ぶか、recallで取り直す。",
+    "invalid_citation_not_supplied":
+        "前回の引用は今回提示されていない資料だった。提示されたIDだけから選ぶか、recallで取り直す。",
+    "invalid_unknown_citation_span_id":
+        "前回の引用IDは提示されたquote_spansに無かった。IDをそのまま写す。",
+    "invalid_unknown_citation_id":
+        "前回の引用IDは提示された資料に無かった。提示IDをそのまま写す。",
+    "invalid_missing_citation_id":
+        "前回は引用IDが空だった。根拠にするなら提示IDと原文を、無ければ両方空にする。",
+    "invalid_quote_mismatch":
+        "前回のquoteは原文の部分文字列ではなかった。短くし、原文のまま写す。",
+    "invalid_ambiguous_quote":
+        "前回のquoteは原文の複数箇所に一致した。長くして一意にする。",
+    "invalid_citation_span_list":
+        "前回の引用ID一覧の形式が不正だった。主根拠を先頭に最大3件、重複と空要素なしで連記する。",
+    "invalid_empty_quote":
+        "前回はquoteが空だった。根拠にするなら短い原文を写す。",
+    "invalid_nonquotable_catalogue_id":
+        "目録IDは引用できない。sourcesの提示ID（またはquote_spansのID）を使う。",
+    "invalid_catalogue_id_not_sent":
+        "目録IDは引用できない。sourcesの提示ID（またはquote_spansのID）を使う。",
+    "source_changed":
+        "前回の引用先は提示後に変わっていた。recallで取り直してから引用する。",
+}
+
+
+def citation_feedback_guide(code):
+    return CITATION_FEEDBACK_GUIDES.get(
+        code,
+        "前回は引用を照合できなかった。提示された引用可能なIDと原文を照合し、不足ならrecall。")
+
+
 def criterion_acceptance(task):
     """Report whether a proposed task triple is supply-acceptable.
 
@@ -238,6 +321,12 @@ def completion_instructions(action, packet, comparing, attachment):
         lines.append("検索結果の原文で進展と不足を確認。")
         if packet["pending_search_review"].get("public_term_partition"):
             lines.append(PUBLIC_TERM_PARTITION_GUIDE)
+        guide = search_feedback_guide(packet["pending_search_review"])
+        if guide:
+            lines.append(guide)
+    if packet.get("citation_feedback"):
+        lines.append(citation_feedback_guide(
+            packet["citation_feedback"].get("code")))
     if packet.get("dataset_identity"):
         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
     if comparing:

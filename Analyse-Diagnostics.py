@@ -60,9 +60,13 @@ def aggregate_db(path, since=None):
         "search_matches": _counter(),
         "search_known_without_usable_excerpt_reason": _counter(),
         "search_truncated": _counter(),
+        "search_term_feedback_class": _counter(),
         "retrieval_assessment_status": _counter(),
         "interpretation_status": _counter(),
         "citation_code": _counter(),
+        "citation_rejection_code": _counter(),
+        "secondary_spans_bound_total": 0,
+        "primary_failed_secondary_bound": 0,
         "technical_failure_status": _counter(),
         "inference_failure_stage": _counter(),
         "inference_error": _counter(),
@@ -95,11 +99,30 @@ def aggregate_db(path, since=None):
                         if isinstance(item, dict):
                             out["search_known_without_usable_excerpt_reason"][
                                 item.get("reason")] += 1
+                    feedback = trace.get("term_feedback") or {}
+                    if feedback:
+                        if feedback.get("terms_seen_nowhere"):
+                            klass = "term_seen_nowhere"
+                        elif feedback.get("best_window_term_count", 0) < feedback.get("term_count", 0):
+                            klass = "terms_not_co_located"
+                        else:
+                            klass = "full_window_not_retrieved"
+                        out["search_term_feedback_class"][klass] += 1
             elif kind == "retrieval_assessment":
                 out["retrieval_assessment_status"][status] += 1
             elif kind == "interpretation":
                 out["interpretation_status"][status] += 1
                 out["citation_code"][entry.get("citation")] += 1
+                for rejection in entry.get("citation_rejections") or []:
+                    if isinstance(rejection, dict):
+                        out["citation_rejection_code"][rejection.get("code")] += 1
+                bound = entry.get("secondary_spans_bound") or 0
+                if isinstance(bound, int):
+                    out["secondary_spans_bound_total"] += bound
+                    if status == "unbound_proposal" and bound:
+                        # A later span would have bound; measures whether
+                        # primary promotion (not implemented) would matter.
+                        out["primary_failed_secondary_bound"] += 1
             elif kind in ("technical_failure", "format_failure"):
                 out["technical_failure_status"][status] += 1
                 for attempt in entry.get("diagnostics") or []:

@@ -2573,10 +2573,37 @@ async def _reason(app,row):
         # Keep compact locators in the re-decision input; all original spans stay in the journal.
         packet["pending_search_review"]["retrieved"]=[{k:r[k] for k in ("file","line","end_line")}
                                                       for r in latest_search.get("retrieved",[])]
-        if (row["seed"]["table"]=="research_followup" and latest_search.get("status")=="no_local_match"
+        if (latest_search.get("status")=="no_local_match"
                 and not evaluation_session(store,row)
                 and (partition:=(latest_search.get("search") or {}).get("public_term_partition"))):
             packet["pending_search_review"]["public_term_partition"]=partition
+        if latest_search.get("status") in {"no_local_match","duplicate_information"}:
+            # Zero-result receipt: which form of miss happened, in term
+            # indexes and reason codes only (no source text, no document
+            # IDs to confuse with quotable IDs), so the next plan can differ
+            # in the right way within the action budget.
+            trace=latest_search.get("search") or {}
+            review=packet["pending_search_review"]
+            review["search_matches"]=trace.get("matches") or latest_search.get("search_match_detail")
+            review["truncated"]=bool(trace.get("truncated"))
+            review["duplicate_windows"]=trace.get("duplicate_windows",0)
+            if trace.get("term_feedback"):
+                review["term_feedback"]=trace["term_feedback"]
+            if trace.get("comparison_missing_terms"):
+                review["comparison_missing_terms"]=trace["comparison_missing_terms"]
+            if trace.get("explicit_not_observed"):
+                review["explicit_not_observed"]=trace["explicit_not_observed"][:3]
+            reasons=[{k:item[k] for k in ("name","reason") if item.get(k)}
+                     for item in (trace.get("known_without_usable_excerpt") or [])[:4]
+                     if isinstance(item,dict)]
+            if reasons:
+                review["known_without_usable_excerpt"]=reasons
+    latest_interpretation=next((e for e in reversed(row["journal"])
+                                if e["kind"]=="interpretation"),None)
+    if latest_interpretation and latest_interpretation.get("status")=="unbound_proposal":
+        # The journal entry carrying the citation code is not resent;
+        # without this the model only learns "it failed", not which form.
+        packet["citation_feedback"]={"code":latest_interpretation.get("citation")}
     latest_attachment=next((k for k in reversed(list(attachment_refs(app,row))) if k.endswith("_1")),None)
     fresh_attachment=latest_attachment and latest_attachment not in row.get("reviewed_attachments",[])
     if fresh_attachment:
@@ -2693,6 +2720,11 @@ async def _reason(app,row):
         instructions+=citation_spans.GUIDE+(citation_spans.COMPARE if comparing else "")
     if (wire_packet.get("pending_search_review") or {}).get("public_term_partition"):
         instructions+=session_prompt.PUBLIC_TERM_PARTITION_GUIDE
+    instructions+=session_prompt.search_feedback_guide(
+        wire_packet.get("pending_search_review"))
+    if wire_packet.get("citation_feedback"):
+        instructions+=session_prompt.citation_feedback_guide(
+            wire_packet["citation_feedback"].get("code"))
     repair=_reason_format_repair(row)
     if span_registry is not None:
         repair=repair.replace("quoteは短い原文のまま。","")
@@ -2802,19 +2834,30 @@ async def _reason(app,row):
                 "entailment":"not_independently_evaluated"},("span_selected" if span_registry is not None else status),previous
     selected_spans=()
     corroborating=[]
+    citation_rejections=[]
+    secondary_spans_bound=0
     if plan["source"] or plan.get("quote"):
         try:
             if span_registry is None:
                 support,citation,citation_previous=bind(plan)
             else:
                 ids=citation_spans.selections(plan["source"])
-                # All primary-list items must validate before any can bind.
-                checked=[bind({"source":token}) for token in ids]
-                support,citation,citation_previous=checked[0]
-                corroborating=[item[0] for item in checked[1:]]
                 selected_spans=ids
+                # Primary span strict, corroborating spans best-effort:
+                # a bad corroborating ID no longer discards a bound
+                # primary, and a failed primary is never silently
+                # replaced by a later span.
+                primary,corroborating,citation_rejections,secondary_spans_bound=(
+                    citation_spans.bind_primary(
+                        ids,lambda token: bind({"source":token})))
+                if primary is not None:
+                    support,citation,citation_previous=primary
+                else:
+                    citation=citation_rejections[0]["code"]
         except CitationError as exc:
             citation=str(exc)
+            if span_registry is not None and not citation_rejections:
+                citation_rejections=[{"position":None,"code":citation}]
     grounded_status=("provisional_human_report" if support and support["ref"].get("origin")=="human_report"
                      else "scoped_confirmed_result_interpretation" if support and support["ref"].get("origin")=="categorical_observation_result"
                      else "provisional_recalled_memory" if support and support["ref"].get("origin")=="saved_memory"
@@ -2827,7 +2870,9 @@ async def _reason(app,row):
                model=model,provenance=support,citation=citation,citation_previous=citation_previous,
                submitted_citation={"source":plan["source"],"quote":plan.get("quote")},
                **({"selected_spans":list(selected_spans),
-                   "comparison_sources":[{"provenance":extra} for extra in corroborating]}
+                   "comparison_sources":[{"provenance":extra} for extra in corroborating],
+                   "citation_rejections":citation_rejections,
+                   "secondary_spans_bound":secondary_spans_bound}
                   if span_registry is not None else {}),
                diagnostics=diag,**candidate)
     if (design_pin is not None and "design_finding" in plan and row["seed"]["table"]==OUTCOME_RESEARCH

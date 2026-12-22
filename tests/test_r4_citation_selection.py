@@ -75,13 +75,13 @@ def test_public_research_selects_only_current_wire_spans(tmp_path, monkeypatch, 
             assert rows[-1]["sent_span_ids"]
             assert entry["submitted_citation"]["quote"] is None
             expected={"valid":"span_selected","three":"span_selected","bad_id":"invalid_unknown_citation_span_id",
-                      "mixed":"invalid_unknown_citation_span_id","abstain":"not_provided",
+                      "mixed":"span_selected","abstain":"not_provided",
                       "duplicate":"invalid_citation_span_list","empty_part":"invalid_citation_span_list",
                       "overlimit":"invalid_citation_span_list"}
             assert entry["citation"]==expected[selection]
             search=next(e for e in final["journal"] if e["kind"]=="retrieval_assessment")
             assert search["status"]=="no_new_information" and search["provenance"] is None
-            if selection in {"valid","three"}:
+            if selection in {"valid","three","mixed"}:
                 assert entry["status"]=="provisional_grounded"
                 assert entry["provenance"]["quote"]==quote
                 assert entry["provenance"]["ref"]["origin"]=="stored_public_research"
@@ -90,6 +90,13 @@ def test_public_research_selects_only_current_wire_spans(tmp_path, monkeypatch, 
                 if selection=="three":
                     assert rows[-1]["selected_spans"]==["O1.1","O2.1","O3.1"]
                     assert rows[-1]["additional_quotes"]==extras
+                if selection=="mixed":
+                    # A bad corroborating span no longer discards the bound
+                    # primary; the rejection is recorded instead.
+                    assert entry["citation_rejections"]==[
+                        {"position":2,"code":"invalid_unknown_citation_span_id"}]
+                    assert entry["secondary_spans_bound"]==1
+                    assert len(entry["comparison_sources"])==1
             else:
                 assert entry["status"]=="unbound_proposal" and entry["provenance"] is None
                 assert rows[-1]["selected_spans"]==[]

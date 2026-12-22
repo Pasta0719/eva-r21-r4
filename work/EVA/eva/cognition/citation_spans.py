@@ -76,3 +76,38 @@ def selections(value):
     if len(tokens) > MAX_PRIMARY_SPANS or any(not token for token in tokens) or len(set(tokens)) != len(tokens):
         raise CitationError("invalid_citation_span_list")
     return tokens
+
+
+def bind_primary(tokens, bind_one):
+    """Bind the primary span strictly; corroborating spans are best-effort.
+
+    The first token is the declared primary evidence (主根拠) and must bind
+    exactly as before -- it is never replaced by a later span, because that
+    would repair the meaning of the proposal. A corroborating span that
+    fails no longer invalidates a bound primary; its rejection code is
+    returned for the journal instead. When the primary fails, later spans
+    are still checked and counted (diagnostics only, never promoted), so
+    aggregation can tell whether promotion would have mattered.
+
+    bind_one(token) returns the caller's bound tuple or raises
+    CitationError. Returns (primary_or_None, corroborating, rejections,
+    secondary_bound_count); rejections carry list positions and codes only.
+    """
+    primary = None
+    corroborating = []
+    rejections = []
+    secondary_bound = 0
+    try:
+        primary = bind_one(tokens[0])
+    except CitationError as exc:
+        rejections.append({"position": 0, "code": str(exc)})
+    for position, token in enumerate(tokens[1:], 1):
+        try:
+            item = bind_one(token)
+        except CitationError as exc:
+            rejections.append({"position": position, "code": str(exc)})
+            continue
+        secondary_bound += 1
+        if primary is not None:
+            corroborating.append(item[0])
+    return primary, corroborating, rejections, secondary_bound
