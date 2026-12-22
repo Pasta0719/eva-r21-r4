@@ -9,18 +9,30 @@ the DB.
 
 Usage:
     python Analyse-Diagnostics.py <eva.db> [--jsonl r4-citation-diagnostics.jsonl]
-                                  [--since 2026-12-23] [--out report.json]
+                                  [--since 2026-12-23] [--dsl] [--out report.json]
 
 Output is JSON with reason-code distributions for retrieval traces,
 citation binding, retrieval assessment, inference budget failures, and
 learning-task criterion acceptance. Counts are cumulative over the DB;
 use --since (ISO date/datetime, compared against each entry's "at") to
 limit the window.
+
+With --dsl, a "dsl" section is added: retrospective DSL expression-limit
+measurement over existing records only (learning_results,
+evolution_candidates, experiments, skills, genomes, operational).
+Episodes are classified into the rejection taxonomy as far as the
+stored fields allow; anything the records cannot separate is reported
+in an explicit *_unseparated / unclassifiable bucket rather than
+guessed. Compression opportunity (repeated exact/structure subtrees,
+MDL-style node saving) is computed from stored skill ASTs. This is
+measurement only: it reads a stopped DB, imports no eva package, and
+feeds nothing back into learning, evaluation, or adoption.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import sqlite3
 import sys
@@ -135,15 +147,443 @@ def aggregate_jsonl(path):
             for k, v in out.items()}
 
 
+# ---------------------------------------------------------------------------
+# DSL expression-limit retrospective measurement (stage 0, read-only).
+# Taxonomy categories follow the measurement design; buckets suffixed
+# _unseparated / unclassifiable mean the stored record cannot distinguish
+# the underlying causes, which is itself the stage-0 finding.
+# ---------------------------------------------------------------------------
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False,
+                      allow_nan=False, separators=(",", ":"))
+
+
+def _digest(value):
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def _table_rows(con, table):
+    try:
+        rows = con.execute(f"SELECT id, body, updated FROM {table}").fetchall()
+    except sqlite3.Error:
+        return None
+    out = []
+    for row_id, body, updated in rows:
+        try:
+            parsed = json.loads(body)
+        except (TypeError, ValueError):
+            parsed = None
+        out.append((row_id, parsed if isinstance(parsed, dict) else None, updated))
+    return out
+
+
+def _classify_episode(row):
+    """learning_results row -> (category, detail). Deterministic, no guessing."""
+    status = row.get("status")
+    reason = row.get("reason")
+    if status == "adopted":
+        return "adopted", None
+    if status in ("abstained", "interrupted"):
+        return "interrupted", reason
+    if status == "validated":
+        # Written before adoption commit; a surviving row means the
+        # adoption transaction did not complete.
+        return "interrupted", "validated_not_adopted"
+    if status != "rejected":
+        return "unclassifiable_unknown_status", status
+    if reason == "already_covered_by_inherited_skill":
+        return "already_covered", None
+    if isinstance(reason, str) and reason.startswith("independent_recipe_"):
+        return "recipe_ineligible", reason
+    if reason == "no_new_training_candidate":
+        # Synthesis returned nothing new; budget vs generator vs
+        # expression cannot be separated from this record.
+        return "search_no_fit", "previously_rejected_no_new_candidate_unseparated"
+    if reason:
+        return "rejected_other_reason", reason
+    score = row.get("holdout_score")
+    if score is None:
+        return "unclassifiable_missing_score", None
+    if isinstance(score, (int, float)) and score > 0:
+        # A candidate existed and scored; holdout failure vs regression
+        # failure is not separated in learning_results.
+        return "holdout_or_regression_unseparated", None
+    # holdout_score == 0: no candidate at all, or a candidate that
+    # scored zero. Search failure and generalisation failure coincide.
+    return "rejected_zero_unseparated", None
+
+
+def _classify_candidate(row):
+    status = row.get("status")
+    measured = row.get("measured_results")
+    if status == "adopted":
+        return "adopted", None
+    if status in ("interrupted", "rolled_back", "evaluated"):
+        return "interrupted", status
+    if status != "rejected":
+        return "unclassifiable_unknown_status", status
+    if not isinstance(measured, dict) or "passed" not in measured:
+        return "unclassifiable_missing_measured", None
+    if measured.get("passed"):
+        # Passed holdout yet rejected: regression preservation failed.
+        return "regression_rejected", None
+    return "holdout_rejected", ("error" if measured.get("error") else None)
+
+
+def _classify_experiment_error(error):
+    if not error:
+        return "no_error"
+    text = str(error)
+    if "上限" in text:
+        return "resource_limit"
+    if any(mark in text for mark in ("許可されない", "無効な命令", "型不一致", "無効な引数")):
+        # Free-text validation failure; subcode (unknown_op etc.) is not
+        # recoverable retrospectively.
+        return "validate_rejected_subcode_unknown"
+    if any(mark in text for mark in ("ZeroDivisionError", "StatisticsError",
+                                      "IndexError", "math domain", "OverflowError")):
+        return "runtime_error"
+    return "other_error"
+
+
+def _node_count(ast):
+    if not isinstance(ast, dict):
+        return 0
+    return 1 + sum(_node_count(child) for child in ast.get("args") or [])
+
+
+def _structure(ast):
+    return [ast.get("op"), ast.get("type"),
+            [_structure(child) for child in ast.get("args") or []]]
+
+
+def _subtrees(ast, path=()):
+    yield path, ast
+    for index, child in enumerate(ast.get("args") or []):
+        yield from _subtrees(child, path + (index,))
+
+
+def _free_locals(ast, bound=frozenset()):
+    """item/acc references not bound by a map/fold inside this subtree.
+
+    A subtree containing its own map/fold binder is extractable as a
+    whole; only references to an enclosing binder block extraction.
+    """
+    op = ast.get("op")
+    if op in ("item", "acc"):
+        return set() if op in bound else {op}
+    args = ast.get("args") or []
+    found = set()
+    for index, child in enumerate(args):
+        inner = bound
+        if op == "map" and index == 1:
+            inner = bound | {"item"}
+        elif op == "fold" and index == 2:
+            inner = bound | {"item", "acc"}
+        found |= _free_locals(child, inner)
+    return found
+
+
+def _const_leaves(ast):
+    count = 1 if ast.get("op") == "const" else 0
+    return count + sum(_const_leaves(child) for child in ast.get("args") or [])
+
+
+def _patterns(skills, key_fn, *, exact):
+    """Repeated extractable subtrees with MDL-style net node saving."""
+    occurrences = collections.defaultdict(list)
+    for skill_id in sorted(skills):
+        program = skills[skill_id].get("executable_representation") or {}
+        ast = program.get("ast")
+        if not isinstance(ast, dict):
+            continue
+        for path, subtree in _subtrees(ast):
+            if _node_count(subtree) >= 3 and not _free_locals(subtree):
+                occurrences[key_fn(subtree)].append((skill_id, path, subtree))
+    patterns = []
+    for pattern_hash, hits in occurrences.items():
+        if len(hits) < 2:
+            continue
+        size = _node_count(hits[0][2])
+        distinct = {skill_id for skill_id, _, _ in hits}
+        if len(distinct) == 1 and len(hits) < 3:
+            continue
+        saving = len(hits) * (size - 1) - size
+        if saving <= 0:
+            continue
+        patterns.append({
+            "pattern_hash": pattern_hash,
+            "pattern_structure": _structure(hits[0][2]),
+            "pattern_nodes": size,
+            "occurrences": len(hits),
+            "distinct_skills": len(distinct),
+            "distinct_tasks": len({skills[s].get("task") for s in distinct}),
+            "net_saving_nodes": saving,
+            "output_type": hits[0][2].get("type"),
+            "const_leaves": _const_leaves(hits[0][2]),
+            "declared_effects": [],
+            "_hits": [(s, p) for s, p, _ in hits],
+        })
+    patterns.sort(key=lambda r: (-r["net_saving_nodes"], r["pattern_hash"]))
+    return patterns
+
+
+def _greedy_saving(patterns):
+    """Simultaneously realisable saving: largest first, drop overlaps."""
+    claimed = collections.defaultdict(list)  # skill_id -> [path, ...]
+    total = 0
+    used = 0
+    for pattern in patterns:
+        kept = []
+        for skill_id, path in pattern["_hits"]:
+            overlap = any(path[:len(other)] == other or other[:len(path)] == path
+                           for other in claimed[skill_id])
+            if not overlap:
+                kept.append((skill_id, path))
+        saving = len(kept) * (pattern["pattern_nodes"] - 1) - pattern["pattern_nodes"]
+        if kept and saving > 0:
+            total += saving
+            used += 1
+            for skill_id, path in kept:
+                claimed[skill_id].append(path)
+    return total, used
+
+
+def _compression(skills, basis):
+    corpus_nodes = 0
+    corpus_bytes = 0
+    call_sites = _counter()
+    op_counts = _counter()
+    node_sizes = []
+    for skill_id in sorted(skills):
+        program = skills[skill_id].get("executable_representation") or {}
+        ast = program.get("ast")
+        if not isinstance(ast, dict):
+            continue
+        size = _node_count(ast)
+        corpus_nodes += size
+        node_sizes.append(size)
+        try:
+            corpus_bytes += len(_canonical(program).encode())
+        except (TypeError, ValueError):
+            pass
+        for _, subtree in _subtrees(ast):
+            op_counts[subtree.get("op")] += 1
+            if subtree.get("op") == "call":
+                call_sites[subtree.get("skill")] += 1
+    exact = _patterns(skills, _digest, exact=True)
+    structural = _patterns(skills, lambda a: _digest(_structure(a)), exact=False)
+    greedy_total, greedy_used = _greedy_saving(exact)
+    for pattern in exact + structural:
+        pattern.pop("_hits", None)
+    return {
+        "basis": basis,
+        "skill_count": len(node_sizes),
+        "corpus_nodes": corpus_nodes,
+        "corpus_bytes": corpus_bytes,
+        "skill_nodes_max": max(node_sizes) if node_sizes else 0,
+        "skill_nodes_mean": (round(sum(node_sizes) / len(node_sizes), 2)
+                             if node_sizes else 0),
+        "op_counts": dict(op_counts),
+        "call_sites_in_corpus": dict(call_sites),
+        "exact_patterns_top": exact[:20],
+        "exact_patterns_total": len(exact),
+        "greedy_simultaneous_saving_nodes": greedy_total,
+        "greedy_patterns_used": greedy_used,
+        "greedy_saving_ratio": (round(greedy_total / corpus_nodes, 4)
+                                if corpus_nodes else 0),
+        "structure_patterns_top": structural[:20],
+        "structure_patterns_total": len(structural),
+        "note": ("structure patterns abstract constants away; with "
+                 "single-argument call they are demand signals for "
+                 "parameterised macros, not directly extractable savings"),
+    }
+
+
+def _field_presence(rows, fields):
+    total = len(rows)
+    return {field: {"present": sum(1 for r in rows if r.get(field) is not None),
+                    "total": total,
+                    "missing_rate": (round(1 - sum(1 for r in rows
+                                                   if r.get(field) is not None) / total, 4)
+                                     if total else None)}
+            for field in fields}
+
+
+def aggregate_dsl(path, since=None):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        tables = {name: _table_rows(con, name) for name in (
+            "learning_results", "evolution_candidates", "experiments",
+            "skills", "genomes", "operational", "improvement_methods")}
+    finally:
+        con.close()
+
+    def rows_of(name):
+        return [row for _, row, _ in (tables[name] or []) if row is not None]
+
+    episodes = rows_of("learning_results")
+    if since:
+        episodes = [r for r in episodes
+                    if str(r.get("recorded_at") or "") >= since]
+    episode_outcome = _counter()
+    episode_detail = _counter()
+    attempts_at_budget = 0
+    for row in episodes:
+        category, detail = _classify_episode(row)
+        episode_outcome[category] += 1
+        if detail:
+            episode_detail[f"{category}:{detail}"] += 1
+        if isinstance(row.get("attempts"), (int, float)) and row["attempts"] >= 40:
+            attempts_at_budget += 1
+    classifiable = sum(n for c, n in episode_outcome.items()
+                       if not c.endswith("_unseparated")
+                       and not c.startswith("unclassifiable"))
+    # Categories that would prove an expression limit if present.
+    proof_categories = ("validate_rejected", "resource_limit",
+                        "search_budget_exhausted")
+    proof_episodes = sum(episode_outcome[c] for c in proof_categories)
+
+    candidates = rows_of("evolution_candidates")
+    candidate_outcome = _counter()
+    candidate_detail = _counter()
+    for row in candidates:
+        category, detail = _classify_candidate(row)
+        candidate_outcome[category] += 1
+        if detail:
+            candidate_detail[f"{category}:{detail}"] += 1
+
+    experiments = rows_of("experiments")
+    experiment_errors = _counter()
+    experiment_passed = _counter()
+    for row in experiments:
+        experiment_errors[_classify_experiment_error(row.get("error"))] += 1
+        experiment_passed[bool(row.get("passed"))] += 1
+
+    operational = rows_of("operational")
+    operational_kind = _counter()
+    operational_status = _counter()
+    for row in operational:
+        operational_kind[row.get("kind") or "<none>"] += 1
+        if row.get("status"):
+            operational_status[row["status"]] += 1
+
+    all_skills = {row.get("id") or row_id: row
+                  for row_id, row, _ in (tables["skills"] or []) if row}
+    genomes = rows_of("genomes")
+    inherited_ids = None
+    generation = None
+    for genome in genomes:
+        gen = genome.get("generation")
+        if isinstance(gen, (int, float)) and (generation is None or gen > generation):
+            generation = gen
+            inherited_ids = genome.get("inherited_skill_ids")
+    if inherited_ids:
+        corpus = {sid: all_skills[sid] for sid in inherited_ids if sid in all_skills}
+        basis = f"inherited skills of max generation genome ({generation})"
+        if not corpus:
+            corpus, basis = all_skills, "all skills (inherited ids not in skills table)"
+    else:
+        corpus, basis = all_skills, "all skills (no genome inherited list found)"
+    compression = _compression(corpus, basis)
+    compression["skills_table_total"] = len(all_skills)
+    compression["genome_generation_max"] = generation
+
+    return {
+        "schema": "eva-dsl-retro/1",
+        "tables_present": {name: rows is not None
+                           for name, rows in tables.items()},
+        "episodes": {
+            "total": len(episodes),
+            "outcome": dict(episode_outcome),
+            "detail": dict(episode_detail),
+            "attempts_at_or_over_budget_40": attempts_at_budget,
+            "classifiable": classifiable,
+            "classifiable_rate": (round(classifiable / len(episodes), 4)
+                                  if episodes else None),
+            "expression_proof_episodes": proof_episodes,
+            "note": ("search_no_fit here still mixes budget, generator "
+                     "and expression causes; rejected_zero_unseparated "
+                     "mixes search failure with zero-score candidates"),
+        },
+        "candidates": {
+            "total": len(candidates),
+            "outcome": dict(candidate_outcome),
+            "detail": dict(candidate_detail),
+        },
+        "experiments": {
+            "total": len(experiments),
+            "error_class": dict(experiment_errors),
+            "passed": {str(k): v for k, v in experiment_passed.items()},
+        },
+        "operational": {
+            "total": len(operational),
+            "kind_top": dict(operational_kind.most_common(20)),
+            "status": dict(operational_status),
+            "training_no_fit": operational_status.get("training_no_fit", 0),
+        },
+        "compression": compression,
+        "missingness": {
+            "learning_results": _field_presence(
+                episodes, ("status", "reason", "attempts", "holdout_score",
+                           "used_skills", "recorded_at")),
+            "evolution_candidates": _field_presence(
+                candidates, ("status", "measured_results", "proposed_structure",
+                             "target_capability")),
+            "experiments": _field_presence(
+                experiments, ("passed", "score", "steps", "error")),
+            "skills": _field_presence(
+                list(all_skills.values()),
+                ("executable_representation", "dependencies", "task",
+                 "generation_acquired")),
+        },
+        "thresholds": {
+            "trigger_a_proven_expression_limit": {
+                "evaluable": False,
+                "reason": "no validation subcodes are stored retrospectively",
+                "observed_proof_episodes": proof_episodes,
+            },
+            "trigger_b_search_failure_after_ablation": {
+                "evaluable": False,
+                "reason": "no budget/generator ablation records exist yet",
+                "search_no_fit_episodes": episode_outcome.get("search_no_fit", 0),
+                "rejected_zero_unseparated": episode_outcome.get(
+                    "rejected_zero_unseparated", 0),
+            },
+            "trigger_c_compression": {
+                "evaluable": True,
+                "single_snapshot_only": True,
+                "best_pattern_saving_nodes": (
+                    compression["exact_patterns_top"][0]["net_saving_nodes"]
+                    if compression["exact_patterns_top"] else 0),
+                "greedy_saving_ratio": compression["greedy_saving_ratio"],
+                "thresholds": {"pattern_nodes": 30, "ratio": 0.15,
+                               "persistence_generations": 2},
+            },
+            "trigger_d_task_form": {
+                "evaluable": False,
+                "reason": ("task-form rejection is not stored in the "
+                           "learning DB; see learning_task_acceptance "
+                           "in the session section"),
+            },
+        },
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("db", help="path to a stopped profile's SQLite store")
     parser.add_argument("--jsonl", help="optional r4-citation-diagnostics.jsonl")
     parser.add_argument("--since", help="only count journal entries at/after this ISO timestamp")
+    parser.add_argument("--dsl", action="store_true",
+                        help="add retrospective DSL expression-limit measurement")
     parser.add_argument("--out", help="write JSON report here instead of stdout")
     args = parser.parse_args(argv)
 
     report = {"db": aggregate_db(args.db, since=args.since)}
+    if args.dsl:
+        report["dsl"] = aggregate_dsl(args.db, since=args.since)
     if args.jsonl:
         report["citation_jsonl"] = aggregate_jsonl(args.jsonl)
     text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True,
