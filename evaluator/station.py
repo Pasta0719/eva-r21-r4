@@ -58,24 +58,25 @@ def authority(root):
 def approved(root,g,row,exposure,tmp):
     # Each template and each separate record must already be pinned by the independent authority.
     # Dynamic capture requires explicit delegation; never replace a static inventory pin.
+    # Uniqueness is per semantic kind (reference): several pinned policies may
+    # authorize the same meaning, and the first one wins; two different
+    # meanings matching one request remain ambiguous and are refused.
     results=[]
+    seen_references=set()
     records=root/"records"
     private(records)
     for ref in g["policies"]:
         policy,pin=exact(records,ref)
         generated=policy["format"]=="eva-generated-domain/1"
         if generated:
-            if results:
-                from daily_material_author import REFERENCES
-                if (REFERENCES[policy["reference"]]==tuple(row["task"][k] for k in ("criterion","input_type","output_type"))
-                    and row["task"]["operation"] in policy["operations"] and set(row["sources"])<=set(policy["approved_sources"])):
-                    raise ValueError("no_unique_authorized_method")
-                continue
-            from daily_evaluation_supply import generate_domain
+            from daily_evaluation_supply import generate_domain,matching_reference
+            reference=matching_reference(policy,row)
+            if reference is None or reference in seen_references:continue
             policy=generate_domain(policy,row,records,tmp)
             if policy is None:continue
         if any(policy[k]!=row["task"][k] for k in ("dataset","criterion","input_type","output_type")):continue
         if sorted(set(policy["research_sources"]))!=row["sources"]:continue
+        if policy.get("reference") is not None and policy["reference"] in seen_references:continue
         if results:raise ValueError("no_unique_authorized_method")
         path=records/ref["file"]
         if policy["exposure_inventory"]=="stopped-wire/1":
@@ -107,6 +108,7 @@ def approved(root,g,row,exposure,tmp):
                 blind.append([v,reference(v,policy["reference"])])
             receipt["comparison"]=blind
         results.append((item,receipt,ref["sha256"]))
+        if policy.get("reference") is not None:seen_references.add(policy["reference"])
     if len(results)!=1:raise ValueError("no_unique_authorized_method")
     return results[0]
 

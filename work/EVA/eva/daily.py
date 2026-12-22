@@ -14,7 +14,8 @@ import psutil
 
 from .kernel import CognitiveEvent, digest, now, uid
 from .research import SENTENCE
-from .research.public_lane import PROVIDERS, material_id, provider_state, publish, read, source_url
+from .research.public_lane import (DEFAULT_PROVIDERS, DEFAULT_WEB_FRONTEND, PROVIDERS,
+                                   material_id, provider_state, publish, read, source_url)
 
 LAMQ = "daily-lamq"
 URL = "http://127.0.0.1:8000/v1"
@@ -75,6 +76,32 @@ def profile(directory):
     publish(marker, {"format": "eva-daily/1"})
 
 
+def resolve_input_channels(public_providers=None, web_frontend=None):
+    """Resolve the public input channels for a daily start.
+
+    No explicit provider list means every channel is open (Crossref,
+    Wikipedia, arXiv and general Web search); an explicit list is the
+    owner's narrowing and wins as-is. Web search defaults to the approved
+    Wiby frontend when none is named. This only resolves configuration:
+    whether anything is fetched still depends on the public-research
+    permission, and queries are derived from public material only.
+    """
+    providers = tuple(dict.fromkeys(public_providers or DEFAULT_PROVIDERS))
+    if any(name not in PROVIDERS for name in providers):
+        raise ValueError("許可されていない公開資料の提供元です。")
+    if "Web" in providers:
+        if len(providers) == 1:
+            raise ValueError("Web検索は検索語の出典として既存の公開資料提供元を一つ併用してください。")
+        frontend = web_frontend or DEFAULT_WEB_FRONTEND
+        from .research.browser_web import search_url
+        search_url(frontend, "configuration check")
+    elif web_frontend is not None:
+        raise ValueError("Web検索を有効にせず検索先を指定することはできません。")
+    else:
+        frontend = None
+    return providers, frontend
+
+
 class Daily:
     def __init__(self, directory, *, authorize_public=False, evaluation_inbox=None, evaluation_signer=None,
                  public_providers=None, fresh_profile=False, protected_training_inbox=None, web_frontend=None,
@@ -83,19 +110,10 @@ class Daily:
         self.public = self.directory / "public"
         self.public.mkdir(exist_ok=True)
         self.authorize_public = authorize_public
-        self.public_providers = tuple(dict.fromkeys(public_providers or ["Crossref"]))
-        if any(name not in PROVIDERS for name in self.public_providers):
-            raise ValueError("許可されていない公開資料の提供元です。")
-        self.web_frontend = web_frontend
+        self.public_providers, self.web_frontend = resolve_input_channels(
+            public_providers, web_frontend)
         from .research.jma_dialogue import ForecastReader
         self.dialogue_forecast = ForecastReader()
-        if "Web" in self.public_providers:
-            from .research.browser_web import search_url
-            search_url(web_frontend, "configuration check")
-            if len(self.public_providers) == 1:
-                raise ValueError("Web試験は検索語の出典として既存の公開資料提供元を一つ併用してください。")
-        elif web_frontend is not None:
-            raise ValueError("Web試験を有効にせず検索先を指定することはできません。")
         self.instance = uid()
         self.epoch = None
         self.worker = None
@@ -347,8 +365,16 @@ class Daily:
             await asyncio.sleep(2)
 
     async def material_inbox(self, app):
-        from .cognition.independent_material import REQUEST, refresh, visible_examples
+        from .cognition.independent_material import REQUEST, hold_expired, refresh, visible_examples
         while not app.closed:
+            # Waiting past the limit becomes held, never an unbounded wait;
+            # the request stays pending so late supply can still revive it.
+            try:
+                hold_expired(app)
+            except Exception as exc:
+                app.store.put("operational", "daily-evaluation-ingress",
+                              {"at": now(), "status": "unavailable",
+                               "reason": type(exc).__name__})
             if self.inbox is not None:
                 try:
                     await self.inbox.poll(app, self.directory / "evaluation-material")

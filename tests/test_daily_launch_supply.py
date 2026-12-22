@@ -54,6 +54,12 @@ def model_fixture(request, task):
         ref = next(iter(packet.get("sources", [])), {})
         action = ("learn" if "learn" in menu else "prepare_learning"
                   if "prepare_learning" in menu and ref else "wait")
+        if packet.get("budget_phase") == "select":
+            # Split budget protocol: selection returns the action only;
+            # the completion call then carries the full assessment.
+            result = {"action": action}
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": json.dumps(result, ensure_ascii=False)}, "finish_reason": "stop"}]})
         result = {
             "action": action, "goal": "観測地点の表記を検証する", "hypothesis": "地点表記を統一できる",
             "source": ref.get("id", "") if action == "prepare_learning" else "",

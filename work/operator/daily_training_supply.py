@@ -83,7 +83,12 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
         if not isinstance(ident,str) or not HEX.fullmatch(ident):
             continue
         scope=digest(row)
-        reason="review_required"
+        # Record definitive non-acceptance distinctly from a transient
+        # shortage of reviewed material, so the pending ledger shows why.
+        from daily_evaluation_supply import supply_reason
+        reason=("criterion_triple_outside_approved_references"
+                if supply_reason(row)=="criterion_triple_outside_approved_references"
+                else "review_required")
         try:
             if (not row["sources"] or not all(HEX.fullmatch(k) for k in row["sources"])
                 or ident!=digest([row["session"],row["task"],row["sources"],"protected_training/1"])):

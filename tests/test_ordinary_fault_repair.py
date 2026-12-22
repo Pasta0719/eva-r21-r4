@@ -8,6 +8,9 @@ def test_ordinary_tick_saves_fault_and_resumes_analysis_after_restart(tmp_path, 
     async def run():
         database, lab = tmp_path / "eva.sqlite", tmp_path / "lab"
         app = EVA(database, lab)
+        # Isolate from host resource pressure, like the daily fixtures:
+        # at pressure >= .98 the tick defers background sessions entirely.
+        app.resources.pressure = lambda *_: .1
         secret = "private-run-input-sentinel"
 
         def fail(*args, **kwargs):
@@ -31,6 +34,7 @@ def test_ordinary_tick_saves_fault_and_resumes_analysis_after_restart(tmp_path, 
             await app.close()
 
         app = EVA(database, lab)
+        app.resources.pressure = lambda *_: .1
         try:
             requests = []
 

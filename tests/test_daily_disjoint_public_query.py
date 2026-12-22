@@ -43,7 +43,9 @@ def test_daily_replans_only_after_observed_term_partition(tmp_path,case):
             pending=pkt.get("pending_search_review") or {}
             hint=pending.get("public_term_partition")
             if pkt.get("budget_phase")=="select":
-                result={"action":"recall" if hint else "defer"}
+                # Mirror the completion choice below: first turn recalls the
+                # original terms, a partition hint recalls scoped, else defer.
+                result={"action":"recall" if not seen or hint else "defer"}
             else:
                 result=assessment("wait")
                 if pkt.get("citation_mode"):

@@ -8,7 +8,7 @@ import stat
 from uuid import UUID
 
 from eva.cognition.daily_training_nomination import KIND
-from eva.cognition.independent_material import REQUEST
+from eva.cognition.independent_material import HELD_REASON, PENDING_REASON, REQUEST
 from eva.cognition.research_origin import source
 from eva.dsl import validate
 from eva.kernel import canonical, digest
@@ -108,7 +108,8 @@ def export(database, request_id, *, exclusive):
                 or request.get("id") != request_id or request.get("identity") != owner
                 or request.get("status") != "pending_independent_material"
                 or request.get("resume_when") != "protected_assessment"
-                or session.get("state") != "waiting" or session.get("reason") != "pending_independent_material"
+                or session.get("state") != "waiting"
+                or session.get("reason") not in (PENDING_REASON, HELD_REASON)
                 or session.get("independent_request") != request_id
                 or not request.get("sources") or not all(source(store, k) for k in request["sources"])
                 or (row.get("owner"), row.get("parent"), row.get("epoch"), row.get("inventory"))

@@ -14,7 +14,7 @@ from ..kernel import canonical, digest, now
 from ..learning import Task, input_signature, select_strategy, synthesize
 from ..perception.example_manifest import parse_table, unique
 from ..research.public_lane import publish
-from .independent_material import REQUEST
+from .independent_material import HELD_REASON, PENDING_REASON, REQUEST, hold_expired
 from .research_origin import source
 
 DOMAIN = b"eva-daily:training-offer/1\0"
@@ -98,7 +98,8 @@ class TrainingInbox:
         if (s.get("operational", REQUEST + ":" + request["id"]) != request
                 or s.identity()["id"] != request["identity"]
                 or s.get("operational", "daily-protected-training-authority", {}).get("signer") != self.signer
-                or session.get("state") != "waiting" or session.get("reason") != "pending_independent_material"
+                or session.get("state") != "waiting"
+                or session.get("reason") not in (PENDING_REASON, HELD_REASON)
                 or session.get("independent_request") != request["id"]
                 or not request["sources"] or not all(source(s, k) for k in request["sources"])):
             raise ValueError("training_request_changed")
@@ -113,7 +114,9 @@ class TrainingInbox:
         from .session import record, save
         status = result["status"]
         session = store.get("operational", request["session"], {})
-        if (session.get("state") == "waiting" and session.get("reason") == "pending_independent_material"
+        # A held session resumes on late arrival exactly like a waiting one.
+        if (session.get("state") == "waiting"
+                and session.get("reason") in (PENDING_REASON, HELD_REASON)
                 and session.get("independent_request") == request["id"]):
             store.put("operational", REQUEST + ":" + request["id"], {**request, "status": status})
             session = record(store, session, "protected_training", status=status, request=request["id"])
@@ -133,6 +136,10 @@ class TrainingInbox:
 
     async def poll(self, app, output):
         """At most one new fit per poll; no later labels can enter through this inlet."""
+        try:
+            hold_expired(app)
+        except Exception:
+            pass  # Holding must never block a late training offer.
         s = app.store
         for row in self._pending(s):
             ident = row.get("id")

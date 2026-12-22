@@ -22,9 +22,12 @@ Design contract (EVA_信号アダプタ設計.md, spec section 11 stage 1):
   away. The curiosity/combination channel has a reserved admission
   quota and is exempt from yield-based adjustment.
 
-This module is pure: callers pass plain dict rows (as stored in the
-SQLite JSON tables) and receive plain dicts. Persistence and session
-admission live in the integration hooks (see INTEGRATION.md).
+Signal computation is pure: callers pass plain dict rows (as stored in
+the SQLite JSON tables) and receive plain dicts. The admission/outcome
+helpers at the end operate on a store-like protocol (get/put/rows) with
+session creation injected by the caller, so the firing circuit can be
+tested without importing the full session machinery; the actual session
+seed is admitted through the ordinary ``session.new()`` path.
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
@@ -48,11 +52,12 @@ except ImportError:  # Standalone draft/tests: identical definitions.
 
 
 SCHEMA_VERSION = 1
-# Shadow introduction (stage 0): scans record candidates and summaries
-# only. There is deliberately no admission/firing caller in this stage;
-# enabling admission is a later operator decision based on shadow
-# evidence, never a switch EVA can flip itself.
-MODE = "shadow"
+# Live admission (stage 1): scans record candidates, and the ordinary
+# admission path (session._admit, after human inquiries and local public
+# evidence, before center._seed) may fire at most one signal session per
+# cooldown. EVA cannot flip this itself; it is an operator mechanism
+# decision recorded in code.
+MODE = "live"
 SEED_TABLE = "signal_candidate"
 CANDIDATE_KIND = "signal_candidate"
 STATE_KIND = "signal_adapter_state"
@@ -619,7 +624,7 @@ def _combination_candidates(skills: dict) -> list[dict]:
 
 def scan(sessions, skills=None, interests=None, claims=None, *,
          moment=None, config: Config = Config(),
-         known_candidate_ids=frozenset()) -> dict:
+         known_candidate_ids=frozenset(), mode=None) -> dict:
     """One deterministic scan. Returns new candidates plus a summary
     record (the summary is evidence even when nothing fires)."""
     moment = moment or datetime.now(timezone.utc)
@@ -638,7 +643,7 @@ def scan(sessions, skills=None, interests=None, claims=None, *,
                 if e["outcome"] == "infra_failure"
                 and _in_window(e["at"], start, moment))
     summary = {
-        "kind": SCAN_KIND, "mode": MODE, "status": "ok",
+        "kind": SCAN_KIND, "mode": mode or MODE, "status": "ok",
         "schema_version": SCHEMA_VERSION,
         "at": moment.isoformat(), "config_version": config.version,
         "sessions_scanned": len(normalised),
@@ -682,6 +687,10 @@ def seed_for(candidate: dict) -> dict:
         "depth": 0,
         "signal_type": candidate["signal_type"],
         "cluster_key": candidate["cluster_key"],
+        "signal_candidate_id": candidate["id"],
+        # Exploration track: experience-derived attention, never a
+        # research-linked origin. No origin_source_ids (see docstring).
+        "track": "exploration",
     }
 
 
@@ -795,3 +804,200 @@ def adapt_thresholds(config: Config, outcomes: list[dict]):
                 "outcomes_considered": len(recent), "at": now(),
             })
     return replace(config, multipliers=multipliers), changes
+
+
+# --- Presentation to EVA -------------------------------------------------
+# The fired session is a presentation, not an order. EVA is the subject
+# who knows the options and chooses: take it up, choose another action,
+# or decline. Producing no candidate is a normal recorded outcome, and
+# declaring the signal a false positive is EVA's explicit judgement.
+
+SIGNAL_GUIDE = (
+    "signal_contextは、自分の構造化ログの集計（決定論的計算、結論ではない）から"
+    "提示された研究対象の候補であり、命令ではない。根幹理念「人を助け、ともに歩む」"
+    "に照らして、取り組むか、recall等で根拠を集めるか、別の行動を選ぶか、"
+    "wait/finish/switchで断るかを自分で選べる。学習課題などの候補を出すことは"
+    "必須ではなく、出さないことも正常な成果として記録される。集計が誤検知だと"
+    "判断する場合はsignal_reviewにfalse_positiveと申告できる（申告しない限り"
+    "誤検知とは記録されない）。信号由来の対象は探索トラックであり、来歴を"
+    "捏造しないため独立資料要求や能力採用には直接接続しない。根拠が必要なら"
+    "recallで自分の記録・資料を引くこと。"
+)
+
+
+def is_signal_seed(seed) -> bool:
+    return isinstance(seed, dict) and seed.get("table") == SEED_TABLE
+
+
+def presentation(seed: dict) -> dict:
+    """Packet projection for a signal session: what this is, where it
+    came from, and that EVA may choose or decline it."""
+    return {
+        "track": "exploration",
+        "signal_type": seed.get("signal_type"),
+        "cluster_key": seed.get("cluster_key"),
+        "candidate_id": seed.get("signal_candidate_id") or seed.get("record"),
+        "provenance": "own_structured_logs_not_a_public_source",
+        "independent_material_request": "not_connected_exploration_only",
+        "choice": SIGNAL_GUIDE,
+    }
+
+
+# --- Live admission / outcome wiring (store-protocol helpers) ------------
+# session.py injects create_session=lambda seed: new(app, seed), so the
+# seed enters through the ordinary session admission path (same budgets,
+# priority selection, citation gates). Nothing here bypasses those.
+
+STATE_ID = "signal-adapter-state"
+
+
+def _store_context(store, name):
+    factory = getattr(store, name, None)
+    return factory() if callable(factory) else nullcontext()
+
+
+def _load_state(store) -> dict:
+    state = store.get("operational", STATE_ID, {}) or {}
+    return state if isinstance(state, dict) else {}
+
+
+def _save_state(store, state: dict) -> None:
+    store.put("operational", STATE_ID,
+              {**state, "kind": STATE_KIND, "mode": MODE})
+
+
+def ready_signal_session(store):
+    """An already-ready signal session blocks further signal admission
+    (flow control: at most one signal session waiting to run)."""
+    for _, row in store.rows("operational", 40, kind="cognition_session",
+                             state="ready"):
+        if is_signal_seed(row.get("seed")):
+            return row
+    return None
+
+
+def admit_next(store, create_session, *, moment=None,
+               config: Config = None):
+    """Fire at most one pending signal candidate as a research session.
+
+    Honours choose_next's cooldown (6h), curiosity quota, same-cluster
+    repeat penalty and aging. Returns the admitted ready session row,
+    or None when nothing may fire now (no pending candidate, cooldown,
+    or a signal session is already ready) so the caller falls through
+    to the ordinary seed supply. Candidate/state are persisted only
+    after session creation succeeds; if creation returns an existing
+    non-ready session for the same seed, that candidate is closed with
+    its outcome and the next candidate is considered without consuming
+    the cooldown.
+    """
+    if MODE != "live":
+        return None
+    moment = moment or datetime.now(timezone.utc)
+    if ready_signal_session(store) is not None:
+        return None
+    state = _load_state(store)
+    config = config or Config(multipliers=state.get("multipliers") or {})
+    pending = [row for _, row in store.rows(
+        "operational", 200, kind=CANDIDATE_KIND)
+        if isinstance(row, dict) and row.get("state") == "pending"]
+    while pending:
+        chosen, new_state = choose_next(pending, state, moment, config)
+        if chosen is None:
+            return None
+        seed = seed_for(chosen)
+        row = create_session(seed)
+        if row is None:
+            return None
+        if row.get("state") == "ready":
+            # A pre-existing ready row means a previous admission created
+            # the session but crashed before recording it; repair the
+            # candidate record without double-counting the admission.
+            already = bool(chosen.get("admitted_session_id"))
+            with _store_context(store, "local_experience"), \
+                    _store_context(store, "transaction"):
+                store.put("operational", chosen["id"], {
+                    **chosen, "mode": MODE, "state": "admitted",
+                    "admitted_at": chosen.get("admitted_at")
+                    or moment.isoformat(),
+                    "admitted_session_id": row["id"]})
+                if not already:
+                    _save_state(store, {**state, **new_state})
+            return row
+        # Same seed already ran and stopped: close this candidate with
+        # the recorded outcome and try the next one, cooldown intact.
+        record_outcome(store, row, row.get("reason") or "already_stopped")
+        pending = [c for c in pending if c["id"] != chosen["id"]]
+    return None
+
+
+def latest_outcomes(candidates) -> list[dict]:
+    """Latest outcome per candidate, oldest first. A session that was
+    stopped, resumed and stopped again contributes only its latest
+    outcome to threshold calibration."""
+    latest = []
+    for candidate in candidates or []:
+        outcomes = [o for o in candidate.get("outcomes") or []
+                    if isinstance(o, dict)]
+        if outcomes:
+            latest.append(outcomes[-1])
+    return sorted(latest, key=lambda o: o.get("at") or "")
+
+
+def record_outcome(store, session_row: dict, stop_reason: str):
+    """Record a stopped signal session's outcome on its candidate and
+    calibrate thresholds on the false-positive rate only.
+
+    candidate_produced / no_candidate / false_positive (explicit EVA
+    declaration only) are all recorded; no_candidate never raises a
+    threshold and curiosity is exempt (adapt_thresholds). Calibration
+    runs at most once per distinct latest-outcome set, so repeated
+    stops of the same session cannot ratchet the multiplier. Returns
+    the outcome record, or None for a non-signal session / unknown
+    candidate.
+    """
+    seed = session_row.get("seed") or {}
+    if not is_signal_seed(seed):
+        return None
+    candidate_id = seed.get("signal_candidate_id") or seed.get("record")
+    candidate = store.get("operational", candidate_id)
+    if not isinstance(candidate, dict):
+        return None
+    outcome = outcome_record(candidate, session_row, stop_reason)
+    outcomes = [o for o in candidate.get("outcomes") or []
+                if isinstance(o, dict)]
+    duplicate = bool(outcomes) and all(
+        outcomes[-1].get(k) == outcome.get(k)
+        for k in ("session_id", "outcome", "stop_reason",
+                  "reason_calls", "action_calls"))
+    if not duplicate:
+        outcomes = [*outcomes, outcome]
+    with _store_context(store, "local_experience"), \
+            _store_context(store, "transaction"):
+        store.put("operational", candidate_id, {
+            **candidate, "mode": MODE, "state": "finished",
+            "finished_at": outcome["at"], "last_outcome": outcome["outcome"],
+            "outcomes": outcomes})
+        candidates = [row for _, row in store.rows(
+            "operational", 200, kind=CANDIDATE_KIND)
+            if isinstance(row, dict)]
+        # The just-written candidate may not be visible in rows() on a
+        # store double; make sure the latest set includes it.
+        if all(c.get("id") != candidate_id for c in candidates):
+            candidates.append({**candidate, "outcomes": outcomes})
+        latest = latest_outcomes(candidates)
+        signature = digest([[o.get("candidate_id"), o.get("outcome"),
+                             o.get("session_id")] for o in latest])
+        state = _load_state(store)
+        if state.get("adapted_outcome_signature") != signature:
+            config = Config(multipliers=state.get("multipliers") or {})
+            new_config, changes = adapt_thresholds(config, latest)
+            history = [h for h in state.get("threshold_history") or []
+                       if isinstance(h, dict)]
+            _save_state(store, {
+                **state,
+                "multipliers": new_config.multipliers,
+                "threshold_history": [*history, *changes][-50:],
+                "adapted_outcome_signature": signature,
+                "outcomes_recorded": len(latest),
+            })
+    return outcome

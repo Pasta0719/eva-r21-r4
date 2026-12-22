@@ -46,6 +46,8 @@ from .memory import Store, index, operational_notice, search, similarity, vector
 from .perception import Perception, SENSORS
 from .perception.documents import indexed_stamp
 from .perception.file_access import ReadDenied
+from .perception import file_access
+from . import pc_operation
 from .perception.gui_authority import GUIProjection, gui_memory_revision
 from .research import Research
 from .resources import Resources
@@ -56,6 +58,10 @@ SETTINGS = {
     "tray": False, "initiative": True, "notification_interval": 150, "notification_style": "chat",
     "allow_remote_chat": False, "delegate_inference": False, "delegate_experiments": False, "background_enabled": True,
     "semantic_memory": True, "background_reasoning": True,
+    # Owner startup permission for PC operation (P0-P3, dedicated Edge
+    # profile only; login/deletion/external writes are not grantable).
+    # Set False or call stop_pc_operation() for immediate stop.
+    "pc_operation_enabled": True,
 }
 
 
@@ -115,6 +121,30 @@ class EVA:
         self.research = Research(self.store, self.router, self.resources, research_transport)
         self.research.analyze_coverage = self._measure_document
         self.scratch = scratch
+        # PC operation broker (host side).  EVA only proposes typed
+        # requests through the session menu; this broker alone launches
+        # processes, inside the owner's startup grant.  Reveal/open roots
+        # are re-read from the owner's file-access policy at execution
+        # time, so narrowing that policy narrows PC operation too.
+        def _pc_roots():
+            try:
+                return file_access.policy(self.store).on_demand
+            except ReadDenied:
+                return ()
+        def _pc_log(event):
+            try:
+                log=self.store.get("operational","pc_operation_log",{})
+                entries=[*(log.get("entries") or []),event][-100:]
+                self.store.put("operational","pc_operation_log",
+                               {"entries":entries})
+            except Exception:
+                pass
+        self.pc_operation = pc_operation.make_default_broker(
+            profile_dir=Path(scratch)/"eva-edge-profile",
+            output_dir=Path(scratch)/"eva-pc-output",
+            allowed_roots=_pc_roots, log=_pc_log)
+        if self.settings.get("pc_operation_enabled") is False:
+            self.pc_operation.stop()
         self.closed = False
         self.supervisors = set()
         self.workers = {}
@@ -150,9 +180,31 @@ class EVA:
             self.store.put("operational", "settings", result)
         if any(previous[key]!=result[key] for key in ("background_enabled","background_reasoning")):
             self.topology_runtime_epoch += 1
+        if result.get("pc_operation_enabled") is False:
+            self.pc_operation.stop()
+        elif previous.get("pc_operation_enabled") is False:
+            self.pc_operation.resume()
         if self.daily is not None and not result["background_enabled"]:
             self.daily.permit(False)
         self.activity_sleep.set()
+
+    # -- PC operation: owner-facing control (never model-reachable) -------
+    def stop_pc_operation(self):
+        """Immediate stop: pending/future PC proposals are refused."""
+        self.pc_operation.stop()
+
+    def resume_pc_operation(self):
+        if self.settings.get("pc_operation_enabled") is not False:
+            self.pc_operation.resume()
+
+    def pc_operation_pending_approval(self):
+        return session.pc_pending_approval(self)
+
+    def approve_pc_operation(self, ident):
+        return session.approve_pc_operation(self, ident)
+
+    def reject_pc_operation(self, ident):
+        return session.reject_pc_operation(self, ident)
 
     def _spawn(self, name, callback, *args):
         task = asyncio.create_task(self._supervise(name, callback, *args), name=f"eva:{name}")
@@ -571,19 +623,19 @@ class EVA:
         if wait and self.workers:
             await asyncio.gather(*tuple(self.workers.values()), return_exceptions=True)
 
-    def _signal_scan_shadow(self):
-        """Hook 1 (shadow only): periodic deterministic scan of EVA's own
+    def _signal_scan(self):
+        """Hook 1 (live): periodic deterministic scan of EVA's own
         structured logs, recording signal candidates and a scan summary.
 
-        No session is admitted or fired from here, and no evaluation
-        criterion, independent-material request, or authority boundary is
-        touched. A scan failure must not stop the cognition loop: it is
+        Firing happens in session._admit (after human inquiries and
+        local public evidence, before center._seed), at most one
+        signal session per cooldown; no evaluation criterion,
+        independent-material request, or authority boundary is touched
+        here. A scan failure must not stop the cognition loop: it is
         recorded as kind="signal_scan", status="error" and the scan
         watermark advances so a persistent failure cannot retry (and
         spam error records) on every tick.
         """
-        if signal_adapter.MODE != "shadow":
-            return
         store = self.store
         moment = datetime.now(timezone.utc)
         state = {}
@@ -620,7 +672,7 @@ class EVA:
                     "last_scan_at": moment.isoformat(),
                     "journal_entries_seen": entries_total})
         except Exception as exc:  # never stop the cognition loop
-            logger.warning("signal shadow scan failed: %s",
+            logger.warning("signal scan failed: %s",
                            type(exc).__name__)
             try:
                 record = {
@@ -639,7 +691,7 @@ class EVA:
                            if entries_total is not None else {}),
                         "last_scan_status": "error"})
             except Exception:
-                logger.warning("signal shadow scan error record failed")
+                logger.warning("signal scan error record failed")
 
     async def _session_tick(self, *, wait):
         stop_ready = self._protected_cold_stop_ready
@@ -679,9 +731,10 @@ class EVA:
                     if not self._start_local_method_review() and not graph_runtime.start(self):
                         self.store.put("operational","activity_dispatch",{"decision":"waiting_for_model","at":now()})
                 else:
-                    # Shadow signal scan (hook 1 only): record candidates
-                    # and a scan summary; never admit/fire a session here.
-                    self._signal_scan_shadow()
+                    # Live signal scan: record candidates, then
+                    # next_session/_admit may fire one (cooldown-bound)
+                    # before the ordinary center supply.
+                    self._signal_scan()
                     row=session.next_session(self)
                     method_started=not row and self._start_local_method_review()
                     if not row and not method_started:

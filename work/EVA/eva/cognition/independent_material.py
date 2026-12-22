@@ -18,10 +18,21 @@ from ..perception import file_access
 from ..perception.documents import chunks, evaluation_only
 from ..perception.example_manifest import parse_selected_table, parse_table, unique
 from .research_origin import source
+from .session_prompt import criterion_acceptance
 
 REQUEST = "daily-evaluation-request"
 TICKET = "daily-evaluation-ticket"
 SPLITS = ("training", "holdout", "replay")
+# A request the independent supply cannot accept (triple outside the
+# pre-approved references), or that has waited past the limit, is held:
+# the session stops waiting, the reason is recorded, and the request itself
+# stays pending so material arriving late can still revive it.  Holding is
+# not rejection and never relaxes what counts as independent material.
+PENDING_REASON = "pending_independent_material"
+HELD_REASON = "independent_material_held"
+WAIT_LIMIT_SECONDS = 3 * 24 * 3600
+SUPPLY_NOTICE_FORMAT = "eva-independent-supply-notice/1"
+NOTICE_REASONS = {"criterion_triple_outside_approved_references"}
 
 
 def experience_request(app,diagnosis,origin,brief,missing):
@@ -56,7 +67,7 @@ def experience_request(app,diagnosis,origin,brief,missing):
         key=request(store,row,task,missing,protected=True)
         if not key:raise ValueError("experience_source_changed")
         row=session.save(store,row,independent_request=key)
-        session.stop(app,row,"waiting","pending_independent_material")
+        session.stop(app,row,"waiting",session_reason(store,key))
         return key
 
 
@@ -69,13 +80,83 @@ def request(store, row, task, missing, *, protected=False):
                         else [row["id"], task, cited])
     key = REQUEST + ":" + identifier
     if not store.get("operational", key):
+        acceptance = criterion_acceptance(task)
+        held = {}
+        # Protected training supply is not triple-gated: it serves the
+        # task as nominated, so holding it would falsely record that
+        # supply cannot accept it and break the protected verdict path.
+        if not protected and acceptance["status"] != "criterion_triple_authorized":
+            # Generated supply can never accept this triple; hold it with the
+            # reason recorded instead of entering an unbounded wait.  The
+            # request stays pending, so independently supplied material that
+            # does match can still arrive late and revive the session.
+            held = {"supply_state": "held", "held_reason": acceptance["status"],
+                    "held_at": now()}
         store.put("operational", key, {"kind": REQUEST, "id": identifier, "session": row["id"],
             "identity": store.identity()["id"], "task": task, "sources": cited,
             "question": row["reasoning"].get("question") or seed.get("label"), "missing": missing,
             "required": ["training"] if protected else list(SPLITS), "status": "pending_independent_material",
             "resume_when": "protected_assessment" if protected else "matched_signed_material_fully_indexed",
-            "at": now()})
+            "at": now(), **held})
     return identifier
+
+
+def session_reason(store, identifier):
+    """Waiting reason for a request: held when supply cannot accept it."""
+    wants = store.get("operational", REQUEST + ":" + identifier, {})
+    return HELD_REASON if wants.get("supply_state") == "held" else PENDING_REASON
+
+
+def hold_request(store, wants, reason, *, at=None, rejection=None):
+    """Move one pending request and its session from waiting to held."""
+    from . import session
+    if wants.get("status") != PENDING_REASON:
+        return False
+    stamp = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).isoformat()
+    updated = {**wants, "supply_state": "held", "held_reason": reason, "held_at": stamp}
+    if rejection is not None:
+        updated["supply_rejection"] = rejection
+    if updated == wants:
+        return False
+    with store.transaction():
+        if store.get("operational", REQUEST + ":" + wants["id"]) != wants:
+            return False
+        store.put("operational", REQUEST + ":" + wants["id"], updated)
+        current = store.get("operational", wants["session"], {})
+        if (current.get("independent_request") == wants["id"]
+                and current.get("state") == "waiting"
+                and current.get("reason") == PENDING_REASON):
+            current = session.record(store, current, "independent_material_held",
+                                     status=reason, request=wants["id"])
+            session.save(store, current, state="waiting", reason=HELD_REASON)
+    return True
+
+
+def hold_expired(app, *, at=None):
+    """Hold requests that have waited past the limit without supply.
+
+    The request remains pending for the supply side; only the session stops
+    waiting.  Late material revives it through refresh() or the training
+    inbox, whose state checks accept the held reason as well.
+    """
+    store = app.store
+    moment = time.time() if at is None else at
+    rows = store.db.execute("""SELECT id,body FROM operational
+        WHERE json_extract(body,'$.kind')=?
+        AND json_extract(body,'$.status')='pending_independent_material'
+        AND coalesce(json_extract(body,'$.supply_state'),'waiting')!='held'
+        ORDER BY json_extract(body,'$.at') LIMIT 48""", (REQUEST,)).fetchall()
+    held = 0
+    for _key, body in rows:
+        wants = json.loads(body)
+        try:
+            started = datetime.fromisoformat(wants["at"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if started + WAIT_LIMIT_SECONDS <= moment:
+            held += hold_request(store, wants, "independent_material_wait_limit_exceeded",
+                                 at=moment)
+    return held
 
 
 def request_page(store, kind, cursor):
@@ -261,6 +342,7 @@ async def accept(app, raw, signer, staging):
 
 def refresh(app):
     from . import session
+    hold_expired(app)
     store = app.store
     rows=store.db.execute("""SELECT id,body FROM operational WHERE id>?
         AND json_extract(body,'$.kind')=? AND json_extract(body,'$.state')='staging'
@@ -281,9 +363,12 @@ def refresh(app):
             store.put("operational", key, {**row, "state": "ready", "at": now()})
             request_key = REQUEST + ":" + row["id"]
             wants = store.get("operational", request_key)
-            store.put("operational", request_key, {**wants, "status": "independent_material_registered"})
+            store.put("operational", request_key, {**wants, "status": "independent_material_registered",
+                                                   "supply_state": "supplied"})
             current = store.get("operational", row["session"], {})
-            if current.get("independent_request") == row["id"] and current.get("reason") == "pending_independent_material":
+            # Late arrival revives a held session exactly like a waiting one.
+            if current.get("independent_request") == row["id"] and current.get("reason") in (
+                    PENDING_REASON, HELD_REASON):
                 current = session.record(store, current, "resumed", status="independent_material_registered")
                 session.save(store, current, state="ready", reason=None)
         app.activity_sleep.set()
@@ -297,10 +382,50 @@ class Inbox:
         self.signer = signer.casefold()
         self.seen = {}
 
+    def _accept_notice(self, app, raw, stem):
+        """Record a signed supply-side non-acceptance and hold the request."""
+        envelope = json.loads(raw, object_pairs_hook=unique)
+        if set(envelope) != {"notice", "signature"}:
+            raise ValueError("supply_notice_format")
+        notice = envelope["notice"]
+        if (notice.get("format") != SUPPLY_NOTICE_FORMAT
+                or notice.get("request") != stem
+                or notice.get("state") != "held"
+                or notice.get("reason") not in NOTICE_REASONS
+                or notice.get("identity") != app.store.identity()["id"]
+                or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
+            raise ValueError("supply_notice_unbound")
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.signer))
+        try:
+            key.verify(bytes.fromhex(envelope["signature"]), canonical(notice).encode())
+        except InvalidSignature:
+            raise ValueError("supply_notice_signature_invalid") from None
+        wants = app.store.get("operational", REQUEST + ":" + stem, {})
+        if not wants or wants.get("identity") != notice["identity"]:
+            raise ValueError("supply_notice_unbound")
+        hold_request(app.store, wants, notice["reason"],
+                     rejection={"reason": notice["reason"], "at": notice.get("at")})
+
     async def poll(self, app, staging):
         policy = file_access.policy(app.store)
         root = policy.local(self.directory, scope="manual")
         file_access.directory(root)
+        for path in sorted(root.glob("*.supply.json"))[:32]:
+            try:
+                stamp = path.stat()
+                version = (stamp.st_mtime_ns, stamp.st_size)
+                if self.seen.get(path) == version:
+                    continue
+                raw, witness = file_access.read(path, policy, mode="manual", root=None, limit=32_000)
+                await app.perception._recheck_file(witness)
+                self._accept_notice(app, raw, path.name.removesuffix(".supply.json"))
+            except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as exc:
+                app.store.put("operational", "daily-evaluation-ingress", {"at": now(),
+                    "status": "rejected_or_unavailable", "reason": type(exc).__name__ if isinstance(exc, OSError)
+                    else str(exc)[:120]})
+                if isinstance(exc, OSError):
+                    continue
+            self.seen[path] = version
         paths=sorted(root.glob("*.evidence.json"))
         start=getattr(self,"cursor",0) % max(1,len(paths))
         self.cursor=start+32 if start+32<len(paths) else 0

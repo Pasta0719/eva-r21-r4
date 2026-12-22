@@ -24,6 +24,20 @@ ENDPOINT = "https://api.crossref.org/works"
 WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
 ARXIV = "https://export.arxiv.org/api/query"
 PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV, "Web": None}
+# Normal operation opens every public input channel by default; an explicit
+# provider list narrows it. Web discovery needs a search frontend and uses
+# the already-approved Wiby HTML page unless the owner names another one.
+# The query side stays public-only either way: this process receives no
+# dialogue, model context or private material (MASTER_SPEC section 9).
+DEFAULT_PROVIDERS = ("Crossref", "Wikipedia", "arXiv", "Web")
+DEFAULT_WEB_FRONTEND = browser_web.WIBY
+# What each channel is, in the words presented to EVA when it chooses.
+PROVIDER_MEANINGS = {
+    "Crossref": "論文の書誌と要旨",
+    "Wikipedia": "百科事典の抜粋",
+    "arXiv": "プレプリントの要旨",
+    "Web": "一般Web検索で見つけた公開ページの抜粋",
+}
 INTERVAL = 60
 WINDOW = 32
 FRONTIER_HISTORY = 2048
