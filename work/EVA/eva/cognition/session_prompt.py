@@ -13,6 +13,77 @@ PUBLIC_TERM_PARTITION_GUIDE = (
 )
 
 
+# Independent material supply accepts a learning task only when its
+# (criterion, input_type, output_type) triple exactly matches one of the
+# pre-approved references held by the independent side
+# (work/operator/daily_material_author.py: REFERENCES). Presenting the exact
+# strings is condition disclosure, not a relaxation of the evaluation
+# criteria and not a research agenda: which task to propose, including one
+# outside this list, remains EVA's judgement. A task outside the list is
+# kept as exploration; its non-acceptance reason is recorded instead of
+# silently waiting. Keep this table in sync with REFERENCES; a test checks
+# the two against each other.
+AUTHORIZED_CRITERION_TRIPLES = (
+    ("前後の空白を除去", "text", "text"),
+    ("空白を保持して小文字化", "text", "text"),
+    ("前後の空白を除いた文字数", "text", "num"),
+    ("空白を含む文字数", "text", "num"),
+    ("空白区切りの文字列リスト", "text", "texts"),
+    ("小文字化後の空白区切りリスト", "text", "texts"),
+    ("空白除去と小文字化", "text", "text"),
+    ("識別子の文字数", "text", "num"),
+    ("絶対値", "num", "num"),
+    ("負数の判定", "num", "bool"),
+    ("負数をゼロに置換", "num", "num"),
+    ("数列の合計", "nums", "num"),
+    ("算術平均", "nums", "num"),
+    ("中央値", "nums", "num"),
+    ("最小値", "nums", "num"),
+    ("最大値", "nums", "num"),
+    ("数列の昇順整列", "nums", "nums"),
+    ("数列の逆順", "nums", "nums"),
+    ("ベクトルの自己内積", "nums", "num"),
+    ("各要素の絶対値", "nums", "nums"),
+    ("各文字列の文字数", "texts", "nums"),
+    ("文字列リストの要素数", "texts", "num"),
+    ("rootの隣接ノードを格納順に列挙", "graph", "texts"),
+)
+
+PREPARE_LEARNING_GUIDE = (
+    "独立評価資料の供給が受理できるのは、criterion・input_type・output_typeの三つ組が"
+    "次の正規文字列と完全一致する場合だけ（言い換え不可）。"
+    "text→text:前後の空白を除去／空白を保持して小文字化／空白除去と小文字化。"
+    "text→num:前後の空白を除いた文字数／空白を含む文字数／識別子の文字数。"
+    "text→texts:空白区切りの文字列リスト／小文字化後の空白区切りリスト。"
+    "num→num:絶対値／負数をゼロに置換。num→bool:負数の判定。"
+    "nums→num:数列の合計／算術平均／中央値／最小値／最大値／ベクトルの自己内積。"
+    "nums→nums:数列の昇順整列／数列の逆順／各要素の絶対値。"
+    "texts→nums:各文字列の文字数。texts→num:文字列リストの要素数。"
+    "graph→texts:rootの隣接ノードを格納順に列挙。"
+    "研究内容に合うものがあればその文字列をそのまま使う。合うものが無ければ、"
+    "無理に合わせず本来の課題を書き、不受理理由の記録を受け取る。"
+)
+
+
+def criterion_acceptance(task):
+    """Report whether a proposed task triple is supply-acceptable.
+
+    This mirrors the independent side's exact-match gate for feedback only;
+    it does not change acceptance itself, which remains with the
+    independent evaluation infrastructure.
+    """
+    triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
+    if triple in AUTHORIZED_CRITERION_TRIPLES:
+        return {"status": "criterion_triple_authorized",
+                "criterion": triple[0], "input_type": triple[1],
+                "output_type": triple[2]}
+    return {"status": "criterion_triple_outside_approved_references",
+            "criterion": triple[0], "input_type": triple[1],
+            "output_type": triple[2],
+            "reason": "独立評価資料の供給は正規の三つ組と完全一致する課題だけを受理する。"
+                      "この課題は探索として保持され、資料到着では進まない。"}
+
+
 def preview_budget_packet(packet, *, phase=None, action=None):
     """Drop redundant wire fields, not memories, evidence, or actionable outcomes.
 
@@ -141,7 +212,7 @@ def completion_instructions(action, packet, comparing, attachment):
     rules = {
         "recall":"search_planのN=目録ID。linesは1資料・terms空・12行以内。compareは2語以上。",
         "switch":"移動先を指定するならsearch_planのN=目録ID。",
-        "prepare_learning":"不足を引用。learning_taskに教材名（既存なら目録の正式名）、操作・採点・分割計画。",
+        "prepare_learning":"不足を引用。learning_taskに教材名（既存なら目録の正式名）、操作・採点・分割計画。"+PREPARE_LEARNING_GUIDE,
         "learn":"適合するDを検討。採点例や正解は作らない。",
         "calculate":"calculation_goalに求める量。式やコマンドは禁止。",
         "branch":"別の疑問を根拠付ける。",
