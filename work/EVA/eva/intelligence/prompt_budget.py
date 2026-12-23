@@ -178,7 +178,10 @@ def pack(req, render, factor=None, *, retain_optional=False):
                     row = val[i]
                     if isinstance(row,dict) and row.get("id") in protected:
                         continue
-                    data[key] = val[:i]+val[i+1:]
+                    # Chronological conversation history loses its oldest
+                    # message first; dropping the newest would remove the
+                    # very exchange a follow-up continues.
+                    data[key] = val[1:] if key == "conversation_history" else val[:i]+val[i+1:]
                     removed["packet."+key] = removed.get("packet."+key,0)+1
                     changed = True
                     prune_dependencies()
@@ -193,7 +196,8 @@ def pack(req, render, factor=None, *, retain_optional=False):
             for key in req.optional_context:
                 if context.get(key):
                     val = context[key]
-                    context[key] = val[:-1] if isinstance(val,list) else None
+                    context[key] = (val[1:] if key == "conversation_history" else val[:-1]) \
+                        if isinstance(val,list) else None
                     removed["context."+key] = removed.get("context."+key,0)+1
                     changed = True
                     break
