@@ -1,4 +1,6 @@
-# Review/sign generated evaluation drafts without hand-setting PYTHONPATH.
+# Manual fallback: review/sign generated drafts without hand-setting PYTHONPATH.
+# Normal operation signs automatically via the auto reviewer resident
+# (Start-Reviewer.ps1); this remains for inspection and manual signing.
 # Usage:
 #   Review-Supply.ps1                      list drafts (problems must be none)
 #   Review-Supply.ps1 -Request <64-hex-id> sign one draft (type APPROVE xxxxxxxx)

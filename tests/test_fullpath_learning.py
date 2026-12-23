@@ -133,7 +133,9 @@ def test_operator_scripts_surface_failures():
     stop_daily = (ROOT / "work/EVA/Stop-Daily.ps1").read_text()
     # Target profile/request count are shown; start is verified alive.
     assert "Supply target: profile=" in register
-    assert "Supply resident alive" in register
+    assert "Supply resident" in register and "alive: pid=" in register
+    assert "EVA-Evaluation-Reviewer" in register
+    assert "Auto reviewer" in register and "alive: pid=" in register
     assert "venv python not found" in register
     # Orphan fallback by command line in both register and stop.
     for script in (register, stop):
