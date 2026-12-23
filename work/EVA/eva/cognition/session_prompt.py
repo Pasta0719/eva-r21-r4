@@ -77,14 +77,20 @@ AUTHORIZED_CRITERION_TRIPLES = (
     ("文字数昇順", "texts", "nums"),
     ("隣接ノード数", "graph", "num"),
     ("隣接文字数", "graph", "nums"),
+    ("二倍", "num", "num"),
+    ("先頭の要素", "nums", "num"),
+    ("末尾の要素", "nums", "num"),
+    ("各要素を二倍", "nums", "nums"),
+    ("同じ文字列の連結", "text", "text"),
+    ("要素数が3より大きい判定", "texts", "bool"),
 )
 
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
-    "供給受理は文字列・数値・数列・グラフの小操作51種の三つ組完全一致のみ。"
+    "供給受理は文字列・数値・数列・グラフの小操作57種の三つ組完全一致のみ。"
     "範囲外・長期未着は理由付きで保持され、適合資料の到着で再開できる。"
-    "不足が資料に無い知識ならrecall/public、実行できない操作ならprepare_learning、"
+    "事実の知識不足はrecall/public、操作として切り出せる不足はprepare_learning、"
     "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
 )
 

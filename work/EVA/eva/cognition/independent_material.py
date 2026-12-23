@@ -71,13 +71,29 @@ def experience_request(app,diagnosis,origin,brief,missing):
         return key
 
 
-def request(store, row, task, missing, *, protected=False):
+def request(store, row, task, missing, *, protected=False, signal_anchor=None):
     seed = row["seed"]
     cited = sorted(set(seed.get("origin_source_ids", [])))
-    if not cited or any(not source(store, item) for item in cited):
+    anchor = None
+    if signal_anchor and not protected and not cited:
+        # Experience-derived request: provenance is a hash of the signal
+        # candidate only. The candidate must really exist in the store
+        # and match the seed; no label or experience text is published.
+        candidate = store.get("operational", signal_anchor.get("candidate_id") or "")
+        if (not isinstance(candidate, dict)
+                or candidate.get("kind") != "signal_candidate"
+                or candidate.get("cluster_key") != signal_anchor.get("cluster_key")
+                or seed.get("signal_candidate_id") != signal_anchor.get("candidate_id")):
+            return None
+        anchor = digest([signal_anchor["candidate_id"],
+                         signal_anchor["cluster_key"],
+                         signal_anchor.get("evidence_bucket", 0)])
+    if not cited and not anchor:
+        return None
+    if any(not source(store, item) for item in cited):
         return None
     identifier = digest([row["id"], task, cited, "protected_training/1"] if protected
-                        else [row["id"], task, cited])
+                        else [row["id"], task, cited, anchor])
     key = REQUEST + ":" + identifier
     existing = store.get("operational", key)
     if existing and existing.get("supply_state") == "held" and not protected:
@@ -101,6 +117,7 @@ def request(store, row, task, missing, *, protected=False):
                     "held_at": now()}
         store.put("operational", key, {"kind": REQUEST, "id": identifier, "session": row["id"],
             "identity": store.identity()["id"], "task": task, "sources": cited,
+            **({"signal_anchor": anchor} if anchor else {}),
             "question": row["reasoning"].get("question") or seed.get("label"), "missing": missing,
             "required": ["training"] if protected else list(SPLITS), "status": "pending_independent_material",
             "resume_when": "protected_assessment" if protected else "matched_signed_material_fully_indexed",
@@ -185,7 +202,8 @@ def usable(store, identifier, *, at=None):
     return (row.get("state") == "ready" and row["expiry"] > (time.time() if at is None else at)
             and authority.get("signer") == row.get("signer")
             and row["identity"] == store.identity()["id"]
-            and all(source(store, ref) for ref in row["research_sources"]))
+            and bool(row.get("research_sources")) != bool(row.get("signal_anchor"))
+            and all(source(store, ref) for ref in row.get("research_sources") or []))
 
 
 def visible_examples(store):
@@ -229,7 +247,10 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
         raise ValueError("evaluation_request_unbound")
     if store.get("operational", "daily-evaluation-authority", {}).get("signer") != signer:
         raise ValueError("evaluation_signer_unconfigured")
-    if sorted(value["research_sources"]) != sorted(wants["sources"]) or not all(source(store, ref) for ref in wants["sources"]):
+    if (sorted(value.get("research_sources") or []) != sorted(wants["sources"])
+            or value.get("signal_anchor") != wants.get("signal_anchor")
+            or bool(wants["sources"]) == bool(wants.get("signal_anchor"))
+            or not all(source(store, ref) for ref in wants["sources"])):
         raise ValueError("evaluation_research_provenance")
     expiry = datetime.fromisoformat(value["expires"])
     if expiry.tzinfo is None or expiry <= datetime.fromtimestamp(time.time() if at is None else at, timezone.utc):
@@ -309,7 +330,9 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
                 store.put("operational", "daily-evaluation-input:" + fingerprint, {"request": identifier, "split": split})
         receipt = {"kind": TICKET, "id": identifier, "state": "staging", "binding": binding,
                    "signer": signer, "session": wants["session"], "identity": wants["identity"],
-                   "research_sources": wants["sources"], "expiry": expiry.timestamp(), "provenance": provenance,
+                   "research_sources": wants["sources"],
+                   **({"signal_anchor": wants["signal_anchor"]} if wants.get("signal_anchor") else {}),
+                   "expiry": expiry.timestamp(), "provenance": provenance,
                    "documents": {split: {"id": digest([identifier, split]), "sha": material[split]["sha"]}
                                  for split in SPLITS}, "at": now()}
         if comparison is not None:

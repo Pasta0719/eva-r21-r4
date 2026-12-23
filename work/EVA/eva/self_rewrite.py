@@ -14,8 +14,11 @@ boundary, and this gate itself are excluded from rewrite targets, so a
 rewrite cannot disable the principle or the evaluation that guards it.
 Login / credential handling is out of scope: proposals introducing it are
 refused.  This module imports nothing from the rest of EVA; the session layer
-only archives proposals (``archive_proposal``), and host/operator code drives
-``evaluate`` / ``adopt`` / ``rollback`` with its own runner and evaluator.
+only archives proposals (``archive_proposal``, with the exact proposal
+payload persisted for reconstruction), and host/operator code drives
+``evaluate`` / ``submit_verdict`` / ``adopt`` / ``rollback`` /
+``verify_startup`` with its own runner and evaluator
+(work/operator/self_rewrite_operator.py is that deployment).
 
 Effect / scope declaration (MASTER_SPEC 11.6: comparison with the current
 generation, unknown inputs, existing-capability regression, stability,
@@ -612,6 +615,60 @@ class SelfRewriteGate:
         self._emit(proposal)
         return proposal.record()
 
+    def submit_verdict(self, proposal_id, verdict) -> dict:
+        """Record an independent evaluator verdict delivered out of band.
+
+        This is the deployment path for MASTER_SPEC 11.3: the operator
+        evaluates in isolation (status ``pending_external_review``), a
+        separate evaluator signs a verdict bound to this proposal id and
+        the exact new-content hash, and only then may adoption proceed.
+        Unlike the in-process ``independent_evaluator`` callback, the
+        binding fields are mandatory here -- a verdict for another change,
+        or an unbound one, is refused without burning the proposal, so a
+        corrected verdict can still be submitted.  A valid rejecting
+        verdict (``adopt`` false, with evaluator and evidence) rejects.
+        EVA's own claim is never a verdict.
+        """
+        proposal = self._proposals.get(proposal_id)
+        if proposal is None:
+            return {"status": "unknown_proposal", "id": proposal_id}
+        if proposal.status != "pending_external_review":
+            return {**proposal.record(),
+                    "verdict_refused": "not_pending_external_review"}
+        new_sha = _sha256(proposal.new_content.encode())
+        problems = []
+        if not isinstance(verdict, dict):
+            problems.append("verdict_not_object")
+            verdict = {}
+        if verdict.get("proposal_id") != proposal.id:
+            problems.append("verdict_proposal_binding")
+        if verdict.get("new_sha256") != new_sha:
+            problems.append("verdict_content_binding")
+        if not isinstance(verdict.get("adopt"), bool):
+            problems.append("verdict_adopt_not_bool")
+        if not str(verdict.get("evidence_ref") or "").strip():
+            problems.append("verdict_evidence_missing")
+        if not str(verdict.get("evaluator") or "").strip():
+            problems.append("verdict_evaluator_missing")
+        if problems:
+            proposal.history.append({
+                "event": "verdict_refused", "problems": problems,
+                "at": self._clock()})
+            self._emit(proposal)
+            return {**proposal.record(),
+                    "verdict_refused": ",".join(problems)}
+        proposal.verdict = dict(verdict)
+        if verdict["adopt"] is True:
+            proposal.status = "ready_to_adopt"
+            proposal.reason = ""
+        else:
+            proposal.status = "rejected"
+            proposal.reason = "independent_evaluation_not_passed"
+        proposal.history.append({"event": proposal.status,
+                                 "at": self._clock()})
+        self._emit(proposal)
+        return proposal.record()
+
     # -- atomic adoption + generation snapshot -----------------------------
     def adopt(self, proposal_id, *, health_check=None) -> dict:
         proposal = self._proposals.get(proposal_id)
@@ -853,7 +910,8 @@ def encode(value):
 
 result = {"imported": False, "probes": []}
 try:
-    if config.get("target_module"):
+    if config.get("target_module") is not None:
+        # "" imports the eva package itself (startup health check).
         import_dotted(config["target_module"])
     result["imported"] = True
 except BaseException as exc:  # startup failure is a result, not a crash
@@ -978,6 +1036,40 @@ def regression_test_runner(*, probes=(), baseline_root=None, timeout=30,
     return run
 
 
+def health_check_detail(root, *, timeout=30) -> dict:
+    """Startup health of a source tree: every module compiles and the
+    package imports in a timeout-bounded scrubbed subprocess.
+
+    This is the check adoption and pre-start verification share, so a
+    tree that would not boot is rolled back before EVA ever starts on it.
+    It deliberately does not import the whole cognition stack or touch
+    the model: package import plus compile-all is the mechanical bar;
+    capability regression is the probe runner's job.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return {"passed": False, "reason": "root_missing"}
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        try:
+            compile(path.read_text(encoding="utf-8"), str(path), "exec")
+        except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+            return {"passed": False, "reason": "syntax_error",
+                    "error": f"{path.name}: {exc}"}
+    result = _run_probe_script(root, "", (), timeout)
+    if not result["passed"]:
+        return {"passed": False, "reason": result.get("reason", "startup_failed"),
+                "error": result.get("error", "")}
+    return {"passed": True, "reason": "healthy"}
+
+
+def health_check(root, *, timeout=30) -> bool:
+    """Boolean form matching the gate's ``health_check(root)`` callables
+    (adopt post-check and verify_startup automatic rollback)."""
+    return health_check_detail(root, timeout=timeout)["passed"] is True
+
+
 def _default_test_runner(isolated_root: Path, target: str) -> dict:
     """Startup check: compile and import the changed module in isolation.
 
@@ -1033,9 +1125,22 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     gate = SelfRewriteGate(root or Path(__file__).resolve().parent)
     record = gate.propose(**proposed)
     key = PREFIX + record["id"]
+    # Persist the exact proposal payload beside the record: the record
+    # alone (hashes, claim, declaration) cannot reconstruct the change,
+    # and the operator-side gate must re-propose the identical snippets
+    # against the current tree before evaluating or adopting.  The
+    # payload is EVA's own proposal text -- no probe inputs, expected
+    # values, or verdict material ever belong in it.
+    payload = {name: proposed[name] for name in (
+        "target", "problem", "expected_improvement",
+        "old_snippet", "new_snippet",
+        "declared_symbols", "declared_effects") if name in proposed}
     stored = {**record, "_local_experience": True,
               "session": row.get("id") if type(row) is dict else None,
-              "apply_allowed": False}
+              "apply_allowed": False,
+              "proposal_payload": payload,
+              "proposal_payload_sha256": _sha256(json.dumps(
+                  payload, sort_keys=True, ensure_ascii=False).encode())}
     before = store.get("operational", key)
     if before is None:
         with store.local_experience():

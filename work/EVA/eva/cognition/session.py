@@ -2392,10 +2392,75 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     # recorded journal or relying on tokens measured for a different prompt.
     completion=session_prompt.stage_packet(packet,"complete",action)
     audit={**audit,"budget_strategy":"action_scoped_complete_v4","selected_action":action}
-    result=await infer(app,row,"reason",completion,
-        session_prompt.completion_instructions(action,completion,comparing,attachment),narrow,
-        protected=protected,audit=audit,prior_attempts=selected[3],budget_phase="complete",deadline=deadline,
-        local_source_check=require_same_authority,**trace_options)
+    # Complete shrink ladder: select is fixed; only the complete input
+    # shrinks, in stages, and only an unsent budget refusal retries.
+    # Required schema items, protected evidence and the completion floor
+    # are never relaxed to make a request fit.
+    def shrink(level):
+        pkt=dict(completion)
+        props=dict(narrow["properties"])
+        if level>=1:
+            for name in ("design_finding","self_rewrite_proposal","evaluation_plan"):
+                if name not in narrow["required"]:
+                    props.pop(name,None)
+            if not packet.get("signal_context"):
+                props.pop("signal_review",None)
+            pkt.pop("self_structure",None)
+        if level>=2:
+            core={"current_eva","session","earlier_understanding","sources","memories",
+                  "search_error_feedback","citation_feedback","pending_search_review",
+                  "human_reply","dataset_identity","scoped_results"}
+            if action in {"prepare_learning","learn"}:
+                core|={"learning_preparation","parent_learning_result","evaluation_access"}
+            if action in {"resume","learn","prepare_learning"}:
+                core.add("continuation_context")
+            if packet.get("signal_context"):
+                core.add("signal_context")
+            if action=="calculate":
+                core.add("calculation_mode")
+            pkt={k:v for k,v in pkt.items() if k in core}
+            if isinstance(pkt.get("recent_outcomes"),list):
+                pkt["recent_outcomes"]=pkt["recent_outcomes"][-2:]
+        if level>=3:
+            for name in ("sources","memories"):
+                rows=pkt.get(name)
+                if isinstance(rows,list):
+                    pkt[name]=[r for r in rows if isinstance(r,dict)
+                               and r.get("id") in set(protected)]
+            earlier=pkt.get("earlier_understanding")
+            if isinstance(earlier,dict):
+                pkt["earlier_understanding"]={k:v for k,v in earlier.items()
+                                              if k in {"question","missing","goal"}}
+        schema={**narrow,"properties":props}
+        instructions=session_prompt.completion_instructions(
+            action,pkt,comparing,attachment)
+        if level>=1:
+            instructions=instructions.replace(session_prompt.SELF_REWRITE_GUIDE,"")
+        return pkt,instructions,schema
+    def complete_estimate(level):
+        pkt,instructions,schema=shrink(level)
+        return estimate(instructions)+estimate(compact(pkt))+estimate(compact(schema))+256
+    level=0
+    while level<3 and complete_estimate(level)>8192-1600:
+        level+=1
+    if level:
+        audit={**audit,"budget_strategy":f"action_scoped_complete_v4_shrink{level}"}
+    prior_attempts=selected[3]
+    while True:
+        pkt,instructions,schema=shrink(level)
+        result=await infer(app,row,"reason",pkt,instructions,schema,
+            protected=protected,audit=audit,prior_attempts=prior_attempts,
+            budget_phase="complete",deadline=deadline,
+            local_source_check=require_same_authority,**trace_options)
+        unsent_refusal=(result[-1]=="prompt_budget_exceeded" and result[3]
+                        and _unsent_context_fit(result[3][-1]))
+        if not unsent_refusal or level>=3:
+            break
+        if not revalidate() or asyncio.get_running_loop().time()>=deadline:
+            break
+        level+=1
+        audit={**audit,"budget_strategy":f"action_scoped_complete_v4_shrink{level}"}
+        prior_attempts=result[3]
     if not result[-1] and not revalidate():
         return None,None,{},result[3],"split_input_changed"
     return result
@@ -2801,7 +2866,8 @@ async def _reason(app,row):
     # without a record_id are not citable, so offering on them alone is
     # an empty promise.
     citable=bool(packet.get("sources")
-                 or any(m.get("record_id") for m in packet.get("memories") or []))
+                 or any(m.get("record_id") for m in packet.get("memories") or [])
+                 or signal_adapter.is_signal_seed(row.get("seed")))
     if citable and not review and (not prep or prep_needs_revision
                        or (bool(refs) and _preview_budget_route(store))):
         # Offered only when the grounded-gap gate can actually pass;
@@ -3423,8 +3489,9 @@ async def _reason(app,row):
         if not str(task.get("dataset") or "").strip():
             task["dataset"]=str(task.get("criterion") or "").strip()
         detail=[]
+        signal_seed=signal_adapter.is_signal_seed(row.get("seed"))
         if "prepare_learning" not in menu: detail.append("not_offered")
-        if not support: detail.append("support_unbound:"+str(citation))
+        if not support and not signal_seed: detail.append("support_unbound:"+str(citation))
         if not plan["missing"].strip(): detail.append("missing_empty")
         for field in ("dataset","operation","criterion","input_type","output_type"):
             if not str(task.get(field) or "").strip():
@@ -3437,8 +3504,10 @@ async def _reason(app,row):
             return record(store,row,"no_progress",status="equivalent_learning_preparation",action=action)
         acceptance=session_prompt.criterion_acceptance(task)
         with store.transaction():
+            provenance=support or {"signal_candidate_id":row["seed"].get("signal_candidate_id"),
+                                   "cluster_key":row["seed"].get("cluster_key")}
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
-                       missing=plan["missing"],provenance=support,model=model)
+                       missing=plan["missing"],provenance=provenance,model=model)
             # Record why independent supply will or will not accept this
             # triple, so non-acceptance is visible next session instead of
             # silent waiting. Acceptance itself stays with the independent
@@ -3455,10 +3524,19 @@ async def _reason(app,row):
                 if ref.get("origin")=="stored_public_research" and ref.get("document_id"):
                     row=save(store,row,seed={**row["seed"],
                         "origin_source_ids":[ref["document_id"]]})
-            if getattr(app,"daily",None) is not None and row["seed"].get("origin_source_ids"):
+            if getattr(app,"daily",None) is not None and (
+                    row["seed"].get("origin_source_ids") or signal_seed):
                 from .independent_material import HELD_REASON, request, session_reason
+                anchor=None
+                if signal_seed and not row["seed"].get("origin_source_ids"):
+                    candidate=store.get("operational",row["seed"].get("signal_candidate_id") or "",{})
+                    anchor={"candidate_id":row["seed"].get("signal_candidate_id"),
+                            "cluster_key":row["seed"].get("cluster_key"),
+                            "evidence_bucket":(candidate.get("evidence") or {}).get("evidence_bucket",0)
+                            if isinstance(candidate,dict) else 0}
                 identifier = request(store,row,task,plan["missing"],
-                    protected=getattr(app.daily, "protected_training", None) is not None)
+                    protected=getattr(app.daily, "protected_training", None) is not None,
+                    signal_anchor=anchor)
                 if identifier:
                     from .transfer_hint import remember
                     if "transfer_refs" in schema["properties"]:

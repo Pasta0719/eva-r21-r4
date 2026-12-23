@@ -12,7 +12,7 @@ from typing import Callable
 import httpx
 from jsonschema import Draft202012Validator
 
-from ...kernel import uid
+from ...kernel import digest, now, uid
 from ..prompt_budget import LocalUsage, Packet, compact, length_cause, pack, payload_estimate, TEMPLATE_GUARD
 
 LOCAL_NAMES = {"127.0.0.1", "::1", "localhost"}
@@ -179,6 +179,53 @@ class InferenceBackend:
         self._preview_transport = transport
         self.running = {}
         self._usage_profiles = {}
+        self._calibration_store = None
+        self._calibration_route = None
+
+    def attach_calibration(self, store, backend_key, route):
+        """Persist calibration samples in the profile store.
+
+        The route identity excludes any credential/token, so a restart or a
+        rotated local token reuses samples, while a changed model, endpoint,
+        schema format or context starts cold. Only numbers are stored.
+        """
+        self._calibration_store = store
+        self._calibration_route = [backend_key, *route]
+
+    def _calibration_key(self, key):
+        return "token-calibration:" + digest([*self._calibration_route, *key])
+
+    def _load_profile(self, key):
+        profile = LocalUsage()
+        if self._calibration_store is not None:
+            try:
+                row = self._calibration_store.get(
+                    "operational", self._calibration_key(key), {})
+                if isinstance(row, dict) and row.get("version") == 1:
+                    profile.restore(row.get("samples"), row.get("disabled"),
+                                    key[1])
+            except Exception:
+                pass  # a broken row must never block inference
+        return profile
+
+    def _save_profile(self, key, profile):
+        if self._calibration_store is None:
+            return
+        try:
+            store_key = self._calibration_key(key)
+            existing = self._calibration_store.get("operational", store_key, {})
+            samples = []
+            if isinstance(existing, dict) and existing.get("version") == 1:
+                samples = [list(pair) for pair in existing.get("samples", [])
+                           if isinstance(pair, (list, tuple)) and len(pair) == 2]
+            for pair in profile.snapshot()["samples"]:
+                if pair not in samples:
+                    samples.append(pair)
+            self._calibration_store.put("operational", store_key, {
+                "version": 1, "samples": samples[-12:],
+                "disabled": bool(profile.disabled), "updated_at": now()})
+        except Exception:
+            pass
 
     async def close(self):
         for task in set(self.running.values()):
@@ -256,7 +303,9 @@ class InferenceBackend:
             key = (model, req.context_length, bool(req.response_schema), bool(structured_capable),
                    bool(structured_capable and req.packet and req.packet.reserve_native_schema))
             if key in self._usage_profiles or len(self._usage_profiles)<48:
-                return self._usage_profiles.setdefault(key, LocalUsage())
+                if key not in self._usage_profiles:
+                    self._usage_profiles[key] = self._load_profile(key)
+                return self._usage_profiles[key]
         return None
 
     def _observe_usage(self, model, req, caps, record):
@@ -271,16 +320,28 @@ class InferenceBackend:
                     self._lamq_count_disabled=True
         profile=self._profile(model,req,caps.get("structured"))
         if profile is not None and record is not None:
+            changed=False
             if (record.get("length_cause")=="context_window" or
                     record.get("prompt_tokens",0)>record.get("context_length",0)):
-                if record.get("calibration_factor") is not None:
+                if record.get("calibration_factor") is not None and not profile.disabled:
                     profile.disabled=True
-            profile.observe(record.get("input_wire_utf8"),record.get("prompt_tokens"),req.context_length)
+                    changed=True
+            if profile.observe(record.get("input_wire_utf8"),record.get("prompt_tokens"),req.context_length):
+                changed=True
+            if changed:
+                self._save_profile((model, req.context_length, bool(req.response_schema),
+                                    bool(caps.get("structured")),
+                                    bool(caps.get("structured") and req.packet and req.packet.reserve_native_schema)),
+                                   profile)
 
     def reset_context_estimate(self,model,req,caps):
         profile=self._profile(model,req,caps.get("structured"))
         if profile is not None and not profile.disabled:
             profile.disabled=True
+            self._save_profile((model, req.context_length, bool(req.response_schema),
+                                bool(caps.get("structured")),
+                                bool(caps.get("structured") and req.packet and req.packet.reserve_native_schema)),
+                               profile)
             return True
         return False
 

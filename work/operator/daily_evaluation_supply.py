@@ -1,11 +1,24 @@
-"""Optional evaluator-owned supply from an already approved independent pool."""
+"""Optional evaluator-owned supply from an already approved independent pool.
+
+Deployment helpers (provision / review / check) share the standing-policy
+validation in this module so the criteria enforced at provision time, at
+check time, and at supply time cannot drift apart.  The criteria themselves
+are unchanged: exact (criterion, input_type, output_type) triple against a
+pre-approved semantic kind, dual-implementation oracle, exposure screening,
+single use via the ledger, and a separate reviewer signature for generated
+drafts.  Nothing here auto-signs a review or widens an approval scope; the
+only scope change is an explicit operator-run reference sync in
+daily_supply_provision.py.
+"""
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -50,6 +63,112 @@ def domain_references(policy):
     return list(dict.fromkeys(refs))
 
 
+def validate_standing_policy(policy, records_root=None, *, allow_legacy=False):
+    """Problems with a generated-domain policy, as stable codes ([] = valid).
+
+    This is the single validation shared by provision, check, the supply
+    startup preflight, policy reload, and generate_domain(), so a policy
+    accepted in one place is accepted everywhere.  It checks the approval
+    scope shape only; it never widens it.  With ``records_root`` the pinned
+    banks are also loaded and checked for separation (distinct nonzero
+    32-byte seeds, distinct origins, split binding), exactly as generation
+    requires.  Legacy enumerated policies are only accepted when the caller
+    explicitly allows them (the supply path); provision/check deal in
+    standing-domain/1 only.
+    """
+    from daily_material_author import REFERENCES, HEX, exact
+    problems = []
+    if not isinstance(policy, dict):
+        return ["policy_not_object"]
+    if policy.get("format") != "eva-generated-domain/1":
+        problems.append("policy_format")
+    scope = policy.get("scope")
+    if scope != STANDING_SCOPE and not (allow_legacy and scope == LEGACY_SCOPE):
+        problems.append("policy_scope")
+    refs = policy.get("references")
+    if refs is None and allow_legacy:
+        refs = [policy.get("reference")]
+    if (not isinstance(refs, list) or not refs or len(refs) > 64
+            or any(not isinstance(ref, str) for ref in refs)):
+        problems.append("policy_references")
+        refs = []
+    else:
+        if len(set(refs)) != len(refs):
+            problems.append("policy_references_duplicate")
+        if any(ref not in REFERENCES for ref in refs):
+            problems.append("policy_references_unknown")
+    if scope == LEGACY_SCOPE:
+        operations = policy.get("operations")
+        if (not isinstance(operations, list) or not operations
+                or any(not isinstance(item, str) or not item.strip()
+                       for item in operations)):
+            problems.append("policy_operations")
+        sources = policy.get("approved_sources")
+        if (not isinstance(sources, list) or not sources
+                or any(not isinstance(item, str) or not HEX.fullmatch(item)
+                       for item in sources)):
+            problems.append("policy_approved_sources")
+    if not isinstance(policy.get("context"), str) or not policy["context"].strip():
+        problems.append("policy_context")
+    if policy.get("metric") != "existing-protected-lab/1":
+        problems.append("policy_metric")
+    if policy.get("generation") != "bounded-disjoint/1":
+        problems.append("policy_generation")
+    if policy.get("exposure_inventory") != "stopped-wire/1":
+        problems.append("policy_exposure_inventory")
+    if not isinstance(policy.get("basis"), str) or not policy["basis"].strip():
+        problems.append("policy_basis")
+    banks = policy.get("banks")
+    if not isinstance(banks, dict):
+        problems.append("policy_banks")
+        return problems
+    splits = set(banks)
+    if not set(SPLITS) <= splits or not splits <= {*SPLITS, "comparison"}:
+        problems.append("policy_banks_splits")
+    for split in sorted(splits & {*SPLITS, "comparison"}):
+        spec = banks.get(split)
+        if (not isinstance(spec, dict)
+                or not isinstance(spec.get("file"), str)
+                or not isinstance(spec.get("sha256"), str)
+                or not HEX.fullmatch(spec["sha256"])):
+            problems.append(f"policy_bank_spec_{split}")
+    if records_root is not None and not problems:
+        seeds, origins = set(), set()
+        for split in sorted(splits):
+            try:
+                bank, _ = exact(Path(records_root), banks[split])
+                seed = bytes.fromhex(bank["seed"])
+                origin = bank["origin"].strip().casefold()
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                problems.append(f"policy_bank_unreadable_{split}")
+                continue
+            if bank.get("split") != split:
+                problems.append(f"policy_bank_split_{split}")
+            if len(seed) != 32 or seed == bytes(32) or seed in seeds:
+                problems.append(f"policy_bank_seed_{split}")
+            if not 8 <= len(origin) <= 170 or origin in origins:
+                problems.append(f"policy_bank_origin_{split}")
+            seeds.add(seed)
+            origins.add(origin)
+    return problems
+
+
+def reference_drift(policy):
+    """Implemented semantic kinds this policy does not authorize (sorted).
+
+    Drift is reported, never silently repaired: expanding the approval
+    scope is an explicit operator decision (provision --sync-references).
+    """
+    from daily_material_author import REFERENCES
+    return sorted(set(REFERENCES) - set(domain_references(policy)))
+
+
+def paths_overlap(left, right):
+    """True when either resolved path contains (or equals) the other."""
+    left, right = Path(left).resolve(), Path(right).resolve()
+    return left == right or left.is_relative_to(right) or right.is_relative_to(left)
+
+
 def matching_reference(policy, row):
     """The one authorized semantic kind this request falls under, or None.
 
@@ -65,15 +184,20 @@ def matching_reference(policy, row):
     try:
         task = row["task"]
         sources = row["sources"]
+        anchor = row.get("signal_anchor")
         if (not isinstance(task.get("operation"), str) or not task["operation"].strip()
                 or len(task["operation"]) > 500
-                or not isinstance(sources, list) or not sources
-                or any(not isinstance(h, str) or not HEX.fullmatch(h) for h in sources)):
+                or not isinstance(sources, list)
+                or any(not isinstance(h, str) or not HEX.fullmatch(h) for h in sources)
+                or bool(sources) == bool(anchor)
+                or (anchor and not HEX.fullmatch(str(anchor)))):
             return None
         triple = (task["criterion"], task["input_type"], task["output_type"])
         matches = [ref for ref in domain_references(policy)
                    if REFERENCES.get(ref) == triple]
         if len(matches) != 1:
+            return None
+        if anchor and policy.get("scope") != STANDING_SCOPE:
             return None
         if policy.get("scope") == LEGACY_SCOPE:
             if (task["operation"] not in policy.get("operations", [])
@@ -96,10 +220,7 @@ def generate_domain(policy,row,root,tmp):
     if ref is None:
         return None
     criterion,source,target=REFERENCES[ref]
-    if (policy["metric"]!="existing-protected-lab/1" or policy["generation"]!="bounded-disjoint/1"
-        or policy["exposure_inventory"]!="stopped-wire/1" or not policy["basis"].strip()
-        or policy["scope"] not in (STANDING_SCOPE,LEGACY_SCOPE)
-        or (policy["scope"]==LEGACY_SCOPE and not isinstance(policy.get("operations"),list))):
+    if validate_standing_policy(policy, allow_legacy=True):
         raise PermissionError("unsupported_method_authority")
     # Three separately enrolled entropy sources. No learner answer, program, model
     # or material file participates in computing labels.
@@ -148,7 +269,8 @@ def generate_domain(policy,row,root,tmp):
         records[split]=dict(file=path.name,sha256=digest(record))
     return dict(format="eva-daily-material-author-policy/1",reference=ref,criterion=criterion,
                 input_type=source,output_type=target,dataset=task["dataset"],context=policy["context"],
-                research_sources=row["sources"],records=records,exposure_inventory="stopped-wire/1")
+                research_sources=row["sources"],
+                **({"signal_anchor":row["signal_anchor"]} if row.get("signal_anchor") else {}),records=records,exposure_inventory="stopped-wire/1")
 
 
 def collection(root):
@@ -221,23 +343,37 @@ OUTSIDE_TRIPLE = "criterion_triple_outside_approved_references"
 SUPPLY_NOTICE_FORMAT = "eva-independent-supply-notice/1"
 
 
-def supply_reason(row, compatible=False, unavailable_exposure=False):
+def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()):
     """Why this request cannot be supplied right now, as a stable code.
 
     A triple outside the pre-approved references is a definitive
     non-acceptance for generated supply, not a transient shortage; the
     learner is told so (signed notice) and holds the request instead of
     waiting indefinitely.  Material arriving later can still revive it.
+
+    "Pre-approved" means the deployed standing policy, not merely the
+    implemented catalogue: when policies are configured and none of them
+    authorizes this triple's semantic kind (e.g. a policy provisioned
+    before new kinds were implemented, not yet synced), generated supply
+    can never accept it either, so it is held the same way instead of
+    waiting forever as ``no_approved_match``.  An approved-pool path
+    (compatible material, or exposure not yet complete) still takes
+    precedence, because that path does not depend on the policy.
     """
     from daily_material_author import REFERENCES
     task = row.get("task") or {}
-    if (task.get("criterion"), task.get("input_type"), task.get("output_type")) \
-            not in set(REFERENCES.values()):
+    triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
+    implemented = [ref for ref, value in REFERENCES.items() if value == triple]
+    if not implemented:
         return OUTSIDE_TRIPLE
     if unavailable_exposure:
         return "evaluation_wire_unavailable_or_overlap"
     if compatible:
         return "approved_material_consumed"
+    if policies and not any(
+            ref in domain_references(policy)
+            for policy in policies for ref in implemented):
+        return OUTSIDE_TRIPLE
     return "no_approved_match"
 
 
@@ -374,7 +510,8 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                             ledger.execute("SELECT 1 FROM reserved WHERE input=?", (f,)).fetchone() for f in fingerprints):
                         continue
                     manifest = {"format": "eva-independent-daily/1", "request": ident, "identity": row["identity"],
-                        "research_sources": row["sources"], "expires": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+                        "research_sources": row["sources"],
+                        **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}), "expires": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
                         **{key: item[key] for key in ("non_exposure_attested", "provenance", "material")},
                         **({"comparison": item["comparison"]} if "comparison" in item else {}),
                         **({"exposure_check": item["exposure_check"]} if "exposure_check" in item else {})}
@@ -385,7 +522,9 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                     break
                 if bundle is None:
                     waiting += 1
-                    reason = supply_reason(row, compatible, unavailable_exposure)
+                    reason = supply_reason(
+                        row, compatible, unavailable_exposure,
+                        policies=[policy for policy, _ in generated_domains])
                     if reason == OUTSIDE_TRIPLE:
                         # Definitive non-acceptance is recorded back to the
                         # learner, signed, so it holds instead of waiting.
@@ -400,6 +539,7 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         # Only proposal metadata; this file conveys no approval or evaluation answers.
                         unresolved[ident] = {"request": ident, "identity": row["identity"],
                             "research_sources": row["sources"],
+                            **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}),
                             "task": {key: row["task"][key] for key in ("dataset", "criterion", "input_type", "output_type")},
                             "state": "requires_independent_review",
                             "reason": reason}
@@ -416,11 +556,192 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
     return {"new_issuance": new, "waiting_for_qualified_material": waiting}
 
 
-def main():
+class InstanceLock:
+    """Single-instance lock beside the ledger (flock / msvcrt, non-blocking).
+
+    Two supply processes on one ledger would race the single-use
+    reservation, so a second instance refuses to start instead of
+    corrupting issuance.  The lock is held for the process lifetime and
+    released by the OS on exit, including crashes.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._stream = None
+
+    def acquire(self):
+        stream = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            stream.close()
+            raise RuntimeError("supply_already_running") from None
+        stream.seek(0)
+        stream.truncate()
+        stream.write(f"{os.getpid()}\n".encode())
+        stream.flush()
+        self._stream = stream
+        return self
+
+    def release(self):
+        if self._stream is None:
+            return
+        stream, self._stream = self._stream, None
+        try:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        stream.close()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+class ChangeLogger:
+    """Log suppression for the watch loop: emit on change, plus a heartbeat.
+
+    A resident supply process polling every 30 seconds would otherwise
+    write the same result line (or the same error) forever and bury the
+    transitions that matter.  Identical payloads are emitted once, then
+    again every ``heartbeat`` cycles so a silent log still proves life.
+    """
+
+    def __init__(self, emit=None, heartbeat=20):
+        self._emit = emit or (lambda line: print(line, flush=True))
+        self._heartbeat = max(1, heartbeat)
+        self._last = None
+        self._cycles = 0
+
+    def log(self, payload):
+        self._cycles += 1
+        key = canonical(payload)
+        if key != self._last or self._cycles % self._heartbeat == 0:
+            self._emit(json.dumps(payload, ensure_ascii=False))
+            self._last = key
+            return True
+        return False
+
+
+def load_domains(policy_paths, records):
+    """Load and fully validate generated-domain policies (banks included)."""
+    loaded = []
+    for policy_path in policy_paths:
+        policy, _ = bounded_json(Path(policy_path).resolve(strict=True), 32_000)
+        problems = validate_standing_policy(policy, records, allow_legacy=True)
+        if problems:
+            raise ValueError(
+                "generated_domain_policy_invalid:" + ",".join(problems))
+        loaded.append((policy, records))
+    return tuple(loaded)
+
+
+class PolicyWatcher:
+    """Reload standing policies when their files change (watch mode).
+
+    An operator reference sync (provision --sync-references) then takes
+    effect without restarting the resident supply process.  An invalid
+    replacement never replaces the working policy: the previous domains
+    keep serving and the error is reported once per change.
+    """
+
+    def __init__(self, policy_paths, records):
+        self._paths = [Path(path).resolve() for path in policy_paths]
+        self._records = records
+        self.domains = load_domains(self._paths, records) if self._paths else ()
+        self._stamps = self._stamp()
+
+    def _stamp(self):
+        stamps = []
+        for path in self._paths:
+            try:
+                stat = path.stat()
+                stamps.append((stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def poll(self):
+        """(domains, error) -- error is a code string when a reload failed."""
+        stamps = self._stamp()
+        if stamps == self._stamps:
+            return self.domains, None
+        self._stamps = stamps
+        try:
+            self.domains = load_domains(self._paths, self._records)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return self.domains, (
+                str(exc) if type(exc) is ValueError
+                else "generated_domain_policy_unreadable")
+        return self.domains, None
+
+
+def preflight(*, requests, pool, inbox, ledger_path, key, queue,
+              reviewed, draft_dir, records, domains):
+    """Startup checks that fail fast instead of crash-looping under a task
+    scheduler.  Returns warning payloads for conditions watch mode can
+    wait out (the profile's request file not existing yet)."""
+    problems = []
+    if not pool.is_dir():
+        problems.append("pool_missing")
+    else:
+        try:
+            list(collection(pool))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            problems.append("pool_catalogue_invalid:" + (
+                str(exc) if type(exc) is ValueError else type(exc).__name__))
+    if not ledger_path.parent.is_dir():
+        problems.append("ledger_directory_missing")
+    if not key.is_file():
+        problems.append("issuer_key_missing")
+    for label, folder in (("reviewed", reviewed), ("draft", draft_dir),
+                          ("records", records)):
+        if folder is not None and not folder.is_dir():
+            problems.append(label + "_directory_missing")
+    if reviewed is not None and draft_dir is not None and paths_overlap(
+            reviewed, draft_dir):
+        problems.append("reviewed_and_draft_directories_overlap")
+    for policy, policy_records in domains:
+        problems.extend(
+            "policy:" + problem for problem in validate_standing_policy(
+                policy, policy_records, allow_legacy=True))
+    if problems:
+        raise SystemExit("supply preflight failed: " + ", ".join(problems))
+    inbox.mkdir(parents=True, exist_ok=True)
+    warnings = []
+    if not requests.is_file():
+        warnings.append({"waiting_for_requests": str(requests)})
+    drift = sorted({ref for policy, _ in domains
+                    for ref in reference_drift(policy)})
+    if domains and drift:
+        # Display only: widening the scope is the operator's explicit
+        # provision --sync-references decision, never automatic here.
+        warnings.append({"policy_reference_drift": drift})
+    return warnings
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("requests", "pool", "inbox", "ledger", "private-key"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--watch", action="store_true")
+    parser.add_argument("--interval", type=float, default=30.0,
+                        help="watch polling interval in seconds (default 30)")
     parser.add_argument("--review-queue", type=Path,
                         help="Evaluator-only JSON file for currently unmatched requests")
     parser.add_argument("--reviewed-dir", type=Path, help="Reviewer-owned directory with signed draft approvals")
@@ -432,11 +753,13 @@ def main():
                         help="Evaluator-only directory holding generated-domain bank records")
     parser.add_argument("--draft-dir", type=Path,
                         help="Reviewer-owned directory receiving unsigned generated drafts")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (args.reviewed_dir is None) != (args.reviewer_public_key is None):
         parser.error("--reviewed-dir and --reviewer-public-key must be specified together")
     if bool(args.generated_domain) != (args.domain_records is not None and args.draft_dir is not None):
         parser.error("--generated-domain requires --domain-records and --draft-dir together")
+    if not 0 < args.interval <= 3600:
+        parser.error("--interval must be within (0, 3600] seconds")
     key, inbox, requests, pool, ledger_path = (item.resolve() for item in
         (args.private_key, args.inbox, args.requests, args.pool, args.ledger))
     if any(item.is_relative_to(inbox) for item in (key, ledger_path, pool)):
@@ -449,12 +772,19 @@ def main():
         or queue.name.endswith(".dataset.json")
     ):
         raise SystemExit("Keep the review queue beside the evaluator ledger and outside learner directories.")
-    private = load_pem_private_key(key.read_bytes(), password=None)
+    try:
+        private = load_pem_private_key(key.read_bytes(), password=None)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            "Issuer key unreadable: " + type(exc).__name__) from None
     if not isinstance(private, Ed25519PrivateKey):
         raise SystemExit("An externally provisioned evaluator Ed25519 key is required.")
     reviewed = reviewer = None
     if args.reviewed_dir is not None:
-        reviewed = args.reviewed_dir.resolve(strict=True)
+        try:
+            reviewed = args.reviewed_dir.resolve(strict=True)
+        except OSError:
+            parser.error("Reviewed directory does not exist")
         if (not reviewed.is_dir() or reviewed.is_relative_to(requests.parent)
                 or reviewed.is_relative_to(inbox) or inbox.is_relative_to(reviewed)
                 or requests.parent.is_relative_to(reviewed)):
@@ -465,10 +795,14 @@ def main():
         if public_raw == private.public_key().public_bytes_raw():
             parser.error("Reviewer and issuer keys must be different")
         reviewer = Ed25519PublicKey.from_public_bytes(public_raw)
+    records = draft_dir = None
+    watcher = None
     domains = ()
-    draft_dir = None
     if args.generated_domain:
-        records = args.domain_records.resolve(strict=True)
+        try:
+            records = args.domain_records.resolve(strict=True)
+        except OSError:
+            parser.error("Domain records directory does not exist")
         draft_dir = args.draft_dir.resolve()
         if (not records.is_dir() or records.is_relative_to(inbox)
                 or records.is_relative_to(requests.parent)
@@ -477,24 +811,71 @@ def main():
                 or draft_dir == records):
             parser.error("Keep domain banks and generated drafts outside learner directories")
         draft_dir.mkdir(parents=True, exist_ok=True)
-        loaded = []
-        for policy_path in args.generated_domain:
-            policy, _ = bounded_json(policy_path.resolve(strict=True), 32_000)
-            if policy.get("format") != "eva-generated-domain/1" or not domain_references(policy):
-                parser.error("Generated-domain policy must name authorized semantic kinds")
-            loaded.append((policy, records))
-        domains = tuple(loaded)
-    with sqlite3.connect(ledger_path) as ledger:
-        ledger.executescript("CREATE TABLE IF NOT EXISTS issuance(request TEXT PRIMARY KEY,item TEXT UNIQUE,payload TEXT);"
-                             "CREATE TABLE IF NOT EXISTS reserved(input TEXT PRIMARY KEY);")
-        while True:
-            if requests.is_file():
-                print(json.dumps(emit(requests, pool, inbox, ledger, private, review_queue=queue,
-                                      reviewed_dir=reviewed, reviewer=reviewer,
-                                      generated_domains=domains, draft_dir=draft_dir)), flush=True)
-            if not args.watch:
-                return
-            time.sleep(30)
+        try:
+            watcher = PolicyWatcher(args.generated_domain, records)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from None
+        domains = watcher.domains
+    warnings = preflight(
+        requests=requests, pool=pool, inbox=inbox, ledger_path=ledger_path,
+        key=key, queue=queue, reviewed=reviewed, draft_dir=draft_dir,
+        records=records, domains=domains)
+    logger = ChangeLogger(
+        emit=None if args.watch else
+        (lambda line: print(line, file=sys.stderr, flush=True)))
+    for warning in warnings:
+        logger.log(warning)
+    lock = InstanceLock(ledger_path.with_suffix(".lock"))
+    try:
+        lock.acquire()
+    except (RuntimeError, OSError):
+        raise SystemExit(
+            "Another supply instance holds the ledger lock; refusing to "
+            "run two supply processes on one ledger.") from None
+    try:
+        with sqlite3.connect(ledger_path) as ledger:
+            ledger.executescript("CREATE TABLE IF NOT EXISTS issuance(request TEXT PRIMARY KEY,item TEXT UNIQUE,payload TEXT);"
+                                 "CREATE TABLE IF NOT EXISTS reserved(input TEXT PRIMARY KEY);")
+            while True:
+                if watcher is not None:
+                    domains, reload_error = watcher.poll()
+                    if reload_error:
+                        logger.log({"policy_reload_error": reload_error})
+                if requests.is_file():
+                    try:
+                        result = emit(
+                            requests, pool, inbox, ledger, private,
+                            review_queue=queue, reviewed_dir=reviewed,
+                            reviewer=reviewer, generated_domains=domains,
+                            draft_dir=draft_dir)
+                    except Exception as exc:
+                        if not args.watch:
+                            raise
+                        # Watch mode survives a transiently unreadable
+                        # request file, catalogue, or ledger hiccup; the
+                        # next cycle retries.  The error is logged once
+                        # per change, not once per cycle.
+                        try:
+                            ledger.rollback()
+                        except sqlite3.Error:
+                            pass
+                        logger.log({"supply_error": type(exc).__name__,
+                                    "detail": str(exc)[:200]})
+                    else:
+                        if args.watch:
+                            logger.log(result)
+                        else:
+                            print(json.dumps(result), flush=True)
+                elif not args.watch:
+                    print(json.dumps({
+                        "new_issuance": 0,
+                        "waiting_for_qualified_material": 0,
+                        "requests_missing": True}), flush=True)
+                if not args.watch:
+                    return
+                time.sleep(args.interval)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

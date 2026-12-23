@@ -9,7 +9,8 @@ def test_guide_names_only_authorized_criteria():
     # Every criterion in the guide is authorized, and vice versa.
     for criterion, _source, _target in session_prompt.AUTHORIZED_CRITERION_TRIPLES:
         assert criterion in session_prompt.PREPARE_LEARNING_GUIDE
-    assert "各要素を二倍" not in session_prompt.PREPARE_LEARNING_GUIDE
+    # 各要素を二倍 is authorized since the 57-kind expansion.
+    assert "各要素を二倍" in session_prompt.PREPARE_LEARNING_GUIDE
 
 
 def test_menu_guide_explains_prepare_learning():

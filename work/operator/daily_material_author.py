@@ -86,6 +86,13 @@ METHODS={
     "sorted-lengths/1":("文字数昇順","texts","nums","sorted_lengths"),
     "neighbor-count/1":("隣接ノード数","graph","num","neighbor_count"),
     "neighbor-lengths/1":("隣接文字数","graph","nums","neighbor_lengths"),
+    # Position, doubling, concatenation and count-threshold families.
+    "double/1":("二倍","num","num","double"),
+    "first/1":("先頭の要素","nums","num","first"),
+    "last/1":("末尾の要素","nums","num","last"),
+    "double-list/1":("各要素を二倍","nums","nums","double_list"),
+    "concat-self/1":("同じ文字列の連結","text","text","concat_self"),
+    "count-over-3/1":("要素数が3より大きい判定","texts","bool","count_over_3"),
 }
 REFERENCES.update({k:v[:3] for k,v in METHODS.items()})
 
@@ -149,6 +156,12 @@ def _method_ast(op,source,target):
         "neighbor_count":node("list_len","num",neighbors()),
         "neighbor_lengths":node("map","nums",neighbors(),
                                 node("text_len","num",item_text)),
+        "double":node("add","num",x,x),
+        "first":node("first","num",x),"last":node("last","num",x),
+        "double_list":mapped(node("add","num",item_num,item_num),"nums"),
+        "concat_self":node("concat","text",x,x),
+        "count_over_3":node("lt","bool",node("const","num",value=3),
+                            node("list_len","num",x)),
     }
     if op=="map":
         return mapped(node("abs" if source=="nums" else "text_len","num",
@@ -165,7 +178,7 @@ def _method_expected(op,source,value):
         return {"abs":max(v,-v),"lt":v<0,"if":max(v,0),"square":v*v,
             "negate":-v,"positive":v>0,"nonnegative":not v<0,
             "clip01":0.0 if v<0 else 1.0 if v>1 else float(v),
-            "sqrt_abs":math.sqrt(max(v,-v))}[op]
+            "sqrt_abs":math.sqrt(max(v,-v)),"double":2*v}[op]
     if source=="nums":
         ordered=[]
         total=squared=0
@@ -187,16 +200,19 @@ def _method_expected(op,source,value):
             "square_list":[a*a for a in v],
             "abs_sorted":sorted(absolute),
             "any_negative":any(a<0 for a in v),
-            "all_nonnegative":all(not a<0 for a in v)}[op]
+            "all_nonnegative":all(not a<0 for a in v),
+            "first":v[0],"last":v[-1],"double_list":[2*a for a in v]}[op]
     if source=="text":
-        return len(v.encode("ascii"))>10
+        return {"length_over_10":len(v.encode("ascii"))>10,
+                "concat_self":v+v}[op]
     if source=="texts":
         lengths=[len(a.encode("ascii")) for a in v]
         return {"map":lengths,"list_len":sum(1 for _ in v),
             "total_length":sum(lengths),"max_length":max(lengths),
             "min_length":min(lengths),"mean_length":statistics.fmean(lengths),
             "lower_list":[a.lower() for a in v],
-            "sorted_lengths":sorted(lengths)}[op]
+            "sorted_lengths":sorted(lengths),
+            "count_over_3":len(v)>3}[op]
     neighbors=list(v["root"])
     return {"neighbors":neighbors,"neighbor_count":len(neighbors),
         "neighbor_lengths":[len(a.encode("ascii")) for a in neighbors]}[op]
@@ -292,7 +308,8 @@ def prepare(root, policy_path, pin, request):
             not HEX.fullmatch(request["request"]) or
             any(policy[key] != request["task"][key] for key in FIELDS) or
             sorted(set(policy["research_sources"])) != request["research_sources"] or
-            not request["research_sources"] or
+            policy.get("signal_anchor") != request.get("signal_anchor") or
+            bool(request["research_sources"]) == bool(request.get("signal_anchor")) or
             not all(HEX.fullmatch(item) for item in request["research_sources"])):
         raise ValueError("request_outside_approved_scope")
 
