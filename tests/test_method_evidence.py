@@ -25,8 +25,11 @@ def test_parse_and_register_proposed_method(tmp_path):
     spec = parse_method_spec("method/1:stages=novelty>compose;recipes=off;budget=80")
     assert spec and not spec["builtin"] and spec["budget"] == 80
     assert parse_method_spec("method/1:stages=reuse>compose;recipes=on;budget=40")["id"] == "reuse"
-    assert parse_method_spec("好きなやり方") is None
-    assert parse_method_spec("method/1:stages=reuse>reuse") is None
+    # Free prose and repeated/unknown stages are written in, not dropped.
+    assert parse_method_spec("好きなやり方")["declaration"] == "好きなやり方"
+    assert parse_method_spec("method/1:stages=reuse>reuse")["stages"] == ["reuse", "reuse"]
+    assert parse_method_spec("") is None
+    assert parse_method_spec("   ") is None
     method_id = register_proposed_method(
         store, "method/1:stages=novelty>compose;recipes=off;budget=80", "nums>num")
     assert method_id.startswith("method:")
@@ -79,10 +82,11 @@ def test_candidate_not_adopted_without_cross_shape_evidence(tmp_path):
     assert refresh_method_status(store, method_id) == "candidate"
 
 
-def test_stagnation_override_is_recorded(tmp_path):
+def test_stagnation_bonus_is_recorded(tmp_path):
     store = _store(tmp_path)
     chosen, spec, receipt = select_method(store, _task(), True, stagnant=True)
-    assert chosen == "novelty" and receipt["reason"] == "stagnation_override"
+    assert receipt["reason"] == "stagnation_exploration_bonus"
+    assert chosen in receipt["methods"]
 
 
 def test_quality_beats_speed_and_low_quality_not_adopted(tmp_path):
@@ -101,3 +105,54 @@ def test_quality_beats_speed_and_low_quality_not_adopted(tmp_path):
     chosen, spec, receipt = select_method(store, task, True)
     assert chosen == "compose"
     assert receipt["methods"][fast_poor]["quality"] == 0.2
+
+
+def test_any_declaration_is_registered_and_executable(tmp_path):
+    from eva.learning import synthesize
+    store = _store(tmp_path)
+    declarations = [
+        "まず身につけた能力を試し、だめなら合計を優先して200回まで探索する",
+        "method/1:stages=観察>仮説>反証;recipes=off;budget=9999;focus=対照実験",
+        '{"steps": ["失敗例を集める", "共通点を抜く"], "budget": 120}',
+        "まったく新しいやり方：答えの形から逆向きに候補を絞る",
+        "reuse>reuse>compose>novelty>compose",
+    ]
+    ids = [register_proposed_method(store, text, "nums>num") for text in declarations]
+    assert all(ids) and len(set(ids)) == len(ids)
+    for method_id in ids:
+        row = store.get("operational", "proposed_learning_method:" + method_id)
+        assert row["status"] == "candidate" and row["declaration"]
+    spec = parse_method_spec(declarations[0])
+    assert spec["stages"][0] == "reuse" and spec["budget"] == 200
+    assert "sum" in spec["directives"]["preferred_ops"]
+    capped = parse_method_spec(declarations[1])
+    assert capped["requested_budget"] == 9999 and capped["budget"] <= 400
+    assert capped["stage_labels"] == ["観察", "仮説", "反証"]
+    assert capped["recipes"] is False
+    # A written method actually runs: preferred op ordering reaches a
+    # correct candidate for a sum task, measured like any other method.
+    task = Task("sum-task", "合計", "nums", "num",
+                [([1, 2], 3), ([3, 4], 7), ([5], 5), ([2, 2, 2], 6)],
+                [([4, 4], 8), ([1, 1], 2), ([9], 9), ([3, 3], 6)])
+    finalists, attempts = synthesize(task, {}, "compose", spec["budget"], (),
+                                    method_spec=spec)
+    assert finalists and attempts >= 1
+
+
+def test_written_method_not_excluded_without_skills(tmp_path):
+    store = _store(tmp_path)
+    method_id = register_proposed_method(
+        store, "既存能力を先に試してから探索する", "nums>num")
+    chosen, spec, receipt = select_method(store, _task(), False)
+    assert method_id in receipt["methods"]
+
+
+def test_excluded_ops_are_not_tried(tmp_path):
+    from eva.learning import synthesize
+    spec = parse_method_spec("合計を使わないで平均から試す")
+    assert "sum" in spec["directives"]["excluded_ops"]
+    task = Task("mean-task", "平均", "nums", "num",
+                [([1, 3], 2), ([2, 4], 3), ([5, 5], 5), ([0, 4], 2)],
+                [([4, 4], 4), ([1, 1], 1), ([9, 3], 6), ([3, 3], 3)])
+    finalists, _ = synthesize(task, {}, "compose", 40, (), method_spec=spec)
+    assert finalists

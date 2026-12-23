@@ -201,7 +201,75 @@ def _finalists(ranking):
     return accepted
 
 
-def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=()):
+def _ast_ops(ast):
+    ops = {ast.get("op")}
+    for child in ast.get("args", []):
+        ops |= _ast_ops(child)
+    return ops
+
+
+def _ast_size(ast):
+    return 1 + sum(_ast_size(child) for child in ast.get("args", []))
+
+
+def _ast_depth(ast):
+    children = ast.get("args", [])
+    return 1 + max((_ast_depth(child) for child in children), default=0)
+
+
+def _method_ordered(stream, method_spec, budget):
+    """Order candidates the way an EVA-written method declared.
+
+    Preferred operations come first, excluded operations are skipped,
+    and the declared ordering (simple/complex first, skill/primitive
+    first, reverse, diverse) is applied. A declaration with no
+    recognised directive still runs as its own deterministic ordering,
+    so an unheard-of method is tried and measured, never dropped.
+    """
+    directives = (method_spec or {}).get("directives") or {}
+    preferred = directives.get("preferred_ops") or []
+    excluded = set(directives.get("excluded_ops") or [])
+    ordering = directives.get("ordering")
+    max_depth = directives.get("max_depth")
+    seed = directives.get("seed") or ""
+    collected = []
+    for feature in stream:
+        if len(collected) >= max(budget * 20, 200):
+            break
+        ops = _ast_ops(feature)
+        if excluded and ops & excluded:
+            continue
+        if max_depth and _ast_depth(feature) > max_depth:
+            continue
+        collected.append(feature)
+
+    def key(index_feature):
+        index, feature = index_feature
+        ops = _ast_ops(feature)
+        rank = min((preferred.index(op) for op in ops if op in preferred),
+                   default=len(preferred))
+        size = _ast_size(feature)
+        if ordering == "simple_first":
+            order = (size, index)
+        elif ordering == "complex_first":
+            order = (-size, index)
+        elif ordering == "reverse":
+            order = (-index,)
+        elif ordering == "skill_first":
+            order = (0 if "call" in ops else 1, index)
+        elif ordering == "primitive_first":
+            order = (1 if "call" in ops else 0, index)
+        elif ordering == "diverse" or seed:
+            order = (digest([seed, feature]),)
+        else:
+            order = (index,)
+        return (rank, order)
+
+    return [feature for _, feature in sorted(enumerate(collected), key=key)]
+
+
+def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=(),
+               method_spec=None):
     inputs, targets = map(list, zip(*task.training))
     ranking = []
     concrete = set()
@@ -216,7 +284,10 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
         ranking.append((score([value for value, _ in values], targets), fmean(cost for _, cost in values), candidate))
         attempts += 1
     examined = 0
-    for feature in features(task, skills, strategy, recipes):
+    stream = features(task, skills, strategy, recipes)
+    if method_spec is not None:
+        stream = _method_ordered(stream, method_spec, budget)
+    for feature in stream:
         if attempts >= budget or examined >= budget * 4:
             break
         examined += 1
@@ -272,10 +343,8 @@ def select_method(store, task: Task, has_skills, stagnant=False):
 
 
 def select_strategy(store, task: Task, has_skills, stagnant=False):
-    if task.key not in BOOLEAN_POLICIES:
-        choice, receipt = policy_sample(store, "policy:method_search", strategy_inputs(task,has_skills,stagnant), 0.)
-        if receipt["status"]=="evaluated":
-            return "novelty" if choice==1. else "compose"
+    # Evidence selection covers built-in and EVA-written methods alike;
+    # a separate policy sample must not silently bypass a written method.
     method_id, spec, _receipt = select_method(store, task, has_skills, stagnant)
     return spec["stages"][0]
 

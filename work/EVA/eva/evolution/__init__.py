@@ -497,11 +497,15 @@ class Evolution:
             else:
                 check_attempt_source()
 
+        total_attempts = 0
         for strategy in stages:
             pending_guarded = ({"source_check":bound_source(check_pending_nomination,self.store.transaction)}
                                if typed_attempt_bound else guarded)
             stage_recipe = recipe if strategy == chosen else None
-            recipes = (stage_recipe,) if stage_recipe is not None else ()
+            # The declared method decides recipe use and attempt budget;
+            # a method that says no recipes runs without them.
+            recipes = ((stage_recipe,) if stage_recipe is not None
+                       and method_spec.get("recipes", True) else ())
             trace = {**recipe_trace,"seeded_search":bool(recipes)}
             def stop_unmeasured(reason, attempts):
                 trace["holdout_eligibility"] = reason
@@ -525,7 +529,12 @@ class Evolution:
                     return stop_teacher("automatic_teacher_fit_receipt_changed",interrupted=True)
                 candidates,attempts=[fit_choice],fit_record["feature_attempts"]
             else:
-                candidates, attempts = await asyncio.to_thread(synthesize, training_only, available, strategy, recipes=recipes)
+                candidates, stage_attempts = await asyncio.to_thread(
+                    synthesize, training_only, available, strategy,
+                    int(method_spec.get("budget", 40)), recipes,
+                    method_spec if str(chosen_method).startswith("method:") else None)
+                total_attempts += stage_attempts
+                attempts = total_attempts
             check_pending_nomination()
             # Held-out overlap can make evaluation ineligible. It must not
             # choose a different search arm or report a correctness failure.
@@ -785,7 +794,7 @@ class Evolution:
                           record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
                                         admit_recipe=False))
                 learning = {"task": task.key,
-                            "method": ("typed_proposal" if accepted_typed is not None else strategy),
+                            "method": ("typed_proposal" if accepted_typed is not None else chosen_method),
                             "attempts": (accepted_typed.attempts if accepted_typed is not None else attempts), **outcome,
                             "status": "validated" if accepted else "rejected", "recorded_at": now()}
                 result_id = uid()
