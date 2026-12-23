@@ -116,9 +116,11 @@ def test_text_and_voice_web_through_chat_with_private_and_failure_paths(tmp_path
             await app.chat("最近何を研究してる？",turn_id="saved")
             await app.chat("いい天気ですね。",turn_id="small-talk")
             await app.chat("C:\\秘密のファイルを検索して",turn_id="danger")
-            await app.chat("明日の天気は？",turn_id="unanswered-location")
+            # The region survives unrelated turns, so asking again without
+            # a place answers for 練馬 instead of asking where.
+            assert "晴れ" in await app.chat("明日の天気は？",turn_id="remembered-location")
             await app.chat("こんにちは。",turn_id="small-talk-after-location")
-            assert official == [1,2,1]
+            assert official == [1,2,1,1]
             assert queries == []
             assert "地球の音" in await app.chat("Voyager Golden Recordの中身は？",turn_id="voyager")
             assert queries == ["Voyager Golden Record"]
