@@ -56,12 +56,13 @@ BATCH_ARGUMENT = object_schema(id=STR(8),first={"type":"integer","minimum":1,"ma
     last={"type":"integer","minimum":1,"maximum":24})
 ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
-    input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(220))
+    input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(220),
+    method=STR(120))
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
 LEARNING_BRIEF["required"]=[f for f in LEARNING_BRIEF["required"]
-    if f not in ("collection","dataset","operation")]
+    if f not in ("collection","dataset","operation","method")]
 # dataset/operation duplicate criterion; the executor fills them from
 # criterion when omitted, like collection. Explicit values are kept.
 
@@ -3567,6 +3568,13 @@ async def _reason(app,row):
         task={**task,"dataset":search_contract.normalized(task["dataset"])}
         if task == (row.get("learning_preparation") or {}):
             return record(store,row,"no_progress",status="equivalent_learning_preparation",action=action)
+        if str(task.get("method") or "").strip():
+            # EVA may write in a new learning method. Registration makes it
+            # a candidate compared on evidence; it is not adopted by claim.
+            from ..learning.method_evidence import register_proposed_method
+            register_proposed_method(
+                store, str(task["method"]).strip(),
+                f"{task.get('input_type')}>{task.get('output_type')}")
         acceptance=session_prompt.criterion_acceptance(task)
         with store.transaction():
             provenance=support or {"signal_candidate_id":row["seed"].get("signal_candidate_id"),

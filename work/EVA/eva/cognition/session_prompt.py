@@ -274,7 +274,7 @@ CITATION_FEEDBACK_GUIDES = {
 MENU_MEANINGS = {
     "recall": "手元資料・記憶を検索",
     "calculate": "既存値の隔離計算",
-    "prepare_learning": "実行できない操作の不足を根拠引用のうえ学習課題化し独立資料を要求（供給待ちに入る。実行可能教材が無い時の学習経路）",
+    "prepare_learning": "操作の不足を学習課題化し独立資料を要求。学習方式はmethod欄にmethod/1:stages=reuse>compose;recipes=on;budget=80と書き足せる（根拠で比較され良ければ採用）",
     "learn": "提示教材で学習",
     "public": "許可済み公開題材の取得",
     "branch": "根拠付きの別疑問",
