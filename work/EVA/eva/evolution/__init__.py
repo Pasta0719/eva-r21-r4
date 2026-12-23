@@ -514,7 +514,10 @@ class Evolution:
                            "attempts":attempts,"recorded_at":now()}
                 with guarded_commit():
                     check_attempt_source()
-                    self.store.put("operational",learned_key,{**refused,"attempts":attempts_so_far()+1})
+                    # Unmeasured stops (recipe unverified, eligibility
+                    # failure) are not holdout failures: they must not
+                    # consume the bounded attempts and seal the task.
+                    self.store.put("operational",learned_key,{**refused,"attempts":attempts_so_far()})
                     self.store.put("learning_results",uid(),refused)
                 return refused
 
@@ -602,7 +605,12 @@ class Evolution:
                                         self.store.put("operational",key,evidence)
                                     result["inherited_holdout"]={"receipt":key,
                                         **{k:evidence[k] for k in ("scope","skill_ids","cases","field_effect")}}
-                            self.store.put("operational",learned_key,{**result,"attempts":attempts_so_far()+1})
+                            self.store.put("operational",learned_key,{**result,"attempts":attempts_so_far()})
+                            self.store.put("learning_results",uid(),
+                                           {"task":task.key,"status":"already_covered",
+                                            "reason":"already_covered_by_inherited_skill",
+                                            "holdout_score":1.,"attempts":attempts,
+                                            "recorded_at":now()})
                         return result
                 if reusable and automatic_teacher is None:
                     cold, cold_attempts = await asyncio.to_thread(synthesize,training_only,{},"compose")

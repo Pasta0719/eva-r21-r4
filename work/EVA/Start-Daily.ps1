@@ -26,7 +26,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if (-not $Profile) { $Profile = Join-Path $PSScriptRoot "daily-profile" }
+if (-not $Profile) {
+    $Profile = Join-Path $PSScriptRoot "daily-profile"
+    Write-Warning "No -Profile given; using default profile $Profile. Pass -Profile explicitly for the real profile."
+}
+Write-Output "=== EVA target: profile=$Profile evaluationRoot=$EvaluationRoot ==="
+try {
+    $models = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/v1/models' -TimeoutSec 5
+    Write-Output "LAMQ reachable: $($models.data.id -join ', ')"
+} catch {
+    Write-Warning "LAMQ not reachable at http://127.0.0.1:8000/v1/models. Start LAMQ first; EVA will wait for the model."
+}
 if (-not $Python) { $Python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe" }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python 3.12 environment missing. Run Setup-Daily.ps1 first."

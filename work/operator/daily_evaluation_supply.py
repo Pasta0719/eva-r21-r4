@@ -149,79 +149,80 @@ def general_drift(policy):
     return not policy_general(policy)
 
 
+def _derive_canonical(criterion, operation, source, target):
+    """Wording -> canonical kind, in the learner acceptance order.
+
+    This is the supply-side mirror of criterion_acceptance() in
+    session_prompt.py, step for step, so a task the learner side accepts
+    is derived to the same kind here (and vice versa): exact triple,
+    paraphrase (criterion wording, then operation wording; only when the
+    mapped triple is itself authorized, otherwise fall through), authored
+    spec (criterion, then operation), then research/general where a
+    specific general act wins over research cues and research wins over
+    the general summarize/claims families.  Returns (canonical,
+    paraphrased); paraphrased is True whenever the kind was re-derived
+    from free wording rather than stated as an exact canonical triple.
+    """
+    from daily_material_author import REFERENCES, parse_triple
+    from eva.cognition.criterion_paraphrase import canonicalize_criterion
+    from eva.cognition.criterion_research import research_from_wording
+    from eva.cognition.criterion_spec import spec_from_wording
+    triples = tuple(REFERENCES.values())
+    if (criterion, source, target) in triples \
+            or parse_triple(criterion, source, target) is not None:
+        return criterion, False
+    canonical, _mapping = canonicalize_criterion(
+        criterion, source, target, triples)
+    if canonical is None and operation:
+        canonical, _mapping = canonicalize_criterion(
+            operation, source, target, triples)
+    if canonical is not None and (
+            (canonical, source, target) in triples
+            or parse_triple(canonical, source, target) is not None):
+        return canonical, True
+    spec, _spec_status = spec_from_wording(criterion, source, target)
+    if spec is None and operation:
+        spec, _spec_status = spec_from_wording(operation, source, target)
+    if spec is not None:
+        return spec, True
+    research, _research_status = research_from_wording(
+        criterion, operation, source, target)
+    from eva.cognition.criterion_general import general_from_wording
+    general, general_status = general_from_wording(
+        criterion, operation, source, target)
+    if general is not None and (research is None
+                                or general_status not in ("summarize",
+                                                          "claims")):
+        return general, True
+    if research is not None:
+        return research, True
+    if general is not None:
+        return general, True
+    return None, False
+
+
 def row_canonical_criterion(row):
     """Canonical criterion for a request row, re-derived operator-side.
 
     Returns (canonical, paraphrased).  The learner's canonical string is
-    never trusted: when the original wording is carried, the mapping is
-    recomputed here and must reproduce it; a legacy row whose criterion
-    is itself free wording is mapped directly.  (None, False) when the
-    wording does not map unambiguously.
+    never trusted: when the original wording is carried, the derivation
+    is recomputed from that wording (with the operation wording, exactly
+    as acceptance derived it) and must reproduce the stated criterion;
+    a legacy row whose criterion is itself free wording is derived
+    directly.  (None, True) when an original is carried but does not
+    reproduce the stated criterion, (None, False) when nothing maps.
     """
-    from daily_material_author import REFERENCES
-    from eva.cognition.criterion_paraphrase import canonicalize_criterion
-    from eva.cognition.criterion_research import research_from_wording
-    from eva.cognition.criterion_spec import spec_from_wording
     task = row.get("task") or {}
-    triples = tuple(REFERENCES.values())
     source, target = task.get("input_type"), task.get("output_type")
     original = task.get("criterion_original")
     if original:
-        wording = task.get("operation") \
-            if task.get("paraphrase_mapped_from") == "operation" else original
-        canonical, _status = canonicalize_criterion(
-            wording, source, target, triples)
-        if canonical is not None and canonical == task.get("criterion"):
-            return canonical, True
-        # Authored kind: re-derive the spec from the original wording
-        # (or the operation wording); never trust the learner's string.
-        for candidate in (wording, original, task.get("operation")):
-            spec, _spec_status = spec_from_wording(candidate, source, target)
-            if spec is not None and spec == task.get("criterion"):
-                return spec, True
-        research, _research_status = research_from_wording(
+        derived, paraphrased = _derive_canonical(
             original, task.get("operation"), source, target)
-        if research is not None and research == task.get("criterion"):
-            return research, True
-        from eva.cognition.criterion_general import general_from_wording
-        general, _general_status = general_from_wording(
-            original, task.get("operation"), source, target)
-        if general is not None and general == task.get("criterion"):
-            return general, True
+        if derived is not None and derived == task.get("criterion"):
+            return derived, paraphrased
         return None, True
-    canonical, status = canonicalize_criterion(
-        task.get("criterion"), source, target, triples)
-    if canonical is None:
-        # Operation wording may carry the spec when the criterion does not.
-        canonical, status = canonicalize_criterion(
-            task.get("operation"), source, target, triples)
-        if canonical is not None:
-            return canonical, True
-        # Authored kind stated in the criterion or the operation.
-        for candidate in (task.get("criterion"), task.get("operation")):
-            spec, _spec_status = spec_from_wording(candidate, source, target)
-            if spec is not None:
-                return spec, True
-        # Research extraction/comparison and general non-taste tasks
-        # stated in the wording (legacy held requests included;
-        # acceptance widening re-judges them).  A specific general act
-        # wins over broader research cues; taste-only wording does not
-        # map and stays held.
-        research, _research_status = research_from_wording(
-            task.get("criterion"), task.get("operation"), source, target)
-        from eva.cognition.criterion_general import general_from_wording
-        general, general_status = general_from_wording(
-            task.get("criterion"), task.get("operation"), source, target)
-        if general is not None and (research is None
-                                    or general_status not in ("summarize",
-                                                              "claims")):
-            return general, True
-        if research is not None:
-            return research, True
-        if general is not None:
-            return general, True
-        return None, False
-    return canonical, status == "mapped"
+    return _derive_canonical(
+        task.get("criterion"), task.get("operation"), source, target)
 
 
 def domain_references(policy):
@@ -368,20 +369,24 @@ def matching_reference(policy, row):
     """The one authorized semantic kind this request falls under, or None.
 
     Acceptance stays exact: the (criterion, input_type, output_type) triple
-    must equal a pre-approved reference triple, the operation must be stated,
-    and every cited source must be a well-formed source ID (existence in the
-    learner's store is checked learner-side before the request is made and
-    again before material is accepted).  Only the legacy scope additionally
-    requires the operation wording and source IDs to have been enumerated in
-    advance.
+    must equal a pre-approved reference triple, and every cited source must
+    be a well-formed source ID (existence in the learner's store is checked
+    learner-side before the request is made and again before material is
+    accepted).  The operation wording is not a form gate of its own:
+    acceptance does not require it, so an empty operation still matches
+    when the kind re-derives from the original wording carried on the row
+    (or from free-wording criterion text).  An exact canonical criterion
+    with no operation and no original wording is not trusted on its own.
+    Only the legacy scope additionally requires the operation wording and
+    source IDs to have been enumerated in advance.
     """
     from daily_material_author import REFERENCES, HEX, parse_triple
     try:
         task = row["task"]
         sources = row["sources"]
         anchor = row.get("signal_anchor")
-        if (not isinstance(task.get("operation"), str) or not task["operation"].strip()
-                or len(task["operation"]) > 500
+        operation = task.get("operation")
+        if (operation is not None and not isinstance(operation, str)
                 or not isinstance(sources, list)
                 or any(not isinstance(h, str) or not HEX.fullmatch(h) for h in sources)
                 or bool(sources) == bool(anchor)
@@ -390,13 +395,16 @@ def matching_reference(policy, row):
         if anchor and policy.get("scope") != STANDING_SCOPE:
             return None
         if policy.get("scope") == LEGACY_SCOPE:
-            if (task["operation"] not in policy.get("operations", [])
+            if (operation not in policy.get("operations", [])
                     or not set(sources) <= set(policy.get("approved_sources", []))):
                 return None
         elif policy.get("scope") != STANDING_SCOPE:
             return None
         canonical, paraphrased = row_canonical_criterion(row)
         if canonical is None:
+            return None
+        if not (isinstance(operation, str) and operation.strip()) \
+                and not paraphrased:
             return None
         from eva.cognition.criterion_research import is_research
         if is_research(canonical):
@@ -522,6 +530,14 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             # from this split's bank stream only; outcomes vary across
             # rows so a constant answer cannot pass the unseen split.
             family = ref.rsplit(":", 1)[1]
+            # Short tokens and a two-entity fact world: a labelled entry
+            # is bounded to 1024 canonical bytes by the manifest parser,
+            # and the earlier three-entity prose exceeded it, so claims /
+            # summarize drafts died as material_schema_invalid before
+            # review.  The evaluated act and answers are unchanged.
+            def stok(n):
+                return ("Z" if n % 2 else "z") + format(
+                    next(numbers), "x")[:6]
             labels = ["温度", "圧力", "所属", "状態", "種類", "期間",
                       "所在地", "評価尺度"]
             start = next(numbers) % len(labels)
@@ -541,7 +557,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                     for e_index, entity in enumerate(entities):
                         for a_index, attr in enumerate(fields):
                             if conflict and d and e_index == 0 and a_index == 0:
-                                value = token(40 + d)
+                                value = stok(40 + d)
                             else:
                                 value = fields[attr][entity]
                             parts.append(sentence(
@@ -551,20 +567,20 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 return docs
 
             if family in ("claims", "summarize", "contradict"):
-                entities = [token(j) for j in range(3)]
-                fields = {attr: {entity: token(10 + j)
+                entities = [stok(j) for j in range(2)]
+                fields = {attr: {entity: stok(10 + j)
                                  for j, entity in enumerate(entities)}
                           for attr in attrs[:2]}
                 return fact_docs(entities, fields,
                                  conflict=(family == "contradict"
                                            and i % 2 == 0))
             if family == "missing":
-                entities = [token(j) for j in range(3)]
+                entities = [stok(j) for j in range(3)]
                 required = attrs[:3]
                 fields = {}
                 for a_index, attr in enumerate(required):
                     fields[attr] = {
-                        entity: token(10 + j)
+                        entity: stok(10 + j)
                         for j, entity in enumerate(entities)
                         if not (i % 2 == 0 and j == a_index % 3)}
                 docs = [f"必要な項目は{'、'.join(required)}である。"]
@@ -575,45 +591,45 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 docs.append("".join(parts))
                 return docs
             if family == "select":
-                entities = [token(j) for j in range(4)]
-                wanted = token(20)
+                entities = [stok(j) for j in range(4)]
+                wanted = stok(20)
                 parts = [f"条件は{attrs[0]}が{wanted}であること。"
                          f"並び順は{attrs[1]}の小さい順。"]
                 for j, entity in enumerate(entities):
                     parts.append(sentence(
                         entity, attrs[0],
-                        wanted if j % 2 == 0 else token(21 + j), i + j))
+                        wanted if j % 2 == 0 else stok(21 + j), i + j))
                     parts.append(sentence(
                         entity, attrs[1], str(30 + (j * 7 + i) % 50),
                         i + j + 1))
                 return ["".join(parts)]
             if family == "infer":
-                nodes = [token(j) for j in range(5)]
+                nodes = [stok(j) for j in range(5)]
                 parts = [f"{nodes[0]}である。", f"{nodes[3]}である。"]
                 parts += [f"{nodes[j]}ならば{nodes[j + 1]}である。"
                           for j in range(3)]
                 parts.append(f"{nodes[3]}ならば{nodes[4]}である。")
                 return ["".join(parts)]
             if family == "explain":
-                nodes = [token(j) for j in range(5)]
+                nodes = [stok(j) for j in range(5)]
                 parts = [f"{nodes[j]}が起きると{nodes[j + 1]}が起きる。"
                          for j in range(3)]
                 parts.append(f"{nodes[4]}が起きると{nodes[2]}が起きる。")
                 parts.append(f"質問は{nodes[3]}の原因である。")
                 return "".join(parts)
             if family == "verify":
-                entity, other = token(0), token(1)
-                value, rival = token(2), token(3)
+                entity, other = stok(0), stok(1)
+                value, rival = stok(2), stok(3)
                 claim_value = (value if i % 3 == 0 else
-                               rival if i % 3 == 1 else token(4))
-                claim_entity = entity if i % 3 != 2 else token(5)
+                               rival if i % 3 == 1 else stok(4))
+                claim_entity = entity if i % 3 != 2 else stok(5)
                 return (sentence(entity, attrs[0], value, i)
                         + sentence(other, attrs[0], rival, i + 1)
                         + f"主張は{claim_entity}の{attrs[0]}が"
                           f"{claim_value}であること。")
             if family == "plan":
-                states = [token(j) for j in range(5)]
-                actions = [token(10 + j) for j in range(4)]
+                states = [stok(j) for j in range(5)]
+                actions = [stok(10 + j) for j in range(4)]
                 parts = [f"現在は{states[0]}である。",
                          f"目標は{states[3]}である。"]
                 for j in range(3):
@@ -622,10 +638,10 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 parts.append(f"行動{actions[3]}は{states[0]}のときに"
                              f"{states[4]}にする。")
                 if i % 4 == 3:
-                    parts[1] = f"目標は{token(30)}である。"
+                    parts[1] = f"目標は{stok(30)}である。"
                 return "".join(parts)
             if family == "procedure":
-                steps = [token(j) for j in range(4)]
+                steps = [stok(j) for j in range(4)]
                 order = steps[::] if i % 2 else steps[::-1]
                 parts = [f"手順は{'、'.join(order)}である。"]
                 parts += [f"{steps[j]}は{steps[j + 1]}より前に行う。"
@@ -649,13 +665,13 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 for j in range(4):
                     cost = 10 + next(numbers) % 70
                     effect = 10 + next(numbers) % 90
-                    parts.append(f"案{token(j)}の費用は{cost}、"
+                    parts.append(f"案{stok(j)}の費用は{cost}、"
                                  f"効果は{effect}である。")
                 parts.append(f"制約は費用が{limit}以下であること。")
                 return "".join(parts)
             if family == "translate":
-                words = [token(j) for j in range(3)]
-                mapped = [token(10 + j) for j in range(3)]
+                words = [stok(j) for j in range(3)]
+                mapped = [stok(10 + j) for j in range(3)]
                 pairs = "、".join(f"{a}が{b}" for a, b in zip(words, mapped))
                 return (f"用語対応は{pairs}である。"
                         f"文は{' '.join(words[::-1])}である。")
@@ -771,36 +787,80 @@ def validate_material(candidate, actual):
     return spec, seen
 
 
-def reviewed_material(root, reviewer, row):
-    """Read one request-bound attestation from the independent reviewer."""
+def reviewed_material_status(root, reviewer, row):
+    """(material_or_None, reason_or_None) for one reviewer attestation.
+
+    A missing envelope is (None, None): no review has happened yet, which
+    is the ordinary awaiting-review state.  A present but unusable
+    envelope is (None, "reviewed_invalid:<code>") so the queue and the
+    deployment check name the actual gate instead of the request waiting
+    silently as if no review existed.  The acceptance criteria are
+    unchanged; only the silence is removed.
+    """
     path = root / (row["id"] + ".review.json")
+    if not path.exists() and not path.is_symlink():
+        return None, None
     try:
         if path.is_symlink() or path.resolve().parent != root:
-            return None
+            return None, "reviewed_invalid:symlink_or_outside_root"
         envelope, _ = bounded_json(path, 135_000)
-        if set(envelope) != {"approval", "signature", "draft"}:
-            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, "reviewed_invalid:unreadable"
+    try:
+        if not isinstance(envelope, dict) \
+                or set(envelope) != {"approval", "signature", "draft"}:
+            return None, "reviewed_invalid:envelope_shape"
         approval, draft = envelope["approval"], envelope["draft"]
+        if not isinstance(draft, dict) or not isinstance(approval, dict):
+            return None, "reviewed_invalid:envelope_shape"
         actual = hashlib.sha256(canonical(draft).encode()).hexdigest()
-        if approval != {
+        expected = {
             "format": "eva-daily-reviewed-material/1",
             "request": row["id"],
             "identity": row["identity"],
             "candidate_sha256": actual,
             "decision": "approve_independent_material",
-        } or draft.get("non_exposure_attested") is not False or draft.get("exposure_check") != CHECK:
-            return None
+        }
+        if approval != expected:
+            if approval.get("candidate_sha256") != actual:
+                return None, "reviewed_invalid:candidate_sha256_mismatch"
+            return None, "reviewed_invalid:approval_mismatch"
+        if draft.get("non_exposure_attested") is not False:
+            return None, "reviewed_invalid:pre_attested"
+        if draft.get("exposure_check") != CHECK:
+            return None, "reviewed_invalid:exposure_check"
         signal_bound = bool(row.get("signal_anchor")) and not row["sources"]
-        if (draft["research_anchors"] != row["sources"]
-                or (signal_bound and draft.get("signal_anchor") != row["signal_anchor"])
-                or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
-            return None
-        reviewer.verify(bytes.fromhex(envelope["signature"]), canonical(approval).encode())
+        anchors = draft.get("research_anchors")
+        if not isinstance(anchors, list) \
+                or sorted(set(anchors)) != sorted(set(row["sources"])):
+            return None, "reviewed_invalid:anchors_mismatch"
+        if signal_bound and draft.get("signal_anchor") != row["signal_anchor"]:
+            return None, "reviewed_invalid:signal_anchor_mismatch"
+        if not isinstance(envelope["signature"], str) \
+                or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"]):
+            return None, "reviewed_invalid:signature_shape"
+        try:
+            reviewer.verify(bytes.fromhex(envelope["signature"]),
+                            canonical(approval).encode())
+        except InvalidSignature:
+            return None, "reviewed_invalid:signature_invalid"
         item = {**draft, "non_exposure_attested": True}
-        spec, seen = validate_material(item, actual)
-        return actual, item, spec, seen
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidSignature):
-        return None
+        try:
+            spec, seen = validate_material(item, actual)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            code = str(exc) if type(exc) is ValueError else ""
+            if not re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or ""):
+                code = type(exc).__name__
+            return None, "reviewed_invalid:material_" + code
+        return (actual, item, spec, seen), None
+    except (KeyError, TypeError, AttributeError):
+        return None, "reviewed_invalid:envelope_shape"
+
+
+def reviewed_material(root, reviewer, row):
+    """Read one request-bound attestation from the independent reviewer."""
+    material, _reason = reviewed_material_status(root, reviewer, row)
+    return material
 
 
 OUTSIDE_TRIPLE = "criterion_triple_outside_approved_references"
@@ -867,13 +927,104 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     return "no_approved_match"
 
 
-def generated_draft(row, domains, exposure_path, draft_dir):
+def _draft_exposure_clear(item, exposure):
+    """True when no protected draft input is in the exposure inventory."""
+    fields = set(exposure.get("literal_fields") or [])
+    seen = set(exposure.get("seen") or [])
+    material = item.get("material") or {}
+    protected = []
+    for split in ("holdout", "replay"):
+        protected.extend((material.get(split) or {}).get("rows") or [])
+    if "comparison" in item:
+        protected.extend(item["comparison"]["data"]["rows"])
+    for pair in protected:
+        value = pair[0]
+        if digest(input_signature(value)) in seen:
+            return False
+        if isinstance(value, str):
+            if literal(value) in fields:
+                return False
+        elif exposure.get("typed_capture") != "bounded-atoms/1" \
+                or typed_atoms(value) & fields:
+            return False
+    return True
+
+
+def _existing_draft(draft_dir, row, ref, exposure, reserved_check):
+    """(keep, why, candidate) for the draft already on disk.
+
+    A valid existing draft is kept byte for byte: regenerating it every
+    cycle replaced the file under the reviewer and could change the
+    candidate a signature was about to bind.  ``why`` names the reason a
+    replacement is needed so the queue can say why the candidate changed.
+    """
+    path = draft_dir / (row["id"] + ".draft.json")
+    if not path.exists():
+        return False, None, None
+    try:
+        envelope, _ = bounded_json(path, 400_000)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False, "draft_unreadable", None
+    candidate = envelope.get("candidate_sha256") \
+        if isinstance(envelope, dict) else None
+    try:
+        if envelope.get("format") != "eva-daily-generated-draft/1" \
+                or envelope.get("request") != row["id"] \
+                or envelope.get("identity") != row["identity"]:
+            return False, "draft_binding_mismatch", candidate
+        if envelope.get("reference") != ref:
+            return False, "draft_reference_changed", candidate
+        item = envelope["draft"]
+        actual = hashlib.sha256(canonical(item).encode()).hexdigest()
+        if candidate != actual:
+            return False, "draft_candidate_mismatch", candidate
+        from daily_material_author import reference, reference_triple
+        triple = reference_triple(ref)
+        schema = item["material"]["training"]["schema"]
+        if (schema.get("criterion"), schema.get("input_type"),
+                schema.get("output_type")) != triple \
+                or schema.get("dataset") != row["task"].get("dataset"):
+            return False, "draft_schema_mismatch", candidate
+        anchors = item.get("research_anchors")
+        if not isinstance(anchors, list) \
+                or sorted(set(anchors)) != sorted(set(row["sources"])) \
+                or (row.get("signal_anchor")
+                    and item.get("signal_anchor") != row["signal_anchor"]) \
+                or item.get("non_exposure_attested") is not False \
+                or item.get("exposure_check") != CHECK:
+            return False, "draft_binding_mismatch", candidate
+        _spec, fingerprints = validate_material(item, actual)
+        for split in SPLITS:
+            rows = item["material"][split]["rows"]
+            if len(rows) != 8:
+                return False, "draft_material_invalid", candidate
+            for entry in rows:
+                if split == "replay":
+                    if len(entry) != 1:
+                        return False, "draft_material_invalid", candidate
+                elif len(entry) != 2 or reference(entry[0], ref) != entry[1]:
+                    return False, "draft_answers_invalid", candidate
+        if not _draft_exposure_clear(item, exposure):
+            return False, "draft_exposure_stale", candidate
+        if reserved_check is not None and reserved_check(fingerprints):
+            # Single use: these inputs were already issued once (e.g. the
+            # bundle expired).  A fresh candidate with new inputs is
+            # required; the reservation itself is never released.
+            return False, "draft_candidate_consumed", candidate
+        return True, None, candidate
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False, "draft_material_invalid", candidate
+
+
+def generated_draft(row, domains, exposure_path, draft_dir, *,
+                    reissue_nonce=None, reserved_check=None):
     """Author one unsigned generated-domain draft for the separate reviewer.
 
     The issuer never attests its own generated material: the draft goes to a
     reviewer-owned directory and only a reviewer-signed envelope in
     reviewed_dir can turn it into issued material on a later emit() pass.
-    Returns a reason code, or None when no domain covers this request.
+    A valid draft already on disk is kept as-is.  Returns a reason code,
+    or None when no domain covers this request.
     """
     import tempfile
     seen_refs = set()
@@ -895,9 +1046,33 @@ def generated_draft(row, domains, exposure_path, draft_dir):
             if epoch is not None and (type(epoch) is not int or epoch < 1
                     or not isinstance(exposure.get("epoch_started_at"), str)):
                 return "evaluation_wire_unavailable:bad_epoch"
+            keep, why, old_candidate = _existing_draft(
+                draft_dir, row, ref, exposure, reserved_check)
+            if keep:
+                return "generated_draft_awaiting_review"
+            nonce = reissue_nonce
+            if nonce is None and why == "draft_candidate_consumed" \
+                    and old_candidate:
+                nonce = "consumed:" + old_candidate[:16]
+            generation_epoch = epoch if nonce is None else [
+                epoch, "reissue", str(nonce)]
+            # Condition alignment, not a criteria change: a research or
+            # general family's evaluated form fixes its input/output
+            # types, and cited sources are a set.  A legacy row carrying
+            # proposal types or duplicate sources is normalized to the
+            # family form acceptance already bound it to, instead of
+            # failing prepare() on form alone.
+            from daily_material_author import reference_triple
+            triple = reference_triple(ref)
+            task = dict(row["task"])
+            if triple is not None:
+                task["input_type"], task["output_type"] = triple[1], triple[2]
+            supply_row = {**row, "task": task,
+                          "sources": sorted(set(row["sources"]))}
             with tempfile.TemporaryDirectory() as scratch:
                 tmp = Path(scratch)
-                resolved = generate_domain(policy, row, records_root, tmp, epoch=epoch)
+                resolved = generate_domain(policy, supply_row, records_root,
+                                           tmp, epoch=generation_epoch)
                 if resolved is None:
                     continue
                 (tmp / "snapshot.json").write_text(canonical(exposure), encoding="utf8")
@@ -906,12 +1081,14 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                 path = tmp / "resolved.json"
                 path.write_text(canonical(resolved), encoding="utf8")
                 from daily_training_supply import propose
-                item, receipt = propose(row, tmp, path, digest(resolved))
+                item, receipt = propose(supply_row, tmp, path, digest(resolved))
             draft_dir.mkdir(parents=True, exist_ok=True)
             canonical_criterion, paraphrased = row_canonical_criterion(row)
             publish(draft_dir / (row["id"] + ".draft.json"), {
                 "format": "eva-daily-generated-draft/1", "request": row["id"],
                 "identity": row["identity"], "reference": ref,
+                "dataset": row["task"].get("dataset"),
+                "operation": row["task"].get("operation"),
                 **({"paraphrase": {
                     "original_criterion": row["task"].get(
                         "criterion_original", row["task"].get("criterion")),
@@ -949,6 +1126,10 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                    if row.get("signal_anchor") else {}),
                 "candidate_sha256": receipt["candidate_sha256"],
                 "draft": item, "receipt": receipt})
+            if why or (old_candidate
+                       and receipt["candidate_sha256"] != old_candidate):
+                return ("generated_draft_replaced:"
+                        + (why or "candidate_changed") + "_awaiting_review")
             return "generated_draft_awaiting_review"
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             # Keep the specific reason code visible in the review queue;
@@ -980,12 +1161,56 @@ def publish_supply_notice(inbox, private, row, reason):
                    "signature": private.sign(canonical(notice).encode()).hex()})
 
 
+def _error_code(exc):
+    code = str(exc) if type(exc) is ValueError else ""
+    return code if re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or "") \
+        else type(exc).__name__
+
+
+def _queue_entry(row, reason, extra=None):
+    """Review-queue entry for one unresolved request (metadata only)."""
+    task = row.get("task") or {}
+    entry = {"request": row.get("id"), "identity": row.get("identity"),
+             "research_sources": row.get("sources"),
+             **({"signal_anchor": row["signal_anchor"]}
+                if row.get("signal_anchor") else {}),
+             "task": {key: task.get(key) for key in
+                      ("dataset", "criterion", "input_type", "output_type")},
+             **({"operation": task["operation"]}
+                if task.get("operation") else {}),
+             **({"criterion_original": task["criterion_original"]}
+                if task.get("criterion_original") else {}),
+             "state": "requires_independent_review",
+             "reason": reason}
+    if extra:
+        entry.update(extra)
+    return entry
+
+
 def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_dir=None, reviewer=None,
          generated_domains=(), draft_dir=None):
     ready, _ = bounded_json(requests, 650_000)
-    if ready.get("format") != "eva-evaluation-requests/1":
+    if ready.get("format") != "eva-evaluation-requests/1" \
+            or not isinstance(ready.get("requests"), list):
         raise ValueError("unknown_request_catalogue")
-    candidates = list(collection(pool))
+    # A damaged pool must not stop supply for every request: usable pool
+    # items still supply, reviewed/generated material does not depend on
+    # the pool at all, and the pool failure is named in the queue.
+    candidates = []
+    pool_error = None
+    try:
+        for candidate in collection(pool):
+            candidates.append(candidate)
+    except Exception as exc:
+        pool_error = _error_code(exc)
+    ledger.executescript(
+        "CREATE TABLE IF NOT EXISTS issuance(request TEXT PRIMARY KEY,"
+        "item TEXT UNIQUE,payload TEXT);"
+        "CREATE TABLE IF NOT EXISTS reserved(input TEXT PRIMARY KEY);"
+        "CREATE TABLE IF NOT EXISTS issuance_round(request TEXT PRIMARY KEY,"
+        "round INTEGER);")
+    ledger.commit()
+
     def permits_wire(item, row):
         if "exposure_check" not in item:
             return True  # Existing independently attested, externally supplied material.
@@ -994,37 +1219,25 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
         try:
             actual, _ = bounded_json(requests.parent / "evaluation-exposure.json", 650_000)
             if (actual.get("format") != FORMAT or actual["identity"] != row["identity"] or
-                    row["id"] not in actual["requests"] or actual["calls"] < 1):
+                    row["id"] not in actual["requests"] or actual["calls"] < 1
+                    or not isinstance(actual["literal_fields"], list)
+                    or not isinstance(actual["seen"], list)):
                 return False
-            fields = set(actual["literal_fields"])
-            seen = set(actual["seen"])
-            material = item["material"]
-            protected = [*material["holdout"]["rows"], *material["replay"]["rows"]]
-            if "comparison" in item:
-                protected.extend(item["comparison"]["data"]["rows"])
-            for pair in protected:
-                value = pair[0]
-                if digest(input_signature(value)) in seen:
-                    return False
-                if isinstance(value, str):
-                    if literal(value) in fields:
-                        return False
-                elif (actual.get("typed_capture") != "bounded-atoms/1"
-                        or typed_atoms(value) & fields):
-                    # Non-text inputs need the typed-atom capture; without it
-                    # exposure cannot be ruled out and supply must not issue.
-                    return False
-            return True
+            return _draft_exposure_clear(item, actual)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False
-    new = waiting = 0
-    unresolved = {}
-    for row in ready["requests"]:
+
+    def reserved_check(fingerprints):
+        return any(
+            ledger.execute("SELECT 1 FROM reserved WHERE input=?",
+                           (fingerprint,)).fetchone()
+            for fingerprint in fingerprints)
+
+    def emit_row(row):
+        """(new, waiting, queue_entry) for one pending request."""
         ident = row["id"]
-        if not isinstance(ident, str) or len(ident) != 64 or any(ch not in "0123456789abcdef" for ch in ident):
-            continue
-        if row.get("status") != "pending_independent_material" or row.get("resume_when") == "protected_assessment":
-            continue
+        bundle = None
+        new = 0
         with ledger:
             saved = ledger.execute("SELECT payload FROM issuance WHERE request=?", (ident,)).fetchone()
             if saved:
@@ -1033,47 +1246,81 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                     expires = datetime.fromisoformat(
                         bundle["manifest"]["expires"])
                 except (KeyError, TypeError, ValueError):
-                    expires = None
-                if expires is not None and expires <= datetime.now(timezone.utc):
+                    return 0, 1, _queue_entry(
+                        row, "issuance_record_invalid")
+                if expires <= datetime.now(timezone.utc):
                     # An expired bundle can never be accepted; re-presenting
                     # it forever sealed the request.  Drop the issuance
-                    # (reservations stay: single use is not relaxed) and
-                    # fall through to fresh supply.
+                    # (reservations stay: single use is not relaxed),
+                    # advance the issuance round so regenerated inputs
+                    # differ from the consumed ones, and fall through to
+                    # fresh supply.
                     ledger.execute("DELETE FROM issuance WHERE request=?",
                                    (ident,))
+                    ledger.execute(
+                        "INSERT INTO issuance_round VALUES(?,1) "
+                        "ON CONFLICT(request) DO UPDATE SET round=round+1",
+                        (ident,))
                     saved = None
                     bundle = None
-            else:
-                bundle = None
             if bundle is None:
+                round_row = ledger.execute(
+                    "SELECT round FROM issuance_round WHERE request=?",
+                    (ident,)).fetchone()
+                issuance_round = round_row[0] if round_row else 0
                 compatible = False
                 unavailable_exposure = False
-                approved = reviewed_material(reviewed_dir, reviewer, row) if reviewed_dir is not None else None
-                available = [approved, *candidates] if approved is not None else candidates
-                for allowed, item, spec, fingerprints in available:
-                    canonical_criterion, _paraphrased = row_canonical_criterion(row)
-                    from daily_material_author import reference_triple
-                    accepted = {row["task"]["criterion"], canonical_criterion}
-                    if isinstance(canonical_criterion, str):
-                        triple = reference_triple(canonical_criterion)
-                        if triple is not None:
-                            accepted.add(triple[0])
+                approved = None
+                reviewed_reason = None
+                if reviewed_dir is not None:
+                    approved, reviewed_reason = reviewed_material_status(
+                        reviewed_dir, reviewer, row)
+                available = [approved, *candidates] \
+                    if approved is not None else candidates
+                canonical_criterion, _paraphrased = \
+                    row_canonical_criterion(row)
+                from daily_material_author import reference_triple
+                accepted = {row["task"]["criterion"], canonical_criterion}
+                triple = reference_triple(canonical_criterion) \
+                    if isinstance(canonical_criterion, str) else None
+                if triple is not None:
+                    accepted.add(triple[0])
+                # A research/general family's evaluated form fixes its
+                # types; a legacy row's declared proposal types do not
+                # make otherwise-bound material incompatible.
+                expected_types = (triple[1], triple[2]) if triple else (
+                    row["task"].get("input_type"),
+                    row["task"].get("output_type"))
+                approved_compatible = False
+                consumed_candidate = None
+                for position, (allowed, item, spec, fingerprints) \
+                        in enumerate(available):
                     bound = bool(set(row["sources"]).intersection(item["research_anchors"])) or (
                         bool(row.get("signal_anchor"))
                         and item.get("signal_anchor") == row["signal_anchor"])
                     if (not bound or
-                            any(row["task"][key] != spec[key] for key in ("dataset", "input_type", "output_type"))
+                            spec.get("dataset") != row["task"].get("dataset")
+                            or (spec.get("input_type"),
+                                spec.get("output_type")) != expected_types
                             or spec["criterion"] not in accepted):
                         continue
                     compatible = True
+                    if approved is not None and position == 0:
+                        approved_compatible = True
                     if not permits_wire(item, row):
                         unavailable_exposure = True
                         continue
-                    if ledger.execute("SELECT 1 FROM issuance WHERE item=?", (allowed,)).fetchone() or any(
-                            ledger.execute("SELECT 1 FROM reserved WHERE input=?", (f,)).fetchone() for f in fingerprints):
+                    if ledger.execute("SELECT 1 FROM issuance WHERE item=?", (allowed,)).fetchone() or reserved_check(fingerprints):
+                        if approved is not None and position == 0:
+                            # The signed candidate was already issued
+                            # once (its bundle expired): single use
+                            # stands, so a fresh draft with new inputs
+                            # must be authored and signed instead of
+                            # waiting on consumed material forever.
+                            consumed_candidate = allowed
                         continue
                     manifest = {"format": "eva-independent-daily/1", "request": ident, "identity": row["identity"],
-                        "research_sources": row["sources"],
+                        "research_sources": sorted(set(row["sources"])),
                         **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}), "expires": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
                         **{key: item[key] for key in ("non_exposure_attested", "provenance", "material")},
                         **({"comparison": item["comparison"]} if "comparison" in item else {}),
@@ -1081,15 +1328,18 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                     bundle = {"manifest": manifest, "signature": private.sign(canonical(manifest).encode()).hex()}
                     ledger.execute("INSERT INTO issuance VALUES(?,?,?)", (ident, allowed, canonical(bundle)))
                     ledger.executemany("INSERT INTO reserved VALUES(?)", ((f,) for f in fingerprints))
-                    new += 1
+                    new = 1
                     break
                 if bundle is None:
-                    waiting += 1
+                    if approved is not None and not approved_compatible:
+                        reviewed_reason = \
+                            "reviewed_invalid:material_unbound"
                     reason = supply_reason(
                         row, compatible, unavailable_exposure,
                         policies=[policy for policy, _ in generated_domains])
-                    if reason == OUTSIDE_TRIPLE or reason.startswith(
-                            "supply_authorization_missing_"):
+                    definitive = reason == OUTSIDE_TRIPLE or reason.startswith(
+                        "supply_authorization_missing_")
+                    if definitive:
                         # Definitive non-acceptance is recorded back to the
                         # learner, signed, so it holds instead of waiting.
                         publish_supply_notice(inbox, private, row, reason)
@@ -1101,33 +1351,94 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                             (inbox / (ident + ".supply.json")).unlink()
                         except OSError:
                             pass
-                    if not (reason == OUTSIDE_TRIPLE or reason.startswith(
-                            "supply_authorization_missing_")) \
-                            and draft_dir is not None and generated_domains:
+                    drafted = None
+                    if not definitive and draft_dir is not None \
+                            and generated_domains:
+                        nonce = ("consumed:" + consumed_candidate[:16]
+                                 if consumed_candidate else
+                                 f"round{issuance_round}"
+                                 if issuance_round else None)
                         drafted = generated_draft(
                             row, generated_domains,
-                            requests.parent / "evaluation-exposure.json", draft_dir)
-                        if drafted:
-                            reason = drafted
-                    if review_queue is not None:
-                        # Only proposal metadata; this file conveys no approval or evaluation answers.
-                        unresolved[ident] = {"request": ident, "identity": row["identity"],
-                            "research_sources": row["sources"],
-                            **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}),
-                            "task": {key: row["task"][key] for key in ("dataset", "criterion", "input_type", "output_type")},
-                            **({"operation": row["task"]["operation"]}
-                               if row["task"].get("operation") else {}),
-                            **({"criterion_original": row["task"]["criterion_original"]}
-                               if row["task"].get("criterion_original") else {}),
-                            "state": "requires_independent_review",
-                            "reason": reason}
-                    continue
+                            requests.parent / "evaluation-exposure.json",
+                            draft_dir, reissue_nonce=nonce,
+                            reserved_check=reserved_check)
+                    extra = {}
+                    if reviewed_reason:
+                        extra["reviewed_invalid"] = reviewed_reason
+                    if drafted and drafted != reviewed_reason:
+                        extra["draft_reason"] = drafted
+                    if pool_error:
+                        extra["pool_error"] = pool_error
+                    if consumed_candidate:
+                        extra["consumed_candidate_sha256"] = \
+                            consumed_candidate
+                    queue_reason = reviewed_reason or drafted or (
+                        "pool_unavailable:" + pool_error
+                        if pool_error and reason == "no_approved_match"
+                        else reason)
+                    return 0, 1, _queue_entry(row, queue_reason, extra)
         path = inbox / (ident + ".evidence.json")
         if path.exists():
-            if bounded_json(path, 120_000)[0] != bundle:
-                raise ValueError("issued_bundle_replaced")
+            try:
+                existing, _ = bounded_json(path, 120_000)
+            except (OSError, ValueError, KeyError, TypeError,
+                    AttributeError):
+                return new, 1, _queue_entry(row, "evidence_unreadable")
+            if existing != bundle:
+                manifest = existing.get("manifest") \
+                    if isinstance(existing, dict) else None
+                try:
+                    existing_expires = datetime.fromisoformat(
+                        manifest["expires"])
+                except (KeyError, TypeError, ValueError):
+                    existing_expires = None
+                if (isinstance(manifest, dict)
+                        and manifest.get("request") == ident
+                        and manifest.get("identity") == row["identity"]
+                        and existing_expires is not None
+                        and existing_expires
+                        <= datetime.now(timezone.utc)):
+                    # The previous bundle expired in the inbox; replacing
+                    # it with the fresh issuance is the reissue path, not
+                    # tampering.
+                    publish(path, bundle)
+                else:
+                    # A different, unexpired bundle sits in the inbox.
+                    # Never overwrite it silently; name it in the queue
+                    # and keep supplying the other requests.
+                    return new, 1, _queue_entry(
+                        row, "issued_bundle_replaced")
         else:
             publish(path, bundle)
+        return new, 0, None
+
+    new = waiting = 0
+    unresolved = {}
+    for row in ready["requests"]:
+        if not isinstance(row, dict):
+            continue
+        ident = row.get("id")
+        if not isinstance(ident, str) or len(ident) != 64 or any(ch not in "0123456789abcdef" for ch in ident):
+            continue
+        if row.get("status") != "pending_independent_material" or row.get("resume_when") == "protected_assessment":
+            continue
+        try:
+            row_new, row_waiting, entry = emit_row(row)
+        except Exception as exc:
+            # One request's anomaly (damaged row, replaced evidence,
+            # ledger hiccup) must not stop supply for the rest; the
+            # reason stays in the queue for the operator.
+            try:
+                ledger.rollback()
+            except Exception:
+                pass
+            row_new, row_waiting = 0, 1
+            entry = _queue_entry(row, "supply_error:" + _error_code(exc))
+        new += row_new
+        waiting += row_waiting
+        if entry is not None:
+            unresolved[ident] = entry
     if review_queue is not None:
         publish(review_queue, {"format": "eva-independent-daily-review-queue/1",
                                "requests": list(unresolved.values())})
@@ -1545,9 +1856,12 @@ def main(argv=None):
     except (RuntimeError, OSError):
         outcome = "refused"
     if outcome == "already_current":
-        raise SystemExit(
-            "A supply instance running the current code already holds "
-            "the ledger lock; not starting a duplicate.")
+        # Not a failure: the resident already runs this code.  Exit 0 so
+        # a restart-on-failure scheduler does not relaunch this duplicate
+        # in a loop.
+        print("A supply instance running the current code already holds "
+              "the ledger lock; not starting a duplicate.", flush=True)
+        return
     if outcome != "acquired":
         holder = read_holder(holder_path(lock.path)) or {}
         raise SystemExit(

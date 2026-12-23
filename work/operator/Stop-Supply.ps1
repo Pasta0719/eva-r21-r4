@@ -24,7 +24,25 @@ function Stop-SupplyOrphan {
     if (-not $holderPid -and (Test-Path -LiteralPath $lockFile -PathType Leaf)) {
         try { $holderPid = [int]((Get-Content -LiteralPath $lockFile -Raw -Encoding UTF8).Trim() -split '\s+')[0] } catch { }
     }
-    if (-not $holderPid) { return }
+    if (-not $holderPid) {
+        # Pre-holder residents leave no pid record; find them by command
+        # line instead of silently leaving the stale process in place.
+        $found = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match 'daily_evaluation_supply\.py' })
+        if (-not $found) {
+            Write-Output 'No supply holder record and no supply process found.'
+            return
+        }
+        foreach ($candidate in $found) {
+            Write-Output "Stopping orphaned supply process $($candidate.ProcessId) (found by command line)."
+            Stop-Process -Id $candidate.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Seconds 2
+        $left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match 'daily_evaluation_supply\.py' })
+        if ($left) { throw "Supply process still running: $($left.ProcessId -join ', ')" }
+        return
+    }
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $holderPid" -ErrorAction SilentlyContinue
     if (-not $proc) { return }
     if ($proc.CommandLine -notmatch 'daily_evaluation_supply\.py') {
@@ -36,6 +54,9 @@ function Stop-SupplyOrphan {
     for ($i = 0; $i -lt 20; $i++) {
         if (-not (Get-Process -Id $holderPid -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 500
+    }
+    if (Get-Process -Id $holderPid -ErrorAction SilentlyContinue) {
+        throw "Orphaned supply process $holderPid is still running."
     }
 }
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

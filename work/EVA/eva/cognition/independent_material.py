@@ -506,6 +506,37 @@ def refresh(app):
     from . import session
     hold_expired(app)
     store = app.store
+    # A ready ticket that expires before study starts must not leave the
+    # session ready forever, failing source checks with no way back.
+    # Return it to held (request pending again) so supply can re-issue
+    # fresh material; the expired inputs stay reserved on the supply side.
+    for key, body in store.db.execute(
+            "SELECT id,body FROM operational WHERE id>? "
+            "AND json_extract(body,'$.kind')=? "
+            "AND json_extract(body,'$.state')='ready' ORDER BY id LIMIT 40",
+            ("", TICKET)).fetchall():
+        row = json.loads(body)
+        if row.get("expiry", 0) > time.time():
+            continue
+        with store.transaction():
+            store.put("operational", key,
+                      {**row, "state": "expired",
+                       "expired_reason": "independent_material_expired"})
+            request_key = REQUEST + ":" + row["id"]
+            wants = store.get("operational", request_key, {})
+            if wants:
+                store.put("operational", request_key,
+                          {**wants, "status": "pending_independent_material",
+                           "supply_state": "held",
+                           "held_reason": "independent_material_expired"})
+            current = store.get("operational", row.get("session"), {})
+            if current.get("independent_request") == row["id"]:
+                current = session.record(
+                    store, current, "independent_material_held",
+                    status="independent_material_expired")
+                session.save(store, current, state="waiting",
+                             reason=HELD_REASON)
+        app.activity_sleep.set()
     rows=store.db.execute("""SELECT id,body FROM operational WHERE id>?
         AND json_extract(body,'$.kind')=? AND json_extract(body,'$.state')='staging'
         ORDER BY id LIMIT 41""",(getattr(app,"_ticket_cursor",""),TICKET)).fetchall()

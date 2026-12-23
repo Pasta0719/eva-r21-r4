@@ -227,7 +227,19 @@ OPERATIONS = {
     "research_extract_join": lambda v: " ".join(_research_extract(v)),
 }
 
-from .general_world import OPERATIONS as _GENERAL_OPERATIONS
+try:
+    from .general_world import OPERATIONS as _GENERAL_OPERATIONS
+except ImportError:
+    # The laboratory runs this file directly as a script (python -I -S
+    # dsl.py) in an isolated worker, where relative imports have no
+    # package.  Load the sibling module by path; it is stdlib-only.
+    import importlib.util as _ilu
+    import pathlib as _pl
+    _spec = _ilu.spec_from_file_location(
+        "eva_general_world", _pl.Path(__file__).with_name("general_world.py"))
+    _module = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_module)
+    _GENERAL_OPERATIONS = _module.OPERATIONS
 OPERATIONS.update({f"general_{name}": fn
                    for name, fn in _GENERAL_OPERATIONS.items()})
 

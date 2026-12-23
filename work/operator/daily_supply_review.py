@@ -12,7 +12,8 @@ import json
 import re
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey, Ed25519PublicKey)
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from eva.kernel import canonical
@@ -200,32 +201,86 @@ def check_draft(envelope, request):
     return problems
 
 
+def _signed_state(root, request, envelope):
+    """signed only when the review binds this draft's candidate hash.
+
+    A review file left over from an earlier candidate (e.g. before an
+    expired-bundle reissue regenerated the draft) is ``signed_stale``,
+    not signed: the current candidate still needs the reviewer's phrase.
+    """
+    reviewed = root / "reviewer" / "reviewed" / (request + ".review.json")
+    if not reviewed.exists():
+        return "pending"
+    try:
+        signed_envelope = load(reviewed) or {}
+        approval = signed_envelope.get("approval") or {}
+        reviewed_candidate = hashlib.sha256(
+            canonical(signed_envelope["draft"]).encode()).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "signed_stale"
+    candidate = envelope.get("candidate_sha256") \
+        if isinstance(envelope, dict) else None
+    try:
+        draft_candidate = hashlib.sha256(
+            canonical(envelope["draft"]).encode()).hexdigest()
+    except (KeyError, TypeError, AttributeError):
+        draft_candidate = None
+    if approval.get("request") == request and candidate \
+            and approval.get("candidate_sha256") == candidate \
+            and reviewed_candidate == candidate \
+            and draft_candidate == candidate:
+        try:
+            reviewer_pub = (root / "public" / "reviewer.pub.hex") \
+                .read_text(encoding="utf8").strip()
+            Ed25519PublicKey.from_public_bytes(
+                bytes.fromhex(reviewer_pub)).verify(
+                bytes.fromhex(signed_envelope["signature"]),
+                canonical(approval).encode())
+        except Exception:
+            return "signed_stale"
+        return "signed"
+    return "signed_stale"
+
+
 def list_drafts(root):
     """(request, state, reference, problems) per draft; read-only."""
     root = Path(root).resolve()
     drafts = root / "reviewer" / "drafts"
-    reviewed = root / "reviewer" / "reviewed"
     rows = []
     for path in sorted(drafts.glob("*.draft.json")):
         request = path.name.removesuffix(".draft.json")
-        state = ("signed" if (reviewed / (request + ".review.json")).exists()
-                 else "pending")
         try:
             envelope = load(path)
-            rows.append((request, state, envelope.get("reference"),
+            rows.append((request, _signed_state(root, request, envelope),
+                         envelope.get("reference"),
                          check_draft(envelope, request)))
         except (OSError, ValueError) as exc:
-            rows.append((request, state, None,
+            rows.append((request, _signed_state(root, request, None), None,
                          ["unreadable:" + type(exc).__name__]))
     return rows
+
+
+def _training_sample(material, limit=2):
+    rows = ((material.get("training") or {}).get("rows") or [])[:limit]
+    sample = []
+    for row in rows:
+        if isinstance(row, list) and len(row) == 2:
+            sample.append({
+                "input": json.dumps(row[0], ensure_ascii=False)[:300],
+                "answer": json.dumps(row[1], ensure_ascii=False)[:300]})
+    return sample
 
 
 def sign_draft(root, request, *, input_fn=input, out=print):
     """Review one draft and sign it after the human confirmation phrase.
 
     Returns the signed envelope path.  Raises SystemExit without signing
-    when the draft has problems, the keys are not separated, a different
-    review already exists, or the phrase is not typed exactly.
+    when the draft has problems, the keys are not separated, or the
+    phrase is not typed exactly (three attempts, then it stops).  An
+    existing review for a different candidate -- the reissue path after
+    an expired bundle -- is announced before the phrase and replaced
+    only by that phrase; it never blocks re-signing forever.  Signing
+    is never automatic and there is no --yes bypass.
     """
     root = Path(root).resolve()
     request = str(request).strip().lower()
@@ -238,17 +293,26 @@ def sign_draft(root, request, *, input_fn=input, out=print):
     problems = check_draft(envelope, request)
     draft = envelope.get("draft") or {}
     material = draft.get("material") or {}
+    schema = (material.get("training") or {}).get("schema") or {}
+    wording = (envelope.get("research") or envelope.get("general")
+               or envelope.get("spec") or envelope.get("paraphrase") or {})
     out(json.dumps({
         "request": request,
         "identity": envelope.get("identity"),
         "reference": envelope.get("reference"),
         "criterion_triple": reference_triple(envelope.get("reference")),
+        "dataset": envelope.get("dataset", schema.get("dataset")),
+        "original_criterion": wording.get("original_criterion"),
+        "operation": envelope.get("operation", wording.get("operation")),
         "paraphrase": envelope.get("paraphrase"),
         "spec": envelope.get("spec"),
+        "research": envelope.get("research"),
+        "general": envelope.get("general"),
         "research_anchors": draft.get("research_anchors"),
         "provenance": draft.get("provenance"),
         "rows": {split: len((material.get(split) or {}).get("rows") or [])
                  for split in SPLITS},
+        "training_sample": _training_sample(material),
         "candidate_sha256": envelope.get("candidate_sha256"),
         "problems": problems,
     }, ensure_ascii=False, indent=2))
@@ -264,10 +328,50 @@ def sign_draft(root, request, *, input_fn=input, out=print):
         encoding="utf8").strip()
     if key.public_key().public_bytes_raw().hex() == issuer_pub:
         raise SystemExit("reviewer key equals issuer key; refusing")
+    reviewed = root / "reviewer" / "reviewed"
+    target = reviewed / (request + ".review.json")
+    if target.exists():
+        try:
+            existing = load(target)
+        except (OSError, ValueError):
+            existing = None
+        existing_candidate = ((existing or {}).get("approval") or {}).get(
+            "candidate_sha256")
+        expected_approval = {
+            "format": "eva-daily-reviewed-material/1", "request": request,
+            "identity": envelope["identity"],
+            "candidate_sha256": envelope["candidate_sha256"],
+            "decision": "approve_independent_material"}
+        signature_valid = False
+        if isinstance(existing, dict) \
+                and existing.get("approval") == expected_approval \
+                and existing.get("draft") == draft:
+            try:
+                key.public_key().verify(
+                    bytes.fromhex(existing["signature"]),
+                    canonical(expected_approval).encode())
+                signature_valid = True
+            except Exception:
+                signature_valid = False
+        if signature_valid:
+            out(f"already signed for this candidate: {target}")
+            _report_remaining(root, out)
+            return target
+        out("a previous review exists for candidate "
+            f"{existing_candidate}; signing this draft will replace it: "
+            f"{target}")
     phrase = f"APPROVE {request[:8]}"
-    typed = input_fn(
-        f"Type '{phrase}' to sign this draft as the reviewer: ").strip()
-    if typed != phrase:
+    for _attempt in range(3):
+        try:
+            typed = input_fn(
+                f"Type '{phrase}' to sign this draft as the reviewer: "
+            ).strip()
+        except EOFError:
+            raise SystemExit("not signed") from None
+        if typed == phrase:
+            break
+        out("phrase did not match; nothing signed yet")
+    else:
         raise SystemExit("not signed")
     approval = {"format": "eva-daily-reviewed-material/1", "request": request,
                 "identity": envelope["identity"],
@@ -275,20 +379,25 @@ def sign_draft(root, request, *, input_fn=input, out=print):
                 "decision": "approve_independent_material"}
     signed = {"approval": approval, "draft": draft,
               "signature": key.sign(canonical(approval).encode()).hex()}
-    reviewed = root / "reviewer" / "reviewed"
     reviewed.mkdir(parents=True, exist_ok=True)
-    target = reviewed / (request + ".review.json")
-    if target.exists():
-        if load(target) == signed:
-            out(f"already signed identically: {target}")
-            return target
-        raise SystemExit(
-            f"a different review already exists; inspect manually: {target}")
     temporary = target.with_suffix(".pending")
     temporary.write_bytes(canonical(signed).encode())
     temporary.replace(target)
     out(f"signed: {target}")
+    _report_remaining(root, out)
     return target
+
+
+def _report_remaining(root, out):
+    remaining = [(request, state, ref)
+                 for request, state, ref, _problems in list_drafts(root)
+                 if state != "signed"]
+    if remaining:
+        out("remaining drafts awaiting review:")
+        for request, state, ref in remaining:
+            out(f"  {request} {state} {ref}")
+    else:
+        out("no drafts remaining awaiting review")
 
 
 def main(argv=None, *, input_fn=input, out=print):
