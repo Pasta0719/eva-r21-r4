@@ -76,6 +76,10 @@ def aggregate_db(path, since=None):
             "SELECT body FROM operational "
             "WHERE json_extract(body, '$.kind') = 'cognition_session'"
         ).fetchall()
+        history = con.execute(
+            "SELECT body FROM operational "
+            "WHERE json_extract(body, '$.kind') = 'session_input_history'"
+        ).fetchall()
     finally:
         con.close()
 
@@ -109,7 +113,39 @@ def aggregate_db(path, since=None):
         "search_repairs": _counter(),
         "budget_phase_error": _counter(),
         "recall_attempts": 0,
+        # Funnel denominator: how often each action was offered and
+        # what split selection picked, from session_input_history
+        # receipts. Without this a zero prepare_learning count cannot
+        # be attributed to not-offered vs offered-not-chosen vs
+        # chosen-but-complete-failed.
+        "offered_action": _counter(),
+        "preparation_gate": _counter(),
+        "split_selected_action": _counter(),
+        "reason_turns": 0,
     }
+    seen_turns = set()
+    for (body,) in history:
+        try:
+            receipt = json.loads(body)
+        except (TypeError, ValueError):
+            continue
+        if since and str(receipt.get("at") or "") < since:
+            continue
+        turn = (receipt.get("session_id"), receipt.get("reason_call"))
+        if turn in seen_turns:
+            continue
+        seen_turns.add(turn)
+        out["reason_turns"] += 1
+        audit = receipt.get("input_audit") or {}
+        offered = audit.get("offered_actions")
+        if not isinstance(offered, list):
+            offered = (receipt.get("discovery") or {}).get("actions") or []
+        for action in offered:
+            out["offered_action"][_key(action)] += 1
+        if audit.get("preparation_gate"):
+            out["preparation_gate"][_key(audit["preparation_gate"])] += 1
+        if audit.get("selected_action"):
+            out["split_selected_action"][_key(audit["selected_action"])] += 1
 
     for (body,) in rows:
         try:
@@ -148,7 +184,7 @@ def aggregate_db(path, since=None):
                 out["retrieval_assessment_status"][_key(status)] += 1
             elif kind == "interpretation":
                 out["interpretation_status"][_key(status)] += 1
-                out["selected_action"][_key(entry.get("action"))] += 1
+                out["selected_action"][_key(entry.get("action")) if entry.get("action") else "pre_measurement"] += 1
                 out["citation_code"][_key(entry.get("citation"))] += 1
                 for rejection in entry.get("citation_rejections") or []:
                     if isinstance(rejection, dict):

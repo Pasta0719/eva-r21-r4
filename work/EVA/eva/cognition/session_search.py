@@ -18,7 +18,7 @@ SEARCH["required"]=["terms","scope","files"]
 WIRE_GUIDE=("recallのtermsは全語が同じ約400字の抜粋に揃う場合だけ取得できる。通常1〜2語。"
             "資料にありそうな短い語幹・識別子を使い、活用形・助詞付きの句を避ける。"
             "離れた条件はcompare（documents・異なる2語以上・lines省略）、文脈はlines（documents・目録IDか資料名1件・terms=[]・12行以内）。"
-            "terms最大5件・合計160字、files最大3件。filesはdocuments部分の絞り込みで、scope=bothでは記憶も検索する。catalogue_id指定時はscope=documents。"
+            "terms最大5件・合計160字、files最大3件。filesは目録の資料名（basename）のみでパスは書かない。1資料はcatalogue_idが確実。filesはdocuments部分の絞り込みで、scope=bothでは記憶も検索する。catalogue_id指定時はscope=documents。"
             "missingに不足を書く。同じ条件は繰り返せない。")
 REPAIRS={
     "file_selector_requires_documents_scope":("scope_documents_keep_files","drop_files_keep_scope"),
@@ -223,21 +223,29 @@ def plan_for(plan, catalogue=None):
         # memory by terms. Refusing it was a form-only drop of the
         # most natural recall shape.
     if any("/" in f or "\\" in f or ":" in f or f in {".", ".."} for f in files):
-        # A path naming exactly one catalogued document is the same
-        # selector as its basename; refusing it is a form-only drop.
-        # Ambiguous or uncatalogued paths still refuse: the basename
-        # alone would not identify which snapshot was meant.
+        # A path is the same selector as its basename. With terms (or
+        # several files) files only narrows the document search by
+        # basename, and the retrieval layer already excludes ambiguous
+        # same-name snapshots, so reducing to the basename cannot widen
+        # access. The catalogue shown to the model is capped and budget
+        # trimmed, so requiring a catalogue match here refused the
+        # natural path form whenever the document was not listed.
+        # Lines mode is different: it reads one snapshot, so it still
+        # needs a unique catalogue binding.
         resolved=[]
         for f in files:
-            base=re.split(r"[/\\:]",f)[-1]
+            base=re.split(r"[/\\:]",f.strip(" \"'`"))[-1]
+            if not base or base in {".", ".."}:
+                reject("invalid_local_search_conditions", "filename_must_be_basename")
             matching=[entry for entry in (catalogue or {}).values()
                       if normalized(entry["file"])==base]
-            if len(matching)!=1:
+            if len(matching)==1 and bound is None and len(files)==1:
+                bound=matching[0]
+            elif len(matching)!=1 and (mode=="lines" or (not terms and len(files)==1)):
                 reject("invalid_local_search_conditions", "filename_must_be_basename")
             resolved.append(base)
-            if bound is None and len(files)==1:
-                bound=matching[0]
         files=sorted(set(resolved))
+        repairs.append("path_reduced_to_basename")
     if declared_mode is None and lines is not None and terms:
         reject("invalid_comparison_conditions", "terms_and_range_require_single_mode")
     if (len(files) == 1 and scope == "documents" and not terms

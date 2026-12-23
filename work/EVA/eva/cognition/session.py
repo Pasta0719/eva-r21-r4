@@ -60,7 +60,10 @@ LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
-LEARNING_BRIEF["required"]=[f for f in LEARNING_BRIEF["required"] if f!="collection"]
+LEARNING_BRIEF["required"]=[f for f in LEARNING_BRIEF["required"]
+    if f not in ("collection","dataset","operation")]
+# dataset/operation duplicate criterion; the executor fills them from
+# criterion when omitted, like collection. Explicit values are kept.
 
 
 def matches_learning(task,group):
@@ -2281,7 +2284,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     # is an audit note, not an error.
     full_estimate=(estimate(instructions)+estimate(compact(packet))
                    +estimate(compact(schema))+256)
-    skip_full=preview and full_estimate>8192-1600
+    skip_full=preview and full_estimate>8192-1600-512
     if skip_full:
         audit["budget_strategy"]="split_full_fit_skipped_estimate"
         audit["full_fit_estimate"]=full_estimate
@@ -2342,6 +2345,20 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             public_research.get("providers_configured")))
     if packet.get("signal_context"):
         select_instructions.append(signal_adapter.SIGNAL_GUIDE)
+    # The same failure feedback the complete/full stages explain must
+    # reach selection, or selection only sees raw packet fields (which
+    # budget packing drops first) and defaults to retrying recall.
+    prepare_offered="prepare_learning" in menu
+    if packet.get("pending_search_review"):
+        guide=session_prompt.search_feedback_guide(
+            packet["pending_search_review"],prepare_offered)
+        if guide: select_instructions.append(guide)
+    if packet.get("citation_feedback"):
+        select_instructions.append(session_prompt.citation_feedback_guide(
+            packet["citation_feedback"].get("code"),prepare_offered))
+    if packet.get("search_error_feedback"):
+        select_instructions.append(session_prompt.search_error_guide(
+            packet["search_error_feedback"],prepare_offered))
     selected=await infer(app,row,"reason",session_prompt.stage_packet(packet,"select"),
         "\n".join(select_instructions),
         object_schema(action={"enum":menu}),protected=protected,audit=audit,prior_attempts=prior,
@@ -2780,7 +2797,11 @@ async def _reason(app,row):
         not row.get("independent_request")
         or (row.get("learning_task_acceptance") or {}).get("status")
             =="criterion_triple_outside_approved_references")
-    citable=bool(packet.get("sources") or packet.get("memories"))
+    # Only bindable evidence can pass the grounded-gap gate: memory cards
+    # without a record_id are not citable, so offering on them alone is
+    # an empty promise.
+    citable=bool(packet.get("sources")
+                 or any(m.get("record_id") for m in packet.get("memories") or []))
     if citable and not review and (not prep or prep_needs_revision
                        or (bool(refs) and _preview_budget_route(store))):
         # Offered only when the grounded-gap gate can actually pass;
@@ -2831,6 +2852,7 @@ async def _reason(app,row):
         packet.pop("datasets",None)
         for private_branch in ("social_state","approved_public_topic","parked"):
             packet.pop(private_branch,None)
+    audit["offered_actions"]=list(menu)
     audit["preparation_gate"]=("offered" if "prepare_learning" in menu else
         "measured_learning_followup" if is_learning_followup else "verified_failure_needs_fresh_independent_scope" if review
         else "existing_preparation_without_new_grounding" if row.get("learning_preparation") else "not_offered")
@@ -3081,14 +3103,15 @@ async def _reason(app,row):
         instructions+=citation_spans.GUIDE+(citation_spans.COMPARE if comparing else "")
     if (wire_packet.get("pending_search_review") or {}).get("public_term_partition"):
         instructions+=session_prompt.PUBLIC_TERM_PARTITION_GUIDE
+    prepare_offered="prepare_learning" in menu
     instructions+=session_prompt.search_feedback_guide(
-        wire_packet.get("pending_search_review"))
+        wire_packet.get("pending_search_review"),prepare_offered)
     if wire_packet.get("citation_feedback"):
         instructions+=session_prompt.citation_feedback_guide(
-            wire_packet["citation_feedback"].get("code"))
+            wire_packet["citation_feedback"].get("code"),prepare_offered)
     if wire_packet.get("search_error_feedback"):
         instructions+=session_prompt.search_error_guide(
-            wire_packet["search_error_feedback"])
+            wire_packet["search_error_feedback"],prepare_offered)
     repair=_reason_format_repair(row)
     if span_registry is not None:
         repair=repair.replace("quoteは短い原文のまま。","")
@@ -3392,9 +3415,13 @@ async def _reason(app,row):
         # six-field form and request digest stay stable.
         if not str(task.get("collection") or "").strip():
             task["collection"]="独立評価側の供給を待つ"
-        for field in ("criterion","operation"):
+        for field in ("criterion","operation","dataset"):
             if isinstance(task.get(field),str):
                 task[field]=" ".join(task[field].split())
+        if not str(task.get("operation") or "").strip():
+            task["operation"]=str(task.get("criterion") or "").strip()
+        if not str(task.get("dataset") or "").strip():
+            task["dataset"]=str(task.get("criterion") or "").strip()
         detail=[]
         if "prepare_learning" not in menu: detail.append("not_offered")
         if not support: detail.append("support_unbound:"+str(citation))
