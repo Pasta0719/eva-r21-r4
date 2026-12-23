@@ -109,12 +109,24 @@ class ForecastReader:
             await reader.http.aclose()
 
     async def place(self, name, permitted):
+        place, _ambiguous = await self.place_match(name, permitted)
+        return place
+
+    async def place_match(self, name, permitted):
+        """Resolve a place, distinguishing ambiguity from no match.
+
+        An ambiguous hearing (the same reading in two prefectures) needs
+        the owner to narrow it; a fragment that matches nothing at all is
+        more likely a misheard word around the question, and the caller
+        may fall back to the region already under discussion instead of
+        asking again.
+        """
         if self._areas is None:
             self._areas, self._kana = _area_tables(await self._json(AREAS_URL, permitted))
         exact = self._areas.get(re.sub(r"[\s、,]+", "", name))
         if exact is not None:
-            return exact
-        return _place_by_kana(self._kana, name)
+            return exact, False
+        return _place_by_kana_match(self._kana, name)
 
     async def forecast(self, place, day, instant, permitted):
         if not re.fullmatch(r"[0-9]{6}", place.office):
@@ -125,15 +137,20 @@ class ForecastReader:
 
 
 def _place_by_kana(candidates, name):
+    return _place_by_kana_match(candidates, name)[0]
+
+
+def _place_by_kana_match(candidates, name):
     """Match a kana hearing of a place name, tolerating recognition errors.
 
     Only a single closest municipality wins: a tie (the same reading in
-    two prefectures, say) stays unresolved unless a prefecture was heard.
+    two prefectures, say) stays unresolved unless a prefecture was heard,
+    and is reported as ambiguous rather than as no match.
     """
     prefecture, rest = split_prefecture(name)
     heard = normalize_kana(rest)
     if not heard or not re.fullmatch(r"[ぁ-ん]+", heard):
-        return None
+        return None, False
     limit = 0 if len(heard) <= 3 else 1 if len(heard) <= 6 else 2
     best = {}
     for label, place in candidates:
@@ -143,11 +160,11 @@ def _place_by_kana(candidates, name):
         if distance <= limit and distance < best.get(place, limit + 1):
             best[place] = distance
     if not best:
-        return None
+        return None, False
     ranked = sorted(best.items(), key=lambda item: item[1])
     if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
-        return None
-    return ranked[0][0]
+        return None, True
+    return ranked[0][0], False
 
 
 def area_index(data):

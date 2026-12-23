@@ -20,8 +20,9 @@ INSTRUCTION = (
 )
 MICROPHONE = (
     "\nこの発言はマイクの自動文字起こしです。文脈に合わない語は聞き違いの可能性があります。"
-    "質問の意味が一つに絞れないときだけ、聞き取りが曖昧だった箇所を短く尋ねてください。"
-    "あり得る言葉が文脈から推測できるときは候補として尋ね、勝手に言い換えて確定しないでください。"
+    "文脈から解釈が絞れる、または調べれば確かめられる質問は、聞き直して終わらせず、"
+    "解釈を短く示して本題に答えるか調べ直してください。手元にある情報だけを理由に調べることを放棄しません。"
+    "確認が必要なのは、解釈によって行動が大きく変わり、確かめる手段もない場合だけです。"
 )
 # Check model-authored meta discussion outside quotations and code. Never trim
 # individual draft paragraphs or guess which of several answers is the final one.

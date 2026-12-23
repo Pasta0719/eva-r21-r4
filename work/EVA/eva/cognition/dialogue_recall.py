@@ -13,7 +13,7 @@ History never leaves the local route: callers exclude it for remote chat,
 and local-document / evaluation provenance stays ineligible here.
 """
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 
@@ -125,8 +125,19 @@ def _reply_rows(store, keys):
     return replies
 
 
-def _render(chosen, replies):
-    """Chronological turns plus information obtained while answering them."""
+def _relative_day(day, reference):
+    name = {-1: "昨日", 0: "今日", 1: "明日", 2: "明後日"}.get((day - reference).days)
+    return f"{name}（{day.month}月{day.day}日）" if name else f"{day.month}月{day.day}日"
+
+
+def _render(chosen, replies, reference=None):
+    """Chronological turns plus information obtained while answering them.
+
+    A dated source carries its target date named relative to the current
+    day, so a forecast for tomorrow is not read as a different day from
+    明日 merely because it is labelled with its calendar date.
+    """
+    reference = reference or datetime.now(timezone(timedelta(hours=9))).date()
     out = []
     for key, row in chosen:
         out.append({"role": "user", "text": row["text"][:800]})
@@ -145,6 +156,15 @@ def _render(chosen, replies):
                     continue
                 title = " ".join(str(source.get("title") or "").split())
                 label = f"取得済み情報（{title}）: " if title else "取得済み情報: "
+                try:
+                    target = date.fromisoformat(str(source.get("forecast_date")))
+                except (TypeError, ValueError):
+                    target = None
+                if target is not None:
+                    label += f"対象日は{_relative_day(target, reference)}。"
+                location = " ".join(str(source.get("location") or "").split())
+                if location:
+                    label += f"対象は{location}。"
                 out.append({"role": "source", "text": (label + excerpt)[:700]})
     # Bound the window by dropping the oldest messages first; the latest
     # exchange is the one a follow-up most likely continues.
@@ -176,7 +196,8 @@ def recent(store, before_turn, *, max_turns=MAX_TURNS):
             break
         window_turns.append((key, row))
     window_turns.reverse()
-    return _render(window_turns, _reply_rows(store, [key for key, _ in window_turns]))
+    return _render(window_turns, _reply_rows(store, [key for key, _ in window_turns]),
+                   reference_at.astimezone(timezone(timedelta(hours=9))).date())
 
 
 def recall(store, text, before_turn):
@@ -227,5 +248,7 @@ def recall(store, text, before_turn):
         chosen = ranked[:1] if scores[ranked[0][0]] >= .35 and not REVISIT.search(limited) else turns[:1]
     else:
         chosen = [(key, row) for key, row in ranked if scores[key] >= .22][:1]
-    out = _render(chosen, replies)
+    incoming_at = _parse_at(incoming.get("timestamp")) or datetime.now(timezone.utc)
+    out = _render(chosen, replies,
+                  incoming_at.astimezone(timezone(timedelta(hours=9))).date())
     return out, "matched" if out else None
