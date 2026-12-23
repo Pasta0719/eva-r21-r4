@@ -28,9 +28,20 @@ if ($task) {
 } else {
     Write-Output "Scheduled task $TaskName is not registered (Register-Supply.ps1)."
 }
-$lock = Join-Path $Root 'issuer\ledger.lock'
-if (Test-Path -LiteralPath $lock -PathType Leaf) {
-    Write-Output "Supply lock pid: $((Get-Content -LiteralPath $lock -Raw).Trim())"
+$holderFile = Join-Path $Root 'issuer\ledger.holder.json'
+if (Test-Path -LiteralPath $holderFile -PathType Leaf) {
+    try {
+        $holder = Get-Content -LiteralPath $holderFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $proc = Get-Process -Id $holder.pid -ErrorAction SilentlyContinue
+        Write-Output "Supply holder pid: $($holder.pid) started_at: $($holder.started_at) alive: $([bool]$proc)"
+        $supplyScript = Join-Path $Repo 'work\operator\daily_evaluation_supply.py'
+        if ($proc -and (Test-Path -LiteralPath $supplyScript -PathType Leaf) -and
+                $proc.StartTime -lt (Get-Item -LiteralPath $supplyScript).LastWriteTime) {
+            Write-Output 'WARNING: resident supply started before the current supply code; it is running stale code. Re-run Register-Supply.ps1 -Start to replace it.'
+        }
+    } catch {
+        Write-Output "Supply holder file unreadable: $holderFile"
+    }
 }
 $log = Join-Path $Root 'issuer\supply.log'
 if (Test-Path -LiteralPath $log -PathType Leaf) {

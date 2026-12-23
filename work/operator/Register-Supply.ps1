@@ -11,6 +11,36 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+function Stop-SupplyOrphan {
+    param([string]$Root)
+    # Stop-ScheduledTask stops the PowerShell wrapper, not the Python
+    # child it launched.  The orphan keeps the ledger lock and the code
+    # it started with, so every later instance refuses to start and
+    # supply stays sealed on stale code.  Kill it by the pid recorded
+    # beside the lock, after checking it really is the supply process.
+    $holderFile = Join-Path $Root 'issuer\ledger.holder.json'
+    $lockFile = Join-Path $Root 'issuer\ledger.lock'
+    $holderPid = $null
+    if (Test-Path -LiteralPath $holderFile -PathType Leaf) {
+        try { $holderPid = (Get-Content -LiteralPath $holderFile -Raw -Encoding UTF8 | ConvertFrom-Json).pid } catch { }
+    }
+    if (-not $holderPid -and (Test-Path -LiteralPath $lockFile -PathType Leaf)) {
+        try { $holderPid = [int]((Get-Content -LiteralPath $lockFile -Raw -Encoding UTF8).Trim() -split '\s+')[0] } catch { }
+    }
+    if (-not $holderPid) { return }
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $holderPid" -ErrorAction SilentlyContinue
+    if (-not $proc) { return }
+    if ($proc.CommandLine -notmatch 'daily_evaluation_supply\.py') {
+        Write-Output "Lock pid $holderPid is not the supply process; leaving it alone."
+        return
+    }
+    Write-Output "Stopping orphaned supply process $holderPid (started $($proc.CreationDate))."
+    Stop-Process -Id $holderPid -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Get-Process -Id $holderPid -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+}
 if (-not $Repo) { $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
 # Default matches Start-Daily.ps1's default profile; pass -Profile explicitly for any other profile.
 if (-not $Profile) { $Profile = Join-Path $Repo 'work\EVA\daily-profile' }
@@ -42,6 +72,7 @@ if ($Start) {
     # one, so re-registering alone never took effect.
     try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { }
     Start-Sleep -Seconds 2
+    Stop-SupplyOrphan -Root $Root
     Start-ScheduledTask -TaskName $TaskName
     Write-Output "Started $TaskName. Check with Status-Supply.ps1."
 }

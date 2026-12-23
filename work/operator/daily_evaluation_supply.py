@@ -1140,8 +1140,9 @@ class InstanceLock:
     released by the OS on exit, including crashes.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, stamp=None):
         self.path = Path(path)
+        self.stamp = stamp
         self._stream = None
 
     def acquire(self):
@@ -1159,15 +1160,30 @@ class InstanceLock:
             raise RuntimeError("supply_already_running") from None
         stream.seek(0)
         stream.truncate()
-        stream.write(f"{os.getpid()}\n".encode())
+        stream.write(f"{os.getpid()}\n{self.stamp or ''}\n".encode())
         stream.flush()
         self._stream = stream
+        # Holder identity beside the lock: on Windows the locked byte
+        # range cannot be read back, so waiters and operator scripts
+        # read this file instead of the lock itself.
+        try:
+            publish(holder_path(self.path), {
+                "pid": os.getpid(), "stamp": self.stamp,
+                "started_at": datetime.now(timezone.utc).isoformat()})
+        except OSError:
+            pass
         return self
 
     def release(self):
         if self._stream is None:
             return
         stream, self._stream = self._stream, None
+        holder = read_holder(holder_path(self.path))
+        if holder and holder.get("pid") == os.getpid():
+            try:
+                holder_path(self.path).unlink()
+            except OSError:
+                pass
         try:
             if os.name == "nt":
                 import msvcrt
@@ -1186,6 +1202,125 @@ class InstanceLock:
     def __exit__(self, *exc):
         self.release()
         return False
+
+
+def holder_path(lock_path):
+    return Path(lock_path).with_suffix(".holder.json")
+
+
+def takeover_path(lock_path):
+    return Path(lock_path).with_suffix(".takeover.json")
+
+
+def code_stamp(paths=None):
+    """Content stamp of the supply-side code this process is running.
+
+    A resident supply process keeps the code it started with.  When the
+    operator deploys newer code and starts a new instance, the stamp is
+    how the old resident knows the newcomer is a replacement rather
+    than a duplicate, and how the newcomer knows the resident is
+    already current.
+    """
+    if paths is None:
+        here = Path(__file__).resolve().parent
+        paths = [Path(__file__).resolve(),
+                 here / "daily_material_author.py",
+                 here / "daily_training_supply.py"]
+        try:
+            import eva.cognition as cognition
+            package = Path(cognition.__file__).resolve().parent
+            paths += sorted(package.glob("criterion_*.py"))
+            paths += [package / "daily_wire_exposure.py",
+                      package / "independent_material.py"]
+        except Exception:
+            pass
+    hasher = hashlib.sha256()
+    for path in paths:
+        hasher.update(str(Path(path).name).encode())
+        try:
+            hasher.update(Path(path).read_bytes())
+        except OSError:
+            hasher.update(b"<unreadable>")
+    return hasher.hexdigest()
+
+
+def read_holder(path):
+    try:
+        value, _ = bounded_json(Path(path), 4_000)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def write_takeover(path, pid, stamp):
+    publish(Path(path), {"pid": pid, "stamp": stamp, "at": time.time()})
+
+
+def read_takeover(path):
+    return read_holder(path)
+
+
+def should_yield(request, own_pid, own_stamp, *, now=None, fresh=180.0):
+    """True when a waiting replacement instance should take over.
+
+    Only a fresh request from another process running different code
+    counts: a same-code duplicate must not displace the resident, and
+    a stale request from a requester that already died must not stop
+    supply.  The requester refreshes its request while it waits.
+    """
+    if not isinstance(request, dict):
+        return False
+    if request.get("pid") == own_pid or not request.get("stamp"):
+        return False
+    if request["stamp"] == own_stamp:
+        return False
+    at = request.get("at")
+    if type(at) not in (int, float):
+        return False
+    return (time.time() if now is None else now) - at <= fresh
+
+
+def acquire_or_takeover(lock, *, watch, stamp, timeout=100.0, poll=2.0,
+                        sleep=time.sleep, now=time.time):
+    """Acquire the ledger lock, replacing a stale-code resident.
+
+    Returns "acquired", "already_current" (a resident running the same
+    code already holds the lock), or "timeout" (the holder never
+    yielded -- e.g. it predates the takeover protocol).  Only watch
+    mode requests takeover; a one-shot check must never displace the
+    resident.  Raises the lock error when not watching.
+    """
+    try:
+        lock.acquire()
+        return "acquired"
+    except (RuntimeError, OSError):
+        if not watch:
+            raise
+    holder_file = holder_path(lock.path)
+    request_file = takeover_path(lock.path)
+    deadline = now() + timeout
+    while True:
+        holder = read_holder(holder_file)
+        if holder and holder.get("stamp") == stamp:
+            return "already_current"
+        if now() >= deadline:
+            return "timeout"
+        try:
+            write_takeover(request_file, os.getpid(), stamp)
+        except OSError:
+            pass
+        sleep(poll)
+        try:
+            lock.acquire()
+        except (RuntimeError, OSError):
+            continue
+        request = read_takeover(request_file)
+        if request and request.get("pid") == os.getpid():
+            try:
+                request_file.unlink()
+            except OSError:
+                pass
+        return "acquired"
 
 
 class ChangeLogger:
@@ -1400,18 +1535,45 @@ def main(argv=None):
         (lambda line: print(line, file=sys.stderr, flush=True)))
     for warning in warnings:
         logger.log(warning)
-    lock = InstanceLock(ledger_path.with_suffix(".lock"))
+    stamp = code_stamp()
+    lock = InstanceLock(ledger_path.with_suffix(".lock"), stamp=stamp)
     try:
-        lock.acquire()
+        outcome = acquire_or_takeover(lock, watch=args.watch, stamp=stamp)
     except (RuntimeError, OSError):
+        outcome = "refused"
+    if outcome == "already_current":
         raise SystemExit(
-            "Another supply instance holds the ledger lock; refusing to "
-            "run two supply processes on one ledger.") from None
+            "A supply instance running the current code already holds "
+            "the ledger lock; not starting a duplicate.")
+    if outcome != "acquired":
+        holder = read_holder(holder_path(lock.path)) or {}
+        raise SystemExit(
+            "Another supply instance holds the ledger lock and did not "
+            "yield to this newer instance; refusing to run two supply "
+            "processes on one ledger. The holder may predate the "
+            "takeover protocol: stop it (Stop-Supply.ps1, or the pid "
+            f"in {holder_path(lock.path)}: {holder.get('pid')}) and "
+            "start again.")
     try:
         with sqlite3.connect(ledger_path) as ledger:
             ledger.executescript("CREATE TABLE IF NOT EXISTS issuance(request TEXT PRIMARY KEY,item TEXT UNIQUE,payload TEXT);"
                                  "CREATE TABLE IF NOT EXISTS reserved(input TEXT PRIMARY KEY);")
             while True:
+                if args.watch and should_yield(
+                        read_takeover(takeover_path(lock.path)),
+                        os.getpid(), stamp):
+                    # A replacement instance running different (newly
+                    # deployed) code is waiting for the lock.  Yield
+                    # instead of sealing supply on stale code forever;
+                    # the scheduler or the waiter starts current code.
+                    logger.log({"supply_yielding_to_replacement": True})
+                    try:
+                        takeover_path(lock.path).unlink()
+                    except OSError:
+                        pass
+                    # Nonzero so a restart-on-failure scheduler also
+                    # relaunches current code if the waiter died.
+                    raise SystemExit(3)
                 if watcher is not None:
                     domains, reload_error = watcher.poll()
                     if reload_error:
