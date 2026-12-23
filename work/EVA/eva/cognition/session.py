@@ -82,13 +82,20 @@ def ready_learning(app,row,groups,trace=None):
             trace[reason]=trace.get(reason,0)+1
     with app.store.transaction():
         for key,group in groups.items():
+            bound=False
             if getattr(app,"daily",None) is not None:
                 ticket = group.get("_independent_ticket")
                 request = row.get("independent_request")
                 if ticket and ticket != request:
                     excluded("independent_material_not_registered_for_session")
                     continue
-            if task and not matches_learning(task,group):
+                # Material issued for this session's own request is bound by
+                # that request, not by EVA's original wording: paraphrase,
+                # spec, research and general tasks are supplied under their
+                # canonical criterion and family types, which differ from
+                # the proposal text by design.
+                bound=bool(ticket and request and ticket==request)
+            if task and not bound and not matches_learning(task,group):
                 excluded("prepared_task_mismatch")
                 spec=group["spec"]
                 if search_contract.normalized(spec["dataset"])!=task["dataset"]:
@@ -103,8 +110,9 @@ def ready_learning(app,row,groups,trace=None):
             except ReadDenied:
                 excluded("source_authority")
                 continue
-            except ValueError:
+            except ValueError as exc:
                 excluded("independent_examples_invalid")
+                excluded("independent_examples_"+str(exc)[:60])
                 continue
             # Task.validate requires at least four distinct labelled examples in
             # each of these splits; _examples already checks overlap/duplicates.
@@ -142,7 +150,9 @@ def learning_choices(app,row,trace=None):
         usable={}
         for key,group in groups.items():
             prior=app.store.get("operational","learned:"+task_key(group,app.experience_learning._examples(group)[0]))
-            if not prior:
+            if not prior or (isinstance(prior,dict)
+                    and prior.get("status")=="rejected"
+                    and prior.get("attempts",0)<3):
                 usable[key]=group
                 continue
             count("prior_task_recorded")
@@ -700,6 +710,7 @@ def execute_pc_action(app,row,plan,menu):
                  "provider":provider,"session_id":row["id"],
                  "epoch":broker.grant_epoch,"at":now(),"status":"pending"}
         store.put("operational","pc_operation_pending_approval",pending)
+        store.put("operational","pc_operation_pending_approval:"+ident,pending)
         row=record(store,row,"pc_operation",status="awaiting_owner_approval",
                    action="pc_operate",capability=capability,
                    provider=provider,approval_id=ident,
@@ -709,7 +720,9 @@ def execute_pc_action(app,row,plan,menu):
                  action_calls=row["action_calls"]+1)
         label="検索" if capability=="pc.present_search" else "クリップボードへの書き込み"
         _pc_notice(app,f"PC操作の承認待ち（{label}）: 「{subject}」"
-                       f"（宛先: {provider}）。承認するまで実行しません。")
+                       f"（宛先: {provider}、承認ID: {ident}）。"
+                       "研究画面の「PC操作の承認要求を見る」から承認・却下できます。"
+                       "承認するまで実行しません。24時間で期限切れになります。")
         return row
     row=record(store,row,"pc_operation",status=receipt.status,
                action="pc_operate",capability=capability,
@@ -722,9 +735,42 @@ def execute_pc_action(app,row,plan,menu):
     return row
 
 
-def pc_pending_approval(app):
-    pending=app.store.get("operational","pc_operation_pending_approval",{})
-    return pending if pending.get("status")=="pending" else None
+def pc_pending_approvals(app):
+    """All pending PC approvals; expired ones resume their session."""
+    found={}
+    legacy=app.store.get("operational","pc_operation_pending_approval",{})
+    if legacy.get("status")=="pending" and legacy.get("id"):
+        found[legacy["id"]]=legacy
+    for key,row in app.store.rows("operational",200):
+        if key.startswith("pc_operation_pending_approval:") \
+                and isinstance(row,dict) and row.get("status")=="pending":
+            found[row["id"]]=row
+    live=[]
+    for pending in found.values():
+        try:
+            expired=elapsed(pending.get("at"))>86400
+        except (TypeError,ValueError):
+            expired=False
+        if expired:
+            _pc_store_pending(app,{**pending,"status":"expired"})
+            _pc_resume_session(app,pending,"pc_operation","approval_expired")
+        else:
+            live.append(pending)
+    return sorted(live,key=lambda row:row.get("at") or "")
+
+
+def _pc_store_pending(app,pending):
+    app.store.put("operational","pc_operation_pending_approval:"+pending["id"],pending)
+    legacy=app.store.get("operational","pc_operation_pending_approval",{})
+    if legacy.get("id")==pending["id"]:
+        app.store.put("operational","pc_operation_pending_approval",pending)
+
+
+def pc_pending_approval(app,ident=None):
+    pending=pc_pending_approvals(app)
+    if ident is not None:
+        return next((row for row in pending if row["id"]==ident),None)
+    return pending[0] if pending else None
 
 
 def _pc_resume_session(app,pending,kind,status,**details):
@@ -738,13 +784,12 @@ def _pc_resume_session(app,pending,kind,status,**details):
 
 def approve_pc_operation(app,ident):
     """Owner approval of the exact presented query/text (single use)."""
-    pending=pc_pending_approval(app)
+    pending=pc_pending_approval(app,ident)
     broker=_pc_broker(app)
-    if not pending or pending["id"]!=ident or broker is None:
+    if not pending or broker is None:
         return None
     if broker.grant_epoch!=pending.get("epoch"):
-        app.store.put("operational","pc_operation_pending_approval",
-                      {**pending,"status":"stale_epoch"})
+        _pc_store_pending(app,{**pending,"status":"stale_epoch"})
         _pc_resume_session(app,pending,"pc_operation","approval_stale_epoch")
         return {"status":"refused","reason":"stale_epoch"}
     approval=pc_operation.Approval.bind(pending["subject"],
@@ -754,8 +799,8 @@ def approve_pc_operation(app,ident):
              "text":pending["subject"]}
     typed=_pc_typed_request(pending["capability"],request,approval=approval)
     receipt=broker.execute(pending["capability"],typed)
-    app.store.put("operational","pc_operation_pending_approval",
-                  {**pending,"status":"approved","receipt_status":receipt.status,
+    _pc_store_pending(app,{**pending,"status":"approved",
+                   "receipt_status":receipt.status,
                    "receipt_reason":receipt.reason})
     _pc_resume_session(app,pending,"pc_operation",receipt.status,
                        reason=receipt.reason,detail=receipt.detail,
@@ -769,11 +814,10 @@ def approve_pc_operation(app,ident):
 
 
 def reject_pc_operation(app,ident):
-    pending=pc_pending_approval(app)
-    if not pending or pending["id"]!=ident:
+    pending=pc_pending_approval(app,ident)
+    if not pending:
         return False
-    app.store.put("operational","pc_operation_pending_approval",
-                  {**pending,"status":"rejected"})
+    _pc_store_pending(app,{**pending,"status":"rejected"})
     _pc_resume_session(app,pending,"pc_operation","owner_rejected")
     return True
 
@@ -2832,7 +2876,9 @@ async def _reason(app,row):
     if choices:
         packet["datasets"]=learning_menu(choices)[:8]
     if prep:=row.get("learning_preparation"):
-        matching=[g for g in learning_options(app,row,include_incomplete=True).values() if matches_learning(prep,g)]
+        matching=[g for g in learning_options(app,row,include_incomplete=True).values()
+                  if matches_learning(prep,g) or (row.get("independent_request")
+                      and g.get("_independent_ticket")==row["independent_request"])]
         # Describe availability, never supply test inputs or expected outputs to the planner.
         splits=[[k for k in ("training","holdout","replay") if g.get(k)] for g in matching[:3]]
         missing_splits=[[k for k in ("training","holdout","replay") if not g.get(k)] for g in matching[:3]]
@@ -2858,10 +2904,22 @@ async def _reason(app,row):
             if not matching:
                 packet["learning_preparation"]["missing_splits_by_schema"]=[]
             packet["learning_preparation"]["evidence_policy"]="既存準備と登録教材L、実行可能範囲Dを区別。別教材へ変更するには根拠付きの新しい準備が必要。"
+    held_request=False
+    if row.get("independent_request"):
+        held_row=store.get("operational",
+            "daily-evaluation-request:"+row["independent_request"],{})
+        held_request=held_row.get("supply_state")=="held"
     prep_needs_revision=bool(prep) and (
-        not row.get("independent_request")
+        not row.get("independent_request") or held_request
         or (row.get("learning_task_acceptance") or {}).get("status")
             =="criterion_triple_outside_approved_references")
+    # Disclose whether a proposal can actually reach independent supply,
+    # so choosing prepare_learning is never an empty promise.
+    daily=getattr(app,"daily",None)
+    supply_ready=bool(daily is not None and (getattr(daily,"inbox",None) is not None
+        or getattr(daily,"protected_training",None) is not None))
+    packet["learning_supply"]=(
+        "connected" if supply_ready else "not_connected")
     # Only bindable evidence can pass the grounded-gap gate: memory cards
     # without a record_id are not citable, so offering on them alone is
     # an empty promise.
@@ -3358,9 +3416,16 @@ async def _reason(app,row):
         from ..self_rewrite import archive_proposal
         try:
             with store.transaction():
-                archive_proposal(store,row,plan["self_rewrite_proposal"])
+                key=archive_proposal(store,row,plan["self_rewrite_proposal"])
+            saved=store.get("operational",key,{}) if key else {}
+            row=record(store,row,"self_rewrite_proposal",
+                       status=saved.get("status") or "invalid_proposal",
+                       reason=saved.get("reason"),
+                       proposal=key,target=plan["self_rewrite_proposal"].get("target")
+                       if isinstance(plan["self_rewrite_proposal"],dict) else None)
         except SQLiteError:
-            pass
+            row=record(store,row,"self_rewrite_proposal",
+                       status="archive_failed",reason="storage_error")
     citation_search=None
     comparison_trace=[] if citation_trace is not None else None
     if latest_search and latest_search["kind"]=="retrieval":

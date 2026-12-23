@@ -32,7 +32,11 @@ PENDING_REASON = "pending_independent_material"
 HELD_REASON = "independent_material_held"
 WAIT_LIMIT_SECONDS = 3 * 24 * 3600
 SUPPLY_NOTICE_FORMAT = "eva-independent-supply-notice/1"
-NOTICE_REASONS = {"criterion_triple_outside_approved_references"}
+NOTICE_REASONS = {"criterion_triple_outside_approved_references",
+    "supply_authorization_missing_spec", "supply_authorization_missing_research",
+    "supply_authorization_missing_general",
+    "supply_authorization_missing_paraphrase",
+    "supply_authorization_missing_references"}
 
 
 def experience_request(app,diagnosis,origin,brief,missing):
@@ -203,10 +207,22 @@ def hold_expired(app, *, at=None):
 
 def request_page(store, kind, cursor):
     # A bounded exposure snapshot must cover exactly the published page.
-    rows=store.db.execute("""SELECT id,body FROM operational WHERE id>?
-        AND json_extract(body,'$.kind')=? ORDER BY id LIMIT 49""",(cursor,kind)).fetchall()
+    # Pending requests come first so held/registered history can never push
+    # a waiting request out of the page; rotation happens within pending.
+    def page(after):
+        return store.db.execute("""SELECT id,body FROM operational WHERE id>?
+            AND json_extract(body,'$.kind')=?
+            AND json_extract(body,'$.status')='pending_independent_material'
+            ORDER BY id LIMIT 49""",(after,kind)).fetchall()
+    rows=page(cursor)
     if not rows and cursor:
-        return request_page(store,kind,"")
+        rows=page("")
+    if len(rows)<48:
+        seen={row[0] for row in rows}
+        rest=store.db.execute("""SELECT id,body FROM operational
+            WHERE json_extract(body,'$.kind')=? ORDER BY id LIMIT 96""",
+            (kind,)).fetchall()
+        rows=rows+[row for row in rest if row[0] not in seen][:48-len(rows)]
     return [json.loads(body) for _,body in rows[:48]], rows[47][0] if len(rows)>48 else ""
 
 
@@ -428,9 +444,13 @@ def refresh(app):
             continue
         records = [store.get("observed_documents", entry["id"], {}) for entry in row["documents"].values()]
         if any(record.get("status") != "complete" for record in records):
+            if row.get("staging_reason") != "documents_incomplete":
+                store.put("operational", key, {**row, "staging_reason": "documents_incomplete"})
             continue
         if any(record.get("sha256") != entry["sha"] or record.get("independent_ticket") != row["id"]
                for record, entry in zip(records, row["documents"].values())):
+            if row.get("staging_reason") != "document_mismatch":
+                store.put("operational", key, {**row, "staging_reason": "document_mismatch"})
             continue
         with store.transaction():
             store.put("operational", key, {**row, "state": "ready", "at": now()})
@@ -483,38 +503,61 @@ class Inbox:
         policy = file_access.policy(app.store)
         root = policy.local(self.directory, scope="manual")
         file_access.directory(root)
-        for path in sorted(root.glob("*.supply.json"))[:32]:
+        failures = getattr(self, "failures", None)
+        if failures is None:
+            failures = self.failures = {}
+
+        def due(path, version):
+            if self.seen.get(path) == version:
+                return False
+            failed = failures.get(path)
+            return not failed or failed[0] != version or failed[1] <= time.time()
+
+        def failed(path, version, exc):
+            reason = (type(exc).__name__ if isinstance(exc, OSError)
+                      else str(exc)[:120])
+            app.store.put("operational", "daily-evaluation-ingress", {"at": now(),
+                "status": "rejected_or_unavailable", "reason": reason,
+                "file": path.name})
+            app.store.put("operational",
+                "daily-evaluation-ingress:" + path.name.split(".")[0],
+                {"at": now(), "status": "rejected_or_unavailable",
+                 "reason": reason, "file": path.name, "retry": True})
+            # A transient failure must not seal the file for this process:
+            # retry after a minute instead of marking it seen.
+            failures[path] = (version, time.time() + 60)
+
+        notices = sorted(root.glob("*.supply.json"))
+        start = getattr(self, "notice_cursor", 0) % max(1, len(notices))
+        self.notice_cursor = start + 32 if start + 32 < len(notices) else 0
+        for path in notices[start:start + 32]:
             try:
                 stamp = path.stat()
                 version = (stamp.st_mtime_ns, stamp.st_size)
-                if self.seen.get(path) == version:
+                if not due(path, version):
                     continue
                 raw, witness = file_access.read(path, policy, mode="manual", root=None, limit=32_000)
                 await app.perception._recheck_file(witness)
                 self._accept_notice(app, raw, path.name.removesuffix(".supply.json"))
             except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as exc:
-                app.store.put("operational", "daily-evaluation-ingress", {"at": now(),
-                    "status": "rejected_or_unavailable", "reason": type(exc).__name__ if isinstance(exc, OSError)
-                    else str(exc)[:120]})
-                if isinstance(exc, OSError):
-                    continue
+                failed(path, version, exc)
+                continue
             self.seen[path] = version
-        paths=sorted(root.glob("*.evidence.json"))
-        start=getattr(self,"cursor",0) % max(1,len(paths))
-        self.cursor=start+32 if start+32<len(paths) else 0
-        for path in paths[start:start+32]:
+            failures.pop(path, None)
+        paths = sorted(root.glob("*.evidence.json"))
+        start = getattr(self, "cursor", 0) % max(1, len(paths))
+        self.cursor = start + 32 if start + 32 < len(paths) else 0
+        for path in paths[start:start + 32]:
             try:
                 stamp = path.stat()
                 version = (stamp.st_mtime_ns, stamp.st_size)
-                if self.seen.get(path) == version:
+                if not due(path, version):
                     continue
                 raw, witness = file_access.read(path, policy, mode="manual", root=None, limit=120_000)
                 await app.perception._recheck_file(witness)
                 await accept(app, raw, self.signer, staging)
             except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as exc:
-                app.store.put("operational", "daily-evaluation-ingress", {"at": now(),
-                    "status": "rejected_or_unavailable", "reason": type(exc).__name__ if isinstance(exc, OSError)
-                    else str(exc)[:120]})
-                if isinstance(exc, OSError):
-                    continue
+                failed(path, version, exc)
+                continue
             self.seen[path] = version
+            failures.pop(path, None)

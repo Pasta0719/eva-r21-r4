@@ -80,6 +80,12 @@ def aggregate_db(path, since=None):
             "SELECT body FROM operational "
             "WHERE json_extract(body, '$.kind') = 'session_input_history'"
         ).fetchall()
+        try:
+            operational = con.execute(
+                "SELECT id, body FROM operational").fetchall()
+        except sqlite3.Error:
+            operational = [("", body) for (body,) in con.execute(
+                "SELECT body FROM operational").fetchall()]
     finally:
         con.close()
 
@@ -126,7 +132,38 @@ def aggregate_db(path, since=None):
         "preparation_gate": _counter(),
         "split_selected_action": _counter(),
         "reason_turns": 0,
+        # Where things are stuck, in program-vs-EVA attributable terms:
+        # session state/reason, every journal kind/status, PC approvals,
+        # self-rewrite proposals, signal candidates, evaluation requests
+        # and ingress failures were previously invisible here.
+        "session_state_reason": _counter(),
+        "journal_kind_status": _counter(),
+        "pc_operation_status": _counter(),
+        "self_rewrite_status": _counter(),
+        "signal_candidate_state": _counter(),
+        "evaluation_request_state": _counter(),
+        "ingress_reason": _counter(),
     }
+    for key, body in operational:
+        try:
+            row = json.loads(body)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if key.startswith("pc_operation_pending_approval:"):
+            out["pc_operation_status"][_key(row.get("status"))] += 1
+        elif key.startswith("self_rewrite_proposal:"):
+            out["self_rewrite_status"][
+                _key(row.get("status")) + "/" + _key(row.get("reason"))] += 1
+        elif row.get("kind") == "signal_candidate":
+            out["signal_candidate_state"][_key(row.get("state"))] += 1
+        elif row.get("kind") == "daily-evaluation-request":
+            out["evaluation_request_state"][
+                _key(row.get("status")) + "/" + _key(row.get("supply_state"))
+                + "/" + _key(row.get("held_reason"))] += 1
+        elif key.startswith("daily-evaluation-ingress"):
+            out["ingress_reason"][_key(row.get("reason"))] += 1
     seen_turns = set()
     for (body,) in history:
         try:
@@ -157,6 +194,8 @@ def aggregate_db(path, since=None):
         except (TypeError, ValueError):
             continue
         out["sessions"] += 1
+        out["session_state_reason"][
+            _key(session.get("state")) + "/" + _key(session.get("reason"))] += 1
         for entry in session.get("journal") or []:
             if not isinstance(entry, dict):
                 continue
@@ -165,6 +204,12 @@ def aggregate_db(path, since=None):
             out["journal_entries"] += 1
             kind = entry.get("kind")
             status = entry.get("status")
+            out["journal_kind_status"][_key(kind) + "/" + _key(status)] += 1
+            if kind == "pc_operation":
+                out["pc_operation_status"]["journal/" + _key(status)] += 1
+            elif kind == "self_rewrite_proposal":
+                out["self_rewrite_status"][
+                    "journal/" + _key(status) + "/" + _key(entry.get("reason"))] += 1
             if kind == "retrieval":
                 out["retrieval_status"][_key(status)] += 1
                 trace = entry.get("search") or {}

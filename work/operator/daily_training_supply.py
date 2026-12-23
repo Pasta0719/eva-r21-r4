@@ -79,7 +79,7 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
     except (OSError,ValueError):
         exposure={}
     result={}
-    for row in data["requests"][:48]:
+    for row in data["requests"]:
         if (not isinstance(row,dict) or row.get("status")!="pending_independent_material"
             or row.get("resume_when")!="protected_assessment" or row.get("required")!=["training"]):
             continue
@@ -133,7 +133,7 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
                         raise ValueError(reason)
                 else:
                     body=dict(format="eva-daily-training-offer/1",request=ident,owner=row["identity"],
-                              sources=row["sources"],issued=now,expires=now+3600,training=item["material"]["training"])
+                              sources=row["sources"],issued=now,expires=now+7*86400,training=item["material"]["training"])
                     payload={"offer":body,"signature":issuer.sign(DOMAIN+canonical(body).encode()).hex()}
                     db.executemany("INSERT INTO used_input VALUES(?)",[(f,) for f in fingerprints])
                     db.execute("INSERT INTO delivery VALUES(?,?,?,?)",(ident,scope,material,canonical(payload)))

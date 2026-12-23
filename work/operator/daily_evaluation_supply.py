@@ -790,8 +790,10 @@ def reviewed_material(root, reviewer, row):
             "decision": "approve_independent_material",
         } or draft.get("non_exposure_attested") is not False or draft.get("exposure_check") != CHECK:
             return None
-        if (draft["research_anchors"] != row["sources"] or
-                not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
+        signal_bound = bool(row.get("signal_anchor")) and not row["sources"]
+        if (draft["research_anchors"] != row["sources"]
+                or (signal_bound and draft.get("signal_anchor") != row["signal_anchor"])
+                or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
             return None
         reviewer.verify(bytes.fromhex(envelope["signature"]), canonical(approval).encode())
         item = {**draft, "non_exposure_attested": True}
@@ -855,7 +857,13 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
             and (authored or research or general or not paraphrased
                  or policy_paraphrase(policy))
             for policy in policies for ref in implemented):
-        return OUTSIDE_TRIPLE
+        # Implemented but not yet authorized by the deployed policy is a
+        # deployment gap, not a task rejection: name the missing grant so
+        # the operator can provision it instead of EVA waiting silently.
+        kind = ("spec" if authored else "research" if research
+                else "general" if general else "paraphrase" if paraphrased
+                else "references")
+        return "supply_authorization_missing_" + kind
     return "no_approved_match"
 
 
@@ -900,6 +908,8 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                 **({"paraphrase": {
                     "original_criterion": row["task"].get(
                         "criterion_original", row["task"].get("criterion")),
+                    "operation": row["task"].get("operation"),
+                    "mapped_from": row["task"].get("paraphrase_mapped_from"),
                     "canonical_criterion": canonical_criterion,
                     "mapper": FULL_PARAPHRASE["mapper"]}}
                    if paraphrased and not str(canonical_criterion).startswith(
@@ -928,6 +938,8 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                     "canonical_criterion": canonical_criterion,
                     "grammar": FULL_SPEC["grammar"]}}
                    if str(canonical_criterion).startswith("spec/1:") else {}),
+                **({"signal_anchor": row["signal_anchor"]}
+                   if row.get("signal_anchor") else {}),
                 "candidate_sha256": receipt["candidate_sha256"],
                 "draft": item, "receipt": receipt})
             return "generated_draft_awaiting_review"
@@ -996,7 +1008,7 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
             return False
     new = waiting = 0
     unresolved = {}
-    for row in ready["requests"][:48]:
+    for row in ready["requests"]:
         ident = row["id"]
         if not isinstance(ident, str) or len(ident) != 64 or any(ch not in "0123456789abcdef" for ch in ident):
             continue
@@ -1020,7 +1032,10 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         triple = reference_triple(canonical_criterion)
                         if triple is not None:
                             accepted.add(triple[0])
-                    if (not set(row["sources"]).intersection(item["research_anchors"]) or
+                    bound = bool(set(row["sources"]).intersection(item["research_anchors"])) or (
+                        bool(row.get("signal_anchor"))
+                        and item.get("signal_anchor") == row["signal_anchor"])
+                    if (not bound or
                             any(row["task"][key] != spec[key] for key in ("dataset", "input_type", "output_type"))
                             or spec["criterion"] not in accepted):
                         continue
@@ -1033,7 +1048,7 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         continue
                     manifest = {"format": "eva-independent-daily/1", "request": ident, "identity": row["identity"],
                         "research_sources": row["sources"],
-                        **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}), "expires": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+                        **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}), "expires": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
                         **{key: item[key] for key in ("non_exposure_attested", "provenance", "material")},
                         **({"comparison": item["comparison"]} if "comparison" in item else {}),
                         **({"exposure_check": item["exposure_check"]} if "exposure_check" in item else {})}
@@ -1047,7 +1062,8 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                     reason = supply_reason(
                         row, compatible, unavailable_exposure,
                         policies=[policy for policy, _ in generated_domains])
-                    if reason == OUTSIDE_TRIPLE:
+                    if reason == OUTSIDE_TRIPLE or reason.startswith(
+                            "supply_authorization_missing_"):
                         # Definitive non-acceptance is recorded back to the
                         # learner, signed, so it holds instead of waiting.
                         publish_supply_notice(inbox, private, row, reason)
@@ -1397,6 +1413,11 @@ def main(argv=None):
                         "new_issuance": 0,
                         "waiting_for_qualified_material": 0,
                         "requests_missing": True}), flush=True)
+                else:
+                    # Watching the wrong profile must not look like healthy
+                    # idleness: say so, once per change.
+                    logger.log({"requests_missing": True,
+                                "requests": str(requests)})
                 if not args.watch:
                     return
                 time.sleep(args.interval)

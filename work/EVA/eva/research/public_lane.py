@@ -230,7 +230,12 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
 
     saved = provider_state(root, provider)
     state = read(saved)
-    if not permitted() or state.get("next", 0) > clock() or state.get("parked_epoch") == epoch:
+    parked_until = state.get("parked_until", 0)
+    if state.get("parked_epoch") == epoch and not parked_until:
+        # Legacy parked state had no expiry and never resumed within an
+        # epoch; treat it as parked until its next scheduled time.
+        parked_until = state.get("next", 0)
+    if not permitted() or state.get("next", 0) > clock() or parked_until > clock():
         return
     state = {**state, "next": clock() + interval, "status": "requesting", "at": now(), "error": None}
     publish(saved, state)
@@ -290,6 +295,7 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
                         "next": clock() + delay, "attempted_queries": seen_queries[-WINDOW:],
                         "seen_material": list(seen)[-FRONTIER_HISTORY:],
                         "parked_epoch": epoch if exhausted and misses >= 3 else None,
+                        "parked_until": clock() + QUIET_INTERVAL if exhausted and misses >= 3 else 0,
                         "queries": [*state.get("queries", []), *([query] if query else [])][-WINDOW:],
                         "batches": receipts, "status": "read" if fresh else "no_new_evidence"})
     except (PermissionError, httpx.HTTPError, ValueError, KeyError, TypeError, OSError) as exc:
@@ -297,7 +303,10 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
             error = type(exc).__name__
             if provider == "Web" and isinstance(exc, browser_web.WebStopped):
                 publish(saved, {**state, "status": "waiting_provider",
-                                "parked_epoch": epoch, "error": str(exc)})
+                                "parked_epoch": epoch,
+                                "parked_until": clock() + QUIET_INTERVAL,
+                                "next": clock() + QUIET_INTERVAL,
+                                "error": str(exc)})
                 return
             if provider == "Web" and str(exc) in {"web_browser_dependency_missing",
                     "web_browser_start_failed", "web_browser_render_failed",

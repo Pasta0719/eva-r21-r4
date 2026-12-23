@@ -334,6 +334,11 @@ class Store:
             self._verify(destination)
         finally:
             destination.close()
+        # Keep the previous generation too: a logically damaged DB that
+        # passes integrity checks must not overwrite the only good copy.
+        previous = self.backup_path.with_name(self.backup_path.name + ".1")
+        if self.backup_path.is_file():
+            self.backup_path.replace(previous)
         draft.replace(self.backup_path)
 
     @contextmanager

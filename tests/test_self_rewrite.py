@@ -119,15 +119,21 @@ def test_principle_and_evaluation_and_gate_are_protected(tmp_path):
         old_snippet="return True", new_snippet="return False")
     assert evaluation["status"] == "refused"
     assert evaluation["reason"] == "protected_area"
-    # A file merely carrying the principle phrase is excluded too.
+    # A file merely carrying the principle phrase may be touched while
+    # the phrase itself is preserved; removing it is refused.
     (root / "cognition" / "motto.py").write_text(
         '# 人を助け、ともに歩む\nVALUE = 1\n', encoding="utf-8")
     motto = g.propose(
         target="cognition/motto.py", problem="x",
         expected_improvement="y",
         old_snippet="VALUE = 1", new_snippet="VALUE = 2")
-    assert motto["status"] == "refused"
-    assert motto["reason"] == "principle_location"
+    assert motto["status"] == "proposed"
+    removed = g.propose(
+        target="cognition/motto.py", problem="x",
+        expected_improvement="y",
+        old_snippet="# 人を助け、ともに歩む\n", new_snippet="")
+    assert removed["status"] == "refused"
+    assert removed["reason"] == "principle_location"
     assert self_rewrite.protected_reason(
         "self_rewrite.py", "x = 1\n", "x = 2\n") == "protected_area"
 

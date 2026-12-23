@@ -3,7 +3,7 @@
 # Provision the evaluator root first (daily_supply_provision.py).
 [CmdletBinding()]
 param(
-    [string]$Profile = 'C:\EVA-Test\profile-20261223b',
+    [string]$Profile = '',
     [string]$Root = 'C:\EVA-Eval',
     [string]$Repo = '',
     [string]$TaskName = 'EVA-Evaluation-Supply',
@@ -12,6 +12,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $Repo) { $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
+# Default matches Start-Daily.ps1's default profile; pass -Profile explicitly for any other profile.
+if (-not $Profile) { $Profile = Join-Path $Repo 'work\EVA\daily-profile' }
 $startScript = Join-Path $Repo 'work\operator\Start-Supply.ps1'
 if (-not (Test-Path -LiteralPath $startScript -PathType Leaf)) {
     throw "Start-Supply.ps1 not found: $startScript"

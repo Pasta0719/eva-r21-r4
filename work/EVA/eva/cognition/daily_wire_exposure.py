@@ -187,14 +187,17 @@ class WireExposure:
         return result
 
     def rejects(self, values):
-        snapshot = self.snapshot([], set())
+        snapshot = self.typed_snapshot([], set())
         if snapshot is None:
             raise ValueError("evaluation_wire_inventory_incomplete")
+        if snapshot.get("typed_capture") != "bounded-atoms/1":
+            raise ValueError("evaluation_wire_typed_capture_unavailable")
         known = set(snapshot["literal_fields"])
         for value in values:
-            if not isinstance(value, str) or not re.fullmatch(r" *[A-Za-z0-9-]{1,60} *", value):
-                raise ValueError("evaluation_wire_check_out_of_scope")
-            if literal(value) in known:
+            # Typed atoms cover num/nums/text/texts/graph inputs exactly as
+            # the supply side checks them; anything outside that bounded
+            # scope still raises instead of silently passing.
+            if typed_atoms(value) & known:
                 return True
         return False
 

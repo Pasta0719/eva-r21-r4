@@ -1879,6 +1879,7 @@ class EVA:
             "conversation": conversation, "gui_memory_revision": gui_revision,
             "speech_sequence": store.get("operational", "daily-speech-sequence", {}).get("sequence", 0),
             "pending_research_approvals": pending_owner(self),
+            "pending_pc_approvals": session.pc_pending_approvals(self),
             "cognition_memories": memories,
             "pending_human_questions":[{"id":key.split(":",1)[1],"question":r["human_exchange"]["question"]}
                                        for key,r in pending],

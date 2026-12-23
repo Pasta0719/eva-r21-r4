@@ -173,7 +173,15 @@ class TrainingInbox:
                     if any(s.get("operational", "daily-evaluation-input:" + digest(input_signature(x)), {}).get("split")
                            in {"holdout", "replay", "comparison"} for x, _ in visible.training):
                         raise ValueError("training_previously_assigned_to_private_split")
-            except (OSError, ValueError, KeyError, TypeError, RecursionError, InvalidSignature):
+            except (OSError, ValueError, KeyError, TypeError, RecursionError, InvalidSignature) as exc:
+                # An expired or unreadable offer must be visible, not silent:
+                # record why, so re-issue can be requested instead of the
+                # request waiting forever with no trace.
+                s.put("operational", "daily-training-offer:" + ident,
+                      {"kind": "daily_training_offer", "request": ident,
+                       "status": "offer_unreadable",
+                       "reason": type(exc).__name__ if isinstance(exc, OSError)
+                       else str(exc)[:120]})
                 continue
             from ..evolution import stagnation
             stagnant = stagnation([item for _, item in s.rows("history", 12)])

@@ -84,7 +84,7 @@ _CUES = (
 
 # Sensibility/preference: success is decided by the reader's taste, so no
 # independent answer exists.  This is the only exclusion.
-_TASTE = ("感性", "好み", "質", "良い文章", "よい文章", "面白", "感想",
+_TASTE = ("感性", "好み", "論述の質", "文章の質", "質が高い", "質の良さ", "良い文章", "よい文章", "面白", "感想",
           "美し", "感動", "優れた文章", "どちらが好き", "センス",
           "魅力", "味わい", "詩的")
 _NEGATION = ("ではない", "でない", "以外", "除く", "含まない")

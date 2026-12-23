@@ -988,6 +988,8 @@ def prepare(root, policy_path, pin, request):
     Task(policy_digest, spec["criterion"], spec["input_type"], spec["output_type"],
          material["training"]["rows"], material["holdout"]["rows"]).validate()
     item = {"research_anchors": request["research_sources"], "provenance": origins,
+            **({"signal_anchor": request["signal_anchor"]}
+               if request.get("signal_anchor") else {}),
             "non_exposure_attested": False, "exposure_check": CHECK, "material": material}
     receipt = {"request": request["request"], "policy_sha256": policy_digest,
                "exposure_inventory_sha256": exposure_sha, "source_sha256": records, "state": "unsigned",
