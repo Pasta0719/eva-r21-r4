@@ -88,6 +88,17 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
         anchor = digest([signal_anchor["candidate_id"],
                          signal_anchor["cluster_key"],
                          signal_anchor.get("evidence_bucket", 0)])
+    # Paraphrase canonicalization: a free-wording criterion that maps
+    # unambiguously onto a canonical kind is requested under its canonical
+    # form, with the original wording preserved for the independent side
+    # to re-derive the mapping.  Unmapped wording is requested as-is and
+    # held with its reason, exactly as before.
+    _result = criterion_acceptance(task)
+    if _result.get("canonical_criterion"):
+        task = {**task, "criterion": _result["canonical_criterion"],
+                "criterion_original": task["criterion"],
+                "paraphrase_mapped_from": _result.get("mapped_from"),
+                "paraphrase_mapper": _result.get("mapper")}
     if not cited and not anchor:
         return None
     if any(not source(store, item) for item in cited):
@@ -270,7 +281,12 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
         if not check or check[1] != split:
             raise ValueError("evaluation_split_invalid")
         spec, _, rows = check
-        if (any(spec[k] != wants["task"][k] for k in ("dataset", "criterion", "input_type", "output_type"))
+        from .criterion_paraphrase import criteria_equivalent
+        from .session_prompt import AUTHORIZED_CRITERION_TRIPLES
+        if (any(spec[k] != wants["task"][k] for k in ("dataset", "input_type", "output_type"))
+                or not criteria_equivalent(spec["criterion"], wants["task"]["criterion"],
+                    spec["input_type"], spec["output_type"],
+                    AUTHORIZED_CRITERION_TRIPLES)
                 or (material and digest(spec) != material["training"]["spec"])):
             raise ValueError("evaluation_task_unbound")
         row_keys = [digest(input_signature(row[0])) for row in rows]

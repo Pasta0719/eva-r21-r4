@@ -98,7 +98,7 @@ def test_standing_domain_supplies_unknown_source_and_operation(tmp_path):
                         (digest(item), item, spec, None))
 
 
-def test_standing_domain_still_requires_exact_triple_and_sources(tmp_path):
+def test_standing_domain_still_requires_authorized_triple_and_sources(tmp_path):
     policy = standing_policy(tmp_path / "records")
     for bad in (row_for(criterion="絶対値を求める"),
                 row_for(input_type="text"),
@@ -220,7 +220,7 @@ def test_emit_generated_draft_needs_separate_reviewer_then_supplies(tmp_path):
 
 
 def test_emit_outside_triple_records_signed_notice(tmp_path):
-    row = row_for(criterion="絶対値を求める", operation="絶対値を求める")
+    row = row_for(criterion="偶数かどうか", operation="偶数判定", output_type="bool")
     requests, pool, inbox, ledger = emit_setup(tmp_path, row)
     issuer = Ed25519PrivateKey.generate()
     queue = tmp_path / "review-queue.json"
@@ -266,7 +266,7 @@ def make_request(store, key, criterion="絶対値"):
 
 def test_outside_triple_request_is_held_not_waiting(tmp_path):
     store, key = learner_store(tmp_path)
-    ident = make_request(store, key, criterion="絶対値を求める")
+    ident = make_request(store, key, criterion="未知の操作")
     wants = store.get("operational", REQUEST + ":" + ident)
     assert wants["status"] == "pending_independent_material"  # late supply can revive
     assert wants["supply_state"] == "held"
@@ -302,7 +302,7 @@ def test_wait_limit_holds_and_late_arrival_resumes(tmp_path):
 
 def test_late_bundle_registration_resumes_held_session(tmp_path):
     store, key = learner_store(tmp_path)
-    ident = make_request(store, key, criterion="絶対値を求める")
+    ident = make_request(store, key, criterion="未知の操作")
     row = session_row(store, ident, reason=HELD_REASON)
     documents = {}
     for split in ("training", "holdout", "replay"):
@@ -360,7 +360,7 @@ def test_guide_explains_supply_and_held_meaning():
         "prepare_learning", {}, comparing=False, attachment=False)
     assert guide in text
     result = session_prompt.criterion_acceptance(
-        {"criterion": "絶対値を求める", "input_type": "num", "output_type": "num"})
+        {"criterion": "偶数かどうか", "input_type": "num", "output_type": "bool"})
     assert "保持" in result["reason"] and "再開" in result["reason"]
 
 

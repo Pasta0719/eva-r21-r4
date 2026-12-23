@@ -28,10 +28,17 @@ def test_acceptance_authorized_triple():
 
 def test_acceptance_outside_references_records_reason():
     result = session_prompt.criterion_acceptance(
-        {"criterion": "絶対値を求める", "input_type": "num", "output_type": "num"})
+        {"criterion": "偶数かどうか", "input_type": "num", "output_type": "bool"})
     assert result["status"] == "criterion_triple_outside_approved_references"
-    assert result["criterion"] == "絶対値を求める"
+    assert result["criterion"] == "偶数かどうか"
     assert result["reason"]
+
+
+def test_acceptance_paraphrase_maps_to_canonical():
+    result = session_prompt.criterion_acceptance(
+        {"criterion": "絶対値を求める", "input_type": "num", "output_type": "num"})
+    assert result["status"] == "criterion_triple_authorized"
+    assert result["canonical_criterion"] == "絶対値"
 
 
 def test_completion_instructions_present_guide_for_prepare_learning():

@@ -101,6 +101,7 @@ def aggregate_db(path, since=None):
         "inference_failure_stage": _counter(),
         "inference_error": _counter(),
         "learning_task_acceptance_status": _counter(),
+        "paraphrase_mapping": _counter(),
         "learning_preparation_status": _counter(),
         "method_failure_status": _counter(),
         # Funnel: offered is in session_input_history (not aggregated
@@ -208,6 +209,11 @@ def aggregate_db(path, since=None):
                             _key(attempt.get("error"))] += 1
             elif kind == "learning_task_acceptance":
                 out["learning_task_acceptance_status"][_key(status)] += 1
+                acceptance = entry.get("acceptance") or {}
+                out["paraphrase_mapping"][_key(
+                    acceptance.get("paraphrase_mapping")
+                    or ("exact" if status == "criterion_triple_authorized"
+                        else "unmapped"))] += 1
             elif kind == "learning_preparation":
                 out["learning_preparation_status"][_key(status)] += 1
             elif kind == "method_failure":

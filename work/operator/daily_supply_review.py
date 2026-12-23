@@ -50,6 +50,23 @@ def check_draft(envelope, request):
     if reference_triple(ref) is None:
         problems.append("reference")
         return problems
+    paraphrase = envelope.get("paraphrase")
+    if paraphrase is not None:
+        # The reviewer sees and re-derives the wording->meaning mapping;
+        # a draft whose original wording does not map to the reference
+        # criterion is not signable.
+        from daily_material_author import REFERENCES
+        from eva.cognition.criterion_paraphrase import canonicalize_criterion
+        triple = reference_triple(ref)
+        mapped, _status = canonicalize_criterion(
+            (paraphrase or {}).get("original_criterion"),
+            triple[1], triple[2], tuple(REFERENCES.values())) \
+            if isinstance(paraphrase, dict) else (None, "unmapped")
+        if (not isinstance(paraphrase, dict)
+                or mapped != triple[0]
+                or paraphrase.get("canonical_criterion") != triple[0]
+                or paraphrase.get("mapper") != "deterministic-synonym/1"):
+            problems.append("paraphrase_mapping")
     draft = envelope.get("draft") or {}
     if not isinstance(draft, dict):
         return problems + ["draft_not_object"]
@@ -154,6 +171,7 @@ def sign_draft(root, request, *, input_fn=input, out=print):
         "identity": envelope.get("identity"),
         "reference": envelope.get("reference"),
         "criterion_triple": reference_triple(envelope.get("reference")),
+        "paraphrase": envelope.get("paraphrase"),
         "research_anchors": draft.get("research_anchors"),
         "provenance": draft.get("provenance"),
         "rows": {split: len((material.get(split) or {}).get("rows") or [])
