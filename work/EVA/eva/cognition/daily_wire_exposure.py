@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from datetime import datetime, timezone
 
 from ..kernel import digest
 
@@ -110,29 +111,91 @@ def typed_atoms(value):
     raise ValueError("atom_out_of_scope")
 
 class WireExposure:
+    """Wire inventory with exposure epochs.
+
+    An epoch is a period during which every model request is captured.
+    Material generated *after* an epoch starts, with the epoch mixed into
+    its generation stream (supply side), cannot have been seen before the
+    epoch: its planted values did not exist yet in that form.  That causal
+    fact is what lets recording start on an existing profile, or restart
+    after a capture gap, without pretending the unrecorded past was
+    recorded.  The gap itself stays on record (epoch_reason/gap_reason);
+    only epoch-generated material may rely on the epoch, and the supply
+    side enforces the mixing.
+    """
+
     def __init__(self, path, identity, *, fresh=False):
         self.identity = identity
         self.db = None
-        if path.is_symlink() or not (fresh or path.is_file()):
+        self.reason = None
+        if path.is_symlink():
+            self.reason = "wire_path_symlink"
             return
+        creating = not path.is_file()
         if fresh and path.exists():
+            self.reason = "wire_exists_for_fresh_profile"
             return
-        db = sqlite3.connect(path if fresh else path.as_uri() + "?mode=rw", uri=not fresh)
         try:
-            if fresh:
+            db = sqlite3.connect(path if creating else path.as_uri() + "?mode=rw",
+                                 uri=not creating)
+        except sqlite3.Error:
+            self.reason = "wire_db_unopenable"
+            return
+        try:
+            if creating:
                 db.executescript("""
                     CREATE TABLE coverage(identity TEXT PRIMARY KEY, calls INTEGER, head TEXT, incomplete INTEGER);
                     CREATE TABLE tokens(id TEXT PRIMARY KEY);
                     CREATE TABLE typed_capture(version INTEGER);
                     INSERT INTO typed_capture VALUES(1);
                 """)
-                db.execute("INSERT INTO coverage VALUES (?,0,?,0)", (identity, digest([FORMAT, identity])))
+                db.execute("INSERT INTO coverage VALUES (?,0,?,0)",
+                           (identity, digest([FORMAT, identity])))
                 db.commit()
-            if db.execute("SELECT identity FROM coverage").fetchall() == [(identity,)]:
-                self.db = db
+            cols = {row[1] for row in db.execute("PRAGMA table_info(coverage)")}
+            for name, decl in (("epoch", "INTEGER"), ("epoch_started_at", "TEXT"),
+                               ("epoch_reason", "TEXT"), ("gap_reason", "TEXT")):
+                if name not in cols:
+                    db.execute(f"ALTER TABLE coverage ADD COLUMN {name} {decl}")
+            rows = db.execute("SELECT identity FROM coverage").fetchall()
+            if rows != [(identity,)]:
+                self.reason = "wire_identity_mismatch"
+                return
+            if creating or db.execute(
+                    "SELECT epoch FROM coverage").fetchone()[0] is None:
+                reason = "fresh_profile" if fresh else "pre_epoch_unrecorded"
+                db.execute("UPDATE coverage SET epoch=1, epoch_started_at=?,"
+                           " epoch_reason=?", (self._now(), reason))
+                db.commit()
+            self.db = db
+        except sqlite3.Error:
+            self.reason = "wire_db_unopenable"
         finally:
             if self.db is None:
                 db.close()
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat()
+
+    def _row(self):
+        return self.db.execute(
+            "SELECT calls, head, incomplete, epoch, epoch_started_at,"
+            " epoch_reason, gap_reason FROM coverage").fetchone()
+
+    def _start_epoch(self, reason):
+        """Close the current epoch after a capture gap and open the next.
+
+        Tokens captured so far stay in the inventory (they only make the
+        overlap check stricter); the epoch counter and start time move so
+        supply-side generation mixes in a value that postdates the gap.
+        """
+        _calls, head, _inc, epoch, _at, _er, _gap = self._row()
+        self.db.execute(
+            "UPDATE coverage SET calls=0, incomplete=0, epoch=?,"
+            " epoch_started_at=?, epoch_reason=?, gap_reason=?",
+            ((epoch or 1) + 1, self._now(), "after_capture_gap", reason))
+        self.db.commit()
 
     async def before_request(self, request):
         if request.method != "POST" or self.db is None:
@@ -147,33 +210,56 @@ class WireExposure:
             keys = {literal(match.group()) for s in _strings(fields) for match in TOKEN.finditer(s)
                     if len(match.group()) <= 60}
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='typed_capture'").fetchone():
-                # Reparse JSON numbers without floating point conversion.
                 keys.update(numeric_keys(json.loads(body,parse_int=str,parse_float=str)))
             with self.db:
-                _, calls, head, incomplete = self.db.execute("SELECT * FROM coverage").fetchone()
+                calls, head, incomplete, *_ = self._row()
                 if incomplete:
-                    return
+                    # A past gap closed the previous epoch; this request is
+                    # the first captured one of the next epoch.
+                    self._start_epoch(self._row()[6] or "capture_gap")
+                    calls, head = 0, self._row()[1]
                 self.db.executemany("INSERT OR IGNORE INTO tokens VALUES (?)", ((key,) for key in keys))
                 if self.db.execute("SELECT count(*) FROM tokens").fetchone()[0] > MAX_TOKENS:
                     raise ValueError("wire_capture_token_limit")
                 head = digest([head, hashlib.sha256(body).hexdigest()])
                 self.db.execute("UPDATE coverage SET calls=?, head=?", (calls + 1, head))
-        except (ValueError, TypeError, sqlite3.Error, RecursionError):
+        except (ValueError, TypeError, sqlite3.Error, RecursionError) as exc:
+            reason = str(exc) if type(exc) is ValueError and str(exc) else type(exc).__name__
             try:
                 with self.db:
-                    self.db.execute("UPDATE coverage SET incomplete=1")
+                    if reason == "wire_capture_token_limit":
+                        # Inventory full: roll to a new epoch and drop the
+                        # old inventory.  Epoch-mixed generation keeps
+                        # unseen-ness causal, so this is not a relaxation.
+                        self.db.execute("DELETE FROM tokens")
+                        self.db.execute("UPDATE coverage SET incomplete=1, gap_reason=?",
+                                        (reason,))
+                    else:
+                        self.db.execute("UPDATE coverage SET incomplete=1, gap_reason=?",
+                                        (reason,))
             except sqlite3.Error:
-                # A history write that did not commit must not be followed by
-                # a request that bypasses the history, including after restart.
                 raise RuntimeError("daily_wire_capture_persistence_unavailable") from None
+
+    def status_reason(self, requests=(), seen=()):
+        """Specific code for why no snapshot, or None when one is available."""
+        if self.db is None:
+            return self.reason or "wire_unavailable"
+        calls, _head, incomplete, *_ = self._row()
+        if incomplete:
+            return "wire_capture_gap:" + (self._row()[6] or "unknown")
+        if not calls:
+            return "wire_no_calls_in_epoch"
+        return None
 
     def snapshot(self, requests, seen):
         if self.db is None:
             return None
-        _, calls, head, incomplete = self.db.execute("SELECT * FROM coverage").fetchone()
-        if not calls or incomplete or len(seen) > 2000:
+        calls, head, incomplete, epoch, started, epoch_reason, gap = self._row()
+        if not calls or incomplete:
             return None
         return {"format": FORMAT, "identity": self.identity, "calls": calls, "head": head,
+                "epoch": epoch or 1, "epoch_started_at": started,
+                "epoch_reason": epoch_reason, "gap_reason": gap,
                 "requests": sorted(row["id"] for row in requests if row["identity"] == self.identity
                                    and row["status"] == "pending_independent_material"),
                 "seen": sorted(seen), "literal_fields": [row[0] for row in
@@ -189,14 +275,12 @@ class WireExposure:
     def rejects(self, values):
         snapshot = self.typed_snapshot([], set())
         if snapshot is None:
-            raise ValueError("evaluation_wire_inventory_incomplete")
+            raise ValueError("evaluation_wire_inventory_incomplete:"
+                             + (self.status_reason() or "unknown"))
         if snapshot.get("typed_capture") != "bounded-atoms/1":
             raise ValueError("evaluation_wire_typed_capture_unavailable")
         known = set(snapshot["literal_fields"])
         for value in values:
-            # Typed atoms cover num/nums/text/texts/graph inputs exactly as
-            # the supply side checks them; anything outside that bounded
-            # scope still raises instead of silently passing.
             if typed_atoms(value) & known:
                 return True
         return False

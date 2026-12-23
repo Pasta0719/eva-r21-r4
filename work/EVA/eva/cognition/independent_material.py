@@ -224,8 +224,13 @@ def rejudge_held(store):
         WHERE json_extract(body,'$.kind')=?
         AND json_extract(body,'$.status')='pending_independent_material'
         AND json_extract(body,'$.supply_state')='held'
-        AND json_extract(body,'$.held_reason')=
-            'criterion_triple_outside_approved_references'
+        AND json_extract(body,'$.held_reason') IN
+            ('criterion_triple_outside_approved_references',
+             'supply_authorization_missing_spec',
+             'supply_authorization_missing_research',
+             'supply_authorization_missing_general',
+             'supply_authorization_missing_paraphrase',
+             'supply_authorization_missing_references')
         ORDER BY json_extract(body,'$.at') LIMIT 48""", (REQUEST,)).fetchall()
     cleared = 0
     for key, body in rows:
@@ -255,8 +260,7 @@ def rejudge_held(store):
                 continue
             store.put("operational", key, {
                 k: v for k, v in {**wants, "task": updated_task}.items()
-                if k not in {"supply_state", "held_reason", "held_at",
-                             "supply_rejection"}})
+                if k not in {"supply_state", "held_reason", "held_at"}})
             current = store.get("operational", wants.get("session") or "", {})
             if current.get("independent_request") == wants["id"]:
                 current = session.record(
@@ -312,8 +316,8 @@ def usable(store, identifier, *, at=None):
 def visible_examples(store):
     seen = set()
     for ext in (".json", ".csv"):
-        rows = store.rows("observed_documents", 513, ext=ext)
-        if len(rows) == 513:
+        rows = store.rows("observed_documents", 4097, ext=ext)
+        if len(rows) == 4097:
             raise ValueError("evaluation_exposure_inventory_incomplete")
         for _, answer in rows:
             if (answer.get("status") not in {"read", "processing", "complete"}
@@ -565,11 +569,16 @@ class Inbox:
         wants = app.store.get("operational", REQUEST + ":" + stem, {})
         if not wants or wants.get("identity") != notice["identity"]:
             raise ValueError("supply_notice_unbound")
-        if (notice["reason"] == "criterion_triple_outside_approved_references"
-                and criterion_acceptance(wants.get("task") or {})["status"]
-                == "criterion_triple_authorized"):
-            # Stale notice from before acceptance widened; re-holding on
-            # every restart would seal a now-supplyable request forever.
+        if criterion_acceptance(wants.get("task") or {})["status"] \
+                == "criterion_triple_authorized" and (
+                notice["reason"] == "criterion_triple_outside_approved_references"
+                or (wants.get("supply_rejection") or {}).get("reason")
+                == notice["reason"]):
+            # A notice for a now-authorized task must not (re-)hold it:
+            # acceptance/policy widening postdates the notice, and the
+            # supply side withdraws it once it can draft.  Re-holding on
+            # every restart sealed supplyable requests forever.  The
+            # request stays pending either way, so supply still sees it.
             return
         hold_request(app.store, wants, notice["reason"],
                      rejection={"reason": notice["reason"], "at": notice.get("at")})

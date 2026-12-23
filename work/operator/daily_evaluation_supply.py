@@ -461,7 +461,7 @@ def _composition_authorized(policy, ref):
     return True
 
 
-def generate_domain(policy,row,root,tmp):
+def generate_domain(policy,row,root,tmp,epoch=None):
     """A standing domain is a signed scope for semantics, never an individual dataset."""
     from daily_material_author import HEX,exact,reference_triple
     from eva.cognition.daily_wire_exposure import typed_atoms
@@ -490,7 +490,7 @@ def generate_domain(policy,row,root,tmp):
         origins.add(origin)
         def stream():
             for i in range(4096):
-                yield int.from_bytes(hmac.digest(key,canonical(["bounded-disjoint/1",ref,row["id"],split,i]).encode(),"sha256"),"big")
+                yield int.from_bytes(hmac.digest(key,canonical(["bounded-disjoint/1",ref,row["id"],split,i,epoch]).encode(),"sha256"),"big")
         numbers=stream()
         def token(n):
             return ("Z" if n%2 else "z")+format(next(numbers),"x")[:6+n%17]
@@ -884,13 +884,20 @@ def generated_draft(row, domains, exposure_path, draft_dir):
         seen_refs.add(ref)
         try:
             exposure, _ = bounded_json(exposure_path, 650_000)
+            if exposure.get("status") == "incomplete":
+                return ("evaluation_wire_unavailable:"
+                        + str(exposure.get("reason") or "incomplete"))
             if (exposure.get("format") != FORMAT or exposure["identity"] != row["identity"]
                     or row["id"] not in exposure["requests"]
                     or type(exposure["calls"]) is not int or exposure["calls"] < 1):
                 return "evaluation_wire_unavailable_or_overlap"
+            epoch = exposure.get("epoch")
+            if epoch is not None and (type(epoch) is not int or epoch < 1
+                    or not isinstance(exposure.get("epoch_started_at"), str)):
+                return "evaluation_wire_unavailable:bad_epoch"
             with tempfile.TemporaryDirectory() as scratch:
                 tmp = Path(scratch)
-                resolved = generate_domain(policy, row, records_root, tmp)
+                resolved = generate_domain(policy, row, records_root, tmp, epoch=epoch)
                 if resolved is None:
                     continue
                 (tmp / "snapshot.json").write_text(canonical(exposure), encoding="utf8")
@@ -944,10 +951,11 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                 "draft": item, "receipt": receipt})
             return "generated_draft_awaiting_review"
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            return str(exc) if type(exc) is ValueError and str(exc) in {
-                "input_overlap_or_exposure", "bank_separation",
-                "input_generation_exhausted", "method_input_type"} \
-                else "generated_domain_unavailable"
+            # Keep the specific reason code visible in the review queue;
+            # collapsing everything to one code hid the actual gate.
+            code = str(exc) if type(exc) is ValueError else ""
+            return code if re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or "") \
+                else "generated_domain_unavailable:" + type(exc).__name__
     return None
 
 
@@ -1018,8 +1026,23 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
             saved = ledger.execute("SELECT payload FROM issuance WHERE request=?", (ident,)).fetchone()
             if saved:
                 bundle = json.loads(saved[0])
+                try:
+                    expires = datetime.fromisoformat(
+                        bundle["manifest"]["expires"])
+                except (KeyError, TypeError, ValueError):
+                    expires = None
+                if expires is not None and expires <= datetime.now(timezone.utc):
+                    # An expired bundle can never be accepted; re-presenting
+                    # it forever sealed the request.  Drop the issuance
+                    # (reservations stay: single use is not relaxed) and
+                    # fall through to fresh supply.
+                    ledger.execute("DELETE FROM issuance WHERE request=?",
+                                   (ident,))
+                    saved = None
+                    bundle = None
             else:
                 bundle = None
+            if bundle is None:
                 compatible = False
                 unavailable_exposure = False
                 approved = reviewed_material(reviewed_dir, reviewer, row) if reviewed_dir is not None else None
@@ -1233,9 +1256,9 @@ class PolicyWatcher:
         stamps = self._stamp()
         if stamps == self._stamps:
             return self.domains, None
-        self._stamps = stamps
         try:
             self.domains = load_domains(self._paths, self._records)
+            self._stamps = stamps
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             return self.domains, (
                 str(exc) if type(exc) is ValueError
