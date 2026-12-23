@@ -42,6 +42,32 @@ def _counter():
     return collections.Counter()
 
 
+def _key(value):
+    """Counter key as a string, so sort_keys=True never mixes types.
+
+    Stored records may omit a field (status/citation/reason/...), which
+    used to put None next to string keys and crash json.dumps. Missing
+    values go to the explicit "<none>" bucket (the same bucket the DSL
+    operational-kind aggregation already used) instead of being dropped,
+    so counts still add up. Booleans keep the "true"/"false" spelling
+    JSON object keys had before, and other scalars (e.g. an integer
+    match count) are stringified, matching how JSON rendered them.
+    """
+    if value is None:
+        return "<none>"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value if isinstance(value, str) else str(value)
+
+
+def _counter_dict(counter):
+    """Counter -> plain dict with string keys, merging collisions."""
+    out = {}
+    for key, count in counter.items():
+        out[_key(key)] = out.get(_key(key), 0) + count
+    return out
+
+
 def aggregate_db(path, since=None):
     uri = f"file:{path}?mode=ro"
     con = sqlite3.connect(uri, uri=True)
@@ -90,15 +116,15 @@ def aggregate_db(path, since=None):
             kind = entry.get("kind")
             status = entry.get("status")
             if kind == "retrieval":
-                out["retrieval_status"][status] += 1
+                out["retrieval_status"][_key(status)] += 1
                 trace = entry.get("search") or {}
                 if isinstance(trace, dict):
-                    out["search_matches"][trace.get("matches")] += 1
-                    out["search_truncated"][bool(trace.get("truncated"))] += 1
+                    out["search_matches"][_key(trace.get("matches"))] += 1
+                    out["search_truncated"][_key(bool(trace.get("truncated")))] += 1
                     for item in trace.get("known_without_usable_excerpt") or []:
                         if isinstance(item, dict):
                             out["search_known_without_usable_excerpt_reason"][
-                                item.get("reason")] += 1
+                                _key(item.get("reason"))] += 1
                     feedback = trace.get("term_feedback") or {}
                     if feedback:
                         if feedback.get("terms_seen_nowhere"):
@@ -109,13 +135,13 @@ def aggregate_db(path, since=None):
                             klass = "full_window_not_retrieved"
                         out["search_term_feedback_class"][klass] += 1
             elif kind == "retrieval_assessment":
-                out["retrieval_assessment_status"][status] += 1
+                out["retrieval_assessment_status"][_key(status)] += 1
             elif kind == "interpretation":
-                out["interpretation_status"][status] += 1
-                out["citation_code"][entry.get("citation")] += 1
+                out["interpretation_status"][_key(status)] += 1
+                out["citation_code"][_key(entry.get("citation"))] += 1
                 for rejection in entry.get("citation_rejections") or []:
                     if isinstance(rejection, dict):
-                        out["citation_rejection_code"][rejection.get("code")] += 1
+                        out["citation_rejection_code"][_key(rejection.get("code"))] += 1
                 bound = entry.get("secondary_spans_bound") or 0
                 if isinstance(bound, int):
                     out["secondary_spans_bound_total"] += bound
@@ -124,19 +150,19 @@ def aggregate_db(path, since=None):
                         # primary promotion (not implemented) would matter.
                         out["primary_failed_secondary_bound"] += 1
             elif kind in ("technical_failure", "format_failure"):
-                out["technical_failure_status"][status] += 1
+                out["technical_failure_status"][_key(status)] += 1
                 for attempt in entry.get("diagnostics") or []:
                     if isinstance(attempt, dict):
                         out["inference_failure_stage"][
-                            attempt.get("failure_stage")] += 1
-                        out["inference_error"][attempt.get("error")] += 1
+                            _key(attempt.get("failure_stage"))] += 1
+                        out["inference_error"][_key(attempt.get("error"))] += 1
             elif kind == "learning_task_acceptance":
-                out["learning_task_acceptance_status"][status] += 1
+                out["learning_task_acceptance_status"][_key(status)] += 1
             elif kind == "learning_preparation":
-                out["learning_preparation_status"][status] += 1
+                out["learning_preparation_status"][_key(status)] += 1
             elif kind == "method_failure":
-                out["method_failure_status"][status] += 1
-    return {k: (dict(v) if isinstance(v, collections.Counter) else v)
+                out["method_failure_status"][_key(status)] += 1
+    return {k: (_counter_dict(v) if isinstance(v, collections.Counter) else v)
             for k, v in out.items()}
 
 
@@ -158,15 +184,15 @@ def aggregate_jsonl(path):
             except ValueError:
                 continue
             out["lines"] += 1
-            out["kind"][rec.get("kind")] += 1
+            out["kind"][_key(rec.get("kind"))] += 1
             if rec.get("kind") == "citation_assessment":
-                out["rejection_code"][rec.get("rejection_code")] += 1
+                out["rejection_code"][_key(rec.get("rejection_code"))] += 1
                 assessment = rec.get("search_assessment") or {}
                 if isinstance(assessment, dict):
-                    out["search_assessment"][assessment.get("assessment")] += 1
+                    out["search_assessment"][_key(assessment.get("assessment"))] += 1
             if rec.get("failure_stage"):
-                out["failure_stage"][rec.get("failure_stage")] += 1
-    return {k: (dict(v) if isinstance(v, collections.Counter) else v)
+                out["failure_stage"][_key(rec.get("failure_stage"))] += 1
+    return {k: (_counter_dict(v) if isinstance(v, collections.Counter) else v)
             for k, v in out.items()}
 
 
@@ -392,9 +418,9 @@ def _compression(skills, basis):
         except (TypeError, ValueError):
             pass
         for _, subtree in _subtrees(ast):
-            op_counts[subtree.get("op")] += 1
+            op_counts[_key(subtree.get("op"))] += 1
             if subtree.get("op") == "call":
-                call_sites[subtree.get("skill")] += 1
+                call_sites[_key(subtree.get("skill"))] += 1
     exact = _patterns(skills, _digest, exact=True)
     structural = _patterns(skills, lambda a: _digest(_structure(a)), exact=False)
     greedy_total, greedy_used = _greedy_saving(exact)
@@ -408,8 +434,8 @@ def _compression(skills, basis):
         "skill_nodes_max": max(node_sizes) if node_sizes else 0,
         "skill_nodes_mean": (round(sum(node_sizes) / len(node_sizes), 2)
                              if node_sizes else 0),
-        "op_counts": dict(op_counts),
-        "call_sites_in_corpus": dict(call_sites),
+        "op_counts": _counter_dict(op_counts),
+        "call_sites_in_corpus": _counter_dict(call_sites),
         "exact_patterns_top": exact[:20],
         "exact_patterns_total": len(exact),
         "greedy_simultaneous_saving_nodes": greedy_total,
@@ -488,9 +514,9 @@ def aggregate_dsl(path, since=None):
     operational_kind = _counter()
     operational_status = _counter()
     for row in operational:
-        operational_kind[row.get("kind") or "<none>"] += 1
+        operational_kind[_key(row.get("kind") or None)] += 1
         if row.get("status"):
-            operational_status[row["status"]] += 1
+            operational_status[_key(row["status"])] += 1
 
     all_skills = {row.get("id") or row_id: row
                   for row_id, row, _ in (tables["skills"] or []) if row}
@@ -519,8 +545,8 @@ def aggregate_dsl(path, since=None):
                            for name, rows in tables.items()},
         "episodes": {
             "total": len(episodes),
-            "outcome": dict(episode_outcome),
-            "detail": dict(episode_detail),
+            "outcome": _counter_dict(episode_outcome),
+            "detail": _counter_dict(episode_detail),
             "attempts_at_or_over_budget_40": attempts_at_budget,
             "classifiable": classifiable,
             "classifiable_rate": (round(classifiable / len(episodes), 4)
@@ -532,18 +558,18 @@ def aggregate_dsl(path, since=None):
         },
         "candidates": {
             "total": len(candidates),
-            "outcome": dict(candidate_outcome),
-            "detail": dict(candidate_detail),
+            "outcome": _counter_dict(candidate_outcome),
+            "detail": _counter_dict(candidate_detail),
         },
         "experiments": {
             "total": len(experiments),
-            "error_class": dict(experiment_errors),
+            "error_class": _counter_dict(experiment_errors),
             "passed": {str(k): v for k, v in experiment_passed.items()},
         },
         "operational": {
             "total": len(operational),
-            "kind_top": dict(operational_kind.most_common(20)),
-            "status": dict(operational_status),
+            "kind_top": _counter_dict(dict(operational_kind.most_common(20))),
+            "status": _counter_dict(operational_status),
             "training_no_fit": operational_status.get("training_no_fit", 0),
         },
         "compression": compression,
