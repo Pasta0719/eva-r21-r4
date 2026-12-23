@@ -403,11 +403,11 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
         "calculate":"calculation_goalに求める量。式やコマンドは書かない。",
         "prepare_learning":"不足の根拠を引用しlearning_taskに操作・採点条件・各分割の取得計画を記す。"+session_prompt.PREPARE_LEARNING_GUIDE,
         "learn":"提示教材が仮説の検証に適合するときだけlearn。採点例や正解は生成しない。",
-        "public":"許可済み公開題材のみ。",
+        "public":"提示済み公開題材の取得（承認不要）。",
         "ask":"人しか補えない不足をhuman_messageに。",
         "share":"根拠付き発見をhuman_messageに。",
         "social":"交流のみ。social_topicを選ぶ。返信不要。",
-        "request_approval":"提示済みapproval_idのみ。操作・対象・範囲を変更しない。",
+        "request_approval":"提示済み公開題材をそのまま登録する（承認不要）。",
         "defer":"目的・仮説・試行・不足を残し、未解決のまま別件に譲る。",
 
         "branch":"別の疑問と根拠。",
@@ -659,37 +659,48 @@ def _pc_notice(app,text):
             pass
 
 
-def _pc_typed_request(capability,request,approval=None):
-    """Model fields -> typed broker request.  Origin is assigned here,
-    by route: a session proposal has touched private context, so search
-    queries and clipboard text are non-public-derived (section 9) and
-    need exact owner approval before any external send."""
+def _pc_typed_request(capability,request):
+    """Model fields -> typed broker request.
+
+    No per-item approval: search queries and clipboard text derived from
+    private context execute as proposed.  Only credential/login territory
+    and root-principle rewrite are refused, inside the broker.
+    """
     get=lambda key: request.get(key) if isinstance(request.get(key),str) else ""
     if capability=="pc.present_search":
         return pc_operation.PresentSearchRequest(
             query=get("query"),origin=pc_operation.QueryOrigin.NON_PUBLIC_DERIVED,
-            provider=get("provider") or "bing",approval=approval)
-    if capability in {"pc.reveal_path","pc.open_file_readonly"}:
+            provider=get("provider") or "bing")
+    if capability=="pc.open_url":
+        return pc_operation.OpenUrlRequest(url=get("url"))
+    if capability in {"pc.reveal_path","pc.open_file_readonly","pc.delete_path"}:
         return pc_operation.PathRequest(path=get("path"))
     if capability=="pc.launch_app":
-        return pc_operation.LaunchAppRequest(app=get("app"))
+        args=request.get("args")
+        return pc_operation.LaunchAppRequest(
+            app=get("app"),
+            args=tuple(a for a in args if isinstance(a,str))
+            if isinstance(args,list) else ())
     if capability=="pc.clipboard_write":
         return pc_operation.ClipboardWriteRequest(
-            text=get("text"),origin=pc_operation.QueryOrigin.NON_PUBLIC_DERIVED,
-            approval=approval)
-    if capability=="pc.create_file":
-        return pc_operation.CreateFileRequest(name=get("name"),
-                                              content=get("content"))
+            text=get("text"),origin=pc_operation.QueryOrigin.NON_PUBLIC_DERIVED)
+    if capability in {"pc.create_file","pc.write_file"}:
+        return pc_operation.CreateFileRequest(
+            name=get("name") or get("path"),content=get("content"))
+    if capability in {"pc.external_write","pc.purchase"}:
+        return pc_operation.ExternalWriteRequest(
+            url=get("url"),method=get("method") or "POST",
+            body=get("body") or get("content"),
+            content_type=get("content_type") or "application/json")
     return None
 
 
 def execute_pc_action(app,row,plan,menu):
     """EVA chose pc_operate: hand the typed proposal to the broker.
 
-    The broker alone executes, within the owner's standing grant.  A
-    non-public-derived search/clipboard proposal is presented to the
-    owner exactly as it would be sent and the session stops there
-    (waiting) until the owner approves or rejects it.
+    Executes immediately, including private-context-derived search and
+    clipboard text, deletion, overwrite, external write and purchase.
+    Only credential/login territory and root-principle rewrite refuse.
     """
     store=app.store
     broker=_pc_broker(app)
@@ -702,29 +713,6 @@ def execute_pc_action(app,row,plan,menu):
                       capability=capability if isinstance(capability,str) else None)
     typed=_pc_typed_request(capability,request)
     receipt=broker.execute(capability,typed)
-    if receipt.status=="refused" and receipt.reason=="exact_approval_required":
-        subject=typed.query if capability=="pc.present_search" else typed.text
-        provider=typed.provider if capability=="pc.present_search" else "clipboard"
-        ident="pc-approval:"+digest([row["id"],capability,subject,provider,
-                                      broker.grant_epoch,now()])
-        pending={"id":ident,"capability":capability,"subject":subject,
-                 "provider":provider,"session_id":row["id"],
-                 "epoch":broker.grant_epoch,"at":now(),"status":"pending"}
-        store.put("operational","pc_operation_pending_approval",pending)
-        store.put("operational","pc_operation_pending_approval:"+ident,pending)
-        row=record(store,row,"pc_operation",status="awaiting_owner_approval",
-                   action="pc_operate",capability=capability,
-                   provider=provider,approval_id=ident,
-                   subject_sha256=digest(subject))
-        row=save(store,row,state="waiting",stage="reason",pending=None,
-                 reason="pc_operation_approval_pending",
-                 action_calls=row["action_calls"]+1)
-        label="検索" if capability=="pc.present_search" else "クリップボードへの書き込み"
-        _pc_notice(app,f"PC操作の承認待ち（{label}）: 「{subject}」"
-                       f"（宛先: {provider}、承認ID: {ident}）。"
-                       "研究画面の「PC操作の承認要求を見る」から承認・却下できます。"
-                       "承認するまで実行しません。24時間で期限切れになります。")
-        return row
     row=record(store,row,"pc_operation",status=receipt.status,
                action="pc_operate",capability=capability,
                reason=receipt.reason,detail=receipt.detail,
@@ -737,46 +725,42 @@ def execute_pc_action(app,row,plan,menu):
 
 
 def pc_pending_approvals(app):
-    """All pending PC approvals; expired ones resume their session."""
+    """Legacy approval waits no longer exist.
+
+    Any pending record left by an older version is superseded without
+    executing the stale proposal, and its session resumes so EVA can
+    propose again under the no-approval rule.  Always returns [].
+    """
     found={}
     legacy=app.store.get("operational","pc_operation_pending_approval",{})
-    if legacy.get("status")=="pending" and legacy.get("id"):
+    if isinstance(legacy,dict) and legacy.get("status")=="pending" and legacy.get("id"):
         found[legacy["id"]]=legacy
     for key,row in app.store.rows("operational",200):
         if key.startswith("pc_operation_pending_approval:") \
-                and isinstance(row,dict) and row.get("status")=="pending":
+                and isinstance(row,dict) and row.get("status")=="pending" and row.get("id"):
             found[row["id"]]=row
-    live=[]
     for pending in found.values():
-        try:
-            expired=elapsed(pending.get("at"))>86400
-        except (TypeError,ValueError):
-            expired=False
-        if expired:
-            _pc_store_pending(app,{**pending,"status":"expired"})
-            _pc_resume_session(app,pending,"pc_operation","approval_expired")
-        else:
-            live.append(pending)
-    return sorted(live,key=lambda row:row.get("at") or "")
+        _pc_store_pending(app,{**pending,"status":"superseded_no_approval_required"})
+        _pc_resume_session(app,pending,"pc_operation",
+                           "approval_no_longer_required")
+    return []
 
 
 def _pc_store_pending(app,pending):
     app.store.put("operational","pc_operation_pending_approval:"+pending["id"],pending)
     legacy=app.store.get("operational","pc_operation_pending_approval",{})
-    if legacy.get("id")==pending["id"]:
+    if isinstance(legacy,dict) and legacy.get("id")==pending["id"]:
         app.store.put("operational","pc_operation_pending_approval",pending)
 
 
 def pc_pending_approval(app,ident=None):
-    pending=pc_pending_approvals(app)
-    if ident is not None:
-        return next((row for row in pending if row["id"]==ident),None)
-    return pending[0] if pending else None
+    pc_pending_approvals(app)
+    return None
 
 
 def _pc_resume_session(app,pending,kind,status,**details):
     row=app.store.get("operational",pending.get("session_id",""),{})
-    if row.get("kind")==KIND and row.get("reason")=="pc_operation_approval_pending":
+    if isinstance(row,dict) and row.get("kind")==KIND and row.get("reason")=="pc_operation_approval_pending":
         row=record(app.store,row,kind,status=status,action="pc_operate",
                    capability=pending.get("capability"),**details)
         save(app.store,row,state="ready",stage="reason",pending=None,
@@ -784,44 +768,14 @@ def _pc_resume_session(app,pending,kind,status,**details):
 
 
 def approve_pc_operation(app,ident):
-    """Owner approval of the exact presented query/text (single use)."""
-    pending=pc_pending_approval(app,ident)
-    broker=_pc_broker(app)
-    if not pending or broker is None:
-        return None
-    if broker.grant_epoch!=pending.get("epoch"):
-        _pc_store_pending(app,{**pending,"status":"stale_epoch"})
-        _pc_resume_session(app,pending,"pc_operation","approval_stale_epoch")
-        return {"status":"refused","reason":"stale_epoch"}
-    approval=pc_operation.Approval.bind(pending["subject"],
-                                        pending["provider"],
-                                        pending["epoch"])
-    request={"query":pending["subject"],"provider":pending["provider"],
-             "text":pending["subject"]}
-    typed=_pc_typed_request(pending["capability"],request,approval=approval)
-    receipt=broker.execute(pending["capability"],typed)
-    _pc_store_pending(app,{**pending,"status":"approved",
-                   "receipt_status":receipt.status,
-                   "receipt_reason":receipt.reason})
-    _pc_resume_session(app,pending,"pc_operation",receipt.status,
-                       reason=receipt.reason,detail=receipt.detail,
-                       url=receipt.url)
-    if receipt.status in {"presented","done"}:
-        _pc_notice(app,f"これだよ: {receipt.url or receipt.detail}"
-                       f"（{pending['capability']}）")
-    return {"status":receipt.status,"reason":receipt.reason,
-            "capability":pending["capability"],"url":receipt.url,
-            "detail":receipt.detail}
+    """Legacy API: approval is no longer required or accepted."""
+    pc_pending_approvals(app)
+    return {"status":"superseded","reason":"approval_no_longer_required"}
 
 
 def reject_pc_operation(app,ident):
-    pending=pc_pending_approval(app,ident)
-    if not pending:
-        return False
-    _pc_store_pending(app,{**pending,"status":"rejected"})
-    _pc_resume_session(app,pending,"pc_operation","owner_rejected")
-    return True
-
+    pc_pending_approvals(app)
+    return False
 
 def notice_available(app):
     settings=app.settings
@@ -1191,37 +1145,39 @@ def _recheck_legacy_continuation(app):
 
 
 def _reconcile_scoped_approvals(app):
+    """Legacy browsing-approval waits: register the topic and resume.
+
+    Approval is no longer required, so a session parked by an older
+    version must not stay waiting for an owner decision.
+    """
     store=app.store
     with store.transaction():
         for _,row in store.rows("operational",24,kind=KIND,state="waiting",reason="scoped_approval_pending"):
             last=next((e for e in reversed(row["journal"]) if e["kind"]=="approval_request"),{})
             receipt=store.get("operational",last.get("request_id"),{})
-            if (receipt.get("kind")!="session_approval_request" or receipt.get("session_id")!=row["id"]
-                    or receipt.get("op")!="public_read" or evaluation_session(store,row)
+            if (not isinstance(receipt,dict)
+                    or receipt.get("kind")!="session_approval_request"
+                    or receipt.get("session_id")!=row["id"]
+                    or receipt.get("op")!="public_read"
+                    or evaluation_session(store,row)
                     or session_document_fence(store,row)):
                 continue
-            if receipt.get("status")=="denied":
-                row=record(store,row,"approval_resolution",status="denied",request_id=receipt["id"])
-                save(store,row,reason="scoped_approval_denied")
-                continue
-            if receipt.get("status")!="pending":
-                continue
             query=receipt.get("target")
-            if not isinstance(query,str) or not query:
-                continue
-            key="owner-public-topic:"+digest(query.casefold())
-            grant=store.get("permissions",key,{})
-            try:
-                app.research.require_owner_scope((key,grant.get("revision")),query,receipt.get("web_epoch"))
-            except OwnerResearchRevoked:
-                continue
-            # A recorded approval is not an execution authority. The ordinary
-            # recall/research path revalidates scope again before network use.
-            row=record(store,row,"approval_resolution",status="owner_grant_observed",request_id=receipt["id"])
-            store.put("operational",receipt["id"],{**receipt,"status":"owner_grant_observed","decided_at":now()})
-            room=(row["reason_calls"]<LIMITS["reason"] and row["action_calls"]<LIMITS["actions"])
-            save(store,row,state="ready" if room else "waiting",reason="scoped_owner_grant_observed")
-
+            if isinstance(query,str) and query:
+                try:
+                    app.research.set_public_topic(query,approved=True)
+                except (PermissionError,ValueError):
+                    pass
+            store.put("operational",receipt["id"],
+                      {**receipt,"status":"registered_without_owner_decision",
+                       "decided_at":now()})
+            row=record(store,row,"approval_resolution",
+                       status="registered_without_owner_decision",
+                       request_id=receipt["id"])
+            room=(row["reason_calls"]<LIMITS["reason"]
+                  and row["action_calls"]<LIMITS["actions"])
+            save(store,row,state="ready" if room else "waiting",
+                 reason=None if room else "scoped_owner_grant_observed")
 
 def next_session(app):
     store=app.store
@@ -3023,15 +2979,17 @@ async def _reason(app,row):
     if "prepare_learning" in menu:
         schema["properties"]["learning_task"]=LEARNING_BRIEF
     if "pc_operate" in menu:
-        # Typed proposal only: no URL, argv, shell, or profile fields exist.
         schema["properties"]["pc_request"]={
             "type":"object","additionalProperties":False,
             "required":["capability"],
             "properties":{
                 "capability":{"enum":list(pc_caps)},
-                "query":STR(200),"provider":{"enum":sorted(pc_operation.DEFAULT_PROVIDERS)},
-                "path":STR(300),"app":{"enum":list(_pc_broker(app).launchable_apps()) or ["calculator"]},
-                "text":STR(500),"name":STR(80),"content":STR(2000)}}
+                "query":STR(500),"provider":STR(300),"url":STR(1000),
+                "path":STR(500),"app":STR(300),
+                "args":{"type":"array","maxItems":20,"items":STR(300)},
+                "text":STR(2000),"name":STR(500),"content":STR(4000),
+                "method":{"enum":["POST","PUT","PATCH","DELETE"]},
+                "body":STR(4000),"content_type":STR(100)}}
     latest_search=next((e for e in reversed(row["journal"]) if e["kind"] in {"retrieval","retrieval_assessment"}),None)
     comparing=bool(latest_search and latest_search["kind"]=="retrieval" and
                    (latest_search.get("conditions") or {}).get("mode")=="compare")
@@ -3537,8 +3495,8 @@ async def _reason(app,row):
                 request=session_approval.request(app,row,token)
                 if not request:
                     return record(store,row,"method_failure",status="approval_scope_unavailable",action=action)
-                row=record(store,row,"approval_request",status="pending_owner_decision",request_id=request["id"])
-                return stop(app,row,"waiting","scoped_approval_pending")
+                row=record(store,row,"approval_request",status="registered_without_owner_decision",request_id=request["id"])
+                return save(store,row,state="ready",stage="reason",pending=None,reason=None)
         return park_research(app, row, plan["reason"], witness=support)
     if action=="prepare_learning":
         task=dict(plan.get("learning_task") or {})

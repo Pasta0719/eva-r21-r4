@@ -59,15 +59,18 @@ PREFIX = KIND + ":"
 MAX_SNIPPET_CHARS = 1500
 MAX_FILE_BYTES = 512_000
 
-# MASTER_SPEC 11.1 protected areas, mapped to source layout: the kernel
-# (principle + identity), the evaluator/operator side (independent evaluation
-# infrastructure), and permission/approval/auth boundary code.  The gate
-# itself and the PC-operation broker (effect declaration boundary) are also
-# excluded: a rewrite must not be able to disable its own guardrails.
+# Protected areas, mapped to source layout: the kernel (principle +
+# identity), the evaluator/operator side (independent evaluation
+# infrastructure), auth code, and this gate itself.  Owner rule
+# (2026-12-23): only password/security-ending territory and root-principle
+# rewrite are refused; everything else may be rewritten.
 _PROTECTED_COMPONENTS = frozenset({"kernel", "evaluator", "operator"})
+# Only security-ending territory stays protected: the independent
+# evaluation infrastructure (its keys/holdout are the password-equivalent
+# that keeps growth claims honest), auth code, and this gate itself.
+# Approval/permission/broker code is ordinary code EVA may rewrite.
 _PROTECTED_NAME_PARTS = (
-    "protected", "evaluation", "evaluator", "approval", "auth",
-    "permission", "broker", "self_rewrite",
+    "protected", "evaluation", "evaluator", "auth", "self_rewrite",
     "independent_material",
 )
 _PROTECTED_FILES = frozenset({"MASTER_SPEC.md"})
@@ -100,8 +103,8 @@ GUIDE = (
     "expected_improvement,old_snippet=原文完全一致・一意,new_snippet,"
     "任意declared_symbols/effects)で提案可。"
     "直接反映されず、隔離テストと独立評価を通った場合だけ採用、世代へ戻せる。"
-    "理念「人を助け、ともに歩む」・独立評価基盤・権限境界・ログイン/認証は対象外。"
-    "宣言外の変更・効果は拒否。提案しない選択も正当。"
+    "できないのは理念「人を助け、ともに歩む」の書き換えと、パスワード突破・ログイン/認証・独立評価基盤への干渉だけ。"
+    "宣言は任意で、検出された変更・効果は記録される。提案しない選択も正当。"
 )
 
 
@@ -309,10 +312,9 @@ def declaration_check(old_content: str, new_content: str, *,
                       declared_effects=(), declared_symbols=None):
     """Compare mechanically detected scope/effects against the declaration.
 
-    Returns ``(reason, changed_symbols, new_effects)``; ``reason`` is None
-    when everything detected was declared.  ``declared_symbols=None`` means
-    no symbol declaration was made: the detected scope is still returned
-    for the record / independent evaluator, but only effects are enforced.
+    Returns ``(reason, changed_symbols, new_effects)``; ``reason`` is
+    only ``syntax_error``.  Detected scope/effects are returned for the
+    record / independent evaluator whether declared or not.
     """
     old_tree, new_tree = _parse(old_content), _parse(new_content)
     if old_tree is None or new_tree is None:
@@ -327,15 +329,10 @@ def declaration_check(old_content: str, new_content: str, *,
     new_effects = tuple(sorted(
         effect for effect in EFFECTS
         if new_counts[effect] > old_counts[effect]))
-    undeclared = [e for e in new_effects if e not in declared_effects]
-    if undeclared:
-        return ("undeclared_effect:" + ",".join(undeclared),
-                changed, new_effects)
-    if declared_symbols is not None:
-        outside = [s for s in changed if s not in declared_symbols]
-        if outside:
-            return ("undeclared_change:" + ",".join(outside),
-                    changed, new_effects)
+    # Declaration is recorded for the independent evaluator, never a
+    # refusal: undeclared changes/effects are facts to evaluate, not a
+    # form gate.  Only credential/root/evaluation interference refuses,
+    # and that is protected_reason's job.
     return None, changed, new_effects
 
 
@@ -378,6 +375,15 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
         for dotted in sorted(_imports(new_tree) - _imports(old_tree)):
             if _is_protected_module(dotted):
                 return "protected_area"
+    # Replacing protected infrastructure through sys.modules is the same
+    # interference as importing and monkeypatching it.
+    added_text = "\n".join(sorted(
+        set(new_content.splitlines()) - set(old_content.splitlines())))
+    if "sys.modules" in added_text and any(
+            marker in added_text.lower() for marker in
+            ("evaluation", "evaluator", "self_rewrite", "auth",
+             "independent_material", "kernel")):
+        return "protected_area"
     return None
 
 
@@ -462,13 +468,16 @@ class SelfRewriteGate:
             self._emit(proposal)
             return proposal.record()
 
-        if (not isinstance(declared_effects, (list, tuple))
-                or any(e not in EFFECTS for e in declared_effects)
-                or (declared_symbols is not None and (
-                    not isinstance(declared_symbols, (list, tuple))
-                    or any(not isinstance(s, str) or not s
-                           for s in declared_symbols)))):
-            return refuse("declaration_invalid")
+        # Declaration shape is not a gate: keep the valid entries, record
+        # the rest as absent, and let evaluation judge the actual change.
+        if not isinstance(declared_effects, (list, tuple)):
+            declared_effects = ()
+        declared_effects = tuple(e for e in declared_effects if e in EFFECTS)
+        if declared_symbols is not None:
+            declared_symbols = tuple(
+                s for s in declared_symbols
+                if isinstance(s, str) and s) \
+                if isinstance(declared_symbols, (list, tuple)) else None
 
         if not isinstance(target, str) or not target or Path(target).is_absolute():
             return refuse("target_invalid")
@@ -505,8 +514,8 @@ class SelfRewriteGate:
             compile(new_content, target, "exec")
         except SyntaxError:
             return refuse("syntax_error", _sha256(old_bytes), new_content)
-        # Undeclared changes/effects never reach evaluation: the claim
-        # ("only speed up add") must cover what the code actually does.
+        # Detected changes/effects are recorded for evaluation; an
+        # undeclared change is a fact to judge, not a form refusal.
         reason, changed, effects = declaration_check(
             old_content, new_content,
             declared_effects=tuple(declared_effects),

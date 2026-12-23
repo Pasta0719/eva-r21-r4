@@ -78,7 +78,7 @@ class PcSessionTest(unittest.TestCase):
         guide = session_prompt.PC_OPERATION_GUIDE
         for capability in caps:
             self.assertIn(capability, guide)
-        for limit in ("ログイン", "削除", "購入", "任意のURL", "承認",
+        for limit in ("ログイン", "削除", "購入", "任意のURL", "承認不要",
                       "人を助け、ともに歩む"):
             self.assertIn(limit, guide)
         completion = session_prompt.completion_instructions(
@@ -113,48 +113,36 @@ class PcSessionTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(
             os.path.join(self.tmp.name, "out", "memo.txt")))
 
-    def test_search_presents_exact_query_and_waits_for_owner_approval(self):
+    def test_search_executes_immediately_without_approval(self):
         row = session.execute_pc_action(
             self.app, self.row,
             self.plan(capability="pc.present_search", query="私的な疑問",
                       provider="bing"),
             ["pc_operate"])
-        # Nothing was sent/opened; the exact query is presented and stops.
-        self.assertEqual(self.launched, [])
-        self.assertEqual(row["state"], "waiting")
-        self.assertEqual(row["journal"][-1]["status"],
-                         "awaiting_owner_approval")
-        pending = session.pc_pending_approval(self.app)
-        self.assertEqual(pending["subject"], "私的な疑問")
-        self.assertTrue(any("私的な疑問" in n for n in self.notices))
-        result = session.approve_pc_operation(self.app, pending["id"])
-        self.assertEqual(result["status"], "presented")
         self.assertEqual(len(self.launched), 1)
         argv = self.launched[0]
         self.assertTrue(any(a.startswith("--user-data-dir=")
                             and a.endswith("profile") for a in argv))
         self.assertTrue(argv[-1].startswith("https://www.bing.com/search?q="))
-        resumed = self.store.get("operational", self.row["id"])
-        self.assertEqual(resumed["state"], "ready")
-        # Approval is single-use: the same id cannot execute again.
-        self.assertIsNone(session.approve_pc_operation(self.app,
-                                                       pending["id"]))
-        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(row["journal"][-1]["status"], "presented")
+        self.assertIsNone(session.pc_pending_approval(self.app))
+        self.assertEqual(session.pc_pending_approvals(self.app), [])
 
-    def test_owner_rejection_executes_nothing(self):
-        session.execute_pc_action(
+    def test_clipboard_executes_immediately_without_approval(self):
+        clipboard = []
+        self.app.pc_operation._clipboard_writer = clipboard.append
+        row = session.execute_pc_action(
             self.app, self.row,
             self.plan(capability="pc.clipboard_write", text="本文"),
             ["pc_operate"])
-        pending = session.pc_pending_approval(self.app)
-        self.assertTrue(session.reject_pc_operation(self.app, pending["id"]))
+        self.assertEqual(clipboard, ["本文"])
+        self.assertEqual(row["journal"][-1]["status"], "done")
         self.assertIsNone(session.pc_pending_approval(self.app))
-        self.assertEqual(self.launched, [])
 
     def test_unoffered_or_unknown_choice_is_refused(self):
         row = session.execute_pc_action(
             self.app, self.row,
-            self.plan(capability="pc.delete_file", path="/tmp/x"),
+            self.plan(capability="pc.teleport", path="/tmp/x"),
             ["pc_operate"])
         self.assertEqual(row["journal"][-1]["status"],
                          "pc_operation_not_offered")

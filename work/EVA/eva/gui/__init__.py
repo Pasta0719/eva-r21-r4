@@ -836,9 +836,6 @@ class Window(QMainWindow):
     def _research_page(self, layout):
         self.research_state = muted("Web調査の許可を確認中")
         layout.addWidget(self.research_state)
-        if self.daily is not None:
-            layout.addWidget(button("閲覧の承認要求を見る", self._review_public_approval))
-            layout.addWidget(button("PC操作の承認要求を見る", self._review_pc_approval))
         self._bar(layout, [("公開資料を検索", self._research), ("公開URLを調査", self._research_url),
                            ("公開検索語を自律調査に登録", self._public_topic),
                            ("公開検索語の登録を取り消す", self._revoke_public_topic),
@@ -1283,7 +1280,7 @@ class Window(QMainWindow):
                  "cooldown": "次回調査まで待機", "permission_disabled": "未許可"}.get(web.get("state"), "未確認")
         providers = "・".join(web.get("providers_configured", []))
         self.research_state.setText(f"Web調査: {state} ／ 設定済み: {providers}。"
-            "自律調査の送信語は承認した公開検索語または公開資料に根拠がある語に限ります。"
+            "閲覧・PC操作に承認は不要です。できないのはパスワード突破・ログインと根幹理念の書き換えだけです。"
             if web.get("enabled") else "Web調査は停止中。設定から許可できます。")
         if daily := data.get("daily_status"):
             public = daily["public"]
@@ -1651,42 +1648,6 @@ class Window(QMainWindow):
 
     def _public_topic(self):
         self._change_public_topic(approved=True)
-
-    def _review_public_approval(self):
-        entries = {item["target"]:item for item in self.data.get("pending_research_approvals", [])}
-        if not entries:
-            self.statusBar().showMessage("確認待ちの閲覧承認はありません", 4200)
-            return
-        target, ok = QInputDialog.getItem(self, "閲覧の承認", "正確な送信対象", list(entries), 0, False)
-        if not ok:
-            return
-        item = entries[target]
-        options = QMessageBox.StandardButton
-        decision = QMessageBox.question(self, item["purpose"], target + "\n\n" + item["impact"],
-                                       options.Yes | options.No | options.Cancel, options.Cancel)
-        if decision in (options.Yes, options.No):
-            from ..cognition.session_approval import decide_owner
-            self._send("public_read_approval", lambda app: decide_owner(app, item["id"], decision==options.Yes))
-
-    def _review_pc_approval(self):
-        entries = {f"{item.get('capability')}: {item.get('subject')}（宛先: {item.get('provider')}）": item
-                   for item in self.data.get("pending_pc_approvals", [])}
-        if not entries:
-            self.statusBar().showMessage("確認待ちのPC操作承認はありません", 4200)
-            return
-        target, ok = QInputDialog.getItem(self, "PC操作の承認", "正確な実行内容", list(entries), 0, False)
-        if not ok:
-            return
-        item = entries[target]
-        options = QMessageBox.StandardButton
-        decision = QMessageBox.question(
-            self, "PC操作の承認",
-            target + "\n\n承認するとこの内容だけを1回実行します。却下すると実行しません。",
-            options.Yes | options.No | options.Cancel, options.Cancel)
-        if decision == options.Yes:
-            self._send("pc_approval", lambda app: app.approve_pc_operation(item["id"]))
-        elif decision == options.No:
-            self._send("pc_approval", lambda app: app.reject_pc_operation(item["id"]))
 
     def _revoke_public_topic(self):
         self._change_public_topic(approved=False)

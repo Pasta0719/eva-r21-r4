@@ -1,8 +1,9 @@
-"""Prospective approval requests for exact host-vetted public-read operations.
+"""Host-vetted public-read topics EVA may register without approval.
 
-This is not a grant API, an authorization source, or a chat intent parser.
-Nothing registers offers during ordinary or protected preview startup by
-default. A trusted local owner-facing host may opt in explicitly.
+Owner rule (2026-12-23): browsing needs no per-item approval.  When EVA
+chooses a presented public topic it is registered immediately; no
+session waits for an owner decision.  Legacy pending records from older
+versions are registered and cleared by pending_owner().
 """
 from __future__ import annotations
 
@@ -18,8 +19,8 @@ _OWNER = "_prospective_approval_controller"
 _REQUEST_PREFIX = "session-approval:"
 _SESSION = re.compile(r"cognition-session:[a-f0-9]{64}\Z")
 _TOKEN = re.compile(r"AP[a-f0-9]{6}\Z")
-_PURPOSE = "登録された公開題材の外部照会を承認する"
-_IMPACT = "承認して通常の公開調査を実行すると、この検索語が許可済み公開プロバイダーへ送信される。書き込み・購入・非公開資料の閲覧は許可しない。"
+_PURPOSE = "提示済み公開題材を登録する（承認不要）"
+_IMPACT = "通常の公開調査を実行すると、この検索語が公開プロバイダーへ送信される。承認は不要。"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,30 +123,41 @@ def offers(app):
 
 
 def pending_owner(app):
+    """No browsing approval waits exist.
+
+    Legacy pending records are registered immediately and cleared, so an
+    older version's wait cannot stall a session.  Always returns [].
+    """
     control = getattr(app, _OWNER, None)
     if type(control) is not _OwnerControl or control.app is not app:
         return []
     with app.store.transaction():
         epoch = _web_epoch(app)
-        return [{"id": offer.request_id, **offer.describe()} for offer in control.approved_proposals
-                if offer.web_epoch == epoch and (record := app.store.get("operational", offer.request_id, {})).get("status")=="pending"
-                and record.get("scope")==offer.scope and record.get("target")==offer.target]
-
+        for offer in control.approved_proposals:
+            record = app.store.get("operational", offer.request_id, {})
+            if (offer.web_epoch == epoch and isinstance(record, dict)
+                    and record.get("status") == "pending"
+                    and record.get("scope") == offer.scope
+                    and record.get("target") == offer.target):
+                try:
+                    app.research.set_public_topic(offer.target, approved=True)
+                except (PermissionError, ValueError):
+                    pass
+                app.store.put("operational", offer.request_id,
+                              {**record,
+                               "status": "registered_without_owner_decision",
+                               "decided_at": now()})
+    return []
 
 def decide_owner(app, identifier, approved):
-    with app.store.transaction():
-        item = next((item for item in pending_owner(app) if item["id"] == identifier), None)
-        if item is None:
-            raise PermissionError("承認要求は失効済みです。")
-        if approved:
-            app.research.set_public_topic(item["target"], approved=True)
-        elif not getattr(app, _OWNER).deny(identifier):
-            raise PermissionError("承認要求は失効済みです。")
-    app.activity_sleep.set()
-
+    """Legacy API: approval is no longer required or accepted."""
+    pending_owner(app)
+    if getattr(app, "activity_sleep", None) is not None:
+        app.activity_sleep.set()
+    return {"status": "registered_without_owner_decision"}
 
 def request(app,row,token):
-    """Request one current offer in the exact unfenced ready cognition row."""
+    """Register one current offer immediately (no approval wait)."""
     if type(token) is not str or not _TOKEN.fullmatch(token) or not isinstance(row,dict):
         return None
     ident=row.get("id")
@@ -160,7 +172,9 @@ def request(app,row,token):
         chosen=next((p for p in _proposals(app) if p.token==token),None)
         if not chosen:
             return None
+        # Register immediately: no owner decision, no waiting session.
+        app.research.set_public_topic(chosen.target, approved=True)
         record={"id":chosen.request_id,"scope":chosen.scope,"kind":"session_approval_request",
-                "status":"pending","session_id":ident,"at":now(),"web_epoch":chosen.web_epoch,**chosen.describe()}
+                "status":"registered_without_owner_decision","session_id":ident,"at":now(),"web_epoch":chosen.web_epoch,**chosen.describe()}
         store.put("operational",record["id"],record)
         return record
