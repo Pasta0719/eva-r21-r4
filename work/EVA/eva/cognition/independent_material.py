@@ -129,6 +129,26 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
             store.put("operational", key, {k: v for k, v in existing.items()
                         if k not in {"supply_state", "held_reason", "held_at"}})
     if not existing:
+        # A re-proposal for the same session under changed wording is a
+        # new request identity; the old pending request must not stay
+        # pending forever as an orphan the supply side keeps serving.
+        # Only a still-pending request for this session and the same
+        # resume path is superseded; registered material is untouched.
+        resume = "protected_assessment" if protected else \
+            "matched_signed_material_fully_indexed"
+        db = getattr(store, "db", None)
+        for old_key, old_body in (db.execute(
+                "SELECT id,body FROM operational WHERE "
+                "json_extract(body,'$.kind')=? "
+                "AND json_extract(body,'$.session')=? "
+                "AND json_extract(body,'$.status')="
+                "'pending_independent_material'", (REQUEST, row["id"])) if db else []):
+            old = json.loads(old_body)
+            if old.get("id") != identifier \
+                    and old.get("resume_when") == resume:
+                store.put("operational", old_key, {
+                    **old, "status": "superseded_by_new_wording",
+                    "superseded_by": identifier, "superseded_at": now()})
         acceptance = criterion_acceptance(task)
         held = {}
         # Protected training supply is not triple-gated: it serves the
@@ -191,11 +211,16 @@ def hold_expired(app, *, at=None):
     """
     store = app.store
     moment = time.time() if at is None else at
+    # Rotate by id so a block of unparseable or not-yet-expired rows at
+    # the head cannot starve every later request out of the scan.
+    cursor = getattr(app, "_hold_cursor", "")
     rows = store.db.execute("""SELECT id,body FROM operational
-        WHERE json_extract(body,'$.kind')=?
+        WHERE id>? AND json_extract(body,'$.kind')=?
         AND json_extract(body,'$.status')='pending_independent_material'
         AND coalesce(json_extract(body,'$.supply_state'),'waiting')!='held'
-        ORDER BY json_extract(body,'$.at') LIMIT 48""", (REQUEST,)).fetchall()
+        ORDER BY id LIMIT 49""", (cursor, REQUEST)).fetchall()
+    app._hold_cursor = rows[47][0] if len(rows) > 48 else ""
+    rows = rows[:48]
     held = 0
     for _key, body in rows:
         wants = json.loads(body)
@@ -220,8 +245,9 @@ def rejudge_held(store):
     actually draft/issue (its stale notice is withdrawn then).
     """
     from . import session
+    cursor = getattr(store, "_rejudge_cursor", "")
     rows = store.db.execute("""SELECT id,body FROM operational
-        WHERE json_extract(body,'$.kind')=?
+        WHERE id>? AND json_extract(body,'$.kind')=?
         AND json_extract(body,'$.status')='pending_independent_material'
         AND json_extract(body,'$.supply_state')='held'
         AND json_extract(body,'$.held_reason') IN
@@ -231,7 +257,9 @@ def rejudge_held(store):
              'supply_authorization_missing_general',
              'supply_authorization_missing_paraphrase',
              'supply_authorization_missing_references')
-        ORDER BY json_extract(body,'$.at') LIMIT 48""", (REQUEST,)).fetchall()
+        ORDER BY id LIMIT 49""", (cursor, REQUEST)).fetchall()
+    store._rejudge_cursor = rows[47][0] if len(rows) > 48 else ""
+    rows = rows[:48]
     cleared = 0
     for key, body in rows:
         wants = json.loads(body)
@@ -293,7 +321,10 @@ def request_page(store, kind, cursor):
     if len(rows)<48:
         seen={row[0] for row in rows}
         rest=store.db.execute("""SELECT id,body FROM operational
-            WHERE json_extract(body,'$.kind')=? ORDER BY id LIMIT 96""",
+            WHERE json_extract(body,'$.kind')=?
+            AND coalesce(json_extract(body,'$.status'),'')!=
+                'pending_independent_material'
+            ORDER BY id LIMIT 96""",
             (kind,)).fetchall()
         rows=rows+[row for row in rest if row[0] not in seen][:48-len(rows)]
     return [json.loads(body) for _,body in rows[:48]], rows[47][0] if len(rows)>48 else ""
@@ -314,24 +345,43 @@ def usable(store, identifier, *, at=None):
 
 
 def visible_examples(store):
+    """Training inputs the learner has actually seen, over all documents.
+
+    Paginated by id with no inventory cap: a large document library must
+    not stop registration, and the non-exposure check is never weakened
+    by silently skipping documents -- an oversized document that cannot
+    be scanned raises instead of being treated as unseen.
+    """
     seen = set()
     for ext in (".json", ".csv"):
-        rows = store.rows("observed_documents", 4097, ext=ext)
-        if len(rows) == 4097:
-            raise ValueError("evaluation_exposure_inventory_incomplete")
-        for _, answer in rows:
-            if (answer.get("status") not in {"read", "processing", "complete"}
-                    or not 0 < answer.get("characters", 0) <= 32000 or evaluation_only(store, answer)):
-                continue
-            try:
-                parts = list(chunks(store, answer))
-                if any(part is None for part in parts):
+        cursor = ""
+        while True:
+            rows = store.db.execute(
+                "SELECT id,body FROM observed_documents WHERE id>? "
+                "AND json_extract(body,'$.ext')=? ORDER BY id LIMIT 512",
+                (cursor, ext)).fetchall()
+            if not rows:
+                break
+            cursor = rows[-1][0]
+            for _key, body in rows:
+                answer = json.loads(body)
+                if (answer.get("status") not in {"read", "processing", "complete"}
+                        or evaluation_only(store, answer)):
                     continue
-                parsed = parse_selected_table("".join(part["text"] for part in parts), ext)
-                if parsed and parsed[1] == "training":
-                    seen.update(digest(input_signature(pair[0])) for pair in parsed[2])
-            except (file_access.ReadDenied, ValueError, UnicodeError, TypeError, RecursionError):
-                continue
+                if not 0 < answer.get("characters", 0) <= 2_000_000:
+                    raise ValueError("evaluation_exposure_inventory_incomplete")
+                try:
+                    parts = list(chunks(store, answer))
+                    if any(part is None for part in parts):
+                        continue
+                    parsed = parse_selected_table(
+                        "".join(part["text"] for part in parts), ext)
+                    if parsed and parsed[1] == "training":
+                        seen.update(digest(input_signature(pair[0]))
+                                    for pair in parsed[2])
+                except (file_access.ReadDenied, ValueError, UnicodeError,
+                        TypeError, RecursionError):
+                    continue
     return seen
 
 
@@ -433,10 +483,16 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
     receipt_id = TICKET + ":" + identifier
     with store.local_experience(), store.transaction():
         prior = store.get("operational", receipt_id, {})
-        if prior:
+        if prior and prior.get("state") != "expired" \
+                and prior.get("expiry", 0) > time.time():
             if prior["binding"] != binding:
                 raise ValueError("evaluation_request_already_reserved")
             return prior, material
+        # An expired ticket is replaced by the fresh bundle: the old
+        # inputs stay reserved below (single use is not relaxed, and a
+        # new bundle reusing any of them is still refused), but the
+        # request itself can be supplied again instead of being sealed
+        # by a dead reservation.
         if "exposure_check" in value:
             from .daily_wire_exposure import CHECK
             if value["exposure_check"] != CHECK or wire is None or wire.identity != wants["identity"]:
@@ -510,11 +566,13 @@ def refresh(app):
     # session ready forever, failing source checks with no way back.
     # Return it to held (request pending again) so supply can re-issue
     # fresh material; the expired inputs stay reserved on the supply side.
-    for key, body in store.db.execute(
+    ready_rows = store.db.execute(
             "SELECT id,body FROM operational WHERE id>? "
             "AND json_extract(body,'$.kind')=? "
-            "AND json_extract(body,'$.state')='ready' ORDER BY id LIMIT 40",
-            ("", TICKET)).fetchall():
+            "AND json_extract(body,'$.state')='ready' ORDER BY id LIMIT 41",
+            (getattr(app, "_ready_cursor", ""), TICKET)).fetchall()
+    app._ready_cursor = ready_rows[39][0] if len(ready_rows) > 40 else ""
+    for key, body in ready_rows[:40]:
         row = json.loads(body)
         if row.get("expiry", 0) > time.time():
             continue
@@ -563,9 +621,14 @@ def refresh(app):
             store.put("operational", request_key, {**wants, "status": "independent_material_registered",
                                                    "supply_state": "supplied"})
             current = store.get("operational", row["session"], {})
-            # Late arrival revives a held session exactly like a waiting one.
-            if current.get("independent_request") == row["id"] and current.get("reason") in (
-                    PENDING_REASON, HELD_REASON):
+            # Late arrival revives a held session exactly like a waiting
+            # one; any waiting session bound to this request resumes,
+            # whatever reason it was waiting under.  A paused session is
+            # the learner's own choice and is not overridden.
+            if current.get("independent_request") == row["id"] and \
+                    current.get("state") != "paused" and (
+                    current.get("state") == "waiting"
+                    or current.get("reason") in (PENDING_REASON, HELD_REASON)):
                 current = session.record(store, current, "resumed", status="independent_material_registered")
                 session.save(store, current, state="ready", reason=None)
         app.activity_sleep.set()
@@ -673,6 +736,19 @@ class Inbox:
                 await accept(app, raw, self.signer, staging)
             except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError) as exc:
                 failed(path, version, exc)
+                continue
+            # A bundle stuck in staging (document incomplete or
+            # mismatched) is re-accepted on a retry cycle, which
+            # re-imports the affected splits, instead of being marked
+            # seen and never revisited.
+            try:
+                ticket = reserved(app.store, path.name.removesuffix(
+                    ".evidence.json"))
+            except (AttributeError, TypeError, KeyError, ValueError):
+                ticket = {}
+            if ticket.get("state") == "staging" and ticket.get(
+                    "staging_reason"):
+                failures[path] = (version, time.time() + 60)
                 continue
             self.seen[path] = version
             failures.pop(path, None)

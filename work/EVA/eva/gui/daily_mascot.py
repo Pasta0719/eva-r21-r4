@@ -31,7 +31,16 @@ class Mascot(QLabel):
         self.phase = "rest"
         self.started = monotonic()
         art = Path(__file__).with_name("assets") / "eva-portrait.webp"
-        pixels = cv2.imdecode(np.frombuffer(art.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        try:
+            pixels = cv2.imdecode(np.frombuffer(art.read_bytes(), dtype=np.uint8),
+                                  cv2.IMREAD_UNCHANGED)
+            if pixels is None or pixels.ndim < 2:
+                raise ValueError("portrait image unreadable")
+        except Exception:
+            # A missing/corrupt portrait must not prevent GUI startup.
+            self.src = None
+            self.setText("EVA")
+            return
         self.resolution = 288
         self.scale = self.resolution / pixels.shape[1]
         size = (self.resolution, self.resolution)
@@ -45,7 +54,8 @@ class Mascot(QLabel):
         self.mouth = self._mask(392, 282, 14, 12)
         self.frames = QTimer(self)
         self.frames.timeout.connect(self._render)
-        self.frames.start(85)
+        if self.src is not None:
+            self.frames.start(85)
         self._render()
 
     def _mask(self, cx, cy, rx, ry):
@@ -58,6 +68,8 @@ class Mascot(QLabel):
             self._render()
 
     def _render(self):
+        if getattr(self, "src", None) is None:
+            return
         if not self.isVisible() and self.pixmap() is not None and not self.pixmap().isNull():
             return
         elapsed = monotonic() - self.started

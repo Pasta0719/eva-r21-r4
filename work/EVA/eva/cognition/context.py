@@ -372,11 +372,18 @@ def acquire(app, text, *, mode="dialogue", event=None, before_turn=None, trace=N
     if getattr(app, "daily", None) is not None and mode == "dialogue" and not result.code_required:
         from ..daily import dialogue_sources
         for ref in dialogue_sources(app.store, text):
-            provider=app.store.get("research_sources",ref["document_id"])["provider"]
-            result.add("research", ref["text"], label=ref["file"] + " (" + ref["url"] + ")",
+            source_row=app.store.get("research_sources",ref["document_id"]) or {}
+            provider=source_row.get("provider","公開資料")
+            # Saved public material carries its retrieval date so a
+            # stale excerpt is never presented as current; the fresh
+            # lookup route runs first and this is only its fallback.
+            retrieved=str(source_row.get("retrieved_at") or "")[:10]
+            freshness=f"（{retrieved}取得）" if retrieved else "（取得日不明）"
+            result.add("research", ref["text"],
+                       label=ref["file"] + freshness + " (" + ref["url"] + ")",
                        identity=ref["document_id"], tag="public_source_excerpt")
             result.provenance.setdefault("public_source_ids", []).append(ref["document_id"])
-            result.fallback.append(f"{provider}の資料「{ref['file']}」（{ref['url']}）\n{ref['text']}")
+            result.fallback.append(f"{provider}の資料「{ref['file']}」{freshness}（{ref['url']}）\n{ref['text']}")
     # Background reads precisely the same providers, never exposes them on a
     # remote inference request. Content is kept in-context, not shared storage.
     if trace:

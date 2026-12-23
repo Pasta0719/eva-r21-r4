@@ -29,22 +29,21 @@ param([string]$Python = "", [switch]$NoWeb, [switch]$VoiceDiagnostics, [string]$
 $ErrorActionPreference = "Stop"
 $app = Join-Path $PSScriptRoot "work\EVA"
 if (-not $Python) {
+    # Never borrow another checkout's venv silently: it may carry older
+    # code/dependencies than this tree. Missing venv is a loud stop.
     $ownPython = Join-Path $app ".venv\Scripts\python.exe"
-    if (Test-Path -LiteralPath $ownPython -PathType Leaf) {
-        $Python = $ownPython
-    } else {
-        foreach ($folder in (Get-ChildItem -LiteralPath $HOME -Directory -Filter 'EVA-Daily-Unified-*' |
-                Sort-Object LastWriteTime -Descending)) {
-            $candidate = Join-Path $folder.FullName 'work\EVA\.venv\Scripts\python.exe'
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $Python = $candidate
-                break
-            }
-        }
-    }
+    if (Test-Path -LiteralPath $ownPython -PathType Leaf) { $Python = $ownPython }
 }
 if (-not $Python) { throw 'Daily Python environment missing; run work\EVA\Setup-Daily.ps1 once.' }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Specified Python not found.' }
+& $Python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
+if ($LASTEXITCODE -ne 0) { throw "Python 3.12 is required (got a different version from $Python). Re-run work\EVA\Setup-Daily.ps1." }
+function Resolve-FromRepo([string]$Path) {
+    # Relative paths resolve against this repo, not the caller's cwd, so
+    # the same command cannot silently point at a different profile.
+    if ([IO.Path]::IsPathRooted($Path)) { return [IO.Path]::GetFullPath($Path) }
+    return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Path))
+}
 if ($VoiceModel) {
     $VoiceModel = (Resolve-Path -LiteralPath $VoiceModel).Path
     if (-not (Test-Path -LiteralPath (Join-Path $VoiceModel 'model.bin') -PathType Leaf)) {
@@ -62,8 +61,12 @@ if ($NoSelfRewrite -and $SelfRewriteRoot) {
 }
 
 if (-not $Profile -and $env:EVA_PROFILE) { $Profile = $env:EVA_PROFILE }
-if (-not $EvaluationRoot -and $env:EVA_EVALUATION_ROOT) { $EvaluationRoot = $env:EVA_EVALUATION_ROOT }
-if (-not $SelfRewriteRoot -and $env:EVA_SELF_REWRITE_ROOT) { $SelfRewriteRoot = $env:EVA_SELF_REWRITE_ROOT }
+# An explicit opt-out beats a leftover environment variable: -NoEvaluation
+# / -NoSelfRewrite must not be re-enabled by EVA_*_ROOT in the shell.
+if (-not $NoEvaluation -and -not $EvaluationRoot -and $env:EVA_EVALUATION_ROOT) { $EvaluationRoot = $env:EVA_EVALUATION_ROOT }
+if (-not $NoSelfRewrite -and -not $SelfRewriteRoot -and $env:EVA_SELF_REWRITE_ROOT) { $SelfRewriteRoot = $env:EVA_SELF_REWRITE_ROOT }
+if ($NoEvaluation) { $EvaluationRoot = ""; $EvaluationInbox = "" }
+if ($NoSelfRewrite) { $SelfRewriteRoot = "" }
 
 function Test-ProvisionedEvaluationRoot([string]$Root) {
     return $Root -and
@@ -136,20 +139,22 @@ if ($VoiceConfig) {
            'the old speaker, or -AllowDefaultVoice to accept the first speaker.')
 }
 
+$priorEvalRoot = $env:EVA_EVALUATION_ROOT
+$priorSelfRewriteRoot = $env:EVA_SELF_REWRITE_ROOT
 $priorSpeech = $env:EVA_DESKTOP_SPEECH
 $priorDiagnostics = $env:EVA_VOICE_DIAGNOSTICS
 $priorModel = $env:EVA_WHISPER_MODEL
 $priorVoiceConfig = $env:EVA_AIVIS_VOICE_CONFIG
 $dailyOptions = @{ Python = $Python }
-if ($Profile) { $dailyOptions.Profile = [IO.Path]::GetFullPath($Profile) }
-if ($ProtectedTrainingInbox) { $dailyOptions.ProtectedTrainingInbox = [IO.Path]::GetFullPath($ProtectedTrainingInbox) }
+if ($Profile) { $dailyOptions.Profile = (Resolve-FromRepo $Profile) }
+if ($ProtectedTrainingInbox) { $dailyOptions.ProtectedTrainingInbox = (Resolve-FromRepo $ProtectedTrainingInbox) }
 if ($EvaluationSigner) { $dailyOptions.EvaluationSigner = $EvaluationSigner }
-if ($ProtectedVerdictInbox) { $dailyOptions.ProtectedVerdictInbox = [IO.Path]::GetFullPath($ProtectedVerdictInbox) }
+if ($ProtectedVerdictInbox) { $dailyOptions.ProtectedVerdictInbox = (Resolve-FromRepo $ProtectedVerdictInbox) }
 if ($ProtectedVerdictSigner) { $dailyOptions.ProtectedVerdictSigner = $ProtectedVerdictSigner }
-if ($EvaluationRoot) { $dailyOptions.EvaluationRoot = [IO.Path]::GetFullPath($EvaluationRoot) }
-if ($SelfRewriteRoot) { $dailyOptions.SelfRewriteRoot = [IO.Path]::GetFullPath($SelfRewriteRoot) }
-if ($EvaluationInbox) { $dailyOptions.EvaluationInbox = [IO.Path]::GetFullPath($EvaluationInbox) }
-if ($MetaApproval) { $dailyOptions.MetaApproval = [IO.Path]::GetFullPath($MetaApproval) }
+if ($EvaluationRoot) { $dailyOptions.EvaluationRoot = (Resolve-FromRepo $EvaluationRoot) }
+if ($SelfRewriteRoot) { $dailyOptions.SelfRewriteRoot = (Resolve-FromRepo $SelfRewriteRoot) }
+if ($EvaluationInbox) { $dailyOptions.EvaluationInbox = (Resolve-FromRepo $EvaluationInbox) }
+if ($MetaApproval) { $dailyOptions.MetaApproval = (Resolve-FromRepo $MetaApproval) }
 if ($MetaSigner) { $dailyOptions.MetaSigner = $MetaSigner }
 if ($PublicProvider.Count -gt 0) { $dailyOptions.PublicProvider = $PublicProvider }
 if ($WebFrontend) { $dailyOptions.WebFrontend = $WebFrontend }
@@ -159,14 +164,18 @@ $providerLabel = if ($NoWeb) { 'off' }
     else { 'Crossref,Wikipedia,arXiv,Web' }
 Write-Output ("=== Desktop EVA target: profile={0} evaluationRoot={1} selfRewriteRoot={2} " +
     "publicProviders={3} voiceConfig={4} ===" -f `
-    $(if ($Profile) { [IO.Path]::GetFullPath($Profile) } else { '(daily default)' }), `
-    $(if ($EvaluationRoot) { [IO.Path]::GetFullPath($EvaluationRoot) } else { '(none)' }), `
-    $(if ($SelfRewriteRoot) { [IO.Path]::GetFullPath($SelfRewriteRoot) } else { '(none)' }), `
+    $(if ($Profile) { (Resolve-FromRepo $Profile) } else { '(daily default)' }), `
+    $(if ($EvaluationRoot) { (Resolve-FromRepo $EvaluationRoot) } else { '(none)' }), `
+    $(if ($SelfRewriteRoot) { (Resolve-FromRepo $SelfRewriteRoot) } else { '(none)' }), `
     $providerLabel, `
     $(if ($VoiceConfig) { $VoiceConfig } else { '(default speaker)' }))
 
 Push-Location -LiteralPath $app
 try {
+    # Clear opt-out roots from the child environment too, so nothing
+    # downstream can re-enable what -NoEvaluation/-NoSelfRewrite turned off.
+    if ($NoEvaluation) { $env:EVA_EVALUATION_ROOT = $null }
+    if ($NoSelfRewrite) { $env:EVA_SELF_REWRITE_ROOT = $null }
     $env:EVA_DESKTOP_SPEECH = "aivis"
     $env:EVA_VOICE_DIAGNOSTICS = if ($VoiceDiagnostics) { "1" } else { "0" }
     if ($VoiceModel) { $env:EVA_WHISPER_MODEL = $VoiceModel }
@@ -180,6 +189,8 @@ try {
     }
     exit $LASTEXITCODE
 } finally {
+    $env:EVA_EVALUATION_ROOT = $priorEvalRoot
+    $env:EVA_SELF_REWRITE_ROOT = $priorSelfRewriteRoot
     $env:EVA_DESKTOP_SPEECH = $priorSpeech
     $env:EVA_VOICE_DIAGNOSTICS = $priorDiagnostics
     $env:EVA_WHISPER_MODEL = $priorModel

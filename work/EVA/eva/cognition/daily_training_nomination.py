@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from ..dsl import validate
 from ..kernel import canonical, digest, now
-from ..learning import Task, input_signature, select_strategy, synthesize
+from ..learning import Task, input_signature, reusable_recipes, select_method, synthesize
 from ..perception.example_manifest import parse_table, unique
 from ..research.public_lane import publish
 from .independent_material import HELD_REASON, PENDING_REASON, REQUEST, hold_expired
@@ -186,18 +186,37 @@ class TrainingInbox:
             from ..evolution import stagnation
             stagnant = stagnation([item for _, item in s.rows("history", 12)])
             compatible = any(skill["input_type"] == visible.input_type for skill in skills.values())
-            first = select_strategy(s, visible, compatible, stagnant)
+            # The selected method is executed as declared: every stage,
+            # its attempt budget, its recipe choice, and (for an
+            # EVA-proposed method) its search directives.  Selecting a
+            # method and then running only a default first stage would
+            # measure a method nobody chose.
+            method_id, method_spec, _receipt = select_method(
+                s, visible, compatible, stagnant)
             from .transfer_hint import prioritize
             search_skills, transfer = prioritize(s,ident,skills,visible)
+            recipes = (reusable_recipes(s, visible, search_skills)
+                       if method_spec.get("recipes", True) else ())
+            budget = int(method_spec.get("budget", 40))
             began = time.monotonic()
             stages = []
             candidate = None
-            for strategy in (("reuse", "compose") if first == "reuse" else (first,)):
-                candidates, attempts = await asyncio.to_thread(synthesize, visible, search_skills, strategy)
+            strategy = method_spec["stages"][0]
+            for strategy in method_spec["stages"]:
+                candidates, attempts = await asyncio.to_thread(
+                    synthesize, visible, search_skills, strategy, budget,
+                    recipes,
+                    method_spec if method_id.startswith("method:") else None)
+                best = max(candidates, key=lambda item: item["train_score"],
+                           default=None)
                 stages.append({"strategy": strategy, "attempts": attempts,
-                               "frontier": [digest(item["program"]) for item in candidates]})
-                if candidates and candidates[0]["train_score"] >= .999:
-                    candidate = candidates[0]["program"]
+                               "budget": budget,
+                               "best_train_score": best["train_score"]
+                               if best else None,
+                               "frontier": [digest(item["program"])
+                                            for item in candidates]})
+                if best is not None and best["train_score"] >= .999:
+                    candidate = best["program"]
                     break
             if app.closed:
                 return
@@ -208,7 +227,9 @@ class TrainingInbox:
                     # Expiry and authorization must still hold after synthesis.
                     decode(raw, self.pin, row, int(time.time()))
                     record = {"kind": KIND, "request": ident, "attempts": sum(stage["attempts"] for stage in stages),
-                              "ordinary_training": {"stages": stages, "strategy": strategy, "stagnant": stagnant,
+                              "ordinary_training": {"stages": stages, "strategy": strategy,
+                                                    "method": method_id,
+                                                    "stagnant": stagnant,
                                                     "training": digest(visible.training), "available_in_order": list(search_skills),
                                                     "milliseconds": round((time.monotonic() - began) * 1000)},
                               "status": "training_no_fit", "at": now(), "_local_experience": True}

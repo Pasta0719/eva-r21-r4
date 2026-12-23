@@ -221,7 +221,10 @@ def main():
             raise SystemExit("通常稼働版には専用の保存先と、その配下の実験フォルダーが必要です。")
         if not offline:
             profile(args.data_dir)
-    if not offline:
+    # The file log is opened only after the single-instance lock is held
+    # (below), so a refused second start cannot interleave into the
+    # running EVA's log. Probe/peer keep their own logging here.
+    if not offline and (args.probe or args.peer_url):
         log_to(args.data_dir)
     if args.probe:
         asyncio.run(probe(args.data_dir))
@@ -253,16 +256,40 @@ def main():
 
     database = args.data_dir / "eva.db"
     lock = QLockFile(str(args.data_dir / "eva.lock"))
-    lock.setStaleLockTime(0)
+    # A crashed EVA must not lock the profile forever: allow Qt's stale
+    # detection (dead pid on this host) instead of disabling it.
+    lock.setStaleLockTime(30_000)
     if not lock.tryLock(0):
-        if args.headless_seconds is not None or args.daily:
-            print("この保存領域のEVAはすでに稼働しています。", file=sys.stderr)
-        else:
-            from PySide6.QtWidgets import QApplication, QMessageBox
-            qt = QApplication(sys.argv[:1])
-            QMessageBox.warning(None, "EVA", "この保存領域のEVAはすでに稼働しています。")
-        return 2
+        holder = ""
+        try:
+            ok, pid, hostname, appname = lock.getLockInfo()
+            if ok:
+                holder = f"（pid {pid}、{hostname}、{appname}）"
+                alive = True
+                try:
+                    import psutil
+                    alive = psutil.pid_exists(pid)
+                except Exception:
+                    alive = True
+                if not alive and lock.removeStaleLockFile() and lock.tryLock(0):
+                    holder = None  # stale lock from a crashed EVA; proceed
+        except Exception:
+            holder = holder or ""
+        if holder is not None:
+            message = (f"この保存領域のEVAはすでに稼働しています{holder}。"
+                       f"保存先: {args.data_dir}。"
+                       "二重起動はしません。止める場合は Stop-Daily.ps1、"
+                       "状態確認は Status-Daily.ps1 を使ってください。")
+            if args.headless_seconds is not None or args.daily:
+                print(message, file=sys.stderr)
+            else:
+                from PySide6.QtWidgets import QApplication, QMessageBox
+                qt = QApplication(sys.argv[:1])
+                QMessageBox.warning(None, "EVA", message)
+            return 2
     try:
+        if not offline:
+            log_to(args.data_dir)
         if nomination is not None:
             import sqlite3
             from .learning.daily_nomination_transfer import export
@@ -297,7 +324,7 @@ def main():
                 evaluation_signer=args.evaluation_signer, public_providers=args.public_provider,
                 protected_training_inbox=args.protected_training_inbox, web_frontend=args.web_frontend,
                 approved_learning_revision=learning_revision,
-                fresh_profile=not database.exists() and not database.with_name("eva.db.backup").exists()))
+                fresh_profile=not database.exists() and not database.with_name("eva.db.backup").exists() and not database.with_name("eva.db.backup.1").exists()))
         return run_gui(database, args.experiment_dir)
     finally:
         lock.unlock()

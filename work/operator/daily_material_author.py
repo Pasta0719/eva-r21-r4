@@ -253,7 +253,12 @@ def _nondegenerate(steps):
         source = step_triple(steps[0])[1]
         outputs = set()
         ok = True
-        for value in _PROBES[source]:
+        probes = _PROBES[source]
+        if steps[0] == "ascii-identifier-length/1":
+            # Generated inputs for this kind carry no surrounding
+            # spaces; probes must match that distribution.
+            probes = [value.strip() for value in probes]
+        for value in probes:
             try:
                 outputs.add(canonical(_apply_steps(value, steps)))
             except (ValueError, TypeError, KeyError, ArithmeticError):
@@ -406,11 +411,16 @@ def _method_expected(op,source,value):
     import math,statistics
     v=value
     if source=="num":
-        return {"abs":max(v,-v),"lt":v<0,"if":max(v,0),"square":v*v,
-            "negate":-v,"positive":v>0,"nonnegative":not v<0,
-            "clip01":0.0 if v<0 else 1.0 if v>1 else float(v),
-            "sqrt_abs":math.sqrt(max(v,-v)),"double":2*v,
-            "reciprocal":1/v}[op]
+        # Lazy dispatch: an eager dict evaluated 1/v for every op, so a
+        # composition whose intermediate value is 0 (positive-part,
+        # clip01) crashed the oracle for unrelated operations.
+        return {"abs":lambda:max(v,-v),"lt":lambda:v<0,
+            "if":lambda:max(v,0),"square":lambda:v*v,
+            "negate":lambda:-v,"positive":lambda:v>0,
+            "nonnegative":lambda:not v<0,
+            "clip01":lambda:0.0 if v<0 else 1.0 if v>1 else float(v),
+            "sqrt_abs":lambda:math.sqrt(max(v,-v)),"double":lambda:2*v,
+            "reciprocal":lambda:1/v}[op]()
     if source=="nums":
         ordered=[]
         total=squared=0
@@ -419,36 +429,46 @@ def _method_expected(op,source,value):
             total+=a
             squared+=a*a
         absolute=[a if a>=0 else -a for a in v]
-        return {"sum":total,"mean":statistics.fmean(v),
-            "median":statistics.median(v),
-            "min":ordered[0],"max":ordered[-1],"sort":ordered,
-            "reverse":v[::-1],"dot":squared,"map":absolute,
-            "range":ordered[-1]-ordered[0],"stdev":statistics.pstdev(v),
-            "norm":math.hypot(*v),
-            "mean_abs":statistics.fmean(absolute),"max_abs":max(absolute),
-            "count_negative":sum(1 for a in v if a<0),
-            "sum_positive":sum(a for a in v if a>0),
-            "descending":ordered[::-1],"negate_list":[-a for a in v],
-            "square_list":[a*a for a in v],
-            "abs_sorted":sorted(absolute),
-            "any_negative":any(a<0 for a in v),
-            "all_nonnegative":all(not a<0 for a in v),
-            "first":v[0],"last":v[-1],"double_list":[2*a for a in v],
-            "count_positive":sum(1 for a in v if a>0),
-            "sum_negative":sum(a for a in v if a<0),
-            "min_abs":min(absolute),"max_plus_min":ordered[-1]+ordered[0],
-            "sign_list":[(a>0)-(a<0) for a in v]}[op]
+        return {"sum":lambda:total,"mean":lambda:statistics.fmean(v),
+            "median":lambda:statistics.median(v),
+            "min":lambda:ordered[0],"max":lambda:ordered[-1],
+            "sort":lambda:ordered,
+            "reverse":lambda:v[::-1],"dot":lambda:squared,
+            "map":lambda:absolute,
+            "range":lambda:ordered[-1]-ordered[0],
+            "stdev":lambda:statistics.pstdev(v),
+            "norm":lambda:math.hypot(*v),
+            "mean_abs":lambda:statistics.fmean(absolute),
+            "max_abs":lambda:max(absolute),
+            "count_negative":lambda:sum(1 for a in v if a<0),
+            "sum_positive":lambda:sum(a for a in v if a>0),
+            "descending":lambda:ordered[::-1],
+            "negate_list":lambda:[-a for a in v],
+            "square_list":lambda:[a*a for a in v],
+            "abs_sorted":lambda:sorted(absolute),
+            "any_negative":lambda:any(a<0 for a in v),
+            "all_nonnegative":lambda:all(not a<0 for a in v),
+            "first":lambda:v[0],"last":lambda:v[-1],
+            "double_list":lambda:[2*a for a in v],
+            "count_positive":lambda:sum(1 for a in v if a>0),
+            "sum_negative":lambda:sum(a for a in v if a<0),
+            "min_abs":lambda:min(absolute),
+            "max_plus_min":lambda:ordered[-1]+ordered[0],
+            "sign_list":lambda:[(a>0)-(a<0) for a in v]}[op]()
     if source=="text":
         return {"length_over_10":len(v.encode("ascii"))>10,
                 "concat_self":v+v}[op]
     if source=="texts":
         lengths=[len(a.encode("ascii")) for a in v]
-        return {"map":lengths,"list_len":sum(1 for _ in v),
-            "total_length":sum(lengths),"max_length":max(lengths),
-            "min_length":min(lengths),"mean_length":statistics.fmean(lengths),
-            "lower_list":[a.lower() for a in v],
-            "sorted_lengths":sorted(lengths),
-            "count_over_3":len(v)>3,"join_texts":"".join(v)}[op]
+        return {"map":lambda:lengths,"list_len":lambda:sum(1 for _ in v),
+            "total_length":lambda:sum(lengths),
+            "max_length":lambda:max(lengths),
+            "min_length":lambda:min(lengths),
+            "mean_length":lambda:statistics.fmean(lengths),
+            "lower_list":lambda:[a.lower() for a in v],
+            "sorted_lengths":lambda:sorted(lengths),
+            "count_over_3":lambda:len(v)>3,
+            "join_texts":lambda:"".join(v)}[op]()
     neighbors=list(v["root"])
     return {"neighbors":neighbors,"neighbor_count":len(neighbors),
         "neighbor_lengths":[len(a.encode("ascii")) for a in neighbors]}[op]

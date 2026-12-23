@@ -36,7 +36,17 @@ def _bounded(value, depth=0):
 
 
 def _pick(row, *keys):
+    if not isinstance(row, dict):
+        return {}
     return {key: _bounded(row[key]) for key in keys if key in row}
+
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value):
+    return value if isinstance(value, list) else []
 
 
 def _resolution_view(key, row):
@@ -45,23 +55,26 @@ def _resolution_view(key, row):
     view={"id":key, **_pick(row,"at","origin_id","question","hypothesis","state","gap","missing","methods","selected",
                              "selection_reason","reason","result","model","reference_ids","experience_ids","elapsed_s",
                              "execution_failed_after")}
+    row = _dict(row)
     def searched(s):
+        s = _dict(s)
         return {**_pick(s,"query","missing","targets","documents_examined","document_windows_examined",
                            "truncated","matches","memory_ids","explicit_not_observed","omitted_matching_windows"),
                 "retrieved":[_pick(r,"document_id","file","line","end_line","chunk_id","sha256")
-                             for r in s.get("retrieved",[])[:3]],
+                             for r in _list(s.get("retrieved"))[:3]],
                 "known_without_usable_excerpt":[_pick(r,"name","document_id","reason")
-                                               for r in s.get("known_without_usable_excerpt",[])[:12]]}
+                                               for r in _list(s.get("known_without_usable_excerpt"))[:12]]}
     rounds=[]
-    for entry in row.get("executions",[])[:2]:
-        result=entry.get("result") or {}
-        proposal=entry.get("proposal") or {}
+    for entry in _list(row.get("executions"))[:2]:
+        entry = _dict(entry)
+        result=_dict(entry.get("result"))
+        proposal=_dict(entry.get("proposal"))
         item={**_pick(entry,"request_id","model","executed","execution_started","next_reason"),
               "proposed":_pick(proposal,"method","gap","missing","why","review_refs"),
               "observed":_pick(result,"status","reason","scope","outputs","information_gain","remaining_gap",
                                 "learning_id","steps"),
               "sources":[_pick(r,"document_id","file","line","end_line","chunk_id","sha256")
-                         for r in result.get("source_refs",[])[:5]]}
+                         for r in _list(result.get("source_refs"))[:5]]}
         if result.get("search"):
             item["search"]=searched(result["search"])
         if result.get("feedback"):
@@ -76,17 +89,17 @@ def _resolution_view(key, row):
           "attempts":[{**_pick(a,"attempt","disposition","source_ids","omitted_source_ids","sent_origins","proposed_reading"),
                        "diagnostics":[_pick(d,"input_estimate","input_budget","context_length","max_tokens",
                                            "prompt_tokens","completion_tokens","finish_reason","length_cause","ms","error")
-                                      for d in a.get("diagnostics",[])[:2]]}
-                       for a in phase.get("calls",[])[:2]]}
-          for key,phase in row.get("phase_progress",{}).items()}
+                                      for d in _list(_dict(a).get("diagnostics"))[:2]]}
+                       for a in _list(_dict(phase).get("calls"))[:2]]}
+          for key,phase in _dict(row.get("phase_progress")).items()}
 
     view["prompt_budget_attempts"]=[
         {**_pick(a,"stage","source_ids","omitted_source_ids","proposed_method","sent_origins"),
          "diagnostics":[_pick(d,"model","error","context_length","max_tokens","input_budget",
                              "input_estimate_before","input_estimate","input_parts","input_parts_before",
                              "omitted_units","prompt_tokens","completion_tokens","finish_reason","adjustment")
-                        for d in a.get("diagnostics",[])[:4]]}
-        for a in row.get("prompt_budget_attempts",[])[:2]]
+                        for d in _list(_dict(a).get("diagnostics"))[:4]]}
+        for a in _list(row.get("prompt_budget_attempts"))[:2]]
 
     view["referenced_evidence"]=[_pick(r,"document_id","file","line","end_line","chunk_id","sha256")
                                  for r in row.get("provided_refs",[])[:5]]
@@ -202,9 +215,10 @@ def _pipeline_report(pipeline):
         "no_local_model": "利用できるローカル推論先がない",
         "invalid_structure": "出力が必要な形式に合わない",
     }
-    reviews = pipeline.get("reviews", [])
-    threads = pipeline.get("threads", [])
-    experience = pipeline.get("experience", [])
+    pipeline = _dict(pipeline)
+    reviews = [r for r in _list(pipeline.get("reviews")) if isinstance(r, dict)]
+    threads = [r for r in _list(pipeline.get("threads")) if isinstance(r, dict)]
+    experience = [r for r in _list(pipeline.get("experience")) if isinstance(r, dict)]
     state_labels.update(diagnosing="不足の種類を検討中", classified="不足の種類を記録", evaluating="隔離実験・未知例を評価中",
                         adopted="能力を獲得", replaying="合格した能力で元活動の操作を再実行中", applied="元活動の操作に適用（効果は未測定）",
                         interrupted="実験中断", rejected="実験・採用を見送り")
@@ -226,7 +240,8 @@ def _pipeline_report(pipeline):
         for row in records:
             state = row.get("state", "未記録")
             detail = row.get("reason")
-            heading = (row.get("filename") or row.get("question") or row.get("document_id") or row["id"])
+            heading = (row.get("filename") or row.get("question") or row.get("document_id")
+                       or row.get("id") or "記録")
             text = f"{state_labels.get(state,state)} ・ {heading}"
             if isinstance(detail, str) and detail:
                 text += "\n判断理由： " + reasons.get(detail, detail)
@@ -255,13 +270,21 @@ def _graph_context(store,keys):
             AND json_extract(body,'$.target_id') IN ({placeholders})
             ORDER BY updated DESC, id LIMIT 80""", (*keys, *keys))
         for hit in rows:
-            row = json.loads(hit["body"])
+            try:
+                row = json.loads(hit["body"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(row, dict):
+                continue
             links.append({"id": hit["id"], **_pick(row, "source_id", "target_id",
                         "relation_type", "strength", "confidence", "provenance")})
         # Read only a recent bounded window. These are documented associations,
         # not a claim to know the first time a concept was acquired.
         for event_id, row in store.rows("events", 36):
-            ids = set(row.get("related_concept_ids", []) or []) & set(keys)
+            if not isinstance(row, dict):
+                continue
+            ids = {x for x in _list(row.get("related_concept_ids"))
+                   if isinstance(x, str)} & set(keys)
             if ids:
                 concept_history.append({"id": event_id, "concept_ids": sorted(ids),
                     **_pick(row, "timestamp", "event_type", "source", "related_memory_ids", "provenance")})
@@ -269,10 +292,28 @@ def _graph_context(store,keys):
 
 
 def sample(app):
-    """Bind the GUI scope and its projection to one local store snapshot."""
+    """Bind the GUI scope and its projection to one local store snapshot.
+
+    One legacy/malformed record must not stop the whole observation:
+    a failed sample returns a minimal frame carrying the error, and the
+    next sample retries from current state.
+    """
     from ..perception.gui_authority import gui_memory_revision
     with app.store.transaction():
-        frame = _sample(app)
+        try:
+            frame = _sample(app)
+        except Exception as exc:
+            frame = {"captured_at": now(), "inference": runtime_state(app),
+                     "observation_pipeline": {"reviews": [], "threads": [],
+                                              "experience": []},
+                     "concepts": [], "relations": [], "concept_history": [],
+                     "context": {"autonomy_state": "unknown", "session": None,
+                                 "attention": [], "event": {}, "active": {},
+                                 "memories": [], "questions": [],
+                                 "contributions": []},
+                     "experience_access": [], "activities": {}, "growth": {},
+                     "emotion": {},
+                     "sample_error": f"{type(exc).__name__}: {exc}"[:300]}
         frame["gui_memory_revision"] = gui_memory_revision(app.store)
         return frame
 
@@ -283,7 +324,8 @@ def _sample(app):
     from ..perception.gui_authority import GUIProjection
     projection=GUIProjection(store)
     lineage=projection.lineage
-    state = projection.displayed_workspace(store.get("operational", "workspace", {}) or {})
+    state = _dict(projection.displayed_workspace(
+        _dict(store.get("operational", "workspace", {}))))
     settings = getattr(app, "settings", {})
     workers = [name for name, task in getattr(app, "workers", {}).items() if not task.done()]
     autonomy_state = ("paused" if settings.get("background_enabled") is False else
@@ -296,16 +338,20 @@ def _sample(app):
                     "decision", "activity_route", "origin_id", "outcome_id", "result_state")
     active_key = state.get("current")
     active = (projection.get("thoughts",active_key) or {}) if isinstance(active_key,str) else {}
-    keys = list(dict.fromkeys([*state.get("attention", [])[:12], *active.get("concept_ids", [])[:12]]))[:16]
+    keys = list(dict.fromkeys(
+        [x for x in _list(state.get("attention"))[:12] if isinstance(x, str)]
+        + [x for x in _list(active.get("concept_ids"))[:12] if isinstance(x, str)]))[:16]
     event_key = state.get("recent_event")
     event = store.get("events", event_key, {}) if event_key else {}
     if not lineage.allows(event):
         event={}
         event_key=None
-    frames = state.get("contributions", [])
+    frames = [r for r in _list(state.get("contributions")) if isinstance(r, dict)]
     links,concept_history = _graph_context(store,keys)
-    memory_ids = list(dict.fromkeys([*state.get("recalled_ids", [])[:10],
-                  *event.get("related_memory_ids", [])[:12], *active.get("evidence_ids", [])[:8]]))[:20]
+    memory_ids = list(dict.fromkeys(
+        [x for x in _list(state.get("recalled_ids"))[:10] if isinstance(x, str)]
+        + [x for x in _list(_dict(event).get("related_memory_ids"))[:12] if isinstance(x, str)]
+        + [x for x in _list(active.get("evidence_ids"))[:8] if isinstance(x, str)]))[:20]
     memories = []
     for key in memory_ids:
         for table in ("episodes", "knowledge_claims", "document_chunks", "observed_documents"):
@@ -357,10 +403,10 @@ def _sample(app):
         row = {"id": key, **_pick(record, "document_id", "state", "reason", "at", "model", "request_id",
                                  "sources", "analysis", "knowledge_status", "previous_questions_rechecked",
                                  "attempts", "check", "scope", "repair")}
-        if artifacts := record.get("artifacts"):
+        if artifacts := _dict(record.get("artifacts")):
             row["decision_ledger"] = {name: {**_pick(artifact, "status", "support", "semantic_status", "reason", "text", "scope"),
                          "refs": [_pick(ref,"document_id","chunk_id","file","label","line","end_line","quote","text")
-                                  for ref in (artifact.get("refs") or [])[:4] if isinstance(ref, dict)]}
+                                  for ref in _list(artifact.get("refs"))[:4] if isinstance(ref, dict)]}
                          for name,artifact in artifacts.items() if isinstance(artifact,dict)}
         reviews.append(row)
     thread_keys = ("at", "state", "request_id", "review_id", "question", "next_question", "hypothesis", "refs",
@@ -388,43 +434,44 @@ def _sample(app):
         if doc:
             row["filename"] = str(doc.get("filename", ""))[:250]
     runtime = runtime_state(app)
-    dispatch=store.get("operational","activity_dispatch",{})
+    dispatch=_dict(store.get("operational","activity_dispatch",{}))
     sid=dispatch.get("turn_id")
-    session=store.get("operational",sid,{}) if sid and dispatch.get("decision") in {
+    session=_dict(store.get("operational",sid,{})) if isinstance(sid,str) and dispatch.get("decision") in {
         "cognition_session","waiting_for_internal_recovery","internal_exception_recovery_limit"} else {}
     if not session and dispatch.get("decision")=="waiting_for_human":
-        pending=dispatch.get("pending_human",[])
-        if len(pending)==1:
+        pending=_list(dispatch.get("pending_human"))
+        if len(pending)==1 and isinstance(pending[0], dict) \
+                and isinstance(pending[0].get("session_id"), str):
             sid=pending[0]["session_id"]
-            session=store.get("operational",sid,{})
+            session=_dict(store.get("operational",sid,{}))
     if session and not lineage.allows(session):
         dispatch={"decision":"waiting_for_source_authority"}
         session={}
-    questions=[_bounded(row) for row in state.get("unresolved_questions", [])
-               if not row.get("resolved_at") and lineage.allows(row) and
-               (row.get("event_id") == event_key or concepts.intersection(row.get("concept_ids", [])))][-12:]
+    questions=[_bounded(row) for row in _list(state.get("unresolved_questions"))
+               if isinstance(row, dict) and not row.get("resolved_at") and lineage.allows(row) and
+               (row.get("event_id") == event_key or concepts.intersection(x for x in _list(row.get("concept_ids")) if isinstance(x, str)))][-12:]
     current=None
     if session:
-        reason=session.get("reasoning") or {}
-        ledger=store.get("operational","session_input:"+sid,{})
-        current={"id":sid,"focus":session["seed"]["label"],"state":session["state"],"stage":session["stage"],
+        reason=_dict(session.get("reasoning"))
+        ledger=_dict(store.get("operational","session_input:"+sid,{}))
+        current={"id":sid,"focus":_dict(session.get("seed")).get("label") or "記録","state":session.get("state"),"stage":session.get("stage"),
                  "inflight_stage":session.get("inference_inflight"),"reason":session.get("reason"),
-                 "latest_input":ledger,"pending_human":(session.get("human_exchange") or {}).get("state")}
+                 "latest_input":ledger,"pending_human":_dict(session.get("human_exchange")).get("state")}
         # Replace legacy workspace context rather than showing unrelated attention
         # or treating all saved evidence as supplied to the running request.
-        event={}; frames=[]; memories=ledger.get("memories",[]); attention=[]; links=[]; concept_history=[]
-        active={"id":sid,"status":session["state"],"hypothesis":reason.get("hypothesis")}
-        ctx=session.get("specialist_context") or {}
-        node_ids=ctx.get("attention",[])
-        attention=[c for k in node_ids if (c:=store.get("concepts",k,{}))]
+        event={}; frames=[]; memories=_list(ledger.get("memories")); attention=[]; links=[]; concept_history=[]
+        active={"id":sid,"status":session.get("state"),"hypothesis":reason.get("hypothesis")}
+        ctx=_dict(session.get("specialist_context"))
+        node_ids=[x for x in _list(ctx.get("attention")) if isinstance(x, str)]
+        attention=[c for k in node_ids if (c:=store.get("concepts",k,{})) and isinstance(c, dict)]
         links,concept_history=_graph_context(store,node_ids)
         current["topology"]=(session.get("dispatch_selection") or {}).get("topology")
         current["canonical_goal_id"]=session.get("goal_id")
         current["specialist_deltas"]=(session.get("dispatch_selection") or {}).get("specialist_deltas",{})
-        questions=([{"question":reason["question"],"state":session["state"]}] if reason.get("question") else [])
+        questions=([{"question":reason["question"],"state":session.get("state")}] if reason.get("question") else [])
         if "cognition_session" in workers and settings.get("background_enabled") is not False:
             autonomy_state="running"
-        elif session["state"]=="waiting_for_human" and settings.get("background_enabled") is not False:
+        elif session.get("state")=="waiting_for_human" and settings.get("background_enabled") is not False:
             autonomy_state="waiting_for_human"
     elif getattr(app,"_legacy_regression",None) is False and dispatch.get("decision") in {
         "waiting_for_session_evidence","waiting_for_human","resource_wait","waiting_for_model","waiting_for_internal_recovery",
@@ -442,41 +489,41 @@ def _sample(app):
                     "contributions": [_bounded(row) for row in frames if row.get("event_id") == event_key][-12:]},
         "experience_access": _experience_rows(store,lineage=lineage),
         "activities": {"dispatch":dispatch,
-                       "cognition_sessions":[{"id":key,"state":row["state"],"stage":row["stage"],
+                       "cognition_sessions":[{"id":key,"state":row.get("state"),"stage":row.get("stage"),
                           "reason":row.get("reason"),"understanding":row.get("reasoning"),
                           "journal":[{**_pick(e,"kind","status","action","reason","at","phase","model","skill_ids","effect_status",
                                                "source","attachment","attachment_document_ids","conditions","attempt",
                                                "remaining_gap","retrieved","memory_ids","semantics_independently_verified",
                                                "task","missing","datasets","evaluation","application","provenance","interpretation","plan_error",
                                                "comparison_sources","search_match_detail"),
-                                      "wire_attachment_attempts":[{"request_started":d.get("http_request_started",False),
-                                         "response_received":d.get("http_response_received",False),
-                                         "sources":[x for x in d.get("wire_sources",[]) if x.get("id","").startswith("A")]}
-                                         for d in e.get("diagnostics",[]) if d.get("wire_sources")]}
-                                     for e in row["journal"][-8:]]}
-                          for key,row in store.rows("operational",6,kind="cognition_session") if lineage.allows(row)],
+                                      "wire_attachment_attempts":[{"request_started":_dict(d).get("http_request_started",False),
+                                         "response_received":_dict(d).get("http_response_received",False),
+                                         "sources":[x for x in _list(_dict(d).get("wire_sources")) if isinstance(x,dict) and str(x.get("id","")).startswith("A")]}
+                                         for d in _list(_dict(e).get("diagnostics")) if _dict(d).get("wire_sources")]}
+                                     for e in _list(row.get("journal"))[-8:] if isinstance(e, dict)]}
+                          for key,row in store.rows("operational",6,kind="cognition_session") if isinstance(row,dict) and lineage.allows(row)],
                        "calculation_forecasts": [
                            {"id":key,**_pick(row,"session_id","model","value","phase","scope","at")}
-                           for key,row in store.rows("operational",8,kind="calculation_forecast") if lineage.allows(row)],
+                           for key,row in store.rows("operational",8,kind="calculation_forecast") if isinstance(row,dict) and lineage.allows(row)],
                        "calculation_forecast_comparisons": [
                            {"id":key,**_pick(row,"session_id","forecast_id","status","scope","reason","measured_receipt",
                                            "comparison","absolute_difference","output_type","at")}
-                           for key,row in store.rows("operational",8,kind="calculation_forecast_comparison") if lineage.allows(row)],
+                           for key,row in store.rows("operational",8,kind="calculation_forecast_comparison") if isinstance(row,dict) and lineage.allows(row)],
                        "typed_recovery_receipts":[
                            {"id":key,**_pick(row,"at","session_id","category","status","from_state","to_state","scope",
                                           "phase","method","basis","matching_rejections","failure_kind","consecutive",
                                           "from_session","source","parked_receipt","adopted_source_receipt",
                                           "output_hash","execution_hash","evidence_locations")}
-                           for key,row in store.rows("operational",12,kind="cognition_stall_receipt") if lineage.allows(row)],
+                           for key,row in store.rows("operational",12,kind="cognition_stall_receipt") if isinstance(row,dict) and lineage.allows(row)],
                        "cognitive_center":[_pick(r,"id","state","at","reason","focus","provisional_interest","provisional_goal","public_task_id","findings","receipts","inquiry_id","search")
                                            for _,r in store.rows("operational",4,kind="cognitive_center") if lineage.allows(r)],
                        "candidates": candidates, "recent": thoughts[:12],
                        "waiting_or_deferred": [r for r in thoughts if r.get("status") in {"waiting","deferred"}][:8],
                        "inquiry_resolution": [_resolution_view(key,row)
-                                                for key,row in store.rows("operational",8,kind="inquiry_resolution") if lineage.allows(row)],
+                                                for key,row in store.rows("operational",8,kind="inquiry_resolution") if isinstance(row,dict) and lineage.allows(row)],
                        "grounded_outcomes": [{"id":key, **_pick(row,"at","route","state","decision","thought_id",
                                               "source_record","result","result_evidence_ids")}
-                                             for key,row in store.rows("operational",8,kind="grounded_activity_result") if lineage.allows(row)],
+                                             for key,row in store.rows("operational",8,kind="grounded_activity_result") if isinstance(row,dict) and lineage.allows(row)],
                        "outcomes": _records(store, "history", 12, ("kind", "gain", "quality", "timestamp",
                             "concept_ids", "result_evidence_ids", "error", "thought_id", "selection_evidence"))},
         "growth": {"running_workers": workers, "research": _records(store, "research_sources", 8, ("title", "status", "timestamp", "confidence", "claim_ids", "query")),
@@ -492,12 +539,30 @@ def _sample(app):
 
 
 def _experience_rows(store,*,lineage=None):
-    return [{"at": row.get("at"), "consumer": row.get("consumer"), "mode": row.get("mode"),
-             "references": [{**_pick(item, "kind","status","headline","supplied","cited"),
-                             "sources": [_pick(source,"table","id","entry","file","line","end_line",
-                                               "sha256","chunk","resolution") for source in item.get("sources",[])[:6]]}
-                            for item in row.get("references",[])[:3] if lineage is None or lineage.allows(item)]}
-            for _,row in store.rows("experience_access",12)]
+    out = []
+    try:
+        rows = store.rows("experience_access", 12)
+    except Exception:
+        return out
+    for _, row in rows:
+        if not isinstance(row, dict):
+            continue
+        references = []
+        for item in _list(row.get("references"))[:3]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                if lineage is not None and not lineage.allows(item):
+                    continue
+            except Exception:
+                continue
+            references.append({**_pick(item, "kind","status","headline","supplied","cited"),
+                "sources": [_pick(source,"table","id","entry","file","line","end_line",
+                                  "sha256","chunk","resolution")
+                            for source in _list(item.get("sources"))[:6]]})
+        out.append({"at": row.get("at"), "consumer": row.get("consumer"),
+                    "mode": row.get("mode"), "references": references})
+    return out
 
 
 def _experience_report(rows):
@@ -505,15 +570,17 @@ def _experience_report(rows):
     for row in rows:
         consumer={"activity":"自律活動","dialogue":"対話"}.get(row.get("consumer"), "不明")
         lines.append(f"{row.get('at','')} ｜ {consumer} ｜ {row.get('mode','')}")
-        for item in row.get("references",[]):
-            flags=("入力あり" if item["supplied"] else "入力確認なし")+"／"+("参照あり" if item["cited"] else "参照なし")
-            lines.append(f"  {item['kind']} / {item['status']} ｜ {flags} ｜ {item['headline']}")
-            for src in item.get("sources",[]):
+        for item in _list(_dict(row).get("references")):
+            item = _dict(item)
+            flags=("入力あり" if item.get("supplied") else "入力確認なし")+"／"+("参照あり" if item.get("cited") else "参照なし")
+            lines.append(f"  {item.get('kind')} / {item.get('status')} ｜ {flags} ｜ {item.get('headline')}")
+            for src in _list(item.get("sources")):
+                src = _dict(src)
                 loc=f" {src['file']}:{src.get('line') or '?'}–{src.get('end_line') or '?'}" if src.get("file") else ""
                 label=f" [{src['resolution']}]" if src.get("resolution") else ""
                 check=f" SHA-256={src['sha256']}" if src.get("sha256") else ""
                 entry=f" entry={src['entry']}" if src.get("entry") else ""
-                lines.append(f"    {src['table']}:{src['id']}{entry}{loc}{label}{check}")
+                lines.append(f"    {src.get('table')}:{src.get('id')}{entry}{loc}{label}{check}")
     return "\n".join(lines) if lines else "経験の参照記録はまだありません。"
 
 
@@ -522,7 +589,10 @@ def _format(record, limit=28000):
 
 
 def _time(stamp):
-    return datetime.fromisoformat(stamp).astimezone().strftime("%H:%M:%S")
+    try:
+        return datetime.fromisoformat(str(stamp)).astimezone().strftime("%H:%M:%S")
+    except (TypeError, ValueError):
+        return "--:--:--"
 
 
 def _point(index, total):
@@ -764,6 +834,8 @@ class ObservationWindow(QMainWindow):
         super().hideEvent(event)
 
     def _request(self):
+        if self.isMinimized():
+            return
         if self.feed is not None and not self.pending:
             self.pending = self.bridge.call("observation_frame", sample)
 
@@ -863,7 +935,9 @@ class ObservationWindow(QMainWindow):
             self._record_frame(now(), {**self.frames[-1][1], "inference": projected})
         if self.watching_live:
             if records:
-                self._show_frame(self.frames[-1][1] if self.frames else {})
+                # Reasoning deltas alone do not need a full frame render.
+                if any(kind != "reasoning_delta" for _, _, kind, _ in records):
+                    self._show_frame(self.frames[-1][1] if self.frames else {})
                 self._show_runtime()
             if self.frames:
                 self.status.setText(self._label(self.frames[-1][0], "ライブ"))
@@ -908,7 +982,10 @@ class ObservationWindow(QMainWindow):
         self._show_runtime(until=stamp)
 
     def _show_frame(self, frame):
+        frame = _dict(frame)
         self.current_frame = frame
+        if frame.get("sample_error"):
+            self.status.setText(f"観測取得エラー: {frame['sample_error']}")
         network = (frame.get("concepts"), frame.get("relations"), frame.get("context", {}).get("attention"))
         if self.previous_network != network:
             self.network.render_frame(frame)
@@ -916,21 +993,26 @@ class ObservationWindow(QMainWindow):
         selection = self.network.scene_data.selectedItems()
         if selection:
             self._node_details(selection[0].data(0))
-        ctx = frame.get("context", {})
-        attention = [row.get("name",row["id"]) for row in frame.get("concepts", [])]
+        ctx = _dict(frame.get("context"))
+        attention = [row.get("name") or row.get("id") or "概念"
+                     for row in _list(frame.get("concepts")) if isinstance(row, dict)]
         autonomy_label = {"waiting_for_human":"返答待ち", "paused": "一時停止", "running": "処理中", "idle": "待機中", "unknown": "未取得"}
         summary = "自律活動： " + autonomy_label.get(ctx.get("autonomy_state"), "未取得") + "\n注意： " + ("、".join(attention) or "記録なし")
         if current := ctx.get("session"):
-            summary += "\n対象： " + current["focus"] + " ｜ " + str(current.get("inflight_stage") or current["stage"])
-            if current.get("specialist_deltas"):
+            summary += "\n対象： " + str(current.get("focus") or "記録") + " ｜ " + str(current.get("inflight_stage") or current.get("stage"))
+            deltas = _dict(current.get("specialist_deltas"))
+            if deltas:
                 summary += "\n専門機構の順位補正： " + " / ".join(
-                    f"{name} {delta:+.3f}" for name,delta in current["specialist_deltas"].items() if delta)
-            if current.get("latest_input"):
-                summary += "\n最終送信確認済み： " + str(current["latest_input"]["at"])
+                    f"{name} {delta:+.3f}" for name,delta in deltas.items()
+                    if isinstance(delta, (int, float)) and delta)
+            latest_input = _dict(current.get("latest_input"))
+            if latest_input.get("at"):
+                summary += "\n最終送信確認済み： " + str(latest_input["at"])
         if hypothesis := ctx.get("active", {}).get("hypothesis"):
             summary += "\n現在の仮説： " + hypothesis
         if ctx.get("questions"):
-            summary += "\n疑問： " + " / ".join(str(row.get("question","")) for row in ctx["questions"])
+            summary += "\n疑問： " + " / ".join(
+                str(_dict(row).get("question","")) for row in _list(ctx["questions"]))
         self._set_text(self.context, summary + "\n\n" + _format(ctx))
         self._set_text(self.experience_access,
                        "モデルへの入力と、採用した回答・思考が引用した記録を区別します。\n"
@@ -940,7 +1022,7 @@ class ObservationWindow(QMainWindow):
         prior = self.frames[self.frame_index][0] if not self.watching_live and self.frames else None
         ranking = [row for stamp, kind, row in self.records if kind.startswith("activity_")
                    and (prior is None or stamp <= prior)][-16:]
-        data=frame.get("activities", {})
+        data=_dict(frame.get("activities"))
         decisions={"waiting_for_runnable_evidence":"実行できる根拠を待っています",
                    "waiting_for_independent_evidence":"照合に使える別資料が見つからず待機",
                    "waiting_after_resolution":"手段を検討済み。進められる方法がないため新しい根拠を待機",
@@ -976,7 +1058,7 @@ class ObservationWindow(QMainWindow):
                    "waiting_after_document_interpretation":"資料上の解釈を保存済み。実測ではない",
                    "evaluating_inquiry_resolution":"疑問を解くための手段・費用・権限を検討中"}
         reasons=[]
-        for row in [*data.get("candidates",[])[:8],*data.get("waiting_or_deferred",[])[:8]]:
+        for row in [r for r in [*_list(data.get("candidates"))[:8],*_list(data.get("waiting_or_deferred"))[:8]] if isinstance(r,dict)]:
             reason=row.get("decision")
             if reason and (line:=f"{decisions.get(reason,reason)} ｜ {row.get('hypothesis','')}") not in reasons:
                 reasons.append(line)
@@ -987,17 +1069,17 @@ class ObservationWindow(QMainWindow):
                 "technical_retry":"技術的な失敗・再試行",
                 "source_bound_resume":"出典が確認できる別資料で再開",
                 "isolated_outcome":"隔離計算の再現。現場成果は未判定"}
-        recovery=data.get("typed_recovery_receipts",[])
+        recovery=[r for r in _list(data.get("typed_recovery_receipts")) if isinstance(r,dict)]
         readable += [f"{states.get(r.get('category'),r.get('category'))} ｜ {r.get('status')}"
                      for r in recovery[:5]]
-        analysis_log=data.get("inquiry_resolution", [])
+        analysis_log=_list(data.get("inquiry_resolution"))
         details={k:v for k,v in data.items() if k!="inquiry_resolution"}
         self._set_text(self.activities, "\n".join(readable)+"\n\n"+
                        _format({"inquiry_resolution":analysis_log},limit=24000)+"\n\n"+
                        _format({"実測した活動選択": ranking, **details}))
         self._set_text(self.growth, _format(frame.get("growth", {})))
         series = list(self.frames) if self.watching_live else list(self.frames)[:self.frame_index+1]
-        signature = [row.get("emotion", {}).get("timestamp") for _, row in series]
+        signature = [_dict(row.get("emotion")).get("timestamp") for _, row in series]
         if getattr(self, "_last_emotions", None) != signature:
             self._last_emotions = signature
             self.emotions.render_series(series)
@@ -1006,8 +1088,8 @@ class ObservationWindow(QMainWindow):
     def _node_details(self, key):
         frame = self.current_frame
         row = self.network.lookup.get(key, {})
-        ctx = frame.get("context", {})
-        related = [link for link in frame.get("relations", [])
+        ctx = _dict(frame.get("context"))
+        related = [link for link in _list(frame.get("relations")) if isinstance(link, dict)
                    if key in {link.get("source_id"), link.get("target_id")}]
         # Recall is event-level unless the memory itself explicitly records a concept link.
         self._set_text(self.node_info, _format({
@@ -1015,9 +1097,9 @@ class ObservationWindow(QMainWindow):
             "概念の登場履歴（保存済み直近分。獲得時点の推定なし）": [
                 record for record in frame.get("concept_history", []) if key in record["concept_ids"]],
             "概念との紐付けが記録された記憶": [mem for mem in ctx.get("memories", []) if key in (mem.get("concept_ids") or [])],
-            "同じ認知イベントで参照された記憶（直接関連は未確認）": ctx.get("memories", []),
+            "同じ認知イベントで参照された記憶（直接関連は未確認）": _list(ctx.get("memories")),
             "概念を用いた機構の成果": [item for item in frame.get("activities", {}).get("outcomes", [])
-                                     if key in (item.get("concept_ids") or [])]}))
+                                     if key in _list(item.get("concept_ids"))]}))
 
     @staticmethod
     def _set_text(widget, value):
@@ -1061,8 +1143,13 @@ class ObservationWindow(QMainWindow):
                                 and row.get("request_id")), None)
         if until is None and running and current_request not in {r["request_id"] for r in running}:
             current_request = running[-1]["request_id"]
+        unobserved = [row.get("request_id") for _, kind, row in rows
+                      if kind == "reasoning_unobserved"]
         escaped = (f"要求 {current_request}\n{pieces[current_request]}"
                    if current_request in pieces else "")
+        if unobserved and not escaped:
+            escaped = ("（観測開始前に始まった推論のため、推論テキストは"
+                       "保持されていません）")
         self._set_text(self.reasoning, escaped)
         timeline = [(stamp, f"{kind}  {row.get('task', '')}  {row.get('reason', '')}") for stamp, kind, row in runtime]
         timeline.extend((stamp, f"状態更新: {_runtime_label(frame.get('inference', {}))} / "

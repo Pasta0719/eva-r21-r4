@@ -119,6 +119,11 @@ class Daily:
         self.worker = None
         self.restart_after = 0.
         self.backup_status = "not_attempted"
+        self.backup_at = None
+        self.backup_failures = 0
+        self.backup_error = None
+        self.loop_errors = {}
+        self._forecast_warmed = False
         if protected_training_inbox is not None and evaluation_inbox is not None:
             raise ValueError("評価用データ受領と学習用データ専用受領は併用できません。")
         self.inbox = None
@@ -221,6 +226,12 @@ class Daily:
                 "activity": store.get("operational", "activity_dispatch", {}).get("decision"),
                 "backup": self.backup_status,
                 "backup_at": getattr(self, "backup_at", None),
+                "backup_failures": getattr(self, "backup_failures", 0),
+                "backup_error": getattr(self, "backup_error", None),
+                "loop_errors": dict(getattr(self, "loop_errors", {})),
+                "recovery_notice": (getattr(store, "recovery_notice", None)
+                                    or store.get("operational", "recovery-notice")),
+                "voice_last": store.get("operational", "voice-last"),
                 "evaluation": {"inbox_enabled": self.inbox is not None,
                     "ingress": store.get("operational", "daily-evaluation-ingress", {})},
                 "self_rewrite_pending": sum(
@@ -242,12 +253,19 @@ class Daily:
                                          for name in self.public_providers} if self.epoch else {}}}
 
     def backup_allowed(self, app):
+        # The storage budget is a growth target, not a reason to stop
+        # backing up forever once the DB passes it. The hard gate is
+        # physical: enough free disk for the copy plus a reserve.
         estimated = app.store.size()
-        archive_cap = app.resources.budget().storage_limit_mib * 1024**2
-        return (app.resources.storage_available() and estimated <= archive_cap
-                and app.resources.telemetry["disk_free_gib"] * 1024**3 > estimated + .15 * 1024**3)
+        return app.resources.telemetry["disk_free_gib"] * 1024**3 > estimated + .15 * 1024**3
 
     def monitor(self, app):
+        try:
+            self._monitor(app)
+        except Exception as exc:
+            self.loop_errors["monitor"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    def _monitor(self, app):
         store = app.store
         def size(path):
             try:
@@ -280,14 +298,20 @@ class Daily:
     def backup(self, app):
         if not self.backup_allowed(app):
             self.backup_status = "budget_wait"
+            self.backup_failures += 1
+            self.backup_error = "disk_free_insufficient_for_backup"
             return
         try:
             app.store.checkpoint()
             app.store.backup()
             self.backup_status = "saved"
             self.backup_at = now()
-        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            self.backup_failures = 0
+            self.backup_error = None
+        except Exception as exc:  # backup failure must never kill the loop
             self.backup_status = type(exc).__name__
+            self.backup_failures += 1
+            self.backup_error = f"{type(exc).__name__}: {exc}"[:300]
 
     def ingest(self, app, state):
         store = app.store
@@ -350,31 +374,71 @@ class Daily:
             if sources:
                 app.activity_sleep.set()
 
+    async def _warm_forecast(self, app):
+        """Prefetch the JMA area table once, only while public lookup is
+        permitted, so the first weather question is not cold. Failure is
+        recorded, never fatal; the dialogue path retries on demand."""
+        def permitted():
+            return bool(self.web_frontend and self.protected_training is None
+                        and not app.closed
+                        and app.store.get("permissions", "web", {}).get("enabled") is True)
+        try:
+            await asyncio.wait_for(self.dialogue_forecast.warm(permitted), timeout=30)
+            self.loop_errors.pop("forecast_warm", None)
+        except Exception as exc:
+            self._forecast_warmed = False
+            self.loop_errors["forecast_warm"] = f"{type(exc).__name__}: {exc}"[:300]
+
     async def run(self, app):
         self.epoch = None
-        publish(self.public / "permission.json", {"epoch": None})
+        try:
+            publish(self.public / "permission.json", {"epoch": None})
+        except Exception as exc:
+            self.loop_errors["permission_publish"] = f"{type(exc).__name__}: {exc}"[:300]
         clock = asyncio.get_running_loop().time
+        failures = 0
         while not app.closed:
-            enabled = (app.settings["background_enabled"]
-                       and app.store.get("permissions", "web", {}).get("enabled") is True)
-            self.permit(enabled)
-            if enabled:
-                if (self.worker is None or self.worker.poll() is not None) and clock() >= self.restart_after:
-                    self.restart_after = clock() + 30
-                    log_path = self.public / "worker.log"
-                    if log_path.exists() and log_path.stat().st_size > 1_500_000:
-                        log_path.replace(log_path.with_suffix(".previous"))
-                    with log_path.open("ab") as log:
-                        self.worker = subprocess.Popen([sys.executable, "-B", "-m", "eva.research.public_lane",
-                            str(self.public), str(os.getpid()), str(psutil.Process().create_time()),
-                            *([self.web_frontend] if self.web_frontend else [])],
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                if app.resources.storage_available():
-                    for name in self.public_providers:
-                        self.ingest(app, read(provider_state(self.public, name)))
-            publish(self.directory / "daily-status.json", self.status(app, "running"))
-            await asyncio.sleep(2)
+            try:
+                enabled = (app.settings["background_enabled"]
+                           and app.store.get("permissions", "web", {}).get("enabled") is True)
+                self.permit(enabled)
+                if enabled and not self._forecast_warmed and self.web_frontend \
+                        and self.protected_training is None:
+                    self._forecast_warmed = True
+                    asyncio.create_task(self._warm_forecast(app))
+                if enabled:
+                    if (self.worker is None or self.worker.poll() is not None) and clock() >= self.restart_after:
+                        self.restart_after = clock() + 30
+                        log_path = self.public / "worker.log"
+                        if log_path.exists() and log_path.stat().st_size > 1_500_000:
+                            log_path.replace(log_path.with_suffix(".previous"))
+                        with log_path.open("ab") as log:
+                            self.worker = subprocess.Popen([sys.executable, "-B", "-m", "eva.research.public_lane",
+                                str(self.public), str(os.getpid()), str(psutil.Process().create_time()),
+                                *([self.web_frontend] if self.web_frontend else [])],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                    if app.resources.storage_available():
+                        for name in self.public_providers:
+                            try:
+                                self.ingest(app, read(provider_state(self.public, name)))
+                            except Exception as exc:
+                                # One provider's bad batch must not stall
+                                # the others or freeze daily-status.
+                                self.loop_errors[f"ingest:{name}"] = f"{type(exc).__name__}: {exc}"[:300]
+                publish(self.directory / "daily-status.json", self.status(app, "running"))
+                failures = 0
+                self.loop_errors.pop("run", None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures += 1
+                self.loop_errors["run"] = f"{type(exc).__name__}: {exc}"[:300]
+                try:
+                    publish(self.directory / "daily-status.json", self.status(app, "running"))
+                except Exception:
+                    pass
+            await asyncio.sleep(2 if failures == 0 else min(30, 2 * failures))
 
     async def material_inbox(self, app):
         from .cognition.independent_material import REQUEST, hold_expired, refresh, rejudge_held, visible_examples
@@ -398,7 +462,11 @@ class Daily:
                     app.store.put("operational", "daily-evaluation-ingress",
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             from .cognition.independent_material import request_page
-            requests, self.request_cursor = request_page(app.store, REQUEST, getattr(self,"request_cursor",""))
+            try:
+                requests, self.request_cursor = request_page(app.store, REQUEST, getattr(self,"request_cursor",""))
+            except Exception as exc:
+                requests = []
+                self.loop_errors["request_page"] = f"{type(exc).__name__}: {exc}"[:300]
             if self.protected_training is not None:
                 try:
                     await self.protected_training.poll(app, self.directory / "evaluation-nominations")
@@ -422,22 +490,53 @@ class Daily:
                                   {"at": now(), "status": "unavailable",
                                    "reason": "evaluation_exposure_incomplete:"
                                              + str(exposure_reason)})
-                publish(self.directory / "evaluation-exposure.json",
-                        exposure or {"status": "incomplete",
-                                     "reason": exposure_reason})
-            if requests:
+                try:
+                    publish(self.directory / "evaluation-exposure.json",
+                            exposure or {"status": "incomplete",
+                                         "reason": exposure_reason})
+                except Exception as exc:
+                    self.loop_errors["exposure_publish"] = f"{type(exc).__name__}: {exc}"[:300]
+            # Always publish, including the empty set: a stale file with
+            # old requests would keep the supply resident working on
+            # requests EVA no longer holds.
+            try:
                 publish(self.directory / "evaluation-requests.json", {"format": "eva-evaluation-requests/1",
                     "requests": requests})
+                self.loop_errors.pop("requests_publish", None)
+            except Exception as exc:
+                self.loop_errors["requests_publish"] = f"{type(exc).__name__}: {exc}"[:300]
             await asyncio.sleep(10)
 
     async def close(self, app):
-        self.permit(False)
-        if self.wire is not None:
-            self.wire.close()
-        if self.worker is not None and self.worker.poll() is None:
-            self.worker.terminate()
+        # Shutdown must be best-effort per step: one failing step (wire,
+        # worker) must not skip the backup or the stopped status, and
+        # must not propagate into the app's close sequence.
+        errors = []
+        def guard(label, fn):
             try:
-                await asyncio.to_thread(self.worker.wait, 5)
-            except subprocess.TimeoutExpired:
-                self.worker.kill()
-                await asyncio.to_thread(self.worker.wait, 5)
+                fn()
+            except Exception as exc:
+                errors.append(f"{label}:{type(exc).__name__}")
+        guard("permit", lambda: self.permit(False))
+        if self.wire is not None:
+            guard("wire", self.wire.close)
+        if self.worker is not None:
+            try:
+                if self.worker.poll() is None:
+                    self.worker.terminate()
+                    try:
+                        await asyncio.to_thread(self.worker.wait, 5)
+                    except subprocess.TimeoutExpired:
+                        self.worker.kill()
+                        await asyncio.to_thread(self.worker.wait, 5)
+            except Exception as exc:
+                errors.append(f"worker:{type(exc).__name__}")
+        guard("backup", lambda: self.backup(app))
+        def stopped():
+            status = self.status(app, "stopped")
+            if errors:
+                status["close_errors"] = errors
+            publish(self.directory / "daily-status.json", status)
+        guard("stopped_status", stopped)
+        if errors:
+            self.loop_errors["close"] = "; ".join(errors)

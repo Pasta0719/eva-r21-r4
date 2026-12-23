@@ -5,10 +5,15 @@
 param(
     [string]$TaskName = 'EVA-Evaluation-Supply',
     [string]$ReviewerTaskName = 'EVA-Evaluation-Reviewer',
+    [string]$SelfRewriteRoot = '',
+    [string]$SelfRewriteTaskName = 'EVA-SelfRewrite-Watch',
     [string]$Root = 'C:\EVA-Eval'
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not [IO.Path]::IsPathRooted($Root)) { $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Root)) }
+if (-not $SelfRewriteRoot) { $SelfRewriteRoot = Join-Path $Root 'self-rewrite' }
+elseif (-not [IO.Path]::IsPathRooted($SelfRewriteRoot)) { $SelfRewriteRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $SelfRewriteRoot)) }
 function Stop-SupplyOrphan {
     param(
         [string]$Root,
@@ -52,8 +57,10 @@ function Stop-SupplyOrphan {
     }
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $holderPid" -ErrorAction SilentlyContinue
     if (-not $proc) { return }
-    if ($proc.CommandLine -notmatch $Pattern) {
-        Write-Output "Lock pid $holderPid is not the $Label process; leaving it alone."
+    if ($proc.CommandLine -notmatch $Pattern -or $proc.CommandLine -notlike "*$Root*") {
+        # Same script name under a different root is a different
+        # deployment; never force-kill it from here.
+        Write-Output "Lock pid $holderPid is not the $Label process for root $Root; leaving it alone."
         return
     }
     Write-Output "Stopping orphaned $Label process $holderPid (started $($proc.CreationDate))."
@@ -66,7 +73,7 @@ function Stop-SupplyOrphan {
         throw "Orphaned $Label process $holderPid is still running."
     }
 }
-foreach ($name in @($TaskName, $ReviewerTaskName)) {
+foreach ($name in @($TaskName, $ReviewerTaskName, $SelfRewriteTaskName)) {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if (-not $task) {
         Write-Output "Scheduled task $name is not registered."
@@ -81,7 +88,12 @@ Stop-SupplyOrphan -Root $Root
 Stop-SupplyOrphan -Root $Root -HolderRelative 'reviewer\review.holder.json' `
     -LockRelative 'reviewer\review.lock' `
     -Pattern 'daily_supply_auto_review\.py' -Label 'auto reviewer'
-foreach ($name in @($TaskName, $ReviewerTaskName)) {
+if (Test-Path -LiteralPath $SelfRewriteRoot -PathType Container) {
+    Stop-SupplyOrphan -Root $SelfRewriteRoot -HolderRelative 'auto.lock' `
+        -LockRelative 'auto.lock' `
+        -Pattern 'self_rewrite_operator\.py' -Label 'self-rewrite watch'
+}
+foreach ($name in @($TaskName, $ReviewerTaskName, $SelfRewriteTaskName)) {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if ($task) {
         $task | Select-Object TaskName, State | Format-List

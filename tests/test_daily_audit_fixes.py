@@ -161,6 +161,9 @@ def test_daily_p0_native_request_import_resume_and_evaluation(tmp_path):
                 if choice == "prepare_learning":
                     answer["learning_task"] = TASK
                 citation_fixture(packet, answer, ref)
+                if packet.get("budget_phase") == "select":
+                    # Split budget protocol: selection is action-only.
+                    answer = {"action": choice}
             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answer, ensure_ascii=False)},
                                                           "finish_reason": "stop"}]})
 
@@ -276,8 +279,11 @@ def test_signed_research_a_b_matched_and_c_after_reopen(tmp_path):
         identity = None
 
         for phase in ("alpha", "beta", "followup"):
+            # Canonical numeric kind: free wording here would map to the
+            # general claims family (texts), and the custodian's numeric
+            # material could never bind to that request.
             spec = {"dataset": f"river-{phase}", "context": "観測装置の独立校正",
-                    "criterion": "観測値の一致", "input_type": "num", "output_type": "num"}
+                    "criterion": "二乗", "input_type": "num", "output_type": "num"}
             task = {k: spec[k] for k in ("dataset", "criterion", "input_type", "output_type")} | {
                 "operation": "観測値の変換を検証する", "collection": "異なる観測から独立評価を確保する"}
             def llm(request):
@@ -297,7 +303,7 @@ def test_signed_research_a_b_matched_and_c_after_reopen(tmp_path):
                     ref = next((r for r in packet["sources"] if f"calibration {phase}" in source_text(r)), {})
                     if phase == "followup":
                         ref = next((r for r in packet["sources"] if "sample" in source_text(r)), {})
-                    used = any(r.get("kind") == "measured_result" for r in packet["recent_outcomes"])
+                    used = any(r.get("kind") == "measured_result" for r in packet.get("recent_outcomes", []))
                     action = ("calculate" if ref and phase == "followup" and "calculate" in menu and not used else
                               "learn" if ref and phase != "followup" and "learn" in menu else
                               "prepare_learning" if ref and phase != "followup" and "prepare_learning" in menu else "wait")
@@ -309,6 +315,8 @@ def test_signed_research_a_b_matched_and_c_after_reopen(tmp_path):
                     if action == "prepare_learning":
                         result["learning_task"] = task
                     citation_fixture(packet, result, ref)
+                    if packet.get("budget_phase") == "select":
+                        result = {"action": action}
                 return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result, ensure_ascii=False)},
                                                               "finish_reason": "stop"}]})
 

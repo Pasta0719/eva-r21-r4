@@ -56,6 +56,7 @@ class Store:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local_experience = ContextVar('local_experience', default=False)
+        self.recovery_notice = None
         recovered = self._open()
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS identity (
@@ -78,8 +79,17 @@ class Store:
         self._initialize_genome_pointer_epoch()
         self._initialize()
         if recovered:
+            notice = self.recovery_notice or {}
             self.episode("recovery", "整合性検査に失敗したデータベースを検証済みの控えから復旧しました",
-                         {"damaged_copy": recovered, "restored": str(self.backup_path)})
+                         {"damaged_copy": recovered, "restored": notice.get("restored_from"),
+                          "reason": notice.get("reason"), "disabled": notice.get("disabled", [])})
+            # Surface WHY things were disabled after recovery (web/sensors/
+            # backends/devices need re-permission) instead of leaving the
+            # owner to guess from silently-off switches.
+            try:
+                self.put("operational", "recovery-notice", {**notice, "at": now()})
+            except Exception:
+                pass
 
     @property
     def backup_path(self):
@@ -103,56 +113,149 @@ class Store:
             connection.close()
             raise
 
+    @property
+    def _backup_candidates(self):
+        return [self.backup_path,
+                self.backup_path.with_name(self.backup_path.name + ".1")]
+
+    @staticmethod
+    def _logical_damage(connection):
+        """Damage quick_check cannot see: missing identity/genome, a
+        rewritten principle, or data tables with no identity at all.
+        A truly empty fresh database is not damage."""
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "identity" not in tables:
+            for table in TABLES & tables:
+                if connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    return "identity_table_missing_with_data"
+            return None
+        row = connection.execute(
+            "SELECT id,principle,current_genome FROM identity WHERE singleton=1").fetchone()
+        if row is None:
+            for table in TABLES & tables:
+                if connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    return "identity_missing_with_data"
+            return None
+        identity_id, principle, genome_id = row[0], row[1], row[2]
+        if not identity_id or not genome_id:
+            return "identity_incomplete"
+        if principle != PRINCIPLE:
+            return "principle_mismatch"
+        if "genomes" not in tables:
+            return "genome_table_missing"
+        genome_row = connection.execute(
+            "SELECT body FROM genomes WHERE id=?", (genome_id,)).fetchone()
+        if genome_row is None:
+            return "genome_missing"
+        try:
+            genome = json.loads(genome_row[0])
+            if (not isinstance(genome, dict) or genome.get("genome_id") != genome_id
+                    or digest({k: v for k, v in genome.items() if k != "genome_id"}) != genome_id):
+                return "genome_integrity"
+        except (TypeError, ValueError):
+            return "genome_unreadable"
+        return None
+
+    def _prune_damaged_copies(self, keep=3):
+        """Damaged copies are evidence, not an unbounded archive."""
+        try:
+            copies = sorted(
+                (item for item in self.path.parent.glob(self.path.name + ".damaged-*")
+                 if not item.name.endswith(("-wal", "-shm"))),
+                key=lambda item: item.stat().st_mtime, reverse=True)
+        except OSError:
+            return
+        for stale in copies[keep:]:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    Path(str(stale) + suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _open(self):
         marker = self.path.with_name(self.path.name + ".recovery-required")
-        if not marker.exists():
+        candidates = [c for c in self._backup_candidates if c.is_file()]
+        # eva.db alone deleted while a backup survives must restore the
+        # same individual, never silently birth a new one that then
+        # overwrites the old backup.
+        primary_missing_with_backup = not self.path.exists() and bool(candidates)
+        damage = None
+        if not marker.exists() and not primary_missing_with_backup:
             try:
-                self.db = self._connect()
-                return None
+                connection = self._connect()
+                damage = self._logical_damage(connection)
+                if damage is None:
+                    self.db = connection
+                    return None
+                connection.close()
+                if not candidates:
+                    raise sqlite3.DatabaseError(
+                        f"EVA データベースの論理整合性検査に失敗しました（{damage}）。"
+                        "検証済みバックアップがないため復旧できません")
             except sqlite3.DatabaseError as exc:
                 if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
                     raise
-                if not self.backup_path.is_file():
+                if not candidates:
                     raise
-        if not self.backup_path.is_file():
+                damage = damage or type(exc).__name__
+        if not candidates:
             raise sqlite3.DatabaseError("検証済みバックアップがなく、復旧を続行できません")
-        prefix = self.path.with_name(f"{self.path.name}.damaged-{uid()}")
-        with NamedTemporaryFile(dir=self.path.parent, prefix=".eva-verified-recovery-",
-                                suffix=".sqlite", delete=False) as fp:
-            staged = Path(fp.name)
-        try:
-            self._prepare_recovery(staged)
-            # If interrupted after moving WAL/SHM, next startup must NOT
-            # accept the pre-WAL primary even if its quick_check succeeds.
-            # The marker lives outside SQLite's backup and remains until the
-            # sealed copy is installed and reopened successfully.
-            if not marker.exists():
-                with marker.open("xb") as f:
-                    f.write(b"EVA SQLite recovery in progress\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-                self._sync_recovery_directory()
-            if self.path.exists():
-                shutil.copyfile(self.path, prefix)
-            for suffix in ("-wal", "-shm"):
-                part = Path(str(self.path) + suffix)
-                if part.exists():
-                    part.replace(Path(str(prefix) + suffix))
-            # Windows requires a write-capable handle to flush the verified copy.
-            with staged.open("r+b") as f:
-                os.fsync(f.fileno())
-            staged.replace(self.path)
-            self._sync_recovery_directory()
-            checked = self._connect()
+        if primary_missing_with_backup:
+            damage = "primary_missing"
+        # Try the newest backup first, then the previous generation: one
+        # corrupt latest backup must not make the profile unstartable
+        # while .1 is intact.
+        errors = []
+        for candidate in candidates:
+            prefix = self.path.with_name(f"{self.path.name}.damaged-{uid()}")
+            with NamedTemporaryFile(dir=self.path.parent, prefix=".eva-verified-recovery-",
+                                    suffix=".sqlite", delete=False) as fp:
+                staged = Path(fp.name)
             try:
-                marker.unlink()
-            except BaseException:
-                checked.close()
-                raise
-            self.db = checked
-            return str(prefix)
-        finally:
-            staged.unlink(missing_ok=True)
+                disabled = self._prepare_recovery(staged, candidate)
+                if not marker.exists():
+                    with marker.open("xb") as f:
+                        f.write(b"EVA SQLite recovery in progress\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                    self._sync_recovery_directory()
+                if self.path.exists():
+                    shutil.copyfile(self.path, prefix)
+                for suffix in ("-wal", "-shm"):
+                    part = Path(str(self.path) + suffix)
+                    if part.exists():
+                        part.replace(Path(str(prefix) + suffix))
+                with staged.open("r+b") as f:
+                    os.fsync(f.fileno())
+                staged.replace(self.path)
+                self._sync_recovery_directory()
+                checked = self._connect()
+                try:
+                    if self._logical_damage(checked) is not None:
+                        raise sqlite3.DatabaseError("復旧後の論理整合性検査に失敗しました")
+                    marker.unlink()
+                except BaseException:
+                    checked.close()
+                    raise
+                self.db = checked
+                self.recovery_notice = {
+                    "reason": damage or "recovery_marker",
+                    "restored_from": str(candidate),
+                    "damaged_copy": str(prefix) if prefix.exists() else None,
+                    "disabled": disabled,
+                    "message": ("バックアップから復旧しました。Web調査・センサー・外部推論接続・"
+                                "登録端末は安全のため無効化されています。再度許可してください。"),
+                }
+                self._prune_damaged_copies()
+                return str(prefix)
+            except (sqlite3.DatabaseError, OSError, ValueError) as exc:
+                errors.append(f"{candidate.name}: {type(exc).__name__}: {exc}")
+                continue
+            finally:
+                staged.unlink(missing_ok=True)
+        raise sqlite3.DatabaseError(
+            "検証済みバックアップから復旧できませんでした（" + "; ".join(errors) + "）")
 
     def _sync_recovery_directory(self):
         # Windows atomic rename semantics are available but a directory
@@ -166,18 +269,23 @@ class Store:
         finally:
             os.close(fd)
 
-    def _prepare_recovery(self, staged):
-        source = sqlite3.connect(self.backup_path.as_uri() + "?mode=ro", uri=True)
+    def _prepare_recovery(self, staged, source_path=None):
+        source_path = source_path or self.backup_path
+        source = sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)
         try:
             self._verify(source)
+            damage = self._logical_damage(source)
+            if damage is not None:
+                raise sqlite3.DatabaseError(f"バックアップの論理整合性検査に失敗しました（{damage}）")
             if not source.execute("SELECT id FROM identity WHERE singleton=1").fetchone():
                 raise sqlite3.DatabaseError("バックアップの自己識別子がありません")
             restored = sqlite3.connect(staged)
             try:
                 source.backup(restored)
                 restored.execute("PRAGMA journal_mode=DELETE")
-                self._disarm_restored_live_authority(restored)
+                disabled = self._disarm_restored_live_authority(restored)
                 self._verify(restored)
+                return disabled
             finally:
                 restored.close()
         finally:
@@ -188,6 +296,8 @@ class Store:
         # A backup can retain owner choices about devices/folders, but cannot
         # attest that the owner still permits new monitoring or live Web work.
         # Historic observations and unrelated settings remain as archived.
+        disabled = ["web", "sensors", "external_backends", "devices",
+                    "local_file_policy", "method_custody"]
         tables = {row[0] for row in restored.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
             "('permissions','operational','intelligence_backends','devices')")}
@@ -322,24 +432,48 @@ class Store:
                     if type(revision) is int and revision >= 0:
                         restored.execute("INSERT OR REPLACE INTO operational VALUES (?,?,?)",
                                          (key, canonical({"revision": revision + 1}), now()))
+        return disabled
 
     def checkpoint(self):
         self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
     def backup(self):
-        draft = self.backup_path.with_suffix(".backup.tmp")
-        destination = sqlite3.connect(draft)
+        # Unique draft + verify + fsync, then rotate by copy-then-replace
+        # so there is never a window with no intact backup: the current
+        # backup stays in place until the new one is ready to replace it,
+        # and the previous generation is preserved as .1 first.
+        with NamedTemporaryFile(dir=self.path.parent, prefix=".eva-backup-",
+                                suffix=".tmp", delete=False) as fp:
+            draft = Path(fp.name)
         try:
-            self.db.backup(destination)
-            self._verify(destination)
+            destination = sqlite3.connect(draft)
+            try:
+                self.db.backup(destination)
+                self._verify(destination)
+                damage = self._logical_damage(destination)
+                if damage is not None:
+                    raise sqlite3.DatabaseError(
+                        f"バックアップ対象の論理整合性検査に失敗しました（{damage}）")
+            finally:
+                destination.close()
+            with draft.open("r+b") as f:
+                os.fsync(f.fileno())
+            previous = self.backup_path.with_name(self.backup_path.name + ".1")
+            if self.backup_path.is_file():
+                with NamedTemporaryFile(dir=self.path.parent, prefix=".eva-backup-prev-",
+                                        suffix=".tmp", delete=False) as fp:
+                    previous_draft = Path(fp.name)
+                try:
+                    shutil.copyfile(self.backup_path, previous_draft)
+                    with previous_draft.open("r+b") as f:
+                        os.fsync(f.fileno())
+                    previous_draft.replace(previous)
+                finally:
+                    previous_draft.unlink(missing_ok=True)
+            draft.replace(self.backup_path)
+            self._sync_recovery_directory()
         finally:
-            destination.close()
-        # Keep the previous generation too: a logically damaged DB that
-        # passes integrity checks must not overwrite the only good copy.
-        previous = self.backup_path.with_name(self.backup_path.name + ".1")
-        if self.backup_path.is_file():
-            self.backup_path.replace(previous)
-        draft.replace(self.backup_path)
+            draft.unlink(missing_ok=True)
 
     @contextmanager
     def transaction(self):

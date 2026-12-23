@@ -25,7 +25,7 @@ import time
 from daily_evaluation_supply import (
     ChangeLogger, InstanceLock, acquire_or_takeover, code_stamp,
     holder_path, read_holder, read_takeover, should_yield,
-    takeover_path)
+    takeover_path, watch_stamp)
 from daily_supply_review import auto_review_once
 
 
@@ -39,9 +39,8 @@ def reviewer_stamp():
     try:
         import eva.cognition as cognition
         package = Path(cognition.__file__).resolve().parent
-        paths += sorted(package.glob("criterion_*.py"))
-        paths += [package / "daily_wire_exposure.py",
-                  package / "independent_material.py"]
+        paths += sorted(package.glob("*.py"))
+        paths += sorted((package.parent / "learning").glob("*.py"))
     except Exception:
         pass
     return code_stamp(paths)
@@ -93,6 +92,8 @@ def main(argv=None):
     logger = ChangeLogger(
         emit=None if args.watch else
         (lambda line: print(line, file=sys.stderr, flush=True)))
+    last_stamp = None
+    last_run = 0.0
     try:
         while True:
             if args.watch and should_yield(
@@ -104,6 +105,17 @@ def main(argv=None):
                 except OSError:
                     pass
                 raise SystemExit(3)
+            stamp_now = watch_stamp(
+                [profile / "evaluation-requests.json",
+                 profile / "evaluation-exposure.json",
+                 root / "reviewer" / "auto-review-standing.json"],
+                [root / "reviewer" / "drafts"])
+            if args.watch and stamp_now == last_stamp \
+                    and time.time() - last_run < args.interval:
+                time.sleep(min(2.0, args.interval))
+                continue
+            last_stamp = stamp_now
+            last_run = time.time()
             try:
                 result = auto_review_once(root, profile)
             except Exception as exc:
@@ -119,7 +131,7 @@ def main(argv=None):
                           flush=True)
             if not args.watch:
                 return 0
-            time.sleep(args.interval)
+            time.sleep(min(2.0, args.interval))
     finally:
         lock.release()
 

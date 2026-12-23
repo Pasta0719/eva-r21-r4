@@ -338,6 +338,25 @@ def _recorded_public_research(app, query):
                     return f"最近の公開資料で確認できるのは「{title}」です。そこから先の進捗までは、この記録では分かりません。"
     return "最近の公開調査の記録は見つかりませんでした。"
 
+_REJECTION_REASONS={
+    "unknown_citation":"根拠の引用先が特定できませんでした",
+    "ambiguous_citation":"根拠の引用先が複数に分かれました",
+    "missing_public_source_citation":"公開資料の引用が漏れました",
+    "missing_observation_citation":"観測資料の引用が漏れました",
+    "missing_self_citation":"自己状態の引用が漏れました",
+    "language":"日本語の回答にまとめられませんでした",
+    "unpublished_draft":"下書きの混入を除けませんでした",
+    "unpublished_spoken_prose":"話し言葉の形にまとめられませんでした",
+    "unintroduced_address":"確認できない名前の呼びかけが混ざりました",
+    "no_substantive_source":"実質的な根拠を引用できませんでした",
+    "empty_or_schema":"回答の形式が整いませんでした",
+}
+
+def _rejection_reason(failure):
+    codes=[code for code in str(failure).split(",") if code]
+    reasons=[_REJECTION_REASONS[code] for code in codes if code in _REJECTION_REASONS]
+    return "、".join(dict.fromkeys(reasons))
+
 async def _synthesize_content(app, bundle, turn_id, trace):
     spoken = getattr(app, "daily", None) is not None and not detailed_reply(bundle.query)
     substantive=[r for r in bundle.rows if r["provider"] in
@@ -445,51 +464,61 @@ async def _synthesize_content(app, bundle, turn_id, trace):
     if options:
         try:
             request, staged = await stage_inputs(app,request,packet,required,options,trace,stage_budget)
-            async with asyncio.timeout(deadline):
-                result,model=await app.router.generate(request)
-            visible=feedback.get("evidence_ids")
-            if "cognition_session" in bundle.scopes:
-                trace.stage("retrieval","linked_session_evidence_sent",supplied_evidence=sorted(visible or []))
-            if visible is not None:
-                slots=[r for r in slots if r["id"] in visible]
-            supplied={linked[r["id"]] for r in slots if r["id"] in linked}
-            latest=(app.store.self_state().get("genome",{}).get("generation")
-                    if bundle.self_state and bundle.self_state.get("status")=="ok" else None)
-            selected, exclusions=evaluate_candidate(bundle,slots,result,current_generation=latest)
-            failure="unbound_or_incomplete_citations"
-            if getattr(app, "daily", None) is not None and not exclusions:
-                summary_text = result["summary"]
-                if not spoken_final.draft_free(summary_text):
-                    exclusions=["unpublished_draft"]
-                elif spoken:
-                    reference = " ".join([bundle.query, *(str(row["text"]) for row in selected)])
-                    if not spoken_final.final_text(summary_text, reference):
-                        exclusions=["unpublished_spoken_prose"]
-                    elif spoken_final.has_unintroduced_address(summary_text, bundle.query):
-                        exclusions=["unintroduced_address"]
-            if not exclusions:
-                ids=[r["id"] for r in selected]
-                sources={r["provider"] for r in selected}
-                trace.stage("reasoning","validated_local_candidate",citation_validation=True,
-                            input_excerpt_count=len(slots), selected_providers=sorted(sources), model=model)
-                bundle.provenance["citations"]=ids
-                experiences.receipt(app.store,turn_id,"dialogue",recall,supplied=supplied,
-                                    cited={linked[x] for x in ids if x in linked},mode="validated_model_answer")
-                labels=list(dict.fromkeys(r["label"] for r in selected if r["label"]))
-                scope=""
-                if sources & {"code","behavior","document"}:
-                    scope=bundle.meta.get("lead","保存した観測からの説明です。実行結果を示すものではありません。")+"\n"
-                gaps="\n確認できなかった点： "+" / ".join(bundle.issues[:2]) if bundle.issues else ""
-                if visible is not None and len(visible)<len(packet["evidence"]):
-                    gaps+="\n入力枠に収めるため、追加の根拠候補の一部は最終回答に使用していません。"
-                summary=strip_exact_question_prefix(bundle.query,result["summary"])
-                if spoken:
-                    # Keep the required scope distinction without report headers.
-                    context_note = ("資料から分かる範囲の話で、動かして確かめたわけではありません。"
-                                    if scope else "")
-                    return context_note + localized_reply(summary),model
-                return scope+localized_reply(summary)+("\n根拠："+ "、".join(labels) if labels else "")+gaps,model
-            trace.stage("reasoning","candidate_rejected",candidate_rejection_codes=exclusions)
+            exclusions=[]
+            for attempt in range(2):
+                async with asyncio.timeout(deadline):
+                    result,model=await app.router.generate(request)
+                visible=feedback.get("evidence_ids")
+                if "cognition_session" in bundle.scopes:
+                    trace.stage("retrieval","linked_session_evidence_sent",supplied_evidence=sorted(visible or []))
+                if visible is not None:
+                    slots=[r for r in slots if r["id"] in visible]
+                supplied={linked[r["id"]] for r in slots if r["id"] in linked}
+                latest=(app.store.self_state().get("genome",{}).get("generation")
+                        if bundle.self_state and bundle.self_state.get("status")=="ok" else None)
+                selected, exclusions=evaluate_candidate(bundle,slots,result,current_generation=latest)
+                failure="unbound_or_incomplete_citations"
+                if getattr(app, "daily", None) is not None and not exclusions:
+                    summary_text = result["summary"]
+                    if not spoken_final.draft_free(summary_text):
+                        exclusions=["unpublished_draft"]
+                    elif spoken:
+                        reference = " ".join([bundle.query, *(str(row["text"]) for row in selected)])
+                        if not spoken_final.final_text(summary_text, reference):
+                            exclusions=["unpublished_spoken_prose"]
+                        elif spoken_final.has_unintroduced_address(summary_text, bundle.query):
+                            exclusions=["unintroduced_address"]
+                if not exclusions:
+                    ids=[r["id"] for r in selected]
+                    sources={r["provider"] for r in selected}
+                    trace.stage("reasoning","validated_local_candidate",citation_validation=True,
+                                input_excerpt_count=len(slots), selected_providers=sorted(sources), model=model)
+                    bundle.provenance["citations"]=ids
+                    experiences.receipt(app.store,turn_id,"dialogue",recall,supplied=supplied,
+                                        cited={linked[x] for x in ids if x in linked},mode="validated_model_answer")
+                    labels=list(dict.fromkeys(r["label"] for r in selected if r["label"]))
+                    scope=""
+                    if sources & {"code","behavior","document"}:
+                        scope=bundle.meta.get("lead","保存した観測からの説明です。実行結果を示すものではありません。")+"\n"
+                    gaps="\n確認できなかった点： "+" / ".join(bundle.issues[:2]) if bundle.issues else ""
+                    if visible is not None and len(visible)<len(packet["evidence"]):
+                        gaps+="\n入力枠に収めるため、追加の根拠候補の一部は最終回答に使用していません。"
+                    summary=strip_exact_question_prefix(bundle.query,result["summary"])
+                    if spoken:
+                        # Keep the required scope distinction without report headers.
+                        context_note = ("資料から分かる範囲の話で、動かして確かめたわけではありません。"
+                                        if scope else "")
+                        return context_note + localized_reply(summary),model
+                    return scope+localized_reply(summary)+("\n根拠："+ "、".join(labels) if labels else "")+gaps,model
+                trace.stage("reasoning","candidate_rejected",candidate_rejection_codes=exclusions)
+                failure=",".join(exclusions)
+                if attempt == 0:
+                    request=replace(request,diagnostics=[],messages=[
+                        {"role":"system","content":request.messages[0]["content"]+
+                         "\n前回の回答案は検証で落ちました（理由コード: "+failure+"）。"
+                         "根拠IDはevidenceにあるものだけを使い、必要な根拠を漏らさず引用し、"
+                         "根拠にない名前・数字・実行結果を足さず、日本語の最終回答だけを返してください。"},
+                        *request.messages[1:]])
         except (InferenceUnavailable,TimeoutError,ValueError,TypeError) as e:
             last=request.diagnostics[-1] if request.diagnostics else {}
             failure=last.get("error") or type(e).__name__
@@ -509,7 +538,9 @@ async def _synthesize_content(app, bundle, turn_id, trace):
         if recall:
             experiences.receipt(app.store,turn_id,"dialogue",recall,supplied=supplied,
                                 cited=set(),mode="spoken_fallback_no_claim")
-        return "関連する記録はありますが、いまはそれをもとに確かなことは言えません。","observation_status"
+        reason=_rejection_reason(failure)
+        return ("関連する記録はありますが、いまはそれをもとに確かなことは言えません。"
+                + (f"（{reason}）" if reason else "")),"observation_status"
     # Explicit notice: these are observations that can be supplied without a
     # reliable synthesis, not a fabricated model answer or runtime statement.
     notes=[]
@@ -521,6 +552,8 @@ async def _synthesize_content(app, bundle, turn_id, trace):
                             cited={r["id"] for r in recall[:3]},mode="record_excerpt_fallback")
         notes.insert(0,"モデルの説明は採用せず、該当する保存記録を示します。")
     fallback=[*dict.fromkeys([*notes,*bundle.fallback,*bundle.issues])]
+    if reason:=_rejection_reason(failure):
+        fallback.insert(0,f"モデルの説明を採用できなかった理由：{reason}。")
     if any(r["provider"]=="behavior" for r in bundle.rows):
         # Ordinary workflow questions need the verified answer first, not an
         # exhaustive call graph when the model did not produce reliable prose.

@@ -21,8 +21,8 @@ emergency stop for the whole capability, not a per-item approval.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
-import ipaddress
 import os
 import re
 import shutil
@@ -30,6 +30,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -51,6 +52,9 @@ class Effect(Enum):
     APP_LAUNCH_ALLOWLISTED = "app.launch_allowlisted"
     APP_LAUNCH = "app.launch"
     CLIPBOARD_WRITE = "clipboard.write"
+    CLIPBOARD_READ = "clipboard.read"
+    LOCAL_FILE_READ = "local.file_read"
+    LOCAL_DIR_LIST = "local.dir_list"
     LOCAL_FILE_CREATE = "local.file_create"
     LOCAL_FILE_WRITE = "local.file_write"
     LOCAL_FILE_DELETE = "local.file_delete"
@@ -144,6 +148,20 @@ CAPABILITY_CONTRACTS = {
         "place plain text on the clipboard, overwriting the current "
         "copy buffer",
         {"owner_copy_buffer_overwritten": 1.0}, _NO_APPROVAL),
+    "pc.read_file": _contract(
+        "pc.read_file", {Effect.LOCAL_FILE_READ},
+        "read a bounded slice of one text file back to EVA (path, "
+        "optional offset/max_chars); credential files are refused",
+        {"disk_bytes": 0.0}, _NO_APPROVAL),
+    "pc.list_dir": _contract(
+        "pc.list_dir", {Effect.LOCAL_DIR_LIST},
+        "list one directory's entries back to EVA; credential "
+        "directories are refused and credential entries omitted",
+        {"disk_bytes": 0.0}, _NO_APPROVAL),
+    "pc.clipboard_read": _contract(
+        "pc.clipboard_read", {Effect.CLIPBOARD_READ},
+        "read the current clipboard text back to EVA",
+        {"disk_bytes": 0.0}, _NO_APPROVAL),
     "pc.create_file": _contract(
         "pc.create_file", {Effect.LOCAL_FILE_WRITE},
         "write a file at the proposed path (bare names go to the output "
@@ -161,8 +179,9 @@ CAPABILITY_CONTRACTS = {
         {"disk_bytes": 0.0}, _NO_APPROVAL),
     "pc.external_write": _contract(
         "pc.external_write", {Effect.EXTERNAL_WRITE},
-        "send an HTTP write (POST/PUT/PATCH/DELETE) to a public URL "
-        "without credentials or cookies",
+        "send an HTTP write (POST/PUT/PATCH/DELETE) to any URL "
+        "(including localhost/LAN) without credentials or cookies; "
+        "a 401/403 response is the login step and stops there",
         {"external_requests_min": 1.0}, _NO_APPROVAL),
     "pc.purchase": _contract(
         "pc.purchase", {Effect.PURCHASE, Effect.EXTERNAL_WRITE},
@@ -184,6 +203,13 @@ DEFAULT_APP_COMMANDS: Mapping[str, tuple[str, ...]] = {
 MAX_CLIPBOARD_CHARS = 100000
 MAX_CREATE_BYTES = 16_000_000
 MAX_EXTERNAL_BODY_BYTES = 1_000_000
+# Read-back bounds: one slice per call, EVA pages with offset.
+MAX_READ_CHARS = 20000
+DEFAULT_READ_CHARS = 8000
+MAX_READ_BYTES = 2_000_000
+MAX_LIST_ENTRIES = 200
+EXTERNAL_TIMEOUT_SECONDS = 20
+DNS_TIMEOUT_SECONDS = 5
 # Credential territory: never revealed, opened, written, or deleted.
 _FORBIDDEN_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".azure",
                                  "credentials", ".password-store"})
@@ -264,6 +290,25 @@ class CreateFileRequest:
 
 
 @dataclass(frozen=True)
+class ReadFileRequest:
+    path: str
+    offset: int = 0
+    max_chars: int = DEFAULT_READ_CHARS
+    declared_effects: Optional[frozenset[Effect]] = None
+
+
+@dataclass(frozen=True)
+class ListDirRequest:
+    path: str = ""
+    declared_effects: Optional[frozenset[Effect]] = None
+
+
+@dataclass(frozen=True)
+class ClipboardReadRequest:
+    declared_effects: Optional[frozenset[Effect]] = None
+
+
+@dataclass(frozen=True)
 class ExternalWriteRequest:
     url: str
     method: str = "POST"
@@ -282,6 +327,11 @@ class Receipt:
     argv: tuple[str, ...] = ()
     capability: str = "pc.present_search"
     detail: str = ""
+    # Read-back payload (read_file / list_dir / clipboard_read) and a
+    # machine-readable failure description (exception type / errno /
+    # HTTP status) so EVA can tell *why* something failed, not just that.
+    content: str = ""
+    error: str = ""
 
 
 def required_effects(request: PresentSearchRequest) -> frozenset[Effect]:
@@ -382,6 +432,51 @@ def write_clipboard_text(text: str) -> None:
         user32.CloseClipboard()
 
 
+def read_clipboard_text() -> str:
+    if not sys.platform.startswith("win"):
+        raise OSError("clipboard_reader_unavailable")
+    import ctypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if not user32.OpenClipboard(None):
+        raise OSError("clipboard_open_failed")
+    try:
+        handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not handle:
+            return ""
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            raise OSError("clipboard_lock_failed")
+        try:
+            return ctypes.wstring_at(locked)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def failure_detail(exc: BaseException) -> str:
+    """Exception type + errno + message, bounded.  This is what EVA
+    sees on failure; a bare 'launcher_error' taught it nothing."""
+    parts = [type(exc).__name__]
+    errno_value = getattr(exc, "errno", None)
+    if errno_value is not None:
+        parts.append(f"errno={errno_value}")
+    message = str(getattr(exc, "strerror", None) or exc).strip()
+    if message:
+        parts.append(message[:200])
+    return ":".join(parts)
+
+
+class ExternalHttpError(Exception):
+    """An HTTP response that is not success, carrying its status."""
+
+    def __init__(self, status: int, body: str = ""):
+        super().__init__(f"http_{status}")
+        self.status = status
+        self.body = body[:500]
+
+
 def _credential_path(path: Path) -> bool:
     parts = {part.lower() for part in path.parts}
     return bool(parts & _FORBIDDEN_SEGMENTS) or bool(
@@ -400,29 +495,55 @@ def _validate_external_url(url):
     return parts, None
 
 
-def _default_external_writer(request: ExternalWriteRequest) -> str:
-    """Real HTTP write without credentials/cookies, public hosts only.
+def _resolve_host(hostname, port, timeout=DNS_TIMEOUT_SECONDS):
+    """DNS with a deadline: getaddrinfo itself has none, and a hung
+    resolver must not stall the cognition loop."""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(socket.getaddrinfo, hostname, port,
+                             type=socket.SOCK_STREAM)
+        return future.result(timeout=timeout)
+    finally:
+        # Never wait on a hung resolver: the deadline must be real.
+        pool.shutdown(wait=False, cancel_futures=True)
 
-    Resolving to a non-public address is refused: reaching local/LAN
-    services is login/security territory, not ordinary external write.
+
+def _default_external_writer(request: ExternalWriteRequest) -> str:
+    """Real HTTP write without credentials/cookies.
+
+    Localhost/LAN destinations without credentials are ordinary PC
+    operation, not login territory; only credential-carrying URLs are
+    refused (in _validate_external_url) and a 401/403 response stops
+    at the login step.  DNS resolution is deadline-bounded.
     """
     parts, reason = _validate_external_url(request.url)
     if reason:
         raise ValueError(reason)
-    records = socket.getaddrinfo(parts.hostname, parts.port or
-                                 (443 if parts.scheme == "https" else 80),
-                                 type=socket.SOCK_STREAM)
-    if not records or any(
-            not ipaddress.ip_address(item[4][0]).is_global
-            for item in records):
-        raise ValueError("non_public_destination_refused")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        records = _resolve_host(parts.hostname, port)
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError(
+            f"dns_timeout:{parts.hostname}:{DNS_TIMEOUT_SECONDS}s") from None
+    if not records:
+        raise OSError(f"dns_no_records:{parts.hostname}")
     data = request.body.encode("utf-8") if request.body else None
     http_request = urllib.request.Request(
         request.url.strip(), data=data, method=request.method.upper(),
         headers={"Content-Type": request.content_type,
                  "User-Agent": "EVA-Local/1.2"})
-    with urllib.request.urlopen(http_request, timeout=20) as response:
-        return f"http_{response.status}"
+    try:
+        with urllib.request.urlopen(
+                http_request, timeout=EXTERNAL_TIMEOUT_SECONDS) as response:
+            body = response.read(500).decode("utf-8", "replace")
+            return f"http_{response.status}" + (
+                f" {body}" if body.strip() else "")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(500).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        raise ExternalHttpError(exc.code, body) from None
 
 
 class Broker:
@@ -438,6 +559,7 @@ class Broker:
                  output_dir: Optional[str] = None,
                  app_commands: Mapping[str, Sequence[str]] = DEFAULT_APP_COMMANDS,
                  clipboard_writer: Optional[Callable[[str], None]] = None,
+                 clipboard_reader: Optional[Callable[[], str]] = None,
                  revealer: Optional[Callable[[str], None]] = None,
                  opener: Optional[Callable[[str], None]] = None,
                  external_writer: Optional[Callable[[ExternalWriteRequest], str]] = None) -> None:
@@ -457,6 +579,7 @@ class Broker:
         self._app_commands = {k: tuple(v) for k, v in app_commands.items()
                               if v and all(isinstance(a, str) and a for a in v)}
         self._clipboard_writer = clipboard_writer or write_clipboard_text
+        self._clipboard_reader = clipboard_reader or read_clipboard_text
         self._revealer = revealer or _default_revealer(launcher)
         self._opener = opener or _default_opener(launcher)
         self._external_writer = external_writer or _default_external_writer
@@ -482,9 +605,18 @@ class Broker:
         return self._grant.epoch if self._grant else None
 
     def roots(self) -> tuple[str, ...]:
+        """Reference roots the host configured.  These are presentation
+        anchors, not a restriction: absolute paths anywhere except
+        credential/principle territory are accepted, and relative
+        paths resolve against relative_base()."""
         raw = self._allowed_roots() if callable(self._allowed_roots) \
             else self._allowed_roots
         return tuple(str(r) for r in (raw or ()) if str(r))
+
+    def relative_base(self) -> str:
+        """The directory relative paths are resolved against."""
+        return str(Path(self._output_dir).resolve()) if self._output_dir \
+            else str(Path.cwd())
 
     def available_capabilities(self) -> tuple[str, ...]:
         if self._stopped:
@@ -498,7 +630,7 @@ class Broker:
     def _refuse(self, capability_id, reason, detail=""):
         self._emit_generic(capability_id, "refused", reason, detail)
         return Receipt("refused", reason, capability=capability_id,
-                       detail=detail)
+                       detail=detail, error=detail)
 
     def _emit_generic(self, capability_id, status, reason, subject=""):
         self._log({
@@ -521,22 +653,37 @@ class Broker:
         try:
             path = Path(raw.strip()).expanduser()
             if not path.is_absolute():
-                base = Path(self._output_dir) if self._output_dir else Path.cwd()
-                path = base / path
+                path = Path(self.relative_base()) / path
             return path.resolve(strict=must_exist)
         except (OSError, RuntimeError, ValueError):
             return None
+
+    def _attempted(self, raw) -> str:
+        """Where a path proposal actually pointed, for failure detail."""
+        if not isinstance(raw, str) or not raw.strip():
+            return f"(empty; relative_base={self.relative_base()})"
+        path = Path(raw.strip()).expanduser()
+        if not path.is_absolute():
+            path = Path(self.relative_base()) / path
+        return f"{path} (relative_base={self.relative_base()})"
+
+    def _fail(self, capability_id, reason, exc, subject=""):
+        detail = failure_detail(exc)
+        self._emit_generic(capability_id, "launch_failed", reason, subject)
+        return Receipt("launch_failed", reason, capability=capability_id,
+                       detail=detail, error=detail)
 
     def _present_url(self, capability_id, url, subject):
         argv = build_edge_argv(url, edge_executable=self._edge,
                                dedicated_profile_dir=self._profile_dir)
         try:
             self._launcher(argv)
-        except Exception:
-            self._emit_generic(capability_id, "launch_failed",
-                               "launcher_error", subject)
-            return Receipt("launch_failed", "launcher_error", url=url,
-                           argv=argv, capability=capability_id)
+        except Exception as exc:
+            receipt = self._fail(capability_id, "launcher_error", exc,
+                                 subject)
+            return Receipt(receipt.status, receipt.reason, url=url,
+                           argv=argv, capability=capability_id,
+                           detail=receipt.detail, error=receipt.error)
         self._emit_generic(capability_id, "presented", "ok", subject)
         return Receipt("presented", "ok", url=url, argv=argv,
                        capability=capability_id, detail=url)
@@ -586,16 +733,15 @@ class Broker:
             return self._refuse("pc.reveal_path", "stopped_or_revoked")
         resolved = self._resolve(request.path)
         if resolved is None:
-            return self._refuse("pc.reveal_path", "path_not_found")
+            return self._refuse("pc.reveal_path", "path_not_found",
+                                self._attempted(request.path))
         if _credential_path(resolved):
             return self._refuse("pc.reveal_path", "credential_path_refused")
         try:
             self._revealer(str(resolved))
-        except Exception:
-            self._emit_generic("pc.reveal_path", "launch_failed",
-                               "launcher_error", str(resolved))
-            return Receipt("launch_failed", "launcher_error",
-                           capability="pc.reveal_path", detail=str(resolved))
+        except Exception as exc:
+            return self._fail("pc.reveal_path", "launcher_error", exc,
+                              str(resolved))
         self._emit_generic("pc.reveal_path", "presented", "ok", str(resolved))
         return Receipt("presented", "ok", capability="pc.reveal_path",
                        detail=str(resolved))
@@ -605,18 +751,16 @@ class Broker:
             return self._refuse("pc.open_file_readonly", "stopped_or_revoked")
         resolved = self._resolve(request.path)
         if resolved is None or not resolved.is_file():
-            return self._refuse("pc.open_file_readonly", "path_not_found")
+            return self._refuse("pc.open_file_readonly", "path_not_found",
+                                self._attempted(request.path))
         if _credential_path(resolved):
             return self._refuse("pc.open_file_readonly",
                                 "credential_path_refused")
         try:
             self._opener(str(resolved))
-        except Exception:
-            self._emit_generic("pc.open_file_readonly", "launch_failed",
-                               "launcher_error", str(resolved))
-            return Receipt("launch_failed", "launcher_error",
-                           capability="pc.open_file_readonly",
-                           detail=str(resolved))
+        except Exception as exc:
+            return self._fail("pc.open_file_readonly", "launcher_error",
+                              exc, str(resolved))
         self._emit_generic("pc.open_file_readonly", "presented", "ok",
                            str(resolved))
         return Receipt("presented", "ok", capability="pc.open_file_readonly",
@@ -637,11 +781,11 @@ class Broker:
         argv = self._app_commands.get(app, (app,)) + args
         try:
             self._launcher(argv)
-        except Exception:
-            self._emit_generic("pc.launch_app", "launch_failed",
-                               "launcher_error", app)
-            return Receipt("launch_failed", "launcher_error", argv=argv,
-                           capability="pc.launch_app", detail=app)
+        except Exception as exc:
+            receipt = self._fail("pc.launch_app", "launcher_error", exc, app)
+            return Receipt(receipt.status, receipt.reason, argv=argv,
+                           capability="pc.launch_app",
+                           detail=receipt.detail, error=receipt.error)
         self._emit_generic("pc.launch_app", "presented", "ok", app)
         return Receipt("presented", "ok", argv=argv,
                        capability="pc.launch_app", detail=app)
@@ -654,14 +798,106 @@ class Broker:
             return self._refuse("pc.clipboard_write", "text_invalid")
         try:
             self._clipboard_writer(text)
-        except Exception:
-            self._emit_generic("pc.clipboard_write", "launch_failed",
-                               "clipboard_unavailable", text)
-            return Receipt("launch_failed", "clipboard_unavailable",
-                           capability="pc.clipboard_write")
+        except Exception as exc:
+            return self._fail("pc.clipboard_write",
+                              "clipboard_unavailable", exc, text)
         self._emit_generic("pc.clipboard_write", "done", "ok", text)
         return Receipt("done", "ok", capability="pc.clipboard_write",
                        detail=f"{len(text)} chars")
+
+    # -- read-back: results return to EVA, not just receipts ---------------
+    def read_file(self, request: ReadFileRequest) -> Receipt:
+        if self._stopped:
+            return self._refuse("pc.read_file", "stopped_or_revoked")
+        resolved = self._resolve(request.path)
+        if resolved is None or not resolved.is_file():
+            return self._refuse("pc.read_file", "path_not_found",
+                                self._attempted(request.path))
+        if _credential_path(resolved):
+            return self._refuse("pc.read_file", "credential_path_refused")
+        offset = request.offset if isinstance(request.offset, int) \
+            and request.offset > 0 else 0
+        limit = request.max_chars if isinstance(request.max_chars, int) \
+            and request.max_chars > 0 else DEFAULT_READ_CHARS
+        limit = min(limit, MAX_READ_CHARS)
+        try:
+            with resolved.open("rb") as stream:
+                raw = stream.read(MAX_READ_BYTES + 1)
+        except OSError as exc:
+            return self._fail("pc.read_file", "read_failed", exc,
+                              str(resolved))
+        truncated_bytes = len(raw) > MAX_READ_BYTES
+        raw = raw[:MAX_READ_BYTES]
+        if b"\x00" in raw[:8192]:
+            detail = (f"{resolved} binary {resolved.stat().st_size} bytes; "
+                      "text read-back not applicable")
+            self._emit_generic("pc.read_file", "done", "ok", str(resolved))
+            return Receipt("done", "ok", capability="pc.read_file",
+                           detail=detail)
+        text = raw.decode("utf-8", "replace")
+        content = text[offset:offset + limit]
+        detail = (f"{resolved} chars[{offset}:{offset + len(content)}] "
+                  f"of {len(text)}"
+                  + (" (file larger than read cap; page with offset)"
+                     if truncated_bytes else "")
+                  + (f" next_offset={offset + len(content)}"
+                     if offset + len(content) < len(text) else ""))
+        self._emit_generic("pc.read_file", "done", "ok", str(resolved))
+        return Receipt("done", "ok", capability="pc.read_file",
+                       detail=detail, content=content)
+
+    def list_dir(self, request: ListDirRequest) -> Receipt:
+        if self._stopped:
+            return self._refuse("pc.list_dir", "stopped_or_revoked")
+        raw_path = request.path if isinstance(request.path, str) \
+            and request.path.strip() else self.relative_base()
+        resolved = self._resolve(raw_path)
+        if resolved is None or not resolved.is_dir():
+            return self._refuse("pc.list_dir", "path_not_found",
+                                self._attempted(raw_path))
+        if _credential_path(resolved):
+            return self._refuse("pc.list_dir", "credential_path_refused")
+        try:
+            entries = sorted(resolved.iterdir(),
+                             key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError as exc:
+            return self._fail("pc.list_dir", "list_failed", exc,
+                              str(resolved))
+        lines, omitted = [], 0
+        for entry in entries:
+            if _credential_path(entry):
+                omitted += 1
+                continue
+            if len(lines) >= MAX_LIST_ENTRIES:
+                break
+            try:
+                suffix = "/" if entry.is_dir() else \
+                    f" ({entry.stat().st_size} bytes)"
+            except OSError:
+                suffix = ""
+            lines.append(entry.name + suffix)
+        detail = (f"{resolved} {len(entries)} entries"
+                  + (f", {omitted} credential entries omitted" if omitted
+                     else "")
+                  + (f", showing first {len(lines)}"
+                     if len(entries) - omitted > len(lines) else ""))
+        self._emit_generic("pc.list_dir", "done", "ok", str(resolved))
+        return Receipt("done", "ok", capability="pc.list_dir",
+                       detail=detail, content="\n".join(lines))
+
+    def clipboard_read(self, request: ClipboardReadRequest) -> Receipt:
+        if self._stopped:
+            return self._refuse("pc.clipboard_read", "stopped_or_revoked")
+        try:
+            text = self._clipboard_reader()
+        except Exception as exc:
+            return self._fail("pc.clipboard_read",
+                              "clipboard_unavailable", exc)
+        text = text if isinstance(text, str) else ""
+        self._emit_generic("pc.clipboard_read", "done", "ok", text)
+        return Receipt("done", "ok", capability="pc.clipboard_read",
+                       detail=f"{len(text)} chars",
+                       content=text[:MAX_READ_CHARS])
 
     def create_file(self, request: CreateFileRequest) -> Receipt:
         return self._write_file("pc.create_file", request)
@@ -689,11 +925,8 @@ class Broker:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-        except OSError:
-            self._emit_generic(capability_id, "launch_failed",
-                               "write_failed", name)
-            return Receipt("launch_failed", "write_failed",
-                           capability=capability_id, detail=name)
+        except OSError as exc:
+            return self._fail(capability_id, "write_failed", exc, name)
         self._emit_generic(capability_id, "done", "ok", str(target))
         return Receipt("done", "ok", capability=capability_id,
                        detail=str(target))
@@ -703,7 +936,8 @@ class Broker:
             return self._refuse("pc.delete_path", "stopped_or_revoked")
         resolved = self._resolve(request.path)
         if resolved is None:
-            return self._refuse("pc.delete_path", "path_not_found")
+            return self._refuse("pc.delete_path", "path_not_found",
+                                self._attempted(request.path))
         if _credential_path(resolved):
             return self._refuse("pc.delete_path", "credential_path_refused")
         if resolved.name.lower() in _PRINCIPLE_FILES:
@@ -713,11 +947,9 @@ class Broker:
                 shutil.rmtree(resolved)
             else:
                 resolved.unlink()
-        except OSError:
-            self._emit_generic("pc.delete_path", "launch_failed",
-                               "delete_failed", str(resolved))
-            return Receipt("launch_failed", "delete_failed",
-                           capability="pc.delete_path", detail=str(resolved))
+        except OSError as exc:
+            return self._fail("pc.delete_path", "delete_failed", exc,
+                              str(resolved))
         self._emit_generic("pc.delete_path", "done", "ok", str(resolved))
         return Receipt("done", "ok", capability="pc.delete_path",
                        detail=str(resolved))
@@ -746,16 +978,45 @@ class Broker:
             content_type=request.content_type or "application/json")
         try:
             detail = self._external_writer(normalized)
+        except ExternalHttpError as exc:
+            return self._http_failure(capability_id, request, exc.status,
+                                      exc.body)
         except ValueError as exc:
-            return self._refuse(capability_id, str(exc)[:80])
-        except Exception:
-            self._emit_generic(capability_id, "launch_failed",
-                               "external_write_failed", request.url)
-            return Receipt("launch_failed", "external_write_failed",
-                           capability=capability_id, detail=request.url)
+            return self._refuse(capability_id, str(exc)[:80],
+                                failure_detail(exc))
+        except Exception as exc:
+            status = getattr(exc, "code", None) or getattr(
+                exc, "status", None)
+            if isinstance(status, int) and 100 <= status < 600:
+                return self._http_failure(capability_id, request, status,
+                                          str(exc)[:500])
+            return self._fail(capability_id, "external_write_failed", exc,
+                              request.url)
         self._emit_generic(capability_id, "done", "ok", request.url)
         return Receipt("done", "ok", url=request.url.strip(),
                        capability=capability_id, detail=str(detail))
+
+    def _http_failure(self, capability_id, request, status, body=""):
+        if status in (401, 403):
+            # The login/credential step: stopping here is the boundary,
+            # not a retryable failure and not an approval wait.
+            detail = (f"http_{status} login_step_reached: "
+                      "ログイン/認証情報が要る段階で停止した。"
+                      "認証情報は使えないためここから先は進めない。"
+                      + (f" body={body[:300]}" if body else ""))
+            self._emit_generic(capability_id, "refused",
+                               f"login_step_reached_http_{status}",
+                               request.url)
+            return Receipt("refused", f"login_step_reached_http_{status}",
+                           url=request.url.strip(),
+                           capability=capability_id, detail=detail,
+                           error=f"HTTPError:status={status}")
+        detail = f"http_{status}" + (f" body={body[:300]}" if body else "")
+        self._emit_generic(capability_id, "launch_failed",
+                           f"http_{status}", request.url)
+        return Receipt("launch_failed", f"http_{status}",
+                       url=request.url.strip(), capability=capability_id,
+                       detail=detail, error=f"HTTPError:status={status}")
 
     def execute(self, capability_id: str, request) -> Receipt:
         method = {
@@ -765,6 +1026,9 @@ class Broker:
             "pc.open_file_readonly": self.open_file_readonly,
             "pc.launch_app": self.launch_app,
             "pc.clipboard_write": self.clipboard_write,
+            "pc.read_file": self.read_file,
+            "pc.list_dir": self.list_dir,
+            "pc.clipboard_read": self.clipboard_read,
             "pc.create_file": self.create_file,
             "pc.write_file": self.write_file,
             "pc.delete_path": self.delete_path,

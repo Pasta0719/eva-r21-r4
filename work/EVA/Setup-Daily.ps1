@@ -19,11 +19,19 @@ if (-not (Test-Path -LiteralPath $dailyPython -PathType Leaf)) {
     & $Python -m venv $dailyVenv
     if ($LASTEXITCODE -ne 0) { throw "Could not create the daily virtual environment." }
 }
+# An existing venv from an older Python must not be reused silently.
+& $dailyPython -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
+if ($LASTEXITCODE -ne 0) {
+    throw "Existing .venv is not Python 3.12: $dailyVenv. Delete that folder and re-run Setup-Daily.ps1 to recreate it."
+}
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $package = if ($NoWebBrowser) { ".[test]" } else { ".[test,web-browser]" }
     & $dailyPython -m pip --disable-pip-version-check install $package
     if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
+    $importCheck = if ($NoWebBrowser) { "import PySide6" } else { "import PySide6, playwright.async_api" }
+    & $dailyPython -c $importCheck
+    if ($LASTEXITCODE -ne 0) { throw "Installed environment cannot import its GUI/Web dependencies; see the error above." }
 } finally {
     Pop-Location
 }

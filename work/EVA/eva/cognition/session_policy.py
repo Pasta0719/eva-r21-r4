@@ -74,8 +74,16 @@ def _features(app,row, interests, emotion, *, rank_probe=None):
     values=[1.,learn,information,interest,novelty,alignment,cost,past,duplicate,stuck,
             mood["curiosity"],mood["perceived_control"]]
     features=np.asarray([unit(float(v or 0)) for v in values])
-    # Small aging allowance; timestamps are not the selection criterion.
-    age=min(.15,max(0.,elapsed(row["at"]))/3600.)
+    # Aging allowance against starvation: age is measured from the
+    # session's first journal entry (row["at"] moves on every save),
+    # worth up to +1.5 over three days, plus a dispatch-skip bonus for
+    # sessions repeatedly passed over.  Either alone eventually lifts
+    # a runnable session past fresher higher-scored ones.
+    first_at=next((e.get("at") for e in row["journal"] if e.get("at")),row["at"])
+    age_hours=max(0.,elapsed(first_at))/3600.
+    age=min(1.5,age_hours/48.)
+    skips=row.get("dispatch_skips") or 0
+    age+=min(1.0,skips*.1) if isinstance(skips,int) else 0.
     priority=(.25*learn+.45*information+.22*interest+.24*novelty+.1*alignment-.25*cost+
               .23*past-.45*duplicate-.65*stuck+age+.18*bool(pending))
     exchange=row.get("human_exchange")

@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -509,6 +510,14 @@ class Window(QMainWindow):
         self._pending_search = None
         self._memory_dialogs = {}
         self.really_closing = False
+        self.startup_failed = False
+        self.snapshot_failures = 0
+        self.snapshot_backoff_until = 0.
+        self.snapshot_started_at = None
+        self.snapshot_hung = False
+        self.settings_dirty = False
+        self._voice_last_signature = None
+        self._last_hidden_refresh = 0.
         self.refreshing = False
         self.synced = False
         self._paint_error_signature = None
@@ -611,9 +620,20 @@ class Window(QMainWindow):
             self.show()
             return
         if self.desktop_mascot is None:
-            from .desktop_mascot import DesktopMascot
-            self.desktop_mascot = DesktopMascot(self)
-            self.desktop_mascot.set_ready(self.entry.isEnabled())
+            try:
+                from .desktop_mascot import DesktopMascot
+                self.desktop_mascot = DesktopMascot(self)
+            except Exception as exc:
+                # Missing mascot assets must not take the whole GUI down:
+                # fall back to the management window with the reason.
+                self.desktop_mascot = None
+                self.showNormal()
+                self.statusBar().showMessage(
+                    f"マスコットを表示できませんでした（{type(exc).__name__}: {exc}）。"
+                    "管理画面で続けます。", 12000)
+                return
+            self.desktop_mascot.set_ready(
+                self.entry.isEnabled() and not self.startup_failed)
         self.desktop_mascot.show_desktop()
 
     def _show_management(self):
@@ -701,7 +721,9 @@ class Window(QMainWindow):
 
     def _send(self, name, fn, *args, **kwargs):
         if not self.bridge.call(name, fn, *args, **kwargs):
-            self.statusBar().showMessage("認知中枢を起動しています", 3500)
+            reason = ("EVAの起動に失敗しているため送信できません。終了して再起動してください"
+                      if self.startup_failed else "認知中枢を起動しています")
+            self.statusBar().showMessage(reason, 3500)
             return False
         if name != "snapshot":
             self.statusBar().showMessage("処理中…")
@@ -1013,6 +1035,28 @@ class Window(QMainWindow):
         self.web_contact = QLineEdit()
         self.web_contact.setPlaceholderText("Wikipedia検索に使うUser-Agent連絡先（任意）")
         form.addRow("Wikimedia用連絡先", self.web_contact)
+        # Controls that only take effect under another switch are disabled
+        # with the reason, instead of looking effective while doing nothing.
+        self.web_arxiv.setToolTip("公開Web調査が有効なときだけ効きます")
+        self.web_contact.setToolTip("公開Web調査が有効なときだけ効きます")
+        self.notice_style.setToolTip("自発的対話が有効なときだけ効きます")
+        self.notice_interval.setToolTip("自発的対話が有効なときだけ効きます")
+        def couple():
+            web_on = self.settings_checks["web"].isChecked()
+            self.web_arxiv.setEnabled(web_on)
+            self.web_contact.setEnabled(web_on)
+            initiative_on = self.settings_checks["initiative"].isChecked()
+            self.notice_style.setEnabled(initiative_on)
+            self.notice_interval.setEnabled(initiative_on)
+        self._couple_settings = couple
+        for check in self.settings_checks.values():
+            check.toggled.connect(lambda *_: setattr(self, "settings_dirty", True))
+            check.toggled.connect(lambda *_: couple())
+        self.web_arxiv.toggled.connect(lambda *_: setattr(self, "settings_dirty", True))
+        self.web_contact.textChanged.connect(lambda *_: setattr(self, "settings_dirty", True))
+        self.notice_style.currentIndexChanged.connect(lambda *_: setattr(self, "settings_dirty", True))
+        self.notice_interval.valueChanged.connect(lambda *_: setattr(self, "settings_dirty", True))
+        couple()
         layout.addLayout(form)
         self._bar(layout, [("設定を保存", self._save_settings), ("保存先を開く", self._open_data),
                            ("EVAを正常終了", self._quit)])
@@ -1108,13 +1152,20 @@ class Window(QMainWindow):
             if self._paint_error_signature != signature:
                 log.exception("GUI snapshot could not be rendered; a later snapshot will retry")
             self._paint_error_signature = signature
-            self.statusBar().showMessage("画面の一部を更新できませんでした。次の更新で再試行します。", 4200)
+            self.snapshot_failures += 1
+            self.snapshot_backoff_until = time.monotonic() + min(
+                30., 1.7 * 2 ** min(self.snapshot_failures, 4))
+            self.statusBar().showMessage(
+                f"画面の一部を更新できませんでした（{type(error).__name__}: {error}）。"
+                "間隔を空けて再試行します。", 8000)
             return False
         finally:
             self.refreshing = False
         if self._paint_error_signature:
             self.statusBar().showMessage("画面更新を再開しました", 3500)
         self._paint_error_signature = None
+        self.snapshot_failures = 0
+        self.snapshot_hung = False
         if getattr(self, "daily", None) is not None:
             if not self.entry.isEnabled() and data["identity"] and data["genome"]:
                 self.entry.setEnabled(True)
@@ -1134,8 +1185,38 @@ class Window(QMainWindow):
         return True
 
     def _refresh(self):
-        if not self.refreshing and not self.really_closing:
-            self.refreshing = self.bridge.call("snapshot", self.bridge._snapshot)
+        if self.really_closing or self.startup_failed:
+            return
+        now = time.monotonic()
+        if self.refreshing:
+            # A snapshot that never returns must be visible as a hang,
+            # and must not pile up queued snapshots behind it.
+            if (self.snapshot_started_at is not None
+                    and now - self.snapshot_started_at > 30
+                    and not self.snapshot_hung):
+                self.snapshot_hung = True
+                self.indicator.setText("● 画面更新が止まっています")
+                self.statusBar().showMessage(
+                    "状態取得が30秒以上返っていません。EVA内部で処理が"
+                    "止まっている可能性があります。再起動を検討してください。", 15000)
+                if self.desktop_mascot is not None:
+                    self.desktop_mascot.set_ready(False)
+                    self.desktop_mascot.show_error("状態取得が止まっています")
+            return
+        if now < self.snapshot_backoff_until:
+            return
+        visible = (self.isVisible() and not self.isMinimized()
+                   or (self.desktop_mascot is not None and self.desktop_mascot.isVisible())
+                   or (self.observer is not None and self.observer.isVisible()))
+        if not visible:
+            # Tray-hidden: a full snapshot every 1.7s is wasted work.
+            # Keep a slow heartbeat for speech/notice state.
+            if now - self._last_hidden_refresh < 30:
+                return
+            self._last_hidden_refresh = now
+        if self.bridge.call("snapshot", self.bridge._snapshot):
+            self.refreshing = True
+            self.snapshot_started_at = now
 
     def _result(self, name, value):
         if name == "desktop_listen":
@@ -1149,7 +1230,13 @@ class Window(QMainWindow):
                 self.observer.accept(value)
             return
         if name == "snapshot":
+            self.snapshot_started_at = None
             self._apply_snapshot(value)
+            return
+        if name == "settings":
+            self.settings_dirty = False
+            self.statusBar().showMessage("設定を保存しました", 4200)
+            self._refresh()
             return
         if name == "speech_events":
             self._speech_reading = False
@@ -1222,6 +1309,14 @@ class Window(QMainWindow):
             return
         if name == "snapshot":
             self.refreshing = False
+            self.snapshot_started_at = None
+            self.snapshot_failures += 1
+            # Exponential backoff instead of hammering every 1.7s.
+            self.snapshot_backoff_until = time.monotonic() + min(
+                30., 1.7 * 2 ** min(self.snapshot_failures, 4))
+            self.statusBar().showMessage(
+                f"状態取得に失敗しました（{error}）。間隔を空けて再試行します。", 8000)
+            return
         if name == "daily_speak":
             self._speech_playing = False
             self._next_speech()
@@ -1239,8 +1334,29 @@ class Window(QMainWindow):
         if getattr(self, "desktop_mascot", None) is not None and (name.startswith("chat:") or name == "daily_speak"):
             self.desktop_mascot.show_error(error)
         if name == "startup":
+            # Do not leave a dead window with disabled input: mark the
+            # failure everywhere, then close so the owner can restart.
+            self.startup_failed = True
+            self.refresh_timer.stop()
             self.indicator.setText("● 起動に失敗")
-            QMessageBox.critical(self, "EVA 起動エラー", error)
+            self.identity.setText("起動に失敗しました")
+            for widget in (getattr(self, "entry", None),
+                           getattr(self, "chat_button", None),
+                           getattr(self, "voice_button", None)):
+                if widget is not None:
+                    widget.setEnabled(False)
+            if self.desktop_mascot is not None:
+                self.desktop_mascot.set_ready(False)
+                self.desktop_mascot.show_error(f"起動に失敗: {error}")
+            QMessageBox.critical(
+                self, "EVA 起動エラー",
+                f"{error}\n\nEVAを終了します。原因を直してから再起動してください。")
+            self.really_closing = True
+            self.tray.hide()
+            if self.desktop_mascot is not None:
+                self.desktop_mascot.close()
+            QApplication.instance().quit()
+            return
         self._refresh()
 
     def _paint(self, data):
@@ -1290,6 +1406,42 @@ class Window(QMainWindow):
                       + (" " + row["error"] if row.get("error") else "")
                       for name, row in public.get("providers", {}).items()]
             self.research_state.setText(" ／ ".join(labels) if labels else "公開調査は停止中")
+        if daily := data.get("daily_status"):
+            problems = []
+            if daily.get("backup_failures"):
+                problems.append(
+                    f"バックアップ失敗が{daily['backup_failures']}回続いています"
+                    f"（{daily.get('backup_error') or daily.get('backup')}）")
+            elif daily.get("backup") == "budget_wait":
+                problems.append("バックアップが容量待ちです")
+            ingress = as_mapping(as_mapping(daily.get("evaluation")).get("ingress"))
+            if ingress.get("status") == "unavailable":
+                problems.append(f"評価資料の受領が止まっています（{ingress.get('reason')}）")
+            for loop, reason in as_mapping(daily.get("loop_errors")).items():
+                problems.append(f"{loop}でエラー: {reason}")
+            if daily.get("self_rewrite_pending"):
+                problems.append(f"自己書き換え提案が{daily['self_rewrite_pending']}件審査待ちです")
+            if daily.get("pc_approvals_pending"):
+                problems.append(f"PC操作の承認待ちが{daily['pc_approvals_pending']}件あります")
+            recovery = as_mapping(daily.get("recovery_notice"))
+            if recovery.get("message"):
+                problems.append(str(recovery["message"]))
+            if problems:
+                self.chat_models.setToolTip("\n".join(problems))
+                self.statusBar().showMessage(" / ".join(problems)[:300], 10000)
+            voice_last = as_mapping(daily.get("voice_last"))
+            if voice_last:
+                signature = (voice_last.get("text"), voice_last.get("event"),
+                             voice_last.get("message"))
+                if signature != self._voice_last_signature:
+                    self._voice_last_signature = signature
+                    heard = voice_last.get("text")
+                    note = (f"聞き取り: {heard}" if heard else
+                            voice_last.get("message") or "音声を認識できませんでした")
+                    self.mascot_status.setToolTip(note)
+                    desk = getattr(self, "desktop_mascot", None)
+                    if desk is not None:
+                        desk.show_voice_result(note)
         model_count = sum(as_mapping(row).get("availability") is True and
                           as_mapping(as_mapping(row).get("capabilities")).get("chat") is True
                           for _, row in record_pairs(data.get("models")))
@@ -1297,6 +1449,9 @@ class Window(QMainWindow):
             "推論モデルが見つかりません。Ollamaを起動するか、知能資源で llama.cpp または互換APIを接続してください。")
         if data.get("daily_status") and not model_count:
             self.chat_models.setText("設定した推論モデルに接続できるまで待機中")
+            self.indicator.setText("● モデル未接続（待機中）")
+            if getattr(self, "mascot_status", None) is not None:
+                self.mascot_status.setText("モデル接続待ち")
         for key, table in self.tables.items():
             if key == "episodes" and self.search_active:
                 continue
@@ -1401,6 +1556,8 @@ class Window(QMainWindow):
             pending = set(pending_ids)
             for turn, message in ordered(list(reversed(turns))):
                 person = "あなた" if message["kind"] == "dialogue" else ("EVA · 自発対話" if message.get("spontaneous") else "EVA")
+                if message["kind"] == "assistant" and message.get("reply_failed"):
+                    person += " · 応答生成に失敗（再送できます）"
                 if message["kind"] == "assistant" and not message.get("reply_failed"):
                     self.last_reply = message["text"]
                     self._last_reply_episode = actual_episode_ids[id(message)]
@@ -1439,6 +1596,12 @@ class Window(QMainWindow):
             self.forecast_review.setChecked(False)
 
     def _load_settings(self):
+        if self.settings_dirty:
+            # Never overwrite unsaved edits with a snapshot reload.
+            self.statusBar().showMessage(
+                "未保存の設定変更があるため、画面の設定は上書きしませんでした。"
+                "「設定を保存」で確定してください。", 6000)
+            return
         settings = self.data["settings"]
         for key, control in self.settings_checks.items():
             if key in (calculation_forecast.SETTING, prediction_origin.SETTING):
@@ -1451,12 +1614,18 @@ class Window(QMainWindow):
         self.notice_style.setCurrentIndex(self.notice_style.findData(settings["notification_style"]))
         self.web_arxiv.setChecked(self.data["permissions"]["web"].get("arxiv") is True)
         self.web_contact.setText(self.data["permissions"]["web"].get("wikimedia_contact", ""))
+        if hasattr(self, "_couple_settings"):
+            self._couple_settings()
+        self.settings_dirty = False
 
     def _pause(self):
-        if self.synced:
-            flag = not self.data["settings"]["background_enabled"]
-            self.settings_checks["background_enabled"].setChecked(flag)
-            self._send("pause", lambda app: app.configure(background_enabled=flag))
+        if not self.synced:
+            self.statusBar().showMessage(
+                "まだ状態を取得できていないため、一時停止／再開できません。", 4500)
+            return
+        flag = not self.data["settings"]["background_enabled"]
+        self.settings_checks["background_enabled"].setChecked(flag)
+        self._send("pause", lambda app: app.configure(background_enabled=flag))
 
     def _save_settings(self):
         flags = {key: check.isChecked() for key, check in self.settings_checks.items()}
@@ -1514,7 +1683,14 @@ class Window(QMainWindow):
             self.entry.clear()
 
     def _submit_chat(self, text, *, desktop_readback=False, from_microphone=False):
-        if not text or len(self.chat_inflight) >= 8:
+        if not text:
+            self.statusBar().showMessage("メッセージが空のため送信しませんでした。", 3500)
+            return False
+        if len(self.chat_inflight) >= 8:
+            self.statusBar().showMessage(
+                "送信中の対話が上限（8件）に達しています。応答を待つか中断してください。", 6000)
+            if self.desktop_mascot is not None:
+                self.desktop_mascot.show_error("送信中の対話が上限に達しています")
             return False
         if self.daily is not None:
             self._stop_speech()
@@ -1530,6 +1706,8 @@ class Window(QMainWindow):
 
     def _voice_chat(self, *, desktop=False):
         if self.chat_inflight:
+            self.statusBar().showMessage(
+                "対話の応答待ちのため、音声入力は開始しませんでした。", 4500)
             return False
         self._stop_speech()
         turn = uid()
@@ -1544,12 +1722,20 @@ class Window(QMainWindow):
     def _cancel_chat(self):
         if self.chat_inflight:
             self.bridge.cancel_chat(tuple(self.chat_inflight))
+            self.statusBar().showMessage("対話の中断を要求しました。", 4500)
+        else:
+            self.statusBar().showMessage("中断できる対話はありません。", 3500)
 
     def _capture(self, sensor):
         self._send("capture", lambda app: app.perception.capture(sensor))
 
     def _speak(self):
-        if self.last_reply and self._last_reply_episode and self._memory_revision is not None:
+        if not (self.last_reply and self._last_reply_episode
+                and self._memory_revision is not None):
+            self.statusBar().showMessage(
+                "読み上げられる応答がまだありません。", 4500)
+            return
+        if True:
             episode, text_hash, revision = self._last_reply_episode, digest(self.last_reply), self._memory_revision
             if getattr(self, "daily", None) is None:
                 self._send("speak", lambda app: _speak_gui_memory(app, episode, text_hash, revision))
@@ -1937,7 +2123,9 @@ class Window(QMainWindow):
             self._quit()
 
     def _stopped(self):
-        if self.really_closing:
+        if self.desktop_mascot is not None:
+            self.desktop_mascot.set_ready(False)
+        if self.really_closing or self.startup_failed:
             self.tray.hide()
             QApplication.instance().quit()
 

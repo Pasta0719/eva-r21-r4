@@ -92,7 +92,8 @@ def test_revocation_during_response_and_invalid_media(tmp_path):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(revoked)) as http:
             await public_lane.step(tmp_path, http, "one", clock=lambda: 5)
-        assert "batches" not in public_lane.read(tmp_path / "state.json")
+        # Revoked mid-response: nothing fetched is stored as a batch.
+        assert not public_lane.read(tmp_path / "state.json").get("batches")
         public_lane.publish(permission, {"epoch": "two"})
         transport = httpx.MockTransport(lambda request: httpx.Response(200, text="<html>bad</html>"))
         async with httpx.AsyncClient(transport=transport) as http:
@@ -149,8 +150,9 @@ def test_profile_cold_identity_and_shared_voice_and_public_experience(tmp_path, 
             voiced = Utterance(np.zeros(16000,dtype=np.float32),0,8000)
             monkeypatch.setattr(app.perception, "_microphone_utterance", lambda dev, cancel: voiced)
 
-            async def transcript(audio, *, conversation, segmented, speech_bounds):
+            async def transcript(audio, *, conversation, segmented, speech_bounds, hint=""):
                 assert conversation and segmented and speech_bounds == (0.,.5)
+                assert isinstance(hint, str)
                 assert np.array_equal(audio,voiced.audio)
                 return "[0.1–1.4 秒] 川の濁りが気になります。"
 

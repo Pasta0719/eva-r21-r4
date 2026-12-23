@@ -86,6 +86,27 @@ def style(speakers, config):
     return selected
 
 
+def split_speech_text(text, limit=180):
+    """Sentence-sized chunks: nothing is silently cut at 1000 chars,
+    and the first chunk can play while later ones are synthesised."""
+    import re
+    pieces = [part.strip() for part in
+              re.findall(r"[^。！？!?\n]+[。！？!?]?", text) if part.strip()]
+    chunks, current = [], ""
+    for piece in pieces or [text.strip()]:
+        while len(piece) > limit:
+            if current:
+                chunks.append(current); current = ""
+            chunks.append(piece[:limit]); piece = piece[limit:]
+        if len(current) + len(piece) > limit and current:
+            chunks.append(current); current = piece
+        else:
+            current += piece
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 class Voice:
     def __init__(self, transport=None):
         self.transport = transport
@@ -166,32 +187,40 @@ class Voice:
                 config = mascot_voice(Path.home())
                 speaker = style(speakers, config)
                 stage = "読み上げ設定"
-                payload = self._query(client, "/audio_query", params={"text": text[:1000], "speaker": speaker})
-                if not isinstance(payload, dict):
-                    raise ValueError("AivisSpeechの音声設定応答が不正です。")
-                for key in ("speedScale", "volumeScale", "intonationScale"):
-                    value = config.get(key)
-                    if type(value) in (int, float) and 0 <= value <= 4 and math.isfinite(value):
-                        payload[key] = value
-                if stop.is_set():
-                    return
-                with tempfile.TemporaryDirectory(prefix="eva-aivis-") as tmp:
-                    path = Path(tmp) / "speech.wav"
-                    stage = "音声合成"
-                    with client.stream("POST", "/synthesis", params={"speaker": speaker}, json=payload,
-                                       timeout=SYNTHESIS_TIMEOUT) as response:
-                        response.raise_for_status()
-                        length = 0
-                        with path.open("wb") as out:
-                            for chunk in response.iter_bytes(chunk_size=65536):
-                                if stop.is_set():
-                                    return
-                                length += len(chunk)
-                                if length > MAX_WAV:
-                                    raise ValueError("AivisSpeechの音声が長すぎます。")
-                                out.write(chunk)
-                    if not stop.is_set():
-                        play(path, stop, on_play)
+                chunks = split_speech_text(text)
+                for index, chunk in enumerate(chunks):
+                    if stop.is_set():
+                        return
+                    payload = self._query(client, "/audio_query",
+                                          params={"text": chunk, "speaker": speaker})
+                    if not isinstance(payload, dict):
+                        raise ValueError("AivisSpeechの音声設定応答が不正です。")
+                    for key in ("speedScale", "volumeScale", "intonationScale"):
+                        value = config.get(key)
+                        if type(value) in (int, float) and 0 <= value <= 4 and math.isfinite(value):
+                            payload[key] = value
+                    if stop.is_set():
+                        return
+                    with tempfile.TemporaryDirectory(prefix="eva-aivis-") as tmp:
+                        path = Path(tmp) / "speech.wav"
+                        stage = "音声合成"
+                        with client.stream("POST", "/synthesis", params={"speaker": speaker}, json=payload,
+                                           timeout=SYNTHESIS_TIMEOUT) as response:
+                            response.raise_for_status()
+                            length = 0
+                            with path.open("wb") as out:
+                                for block in response.iter_bytes(chunk_size=65536):
+                                    if stop.is_set():
+                                        return
+                                    length += len(block)
+                                    if length > MAX_WAV:
+                                        raise ValueError("AivisSpeechの音声が長すぎます。")
+                                    out.write(block)
+                        if not stop.is_set():
+                            # Play each chunk as soon as it exists; the
+                            # owner hears the start instead of silence
+                            # until the whole text is synthesised.
+                            play(path, stop, on_play)
         except httpx.HTTPError as exc:
             if stop.is_set() or self.closed.is_set():
                 return

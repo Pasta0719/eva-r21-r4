@@ -195,6 +195,6 @@ def test_guide_presented_to_eva():
         "wait", {}, comparing=False, attachment=False)
     assert session_prompt.SELF_REWRITE_GUIDE in text
     schema = self_rewrite.schema()
-    assert set(schema["required"]) == {
-        "target", "problem", "expected_improvement",
-        "old_snippet", "new_snippet"}
+    # source_read単独提案を可能にするためrequiredは空。必須欄の不足は
+    # archive側でmissing_fieldsとしてfeedbackされる。
+    assert schema["required"] == []

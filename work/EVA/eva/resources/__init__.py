@@ -37,6 +37,34 @@ class Budget:
     token_budget: int = 1024
 
 
+_LIMITS = {
+    "cpu_target": (5, 100), "gpu_target": (5, 100), "ram_limit_gib": (.25, 1024),
+    "vram_target": (1, 100), "inference_workers": (1, 6), "experiment_workers": (1, 4),
+    "observe_interval": (1, 600), "web_interval": (45, 86400),
+    "storage_limit_mib": (16, 102400), "think_interval": (.15, 600), "token_budget": (128, 8192),
+}
+
+
+def sanitize_budget(values):
+    """Saved settings with wrong types/missing keys must degrade to
+    defaults per-field, never raise and take startup down with them."""
+    defaults = asdict(Budget())
+    if not isinstance(values, dict):
+        return defaults
+    out = {}
+    for key, default in defaults.items():
+        value = values.get(key, default)
+        low, high = _LIMITS[key]
+        if type(value) is bool or type(value) not in (int, float):
+            value = default
+        elif type(default) is int and type(value) is not int:
+            value = int(value) if float(value).is_integer() else default
+        if not low <= value <= high:
+            value = min(max(value, low), high) if type(value) in (int, float) else default
+        out[key] = value
+    return out
+
+
 class Resources:
     def __init__(self, store):
         self.store = store
@@ -68,14 +96,18 @@ class Resources:
         if mode not in MODES:
             raise ValueError("計算資源モードが無効です")
         saved = self.store.get("resource_settings", "current", {})
-        values = asdict(Budget(**custom)) if custom is not None else saved.get("custom", asdict(Budget()))
-        limits = {
-            "cpu_target": (5, 100), "gpu_target": (5, 100), "ram_limit_gib": (.25, 1024),
-            "vram_target": (1, 100), "inference_workers": (1, 6), "experiment_workers": (1, 4),
-            "observe_interval": (1, 600), "web_interval": (45, 86400),
-            "storage_limit_mib": (16, 102400), "think_interval": (.15, 600), "token_budget": (128, 8192),
-        }
-        for key, (low, high) in limits.items():
+        if not isinstance(saved, dict):
+            saved = {}
+        if custom is not None:
+            if not isinstance(custom, dict):
+                raise ValueError("計算資源設定はオブジェクトである必要があります")
+            unknown = set(custom) - set(asdict(Budget()))
+            if unknown:
+                raise ValueError(f"不明な計算資源設定: {sorted(unknown)}")
+            values = {**asdict(Budget()), **custom}
+        else:
+            values = sanitize_budget(saved.get("custom"))
+        for key, (low, high) in _LIMITS.items():
             value = values[key]
             if type(value) not in (float, int) or not low <= value <= high:
                 raise ValueError(f"計算資源設定の範囲外: {key}")
@@ -86,7 +118,12 @@ class Resources:
 
     @property
     def mode(self):
-        return self.store.get("resource_settings", "current", {}).get("mode", "AUTO")
+        saved = self.store.get("resource_settings", "current", {})
+        mode = saved.get("mode", "AUTO") if isinstance(saved, dict) else "AUTO"
+        if mode not in MODES:
+            log.warning("resource_settings mode %r is invalid; using AUTO", mode)
+            return "AUTO"
+        return mode
 
     def sample(self):
         ram = psutil.virtual_memory()
@@ -137,7 +174,9 @@ class Resources:
     def configured_budget(self):
         mode = self.mode
         if mode == "CUSTOM":
-            budget = Budget(**self.store.get("resource_settings", "current")["custom"])
+            saved = self.store.get("resource_settings", "current", {})
+            budget = Budget(**sanitize_budget(
+                saved.get("custom") if isinstance(saved, dict) else None))
         elif mode == "LOW":
             budget = Budget(42, 38, 4, 48, 1, 1, 40, 400, 256, 23, 448)
         elif mode == "MAX":

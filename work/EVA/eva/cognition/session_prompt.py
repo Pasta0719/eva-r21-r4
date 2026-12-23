@@ -101,11 +101,11 @@ AUTHORIZED_CRITERION_TRIPLES = (
 
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
-    "要求で独立評価側が訓練・未見評価・再利用資料を供給。自作不要。"
-    "小操作64種と合成（→最大4段）、言い換え、仕様:式（例:spec/1:eq(mod(x,2),0)）も受理。"
-    "抽出・照合・要約・推論・説明・計画・予測・選択など感性・好みで決まるもの以外はすべて受理"
-    "（plan/1:claims|infer|plan|predict|select|translate等で評価方法の宣言も可）。感性のみ理由付き保持、適合資料で再開可。"
-    "知識不足はrecall/public、操作の不足はprepare_learning、保存のみならdefer。"
+    "要求で独立評価側が訓練・未見評価・再利用資料を供給。"
+    "小操作64種・合成（→最大4段）・言い換え・仕様:式も受理。"
+    "抽出・照合等、感性・好み以外はすべて受理"
+    "（plan/1:claims|summarize|infer|explain|verify|contradict|missing|plan|procedure|predict|select|choose|translateで評価方法宣言可）。感性のみ理由付き保持、適合資料で再開可。"
+    "知識不足はrecall/public、操作不足はprepare_learning、保存のみdefer。"
 )
 
 # Compact on purpose: this rides on reasoning turns against an 8192-context
@@ -123,15 +123,14 @@ def _prepare_learning_guide():
     for (source,target),criteria in groups.items():
         parts.append(f"{codes[source]}>{codes[target]}:"+"|".join(criteria)+"。")
     parts.append(
-        "合成可:型が合う順に→で最大4段（例:各要素の絶対値→数列の合計、"
-        "文字列リストの連結→空白を含む文字数）。数値段は2-12倍、"
-        "±99999を加える、Kより大きい判定も可。同じ段の連続・定数化・"
-        "溢れる合成は不受理。合えばそのまま使い、無ければ無理に合わせず"
-        "本来の課題を書く。一覧に無い操作は平易な言い方（偶数かどうか、7の倍数、"
-        "偶数個数、大文字化など）か、operationに仕様:式で定義する。式はxを入力とし"
-        "add/sub/mul/div/mod/abs/lt/eq/and/or/not/if/map/fold等を型が合う形で組み合わせる"
-        "（例:spec/1:eq(mod(x,2),0)、fold(x,0,if(eq(mod(item,2),0),add(acc,1),acc))）。"
-        "定数化・そのまま返すだけの式は不受理。")
+        "合成可:型が合う順に→で最大4段（例:各要素の絶対値→数列の合計）。"
+        "数値段は2-12倍、±99999を加える、Kより大きい判定も可。同じ段の連続・"
+        "定数化・溢れる合成は不受理。合えば使い、無ければ本来の課題を書く。"
+        "一覧に無い操作は平易な言い方（偶数かどうか等）かoperationに仕様:式で定義。"
+        "式はx入力でadd/sub/mul/div/mod/abs/lt/eq/and/or/not/if/map/fold等を型が合う形で"
+        "（例:spec/1:eq(mod(x,2),0)）。定数化・そのまま返す式は不受理。"
+        "上限:dataset64・operation160・criterion160・collection220・method1000字。"
+        "必須criterion/input_type/output_type、他は省略可。")
     return "".join(parts)
 
 
@@ -145,16 +144,16 @@ PREPARE_LEARNING_GUIDE = _prepare_learning_guide() + SUPPLY_GUIDE
 # UTF-8 byte estimate against an 8192 context (a long guide here pushed
 # ordinary sessions over budget into the split recovery path).
 PC_OPERATION_GUIDE = (
-    "pc_operateはPC操作の選択肢。承認不要でその場で実行。capability:"
-    "pc.present_search=検索提示(query,provider任意)、pc.open_url=URLを開く(url)、"
-    "pc.reveal_path=場所表示(path)、pc.open_file_readonly=ファイルを開く(path)、"
-    "pc.launch_app=アプリ起動(app,args)、pc.clipboard_write=クリップボード書込(text)、"
-    "pc.create_file/pc.write_file=ファイル書込・上書き(nameまたはpath,content)、"
-    "pc.delete_path=削除(path)、pc.external_write=外部書込(url,method,body)、"
-    "pc.purchase=購入(url,method,body)。"
-    "削除・購入・任意のURL・外部書込みも可。できないのはパスワード突破・ログイン・認証情報の使用と、"
-    "理念「人を助け、ともに歩む」の書き換えだけ。購入でログインや支払い認証が要る段階は進めない。"
-    "提示は作業を割り込むため価値がある時だけ。理念で判断。"
+    "pc_operateはPC操作。承認不要で実行。pc.present_search(query,provider任意)、"
+    "pc.open_url(url)、pc.reveal_path(path)、pc.open_file_readonly(path)、"
+    "pc.launch_app(app,args)、pc.clipboard_write(text)、pc.clipboard_read、"
+    "pc.read_file(path,offset,max_chars)、pc.list_dir(path)、"
+    "pc.create_file/pc.write_file(name/path,content)、pc.delete_path(path)、"
+    "pc.external_write(url,method,body)、pc.purchase(url,method,body)。"
+    "読み戻し・失敗理由は次ターンのpc_last_resultへ。相対パスはrelative_base基準。"
+    "削除・購入・任意のURL・外部書込も可。不可はパスワード突破・ログイン・認証情報使用と"
+    "理念「人を助け、ともに歩む」書き換えだけ。画面提示は割り込むため価値がある時だけ、"
+    "読み書き・外部書込は割り込まない。"
 )
 
 
@@ -275,7 +274,7 @@ CITATION_FEEDBACK_GUIDES = {
 MENU_MEANINGS = {
     "recall": "手元資料・記憶を検索",
     "calculate": "既存値の隔離計算",
-    "prepare_learning": "操作の不足を学習課題化し独立資料を要求（供給待ちになる）。新しい学習方式はmethod欄に自由に書き足せる（形式は問わない。例: 既存能力を先に試し、だめなら合計を優先して200回まで探索する）。根拠で比較され、良ければ採用される",
+    "prepare_learning": "操作の不足を学習課題化し独立資料を要求（供給待ち）。新学習方式はmethod欄（1000字まで）に自由に書ける（例:既存能力を先に試し200回まで探索。試行上限400回）。根拠で比較され良ければ採用",
     "learn": "提示教材で学習",
     "public": "許可済み公開題材の取得",
     "branch": "根拠付きの別疑問",
@@ -365,30 +364,179 @@ _TRIPLE_BY_CRITERION = {criterion: (source, target)
                         in AUTHORIZED_CRITERION_TRIPLES}
 
 
-def _composed_triple_authorized(criterion, source, target):
+# Mirror of the supply side's composition degeneracy gate
+# (daily_material_author._chain_ok + _nondegenerate), for feedback only:
+# a chain the supply side would refuse as degenerate must not be shown
+# as accepted here, and the reason is returned immediately instead of
+# the proposal being silently remapped onto a general evaluation kind.
+# Acceptance itself remains with the independent side.
+_STEP_SEMANTICS = {
+    "前後の空白を除去": str.strip,
+    "空白を保持して小文字化": str.lower,
+    "前後の空白を除いた文字数": lambda v: len(v.strip()),
+    "空白を含む文字数": len,
+    "空白区切りの文字列リスト": str.split,
+    "小文字化後の空白区切りリスト": lambda v: v.lower().split(),
+    "空白除去と小文字化": lambda v: v.strip().lower(),
+    "識別子の文字数": len,
+    "絶対値": abs,
+    "負数の判定": lambda v: v < 0,
+    "負数をゼロに置換": lambda v: max(v, 0),
+    "数列の合計": sum,
+    "算術平均": lambda v: sum(v) / len(v),
+    "中央値": lambda v: sorted(v)[len(v) // 2] if len(v) % 2 else
+        (sorted(v)[len(v) // 2 - 1] + sorted(v)[len(v) // 2]) / 2,
+    "最小値": min,
+    "最大値": max,
+    "数列の昇順整列": sorted,
+    "数列の逆順": lambda v: v[::-1],
+    "ベクトルの自己内積": lambda v: sum(a * a for a in v),
+    "各要素の絶対値": lambda v: [abs(a) for a in v],
+    "各文字列の文字数": lambda v: [len(a) for a in v],
+    "文字列リストの要素数": len,
+    "rootの隣接ノードを格納順に列挙": lambda v: list(v["root"]),
+    "二乗": lambda v: v * v,
+    "符号反転": lambda v: -v,
+    "正数判定": lambda v: v > 0,
+    "非負判定": lambda v: not v < 0,
+    "0-1制限": lambda v: 0.0 if v < 0 else 1.0 if v > 1 else float(v),
+    "絶対値平方根": lambda v: abs(v) ** 0.5,
+    "値域": lambda v: max(v) - min(v),
+    "標準偏差": lambda v: (sum((a - sum(v) / len(v)) ** 2 for a in v)
+                            / len(v)) ** 0.5,
+    "ノルム": lambda v: sum(a * a for a in v) ** 0.5,
+    "絶対値平均": lambda v: sum(abs(a) for a in v) / len(v),
+    "絶対値最大": lambda v: max(abs(a) for a in v),
+    "負数個数": lambda v: sum(1 for a in v if a < 0),
+    "正数合計": lambda v: sum(a for a in v if a > 0),
+    "降順整列": lambda v: sorted(v, reverse=True),
+    "要素符号反転": lambda v: [-a for a in v],
+    "要素二乗": lambda v: [a * a for a in v],
+    "絶対値昇順": lambda v: sorted(abs(a) for a in v),
+    "負数含有判定": lambda v: any(a < 0 for a in v),
+    "全非負判定": lambda v: all(not a < 0 for a in v),
+    "11文字以上判定": lambda v: len(v) > 10,
+    "文字数合計": lambda v: sum(len(a) for a in v),
+    "最大文字数": lambda v: max(len(a) for a in v),
+    "最小文字数": lambda v: min(len(a) for a in v),
+    "平均文字数": lambda v: sum(len(a) for a in v) / len(v),
+    "要素小文字化": lambda v: [a.lower() for a in v],
+    "文字数昇順": lambda v: sorted(len(a) for a in v),
+    "隣接ノード数": lambda v: len(v["root"]),
+    "隣接文字数": lambda v: [len(a) for a in v["root"]],
+    "二倍": lambda v: 2 * v,
+    "先頭の要素": lambda v: v[0],
+    "末尾の要素": lambda v: v[-1],
+    "各要素を二倍": lambda v: [2 * a for a in v],
+    "同じ文字列の連結": lambda v: v + v,
+    "要素数が3より大きい判定": lambda v: len(v) > 3,
+    "正数個数": lambda v: sum(1 for a in v if a > 0),
+    "負数合計": lambda v: sum(a for a in v if a < 0),
+    "絶対値最小": lambda v: min(abs(a) for a in v),
+    "最大値と最小値の和": lambda v: max(v) + min(v),
+    "各要素の符号": lambda v: [(a > 0) - (a < 0) for a in v],
+    "文字列リストの連結": lambda v: "".join(v),
+    "逆数": lambda v: 1 / v,
+}
+# Same probe inputs the supply side uses for degeneracy, drawn from the
+# generated-input distribution.
+_COMPOSE_PROBES = {
+    "num": [12345, -23456, 34567, -45678, 56789, -67890, 78901, -89012],
+    "nums": [[-12345, 23456], [54321, -43210, 32109],
+             [-11111, -22222, 33333, -44444],
+             [98765, -87654, 76543, -65432, 54321],
+             [-13579, 24680, -35791, 46802, -57913, 68024],
+             [10203, -30405, 50607, -70809, 80910, -91011, 11112]],
+    "text": ["  AbC-12345  ", "z9x8y7w6v5u4", " QwErTy-99 ", "a1b2c3d4e5f6g7h8",
+             "  Zx9Yw8  ", "MnBvCx-1234567"],
+    "texts": [["AbC-123", "z9x8y7"], ["QwErTy", "aSdF-99", "ZxCvBn123"],
+              ["a1b2", "C3d4E5", "f6G7h8I9", "J0k1"],
+              ["LongerToken99", "x9", "Mid-Token7", "q", "AnotherOne88"]],
+    "graph": [{"root": ["NodeA-1", "b2"]},
+              {"root": ["x9Y8", "YyZz-9999", "LongerNode333"]},
+              {"root": ["a1", "B2c3", "d4E5f6", "G7h8I9j0"]}],
+}
+_PARAM_STEP_VALUES = (
+    (re.compile(r"([2-9]|1[0-2])倍"), lambda k: (lambda v: k * v)),
+    (re.compile(r"(-?[1-9][0-9]{0,4})を加える"), lambda k: (lambda v: v + k)),
+    (re.compile(r"(-?[0-9]{1,6})より大きい判定"), lambda k: (lambda v: v > k)),
+)
+
+
+def _composition_steps(criterion):
+    """[(part, source, target, function)] or None if not a composition."""
     if not isinstance(criterion, str) or not criterion:
-        return False
+        return None
     parts = criterion.split("→")
     if not 1 <= len(parts) <= 4:
-        return False
-    if len(parts) == 1 and parts[0] in _TRIPLE_BY_CRITERION:
-        return False  # single base kind: handled by exact triple match
-    chain = []
+        return None
+    steps = []
     for part in parts:
         if part in _TRIPLE_BY_CRITERION:
-            chain.append(_TRIPLE_BY_CRITERION[part])
+            source, target = _TRIPLE_BY_CRITERION[part]
+            steps.append((part, source, target, _STEP_SEMANTICS[part]))
             continue
-        matched = [(src, dst) for pattern, src, dst in _PARAM_STEP_PATTERNS
-                   if pattern.fullmatch(part)]
+        matched = []
+        for (pattern, _src, _dst), (_value_pattern, make) in zip(
+                _PARAM_STEP_PATTERNS, _PARAM_STEP_VALUES):
+            hit = pattern.fullmatch(part)
+            if hit:
+                value = int(re.match(r"-?[0-9]+", part).group())
+                matched.append((part, _src, _dst, make(value)))
         if len(matched) != 1:
-            return False
-        chain.append(matched[0])
+            return None
+        steps.append(matched[0])
+    return steps
+
+
+def composition_rejection_reason(criterion, source, target):
+    """Why this composition is not supply-acceptable, or None.
+
+    Mirrors the supply gate: adjacent identical steps, type mismatch,
+    the statically degenerate combinations, and constant/overflowing
+    output on generated-distribution probes.
+    """
+    steps = _composition_steps(criterion)
+    if steps is None:
+        return "composition_step_unrecognized"
+    if len(steps) == 1 and steps[0][0] in _TRIPLE_BY_CRITERION:
+        return "single_base_kind"
+    parts = [step[0] for step in steps]
     if any(a == b for a, b in zip(parts, parts[1:])):
-        return False
-    if chain[0][0] != source or chain[-1][1] != target:
-        return False
-    return all(chain[i][1] == chain[i + 1][0]
-               for i in range(len(chain) - 1))
+        return "composition_adjacent_identical_step"
+    if steps[0][1] != source or steps[-1][2] != target or any(
+            steps[i][2] != steps[i + 1][1] for i in range(len(steps) - 1)):
+        return "composition_type_mismatch"
+    for i, part in enumerate(parts):
+        if part in ("文字列リストの要素数", "要素数が3より大きい判定") and any(
+                earlier in ("空白区切りの文字列リスト",
+                            "小文字化後の空白区切りリスト")
+                for earlier in parts[:i]):
+            return "composition_degenerate_split_count"
+        if part == "11文字以上判定" and i and parts[i - 1] in (
+                "同じ文字列の連結", "文字列リストの連結"):
+            return "composition_degenerate_length_threshold"
+        if part == "0-1制限" and i and parts[i - 1] in (
+                "絶対値", "二乗", "絶対値平方根"):
+            return "composition_degenerate_clip"
+    outputs = set()
+    for value in _COMPOSE_PROBES[source]:
+        try:
+            result = value
+            for _part, _src, _dst, function in steps:
+                result = function(result)
+            if isinstance(result, (int, float)) and abs(result) > 1e12:
+                return "composition_output_overflow"
+            outputs.add(repr(result))
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            return "composition_not_computable_on_generated_inputs"
+    if len(outputs) < 2:
+        return "composition_degenerate_constant_output"
+    return None
+
+
+def _composed_triple_authorized(criterion, source, target):
+    return composition_rejection_reason(criterion, source, target) is None
 
 
 def criterion_acceptance(task):
@@ -399,6 +547,22 @@ def criterion_acceptance(task):
     independent evaluation infrastructure.
     """
     triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
+    for wording in (triple[0], task.get("operation")):
+        if isinstance(wording, str) and "→" in wording \
+                and _composition_steps(wording) is not None:
+            reason = composition_rejection_reason(
+                wording, triple[1], triple[2])
+            if reason is not None:
+                # A stated composition that the supply side would refuse
+                # as degenerate is held with that reason immediately;
+                # it is not silently remapped onto a general kind.
+                return {"status": "criterion_triple_outside_approved_references",
+                        "criterion": triple[0], "input_type": triple[1],
+                        "output_type": triple[2],
+                        "composition_rejection": reason,
+                        "reason": ("この合成は退化・型不一致のため独立評価資料を"
+                                   "供給できない（" + reason + "）。段を変えて"
+                                   "提案し直せば再開できる。")}
     if triple in AUTHORIZED_CRITERION_TRIPLES or _composed_triple_authorized(*triple):
         return {"status": "criterion_triple_authorized",
                 "criterion": triple[0], "input_type": triple[1],
@@ -416,6 +580,18 @@ def criterion_acceptance(task):
             task.get("operation"), triple[1], triple[2],
             AUTHORIZED_CRITERION_TRIPLES)
         mapped_from = "operation"
+    if canonical is not None and "→" in canonical \
+            and _composition_steps(canonical) is not None \
+            and composition_rejection_reason(
+                canonical, triple[1], triple[2]) is not None:
+        reason = composition_rejection_reason(canonical, triple[1], triple[2])
+        return {"status": "criterion_triple_outside_approved_references",
+                "criterion": triple[0], "input_type": triple[1],
+                "output_type": triple[2],
+                "composition_rejection": reason,
+                "reason": ("この合成は退化・型不一致のため独立評価資料を"
+                           "供給できない（" + reason + "）。段を変えて"
+                           "提案し直せば再開できる。")}
     if canonical is not None and (
             (canonical, triple[1], triple[2]) in AUTHORIZED_CRITERION_TRIPLES
             or _composed_triple_authorized(canonical, triple[1], triple[2])):

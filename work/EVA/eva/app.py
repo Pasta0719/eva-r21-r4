@@ -1485,7 +1485,10 @@ class EVA:
                        or context_intent(text)[0] or experience_scope(text,"dialogue")[2] or bool(document_anchor(self.store,text))
                        or bool(FILE_REF.search(text)) or bool(OBS_REF.search(text) and SOURCE_INTENT.search(text))
                        or bool(FOLLOW.search(text) and self.store.rows("observed_documents", 1)))
-        private_turn = {"local_document": True} if provisional else {}
+        # Provisional only: a turn that merely looks document-related
+        # must not vanish from conversation history forever.  The flag
+        # is confirmed (or dropped) once acquisition decides.
+        private_turn = {"provisional_local_document": True} if provisional else {}
         trace = TurnTrace(self.store, turn_id)
         try:
             self.workspace.observe(text[:12000], "human", kind="dialogue",
@@ -1515,6 +1518,24 @@ class EVA:
                     bundle = acquire_context(self,text,before_turn=turn_id,trace=trace,
                                              prior_doc=prior_doc,prior_self=prior_self)
                 private_turn.update(bundle.provenance)
+                if bundle.provenance.get("local_document"):
+                    private_turn["local_document"] = True
+                    intake = self.store.get("episodes", turn_id, {})
+                    if intake:
+                        provenance = {**intake.get("provenance", {}),
+                                      "local_document": True}
+                        provenance.pop("provisional_local_document", None)
+                        self.store.put("episodes", turn_id,
+                                       {**intake, "provenance": provenance})
+                else:
+                    private_turn.pop("provisional_local_document", None)
+                    intake = self.store.get("episodes", turn_id, {})
+                    if intake.get("provenance", {}).get(
+                            "provisional_local_document"):
+                        provenance = dict(intake["provenance"])
+                        provenance.pop("provisional_local_document", None)
+                        self.store.put("episodes", turn_id,
+                                       {**intake, "provenance": provenance})
                 response,key = await synthesize(self,bundle,turn_id,trace)
                 private_turn.update(bundle.provenance)
                 trace.stage("reasoning",self._dialogue_provider(key),
@@ -1629,9 +1650,24 @@ class EVA:
             user_words = " ".join([text, *(row["text"] for row in context.get("conversation_history", [])
                                               if row.get("role") == "user")])
 
+            # Daily dialogue gets the same self state the prompt
+            # describes; without it the instruction referred to data
+            # that was never supplied.
+            context["eva_self"] = facts
+            publish_reason = {}
+
             def publish(candidate):
                 final = spoken_final.final_text(candidate, language_reference)
-                return final if final and not spoken_final.has_unintroduced_address(final, user_words) else None
+                if final and not spoken_final.has_unintroduced_address(final, user_words):
+                    return final
+                salvaged = spoken_final.salvage_sentences(
+                    candidate, language_reference, user_words)
+                if salvaged:
+                    return salvaged
+                publish_reason["code"] = (
+                    spoken_final.final_text_reason(candidate, language_reference)
+                    or "unintroduced_address")
+                return None
         else:
             context["eva_self"] = facts
         req = InferenceRequest("chat", [*messages, {"role": "user", "content": text}],
@@ -1650,13 +1686,20 @@ class EVA:
                     # Regenerate from the original context, not from the leaked draft.
                     if trace:
                         trace.stage("reasoning","spoken_final_rejected",final_retry=True)
-                    # Do not repeat the long style prompt after it produced an unusable result.
-                    # Keep the same user turn and privacy-checked context; no candidate is reused.
+                    # Repair with the rejection reason, keeping the
+                    # full instruction and answer scope; compressing to
+                    # one or two sentences is only a last resort, not
+                    # the first response to a form failure.
+                    reason = publish_reason.get("code", "unpublished")
                     messages = [{"role": "system", "content":
                         "あなたはEVAです。根幹目標は「" + PRINCIPLE + "」。"
-                        "直前の話の続きとして、相手に直接話しかける日本語を一、二文だけ返します。"
-                        "相談には一つ具体案を出してください。考え方のメモや翻訳は不要です。"
-                        + spoken_final.GROUNDING + voice_note}, *req.messages[1:]]
+                        f"前回の回答案は公開判定で落ちました（理由: {reason}）。"
+                        "直前の話の続きとして、答えの内容と長さは保ち、"
+                        "考え方のメモ・外国語の混入・確認できない名前の呼びかけを避けて、"
+                        "相手に直接話しかける日本語の最終回答だけを返します。"
+                        "相談には一つ具体案を出してください。"
+                        + spoken_final.GROUNDING + voice_note},
+                        *req.messages[1:]]
                     retry = replace(req, messages=messages, retry_schema=False, retry_length=False)
                     try:
                         time_left = turn_timeout.when() - asyncio.get_running_loop().time()
@@ -1670,6 +1713,9 @@ class EVA:
                 if response is None:
                     if trace:
                         trace.stage("reasoning","spoken_final_unavailable",final_accepted=False)
+                    if trace:
+                        trace.stage("reasoning", "spoken_final_reason",
+                                    reason=publish_reason.get("code", ""))
                     return "ごめん、うまく答えをまとめられませんでした。", "unpublished_spoken_reply"
         if trace and access:
             count=feedback.get("context_list_counts",{}).get("memories",0)
@@ -1911,7 +1957,13 @@ class EVA:
             self.daily.backup(self)
             self.daily.monitor(self)
         elif self.resources.storage_available():
-            self.store.backup()
+            try:
+                self.store.backup()
+            except Exception:
+                # A refused backup (e.g. logical damage) preserves the
+                # previous verified copy; shutdown must still finish
+                # and close the store instead of dying mid-close.
+                pass
         daily_status = self.daily.status(self, "stopped") if self.daily is not None else None
         self.store.close()
         if daily_status is not None:

@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 import os
 import re
 import socket
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -26,6 +26,11 @@ DENIED_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".onion", ".arp
                    ".invalid", ".example", ".alt", ".lan", ".home")
 CSP = ("default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'; "
        "frame-src 'none'; object-src 'none'; connect-src 'none'")
+
+class _SameHostRedirect(Exception):
+    def __init__(self, target):
+        self.target = target
+
 
 class WebStopped(ValueError):
     """Do not retry an access restriction within this permission epoch."""
@@ -85,7 +90,7 @@ class Reader:
             timeout=httpx.Timeout(6), limits=httpx.Limits(max_keepalive_connections=0),
             headers={"User-Agent": AGENT + "/1.0", "Accept-Encoding": "identity"})
 
-    async def get(self, url, media, *, absent_ok=False):
+    async def get(self, url, media, *, absent_ok=False, _redirects=0):
         canonical = public_url(url)
         if canonical != url:
             raise ValueError("web_url_refused")
@@ -103,12 +108,32 @@ class Reader:
             ip = "[" + ip + "]"
         pinned = httpx.URL(url).copy_with(host=ip.strip("[]"))
         check(self.permitted)
+        try:
+            return await self._get_once(url, host, pinned, media, absent_ok,
+                                        _redirects)
+        except _SameHostRedirect as redirect:
+            # The stream is closed here; re-validate the target through
+            # the full public-URL/DNS pinning path.
+            return await self.get(redirect.target, media,
+                                  absent_ok=absent_ok,
+                                  _redirects=_redirects + 1)
+
+    async def _get_once(self, url, host, pinned, media, absent_ok, _redirects):
         async with self.http.stream("GET", pinned, headers={"Host": host},
                 extensions={"sni_hostname": host}) as response:
             check(self.permitted)
             status = response.status_code
             if 300 <= status < 400:
-                raise ValueError("web_redirect_not_followed")
+                # Follow same-host redirects only, re-validating the
+                # target through the full public-URL/DNS pinning path.
+                # Cross-host and private targets stay refused.
+                location = response.headers.get("location", "")
+                target = public_url(urljoin(url, location)) if location else None
+                if (target is None or _redirects >= 3
+                        or urlsplit(target).hostname != host):
+                    raise ValueError("web_redirect_not_followed")
+                await response.aread()
+                raise _SameHostRedirect(target)
             if status in (401, 403, 407, 429, 451):
                 raise WebStopped("web_access_restricted")
             if absent_ok and status in (404, 410):
@@ -131,7 +156,7 @@ class Reader:
                 raise ValueError("web_charset_unsupported")
             return buf.decode(encoding, errors="replace")
 
-    async def document(self, url, *, max_pacing_wait=0, on_pacing=None):
+    async def document(self, url, *, max_pacing_wait=5, on_pacing=None):
         robots_url = "https://" + urlsplit(url).hostname + "/robots.txt"
         rules = await self.get(robots_url, {"text/plain"}, absent_ok=True)
         if rules is not None:
@@ -303,10 +328,13 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader, browser
             html = await reader.document(url)
             check(permitted)
             links = await browser.read(html, searching="wiby" if public_url(frontend) == WIBY else True)
-            results = []
+            # Distinct hosts, in search order.  A failed host does not
+            # consume a result slot: fetching continues down the list
+            # until enough pages are read or candidates run out, with
+            # a small concurrency bound instead of strict serial waits.
+            candidates = []
             seen_hosts = {urlsplit(url).hostname}
             for value in links[:12]:
-                check(permitted)
                 target = public_url(value)
                 if not target:
                     continue
@@ -314,19 +342,32 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader, browser
                 if host in seen_hosts:
                     continue
                 seen_hosts.add(host)
-                if len(seen_hosts) > 4:
-                    break
-                try:
-                    body = await reader.document(target)
+                candidates.append(target)
+            semaphore = asyncio.Semaphore(3)
+
+            async def fetch(target):
+                async with semaphore:
                     check(permitted)
-                    title, excerpt = await browser.read(body, searching=False)
-                except (httpx.HTTPError, ValueError, OSError):
-                    continue
-                check(permitted)
-                title = " ".join(title.split())[:250]
-                excerpt = " ".join(excerpt.split())[:4600]
-                if title and len(excerpt) >= 80:
-                    results.append((target, title, excerpt))
-            return results
+                    try:
+                        body = await reader.document(target)
+                        check(permitted)
+                        title, excerpt = await browser.read(body, searching=False)
+                    except (httpx.HTTPError, ValueError, OSError):
+                        return None
+                    check(permitted)
+                    title = " ".join(title.split())[:250]
+                    excerpt = " ".join(excerpt.split())[:4600]
+                    if title and len(excerpt) >= 80:
+                        return (target, title, excerpt)
+                    return None
+
+            results = []
+            for start in range(0, len(candidates), 4):
+                batch = candidates[start:start + 4]
+                fetched = await asyncio.gather(*(fetch(t) for t in batch))
+                results.extend(row for row in fetched if row)
+                if len(results) >= 4:
+                    break
+            return results[:4]
     finally:
         await reader.http.aclose()

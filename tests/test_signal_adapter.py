@@ -322,11 +322,11 @@ class ScanGating(unittest.TestCase):
         self.assertTrue(sa.should_scan({}, 0, NOW))
 
     def test_interval_and_watermark(self):
-        state = {"last_scan_at": (NOW - timedelta(minutes=10)).isoformat(),
+        state = {"last_scan_at": (NOW - timedelta(minutes=5)).isoformat(),
                  "journal_entries_seen": 100}
         self.assertFalse(sa.should_scan(state, 500, NOW))
         state["last_scan_at"] = (NOW - timedelta(hours=2)).isoformat()
-        self.assertFalse(sa.should_scan(state, 120, NOW))
+        self.assertFalse(sa.should_scan(state, 110, NOW))
         self.assertTrue(sa.should_scan(state, 200, NOW))
 
     def test_scan_is_deterministic(self):

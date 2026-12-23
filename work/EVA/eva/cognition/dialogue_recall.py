@@ -125,6 +125,14 @@ def _reply_rows(store, keys):
     return replies
 
 
+def _clip(text, limit):
+    """Head+tail clip: the end of a long turn often carries its point."""
+    if len(text) <= limit:
+        return text
+    head = limit * 5 // 8
+    return text[:head] + "…（中略）…" + text[-(limit - head - 6):]
+
+
 def _relative_day(day, reference):
     name = {-1: "昨日", 0: "今日", 1: "明日", 2: "明後日"}.get((day - reference).days)
     return f"{name}（{day.month}月{day.day}日）" if name else f"{day.month}月{day.day}日"
@@ -138,12 +146,13 @@ def _render(chosen, replies, reference=None):
     明日 merely because it is labelled with its calendar date.
     """
     reference = reference or datetime.now(timezone(timedelta(hours=9))).date()
-    out = []
+    groups = []
     for key, row in chosen:
-        out.append({"role": "user", "text": row["text"][:800]})
+        out = [{"role": "user", "text": _clip(row["text"], 800)}]
+        groups.append(out)
         if replies[key]:
             answer = replies[key][0][1]
-            out.append({"role": "assistant", "text": answer["text"][:800]})
+            out.append({"role": "assistant", "text": _clip(answer["text"], 800)})
             # Obtained information is part of the conversation state, not
             # only the sentence that summarised it: a follow-up may ask
             # about a detail the summary dropped.
@@ -166,11 +175,12 @@ def _render(chosen, replies, reference=None):
                 if location:
                     label += f"対象は{location}。"
                 out.append({"role": "source", "text": (label + excerpt)[:700]})
-    # Bound the window by dropping the oldest messages first; the latest
-    # exchange is the one a follow-up most likely continues.
-    while len(out) > 2 and sum(len(row["text"]) for row in out) > MAX_HISTORY_CHARS:
-        out.pop(0)
-    return out
+    # Bound the window by dropping whole oldest exchanges, never half a
+    # pair (a lone assistant reply without its question, or vice versa).
+    while len(groups) > 1 and sum(len(row["text"]) for group in groups
+                                  for row in group) > MAX_HISTORY_CHARS:
+        groups.pop(0)
+    return [row for group in groups for row in group]
 
 
 def recent(store, before_turn, *, max_turns=MAX_TURNS):
@@ -227,6 +237,20 @@ def recall(store, text, before_turn):
         window_turns = recent(store, before_turn)
         if window_turns:
             topical = any(topic_score(limited, row["text"]) >= .22 for row in window_turns)
+            # An explicit reference to an older topic must reach that
+            # exchange even when the recent window is about something
+            # else: prepend the best-matching older exchange.
+            if reference or not topical:
+                scores = {key: max([topic_score(limited, row["text"]),
+                                    *(topic_score(limited, a["text"])
+                                      for _, a in replies[key])])
+                          for key, row in turns}
+                best_key, best_row = max(turns, key=lambda item: scores[item[0]])
+                if scores[best_key] >= .35 and not any(
+                        row["text"] == _clip(best_row["text"], 800)
+                        for row in window_turns if row["role"] == "user"):
+                    older = _render([(best_key, best_row)], replies)
+                    return older + window_turns, "matched"
             return window_turns, "matched" if reference or topical else "recent"
 
     # Topic matching includes actual answers. Recency breaks ties for topical

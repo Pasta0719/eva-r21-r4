@@ -88,6 +88,9 @@ class Perception:
         self.dialogue_capture = None
         self.speech_quiet_until = 0.
         self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
+        self.last_voice_transcript = ""
+        self.last_voice_event = ""
+        self.capture_timeout = 45.0
 
     def allowed(self, sensor):
         return sensor in SENSORS and self.store.get("permissions", sensor, {}).get("enabled", False)
@@ -266,8 +269,27 @@ class Perception:
             return audio[:, 0].copy()
 
     @staticmethod
-    def _microphone_utterance(index, stop):
-        return live_audio.record(index, stop)
+    def _microphone_utterance(index, stop, on_event=None):
+        return live_audio.record(index, stop, on_event=on_event)
+
+    def _voice_hint(self):
+        """Recent conversation words as a Whisper context hint.
+
+        Place names and topic words already in the conversation are
+        exactly what recognition gets wrong without context.  Local
+        only: the hint never leaves this machine.
+        """
+        try:
+            rows = self.store.rows("episodes", 6, kind="dialogue")
+            rows += self.store.rows("episodes", 4, kind="assistant")
+            texts = [str(row.get("text", ""))[:120] for _, row in rows]
+            weather = self.store.get("operational", "dialogue-weather", {})
+            if weather.get("place"):
+                texts.append(str(weather["place"]))
+        except Exception:
+            return ""
+        hint = " ".join(texts).strip()[:220]
+        return hint
 
     async def describe(self, frames):
         content = [{"type": "text", "text": "入力を時刻順に観察し、日本語で確認できた内容だけを記述します。"
@@ -282,7 +304,7 @@ class Perception:
     def _local_voice_model(self, config):
         return local_voice_model(config, self.store.path.parent)
 
-    async def transcribe(self, path_or_array, *, conversation=False, segmented=False, speech_bounds=None):
+    async def transcribe(self, path_or_array, *, conversation=False, segmented=False, speech_bounds=None, hint=""):
         config = self.store.get("operational", "audio", {})
         path = self._local_voice_model(config)
         if path is None:
@@ -290,8 +312,10 @@ class Perception:
         # Keep explicitly configured languages; Japanese is the default only
         # for live Daily dialogue, not for imported or monitored media.
         language = config.get("language") or ("ja" if conversation else None)
-        return await asyncio.to_thread(self._transcribe, str(path), path_or_array, language,
-                                       conversation=conversation, segmented=segmented, speech_bounds=speech_bounds)
+        return await asyncio.wait_for(asyncio.to_thread(
+            self._transcribe, str(path), path_or_array, language,
+            conversation=conversation, segmented=segmented,
+            speech_bounds=speech_bounds, hint=hint), timeout=90)
 
     async def voice_input(self, *, cancel=None, conversation=False):
         # Microphone access starts only after a click; no persistent permission changes.
@@ -323,13 +347,37 @@ class Perception:
                 if conversation:
                     worker = asyncio.create_task(asyncio.to_thread(self._microphone_utterance, device, stop))
                     try:
-                        captured = await asyncio.shield(worker)
+                        # Watchdog: a dead device must not hang the turn
+                        # forever; capture itself is frame-bounded, so
+                        # exceeding this means frames stopped arriving.
+                        captured = await asyncio.wait_for(
+                            asyncio.shield(worker), timeout=self.capture_timeout)
+                    except TimeoutError:
+                        stop.set()
+                        self.last_voice_event = "capture_timeout"
+                        raise OSError(
+                            "マイクから音声が届きませんでした。"
+                            "デバイスの接続を確認してください。") from None
                     except asyncio.CancelledError:
                         stop.set()
                         await asyncio.gather(worker, return_exceptions=True)
                         raise
-                    if captured is None or stop.is_set():
+                    if stop.is_set():
                         return ""
+                    if captured is None:
+                        # Idle timeout is recorded where the GUI can
+                        # surface it, instead of vanishing silently.
+                        self.last_voice_event = "idle_timeout"
+                        self.last_voice_transcript = ""
+                        try:
+                            self.store.put("operational", "voice-last", {
+                                "text": "", "event": "idle_timeout",
+                                "message": "声が聞こえませんでした。"})
+                        except Exception:
+                            pass
+                        return ""
+                    if getattr(captured, "truncated", ""):
+                        self.last_voice_event = captured.truncated
                     audio = captured.recognizer_audio()
                 else:
                     audio = await asyncio.to_thread(self._microphone, device)
@@ -344,7 +392,9 @@ class Perception:
                             logging.getLogger(__name__).warning("音声診断を保存できませんでした", exc_info=True)
                     if stop.is_set():
                         return ""
-                    text = await self.transcribe(audio, conversation=True, segmented=True, speech_bounds=captured.bounds)
+                    text = await self.transcribe(
+                        audio, conversation=True, segmented=True,
+                        speech_bounds=captured.bounds, hint=self._voice_hint())
                 else:
                     text = await self.transcribe(audio)
                 if stop.is_set():
@@ -352,8 +402,27 @@ class Perception:
                 if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
                     raise PermissionError("音声認識の設定が変わりました")
                 text = " ".join(line.split("] ", 1)[-1].strip() for line in text.splitlines()).strip()
-                if not text and not conversation and cancel is None:
+                if not text and not stop.is_set():
+                    self.last_voice_event = "empty_transcript"
+                    self.last_voice_transcript = ""
+                    if conversation:
+                        try:
+                            self.store.put("operational", "voice-last", {
+                                "text": "", "event": "empty_transcript",
+                                "message": "発話を認識できませんでした。"})
+                        except Exception:
+                            pass
+                        return ""
                     raise ValueError("発話を認識できませんでした")
+                # What was heard stays visible/inspectable instead of
+                # disappearing into the next turn.
+                self.last_voice_transcript = text
+                if conversation:
+                    try:
+                        self.store.put("operational", "voice-last", {
+                            "text": text, "event": self.last_voice_event})
+                    except Exception:
+                        pass
                 return text
             finally:
                 if self.dialogue_capture is stop:
@@ -383,6 +452,15 @@ class Perception:
             worker = asyncio.create_task(task)
             try:
                 await asyncio.shield(worker)
+            except OSError:
+                if stop.is_set() or os.environ.get("EVA_DESKTOP_SPEECH") != "aivis":
+                    raise
+                # Aivis failure is not silent: fall back to the OS voice
+                # once; if that also fails, surface the Aivis reason.
+                try:
+                    await asyncio.to_thread(_sapi, text, stop, on_play)
+                except Exception:
+                    raise
             except asyncio.CancelledError:
                 stop.set()
                 await asyncio.gather(worker, return_exceptions=True)
@@ -392,7 +470,7 @@ class Perception:
                 self.speech_cancel = None
                 self.active.pop("speech", None)
 
-    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None):
+    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None, hint=""):
         from faster_whisper import WhisperModel
 
         with self.whisper_lock:
@@ -403,7 +481,8 @@ class Perception:
                 language=language or None, beam_size=5 if conversation else 3,
                 vad_filter=not (conversation and segmented),
                 **({"temperature":0.0} if conversation and segmented else {}),
-                **({"condition_on_previous_text": False} if conversation else {}))
+                **({"condition_on_previous_text": False} if conversation else {}),
+                **({"initial_prompt": hint} if hint else {}))
             pieces = []
             for segment in segments:
                 if conversation and (getattr(segment, "no_speech_prob", 0.) >= .55

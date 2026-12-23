@@ -184,7 +184,9 @@ def test_approved_fixture_source_reaches_the_real_learner_on_cold_boot(tmp_path)
         finally:
             await app.close()
         # Runtime mechanism fixture, independent adoption is tested separately.
-        change = {"without_inherited":"native","with_inherited":"compose_first"}
+        # Baseline method choice may already be compose; reuse_first
+        # keeps "the approved revision changed the strategy" observable.
+        change = {"without_inherited":"native","with_inherited":"reuse_first"}
         source = meta_source.render(change)
         h = hashlib.sha256(source).hexdigest()
         daily = Daily(base, approved_learning_revision=(h,meta_source.revision_function(change,source)))
@@ -197,7 +199,7 @@ def test_approved_fixture_source_reaches_the_real_learner_on_cold_boot(tmp_path)
                           [[v,v.upper()] for v in ("teal","pink","red","gold")])
             await app.evolution.improve(second,cognition_origin="cognition-session:fixture")
             applied=app.store.get("operational","daily-learning-source:"+second.key)
-            assert applied["revision"]==h and applied["strategy"]=="compose" and applied["changed"]
+            assert applied["revision"]==h and applied["strategy"]=="reuse" and applied["changed"]
         finally:
             await app.close()
     asyncio.run(run())

@@ -1,7 +1,7 @@
 """Lazy Qt dialog for local archived evidence metadata only."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QPlainTextEdit
 
 from ..evolution import archive_inspection
@@ -62,6 +62,11 @@ class ArchiveInspection(QDialog):
         layout.addLayout(controls)
         self.bridge.result.connect(self._received)
         self.bridge.failure.connect(self._failed)
+        # A bridge call that never returns must not wedge the dialog
+        # with every control disabled forever.
+        self._timeout = QTimer(self)
+        self._timeout.setSingleShot(True)
+        self._timeout.timeout.connect(self._timed_out)
         self.finished.connect(self._closed)
         self._controls()
 
@@ -111,8 +116,9 @@ class ArchiveInspection(QDialog):
         self.details.clear()
         self.status.setText("保存記録を読み取り中…")
         self._controls()
+        self._timeout.start(30_000)
         if not self.bridge.call(name, action):
-            self._failed(name, "")
+            self._failed(name, "EVAに接続できていないため読み取れませんでした")
 
     def _load(self, before, past):
         if self._pending is not None:
@@ -120,7 +126,16 @@ class ArchiveInspection(QDialog):
         self._clear_target()
         self._send(("page",before,past), lambda app: archive_inspection.page(app.store,before=before))
 
+    def _timed_out(self):
+        if self._pending is not None:
+            name = self._pending[0]
+            self._failed(name, "保存記録の読み取りが30秒以内に返りませんでした。"
+                               "EVAの状態を確認して再読み込みしてください。")
+
     def load_first(self):
+        if self._pending is not None and self._pending[1] == self._view_revision:
+            self.status.setText("保存記録を読み取り中です。完了までお待ちください。")
+            return
         if self._pending is not None and self._pending[1] != self._view_revision:
             # A close/reopen retires the old view immediately but does not
             # put another Bridge query in flight until the first has drained.
@@ -147,6 +162,7 @@ class ArchiveInspection(QDialog):
     def _take(self, name):
         if self._pending is None or name != self._pending[0]:
             return None
+        self._timeout.stop()
         _, view, state = self._pending
         self._pending = None
         if view != self._view_revision or not self.isVisible():
@@ -165,6 +181,18 @@ class ArchiveInspection(QDialog):
         state = self._take(name)
         if state is None:
             return
+        if not isinstance(data, dict):
+            self.status.setText("保存記録の形式を確認できませんでした。再読み込みしてください。")
+            self._controls()
+            return
+        try:
+            self._apply_received(state, data)
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            self.status.setText(
+                f"保存記録を表示できませんでした（{type(exc).__name__}）。再読み込みしてください。")
+            self._controls()
+
+    def _apply_received(self, state, data):
         if state[0] == "page":
             self._clear_target()
             self.rows.fill(data["rows"])
@@ -187,10 +215,11 @@ class ArchiveInspection(QDialog):
             self.status.setText("選択した記録の照合結果")
         self._controls()
 
-    def _failed(self, name, _error):
+    def _failed(self, name, error):
         if self._take(name) is None:
             return
-        self.status.setText("保存記録を読み取れませんでした")
+        self.status.setText(
+            f"保存記録を読み取れませんでした{': ' + str(error) if error else ''}")
         self._controls()
 
     def _closed(self):
