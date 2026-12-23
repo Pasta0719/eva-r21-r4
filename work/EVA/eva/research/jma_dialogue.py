@@ -219,6 +219,8 @@ def _area_tables(data):
 
 def forecast_on(data, place, day: date, instant: datetime):
     best = None
+    pops = None
+    winds = None
     for bulletin in data:
         issued = datetime.fromisoformat(bulletin["reportDatetime"]).astimezone(JST)
         if not -timedelta(hours=2) <= instant - issued <= timedelta(hours=36):
@@ -227,14 +229,37 @@ def forecast_on(data, place, day: date, instant: datetime):
             for area in series["areas"]:
                 if area["area"]["code"] != place.district:
                     continue
-                values = area.get("weathers")
-                if not isinstance(values, list) or len(values) != len(series["timeDefines"]):
-                    continue
-                for when, value in zip(series["timeDefines"], values):
-                    target = datetime.fromisoformat(when).astimezone(JST).date()
-                    if target != day or not isinstance(value, str) or not value.strip():
+                for key in ("weathers", "pops", "winds"):
+                    values = area.get(key)
+                    if not isinstance(values, list) \
+                            or len(values) != len(series["timeDefines"]):
                         continue
-                    if best is None or issued > best["issued"]:
-                        best = {"weather": " ".join(value.split()), "issued": issued,
-                                "region": area["area"]["name"].strip()}
+                    for when, value in zip(series["timeDefines"], values):
+                        target = datetime.fromisoformat(when).astimezone(JST)
+                        if target.date() != day or not isinstance(value, str) \
+                                or not value.strip():
+                            continue
+                        if key == "weathers":
+                            if best is None or issued > best["issued"]:
+                                best = {"weather": " ".join(value.split()),
+                                        "issued": issued,
+                                        "region": area["area"]["name"].strip()}
+                        elif key == "winds":
+                            if winds is None or issued > winds[0]:
+                                winds = (issued, " ".join(value.split()))
+                        else:
+                            if pops is None or issued > pops[0]:
+                                pops = (issued, [])
+                            if issued == pops[0]:
+                                entry = {"time": f"{target.hour}時",
+                                         "value": value.strip()}
+                                if entry not in pops[1]:
+                                    pops[1].append(entry)
+    if best is None:
+        return None
+    # The weather text alone cannot answer a question about rain
+    # probability or wind; carry those series for the same district and
+    # day so the answer can reason from the forecast actually obtained.
+    best["pops"] = pops[1] if pops else []
+    best["winds"] = winds[1] if winds else ""
     return best
