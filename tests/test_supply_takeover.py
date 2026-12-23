@@ -111,3 +111,20 @@ def test_one_shot_never_requests_takeover(tmp_path):
     with pytest.raises(RuntimeError):
         acquire_or_takeover(lock, watch=False, stamp="new")
     assert read_takeover(takeover_path(lock.path)) is None
+
+
+def test_generated_draft_names_matching_failure(tmp_path):
+    from daily_evaluation_supply import generated_draft
+    # Operation missing: matching_reference refuses, and the reason must
+    # say so instead of collapsing to no_approved_match.
+    row = {"id": "a" * 64, "identity": "id", "sources": ["b" * 64],
+           "task": {"criterion": "research/1:texts>texts:compare",
+                    "criterion_original": "条件と結論の一致点を列挙する",
+                    "operation": "", "input_type": "texts",
+                    "output_type": "texts", "dataset": "d"}}
+    policy = {"scope": "standing-domain/1",
+              "research_authoring": {"grammar": "research/1", "version": 1}}
+    reason = generated_draft(row, [(policy, tmp_path)],
+                             tmp_path / "evaluation-exposure.json",
+                             tmp_path / "drafts")
+    assert reason == "matching_reference_unavailable"
