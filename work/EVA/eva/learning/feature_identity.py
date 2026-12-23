@@ -33,25 +33,22 @@ def counterpart(feature, skills):
 
 
 def duplicate_filtered(stream, output, skills, recipes=(), *, expected_direct=()):
-    """Pin the same normal branch's actual native direct prefix first.
+    """Suppress a composed twin of a direct skill call already presented.
 
-    No rewritten AST is emitted. A supplied recipe is never suppressed, and
-    cannot substitute for an earlier same-branch direct feature. If the
-    iterator changes order, conservatively keep the following candidates.
+    Candidate families are interleaved, so direct calls no longer form a
+    stream prefix: track every expected direct call as it appears, in
+    whatever round, and suppress its reverse(reverse(...)) twin only
+    once the direct form has actually been presented.  No rewritten AST
+    is emitted and a supplied recipe is never suppressed.
     """
     previous_direct=set()
-    expected=list(expected_direct)
+    expected={digest(feature) for feature in expected_direct}
     explicit={digest(recipe) for recipe in recipes[:8]}
     for feature in stream:
         key=digest(feature)
         eligible=feature['type']==output or output=='bool' and feature['type']=='num'
-        if expected:
-            prior=expected.pop(0)
-            if prior!=feature:
-                previous_direct.clear()
-                expected.clear()
-            elif eligible:
-                previous_direct.add(key)
+        if eligible and key in expected:
+            previous_direct.add(key)
         elif eligible and key not in explicit:
             if (twin:=counterpart(feature,skills)) is not None and digest(twin) in previous_direct:
                 continue

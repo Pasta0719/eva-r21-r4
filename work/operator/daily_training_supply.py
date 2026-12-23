@@ -70,6 +70,7 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
         CREATE TABLE IF NOT EXISTS delivery(id TEXT PRIMARY KEY,scope TEXT,material TEXT UNIQUE,body TEXT);
         CREATE TABLE IF NOT EXISTS used_input(hash TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,scope TEXT,reason TEXT);
+        CREATE TABLE IF NOT EXISTS reissue(id TEXT PRIMARY KEY,count INTEGER);
     """)
     data,_=bounded_json(requests,650000)
     if data.get("format")!="eva-evaluation-requests/1":
@@ -124,26 +125,58 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 old=db.execute("SELECT scope,material,body FROM delivery WHERE id=?",(ident,)).fetchone()
-                if old:
-                    if old[:2]!=(scope,material):
-                        raise ValueError("changed")
-                    payload=json.loads(old[2])
-                    if payload["offer"]["expires"]<=now:
+                if old and old[:2]!=(scope,material):
+                    raise ValueError("changed")
+                payload=json.loads(old[2]) if old else None
+                if payload is not None and payload["offer"]["expires"]<=now:
+                    # The receiver accepts at most a one-day offer, so an
+                    # expired offer is re-issued for the same request,
+                    # owner, sources and reviewed training material --
+                    # never new material under an old reservation -- a
+                    # bounded number of times.  Training inputs stay
+                    # reserved exactly once in used_input.
+                    row_count=db.execute(
+                        "SELECT count FROM reissue WHERE id=?",
+                        (ident,)).fetchone()
+                    count=row_count[0] if row_count else 0
+                    if count>=7:
                         reason="expired_requires_new_review_and_request"
                         raise ValueError(reason)
-                else:
+                    db.execute(
+                        "INSERT INTO reissue VALUES(?,1) ON CONFLICT(id) "
+                        "DO UPDATE SET count=count+1",(ident,))
+                    payload=None
+                if payload is None:
                     body=dict(format="eva-daily-training-offer/1",request=ident,owner=row["identity"],
-                              sources=row["sources"],issued=now,expires=now+7*86400,training=item["material"]["training"])
+                              sources=row["sources"],issued=now,expires=now+86400,training=item["material"]["training"])
                     payload={"offer":body,"signature":issuer.sign(DOMAIN+canonical(body).encode()).hex()}
-                    db.executemany("INSERT INTO used_input VALUES(?)",[(f,) for f in fingerprints])
-                    db.execute("INSERT INTO delivery VALUES(?,?,?,?)",(ident,scope,material,canonical(payload)))
+                    if not old:
+                        db.executemany("INSERT INTO used_input VALUES(?)",[(f,) for f in fingerprints])
+                        db.execute("INSERT INTO delivery VALUES(?,?,?,?)",(ident,scope,material,canonical(payload)))
+                    else:
+                        db.execute("UPDATE delivery SET body=? WHERE id=?",
+                                   (canonical(payload),ident))
                 decode(canonical(payload).encode(),issuer.public_key(),row,now)
                 db.execute("DELETE FROM pending WHERE id=?",(ident,))
             path=inbox/(ident+".training.json")
             reason="destination_conflict"
-            if path.is_symlink() or (path.exists() and bounded_json(path,52500)[0]!=payload):
+            if path.is_symlink():
                 raise ValueError("conflict")
-            if not path.exists():
+            if path.exists() and bounded_json(path,52500)[0]!=payload:
+                # Replacing our own expired offer for this request is
+                # the reissue path; a different live offer is a conflict.
+                try:
+                    existing,_=bounded_json(path,52500)
+                    existing_offer=existing.get("offer") or {}
+                    replaceable=(existing_offer.get("request")==ident
+                                 and existing_offer.get("owner")==row["identity"]
+                                 and existing_offer.get("expires",0)<=now)
+                except (OSError,ValueError,AttributeError):
+                    replaceable=False
+                if not replaceable:
+                    raise ValueError("conflict")
+                publish(path,payload)
+            elif not path.exists():
                 publish(path,payload)
             result[ident]="delivered"
         except (ValueError,TypeError,AttributeError,KeyError,OSError,sqlite3.IntegrityError):

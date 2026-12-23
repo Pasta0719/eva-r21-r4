@@ -26,20 +26,65 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+function Resolve-FromScript([string]$Path) {
+    # Relative paths resolve against this script's folder, never the
+    # caller's cwd: the same command must always mean the same profile,
+    # or a mistyped cwd silently creates a brand-new individual.
+    if ([IO.Path]::IsPathRooted($Path)) { return [IO.Path]::GetFullPath($Path) }
+    return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Path))
+}
 if (-not $Profile) {
     $Profile = Join-Path $PSScriptRoot "daily-profile"
     Write-Warning "No -Profile given; using default profile $Profile. Pass -Profile explicitly for the real profile."
+} else {
+    $Profile = Resolve-FromScript $Profile
+}
+if ((Test-Path -LiteralPath $Profile -PathType Container) -and
+        -not (Test-Path -LiteralPath (Join-Path $Profile "daily-profile.json") -PathType Leaf) -and
+        (Get-ChildItem -LiteralPath $Profile -Force | Select-Object -First 1)) {
+    throw "Profile folder exists but is not a daily profile (no daily-profile.json): $Profile. Refusing to start a different individual there; check -Profile."
+}
+if (-not (Test-Path -LiteralPath $Profile)) {
+    Write-Warning "Profile does not exist yet and will be created as a NEW individual: $Profile"
 }
 Write-Output "=== EVA target: profile=$Profile evaluationRoot=$EvaluationRoot ==="
-try {
-    $models = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/v1/models' -TimeoutSec 5
-    Write-Output "LAMQ reachable: $($models.data.id -join ', ')"
-} catch {
-    Write-Warning "LAMQ not reachable at http://127.0.0.1:8000/v1/models. Start LAMQ first; EVA will wait for the model."
-}
 if (-not $Python) { $Python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe" }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python 3.12 environment missing. Run Setup-Daily.ps1 first."
+}
+& $Python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
+if ($LASTEXITCODE -ne 0) { throw "Python 3.12 is required (got a different version from $Python). Re-run Setup-Daily.ps1." }
+# Model check against the actual configuration, not one fixed URL: with
+# daily-models.json the router on 18081 must serve both configured IDs;
+# without it the legacy LAMQ on 8000 must serve the daily model ID.
+$repoRootForModels = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$dailyModelsFile = Join-Path $repoRootForModels 'daily-models.json'
+$modelCheck = $null
+if (Test-Path -LiteralPath $dailyModelsFile -PathType Leaf) {
+    try {
+        $dailyModels = Get-Content -LiteralPath $dailyModelsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($dailyModels.mode -and $dailyModels.mode -ne 'legacy') {
+            $modelCheck = @{ Url = 'http://127.0.0.1:18081/v1/models'
+                             Ids = @($dailyModels.qwen, $dailyModels.glimmer) }
+        }
+    } catch {
+        Write-Warning "daily-models.json is unreadable ($($_.Exception.Message)); EVA startup will report the exact problem."
+    }
+}
+if (-not $modelCheck) {
+    $modelCheck = @{ Url = 'http://127.0.0.1:8000/v1/models'; Ids = @('qwen4-35b-a3b') }
+}
+try {
+    $models = Invoke-RestMethod -Uri $modelCheck.Url -TimeoutSec 5
+    $servedIds = @($models.data | ForEach-Object { $_.id })
+    Write-Output "Model server reachable: $($servedIds -join ', ')"
+    foreach ($wanted in $modelCheck.Ids) {
+        if ($wanted -and $servedIds -notcontains $wanted) {
+            Write-Warning "Configured model '$wanted' is not served at $($modelCheck.Url) (served: $($servedIds -join ', ')). EVA will wait for it; check daily-models.json / the model server."
+        }
+    }
+} catch {
+    Write-Warning "Model server not reachable at $($modelCheck.Url). Start it first; EVA will wait for the model."
 }
 # Web is enabled by default under -PublicResearch; fail loudly here instead
 # of leaving the provider stuck in waiting_provider at runtime.
@@ -48,8 +93,20 @@ if ($PublicResearch -and ($PublicProvider.Count -eq 0 -or $PublicProvider -conta
     if ($LASTEXITCODE -ne 0) {
         throw "Web provider dependency (Playwright) is not installed. Run Setup-Daily.ps1, or narrow providers with -PublicProvider."
     }
+    $edgeCandidates = @()
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:LOCALAPPDATA)) {
+        if ($base) { $edgeCandidates += Join-Path $base 'Microsoft\Edge\Application\msedge.exe' }
+    }
+    try {
+        $edgeAppPath = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe' -ErrorAction Stop).'(default)'
+        if ($edgeAppPath) { $edgeCandidates += $edgeAppPath }
+    } catch { }
+    $edgeFound = $edgeCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if (-not $edgeFound) {
+        throw "Microsoft Edge (msedge.exe) not found; the Web provider drives the installed Edge. Install Edge, or narrow providers with -PublicProvider."
+    }
 }
-$dailyRoot = [System.IO.Path]::GetFullPath($Profile)
+$dailyRoot = $Profile
 $arguments = @("-B", "-X", "utf8", "-m", "eva", "--daily", "--data-dir", $dailyRoot,
     "--experiment-dir", (Join-Path $dailyRoot "experiments"))
 if ($PublicResearch) { $arguments += "--public-research" }
@@ -57,8 +114,10 @@ foreach ($provider in $PublicProvider) { $arguments += @("--public-provider", $p
 if ($WebFrontend) { $arguments += @("--web-frontend", $WebFrontend) }
 if ($MetaApproval -or $MetaSigner) {
     if (-not $MetaApproval -or -not $MetaSigner) { throw "Provide MetaApproval and MetaSigner together." }
-    $arguments += @("--meta-approval", [IO.Path]::GetFullPath($MetaApproval), "--meta-signer", $MetaSigner)
+    $arguments += @("--meta-approval", (Resolve-FromScript $MetaApproval), "--meta-signer", $MetaSigner)
 }
+if ($EvaluationRoot) { $EvaluationRoot = Resolve-FromScript $EvaluationRoot }
+if ($SelfRewriteRoot) { $SelfRewriteRoot = Resolve-FromScript $SelfRewriteRoot }
 if ($EvaluationRoot) {
     if ($ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
     $derivedInbox = Join-Path $EvaluationRoot "inbox"
@@ -74,7 +133,7 @@ if ($EvaluationRoot) {
         throw "Issuer public key file is not 64 lower-case hex digits."
     }
     if ($EvaluationInbox -and
-            [IO.Path]::GetFullPath($EvaluationInbox) -ne [IO.Path]::GetFullPath($derivedInbox)) {
+            (Resolve-FromScript $EvaluationInbox) -ne (Resolve-FromScript $derivedInbox)) {
         throw "EvaluationInbox disagrees with EvaluationRoot."
     }
     if ($EvaluationSigner -and $EvaluationSigner -ne $derivedSigner) {
@@ -86,18 +145,18 @@ if ($EvaluationRoot) {
 if ($EvaluationInbox -and $ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
 if ($ProtectedTrainingInbox) {
     if (-not $EvaluationSigner) { throw "Provide ProtectedTrainingInbox and EvaluationSigner together." }
-    $arguments += @("--protected-training-inbox", [IO.Path]::GetFullPath($ProtectedTrainingInbox),
+    $arguments += @("--protected-training-inbox", (Resolve-FromScript $ProtectedTrainingInbox),
                     "--evaluation-signer", $EvaluationSigner)
 } elseif ($EvaluationInbox -or $EvaluationSigner) {
     if (-not $EvaluationInbox -or -not $EvaluationSigner) { throw "Provide EvaluationInbox and EvaluationSigner together." }
-    $arguments += @("--evaluation-inbox", [IO.Path]::GetFullPath($EvaluationInbox),
+    $arguments += @("--evaluation-inbox", (Resolve-FromScript $EvaluationInbox),
                     "--evaluation-signer", $EvaluationSigner)
 }
 if ($ProtectedVerdictInbox -or $ProtectedVerdictSigner) {
     if (-not $ProtectedTrainingInbox -or -not $ProtectedVerdictInbox -or -not $ProtectedVerdictSigner) {
         throw "Provide the protected training inbox and both verdict options."
     }
-    $arguments += @("--protected-verdict-inbox", [IO.Path]::GetFullPath($ProtectedVerdictInbox),
+    $arguments += @("--protected-verdict-inbox", (Resolve-FromScript $ProtectedVerdictInbox),
                     "--protected-verdict-signer", $ProtectedVerdictSigner)
 }
 if ($SelfRewriteRoot) {

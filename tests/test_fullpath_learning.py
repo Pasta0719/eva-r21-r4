@@ -149,8 +149,10 @@ def test_operator_scripts_surface_failures():
     # Review wrapper sets PYTHONPATH and UTF-8 itself.
     assert "daily_supply_review.py" in review
     assert "-X', 'utf8'" in review and "PYTHONPATH" in review
-    # Start-Daily warns on default profile and unreachable LAMQ.
+    # Start-Daily warns on default profile and unreachable model server
+    # (config-aware: daily-models.json router or legacy LAMQ).
     assert "No -Profile given" in start_daily
-    assert "LAMQ not reachable" in start_daily
+    assert "Model server not reachable" in start_daily
+    assert "is not served at" in start_daily
     # Stop-Daily guides recovery instead of throwing on a dead pid.
     assert "already gone; nothing to stop" in stop_daily

@@ -32,8 +32,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import hashlib
 import json
+import os
+from pathlib import Path
 import sqlite3
 import sys
 
@@ -68,24 +71,72 @@ def _counter_dict(counter):
     return out
 
 
-def aggregate_db(path, since=None):
-    uri = f"file:{path}?mode=ro"
-    con = sqlite3.connect(uri, uri=True)
+def _validate_since(since):
+    """--since must be a real ISO date/datetime; a typo must not silently
+    produce an empty or full window via string comparison."""
+    if since is None:
+        return None
+    text = str(since).strip()
     try:
-        rows = con.execute(
-            "SELECT body FROM operational "
-            "WHERE json_extract(body, '$.kind') = 'cognition_session'"
-        ).fetchall()
-        history = con.execute(
-            "SELECT body FROM operational "
-            "WHERE json_extract(body, '$.kind') = 'session_input_history'"
-        ).fetchall()
-        try:
-            operational = con.execute(
-                "SELECT id, body FROM operational").fetchall()
-        except sqlite3.Error:
-            operational = [("", body) for (body,) in con.execute(
-                "SELECT body FROM operational").fetchall()]
+        if len(text) == 10:
+            datetime.date.fromisoformat(text)
+        else:
+            datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(
+            f"--since はISO形式の日付/日時で指定してください: {since!r}") from None
+    return text
+
+
+def _connect_ro(path):
+    """Read-only connect that handles ?/# in paths and refuses missing
+    files instead of letting sqlite create/report a confusing error."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"データベースが見つかりません: {path}")
+    return sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def _tables_present(con):
+    return {row[0] for row in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def aggregate_db(path, since=None):
+    since = _validate_since(since)
+    con = _connect_ro(path)
+    rows, history, operational = [], [], []
+    missing_tables = []
+    try:
+        if "operational" not in _tables_present(con):
+            missing_tables.append("operational")
+        else:
+            # One streaming pass over operational; the three fetchall
+            # scans (sessions/history/all) are derived in Python.
+            try:
+                cursor = con.execute("SELECT id, body FROM operational")
+            except sqlite3.Error:
+                cursor = ((None, body) for (body,) in
+                          con.execute("SELECT body FROM operational"))
+            for key, body in cursor:
+                operational.append((key or "", body))
+                try:
+                    parsed = json.loads(body)
+                    kind = parsed.get("kind") if isinstance(parsed, dict) else None
+                except (TypeError, ValueError):
+                    kind = None
+                if kind == "cognition_session":
+                    rows.append((body,))
+                elif kind == "session_input_history":
+                    history.append((body,))
     finally:
         con.close()
 
@@ -143,13 +194,33 @@ def aggregate_db(path, since=None):
         "signal_candidate_state": _counter(),
         "evaluation_request_state": _counter(),
         "ingress_reason": _counter(),
+        "exposure_incomplete_reason": _counter(),
+        "sessions_total": 0,
+        "broken_records": _counter(),
+        "missing_tables": missing_tables,
+        "since": since,
+        # Which sections honour --since and which are current-state
+        # snapshots; mixing them silently misreads the window.
+        "scope": {
+            "windowed": ["journal_*", "retrieval_*", "citation_*",
+                         "learning_*", "offered_action", "reason_turns",
+                         "sessions"],
+            "current_state_snapshot": ["pc_operation_status",
+                                       "self_rewrite_status",
+                                       "signal_candidate_state",
+                                       "evaluation_request_state",
+                                       "ingress_reason",
+                                       "exposure_incomplete_reason"],
+        },
     }
     for key, body in operational:
         try:
             row = json.loads(body)
         except (TypeError, ValueError):
+            out["broken_records"]["operational_unparseable"] += 1
             continue
         if not isinstance(row, dict):
+            out["broken_records"]["operational_not_object"] += 1
             continue
         if key.startswith("pc_operation_pending_approval:"):
             out["pc_operation_status"][_key(row.get("status"))] += 1
@@ -164,23 +235,33 @@ def aggregate_db(path, since=None):
                 + "/" + _key(row.get("held_reason"))] += 1
         elif key.startswith("daily-evaluation-ingress"):
             out["ingress_reason"][_key(row.get("reason"))] += 1
+        elif key.startswith("daily-evaluation-exposure"):
+            # Incomplete wire exposure was previously invisible here.
+            out["exposure_incomplete_reason"][_key(row.get("reason"))] += 1
+        reason_text = row.get("reason")
+        if isinstance(reason_text, str) and "evaluation_exposure_incomplete" in reason_text:
+            out["exposure_incomplete_reason"][_key(reason_text)] += 1
     seen_turns = set()
     for (body,) in history:
         try:
             receipt = json.loads(body)
         except (TypeError, ValueError):
+            out["broken_records"]["history_unparseable"] += 1
+            continue
+        if not isinstance(receipt, dict):
+            out["broken_records"]["history_not_object"] += 1
             continue
         if since and str(receipt.get("at") or "") < since:
             continue
-        turn = (receipt.get("session_id"), receipt.get("reason_call"))
+        turn = (_key(receipt.get("session_id")), _key(receipt.get("reason_call")))
         if turn in seen_turns:
             continue
         seen_turns.add(turn)
         out["reason_turns"] += 1
-        audit = receipt.get("input_audit") or {}
+        audit = _as_dict(receipt.get("input_audit"))
         offered = audit.get("offered_actions")
         if not isinstance(offered, list):
-            offered = (receipt.get("discovery") or {}).get("actions") or []
+            offered = _as_list(_as_dict(receipt.get("discovery")).get("actions"))
         for action in offered:
             out["offered_action"][_key(action)] += 1
         if audit.get("preparation_gate"):
@@ -192,12 +273,22 @@ def aggregate_db(path, since=None):
         try:
             session = json.loads(body)
         except (TypeError, ValueError):
+            out["broken_records"]["session_unparseable"] += 1
             continue
+        if not isinstance(session, dict):
+            out["broken_records"]["session_not_object"] += 1
+            continue
+        out["sessions_total"] += 1
+        journal = _as_list(session.get("journal"))
+        if since and not any(isinstance(e, dict)
+                              and str(e.get("at") or "") >= since for e in journal):
+            continue  # sessions counts the window, sessions_total all
         out["sessions"] += 1
         out["session_state_reason"][
             _key(session.get("state")) + "/" + _key(session.get("reason"))] += 1
-        for entry in session.get("journal") or []:
+        for entry in journal:
             if not isinstance(entry, dict):
+                out["broken_records"]["journal_entry_not_object"] += 1
                 continue
             if since and str(entry.get("at") or "") < since:
                 continue
@@ -216,15 +307,17 @@ def aggregate_db(path, since=None):
                 if isinstance(trace, dict):
                     out["search_matches"][_key(trace.get("matches"))] += 1
                     out["search_truncated"][_key(bool(trace.get("truncated")))] += 1
-                    for item in trace.get("known_without_usable_excerpt") or []:
+                    for item in _as_list(trace.get("known_without_usable_excerpt")):
                         if isinstance(item, dict):
                             out["search_known_without_usable_excerpt_reason"][
                                 _key(item.get("reason"))] += 1
-                    feedback = trace.get("term_feedback") or {}
+                    feedback = _as_dict(trace.get("term_feedback"))
                     if feedback:
                         if feedback.get("terms_seen_nowhere"):
                             klass = "term_seen_nowhere"
-                        elif feedback.get("best_window_term_count", 0) < feedback.get("term_count", 0):
+                        elif (isinstance(feedback.get("best_window_term_count"), (int, float))
+                                and isinstance(feedback.get("term_count"), (int, float))
+                                and feedback["best_window_term_count"] < feedback["term_count"]):
                             klass = "terms_not_co_located"
                         else:
                             klass = "full_window_not_retrieved"
@@ -235,11 +328,11 @@ def aggregate_db(path, since=None):
                 out["interpretation_status"][_key(status)] += 1
                 out["selected_action"][_key(entry.get("action")) if entry.get("action") else "pre_measurement"] += 1
                 out["citation_code"][_key(entry.get("citation"))] += 1
-                for rejection in entry.get("citation_rejections") or []:
+                for rejection in _as_list(entry.get("citation_rejections")):
                     if isinstance(rejection, dict):
                         out["citation_rejection_code"][_key(rejection.get("code"))] += 1
                 bound = entry.get("secondary_spans_bound") or 0
-                if isinstance(bound, int):
+                if isinstance(bound, int) and not isinstance(bound, bool):
                     out["secondary_spans_bound_total"] += bound
                     if status == "unbound_proposal" and bound:
                         # A later span would have bound; measures whether
@@ -247,7 +340,7 @@ def aggregate_db(path, since=None):
                         out["primary_failed_secondary_bound"] += 1
             elif kind in ("technical_failure", "format_failure"):
                 out["technical_failure_status"][_key(status)] += 1
-                for attempt in entry.get("diagnostics") or []:
+                for attempt in _as_list(entry.get("diagnostics")):
                     if isinstance(attempt, dict):
                         out["inference_failure_stage"][
                             _key(attempt.get("failure_stage"))] += 1
@@ -257,7 +350,7 @@ def aggregate_db(path, since=None):
                             _key(attempt.get("error"))] += 1
             elif kind == "learning_task_acceptance":
                 out["learning_task_acceptance_status"][_key(status)] += 1
-                acceptance = entry.get("acceptance") or {}
+                acceptance = _as_dict(entry.get("acceptance"))
                 out["paraphrase_mapping"][_key(
                     acceptance.get("paraphrase_mapping")
                     or ("exact" if status == "criterion_triple_authorized"
@@ -273,14 +366,16 @@ def aggregate_db(path, since=None):
             elif kind == "method_failure":
                 out["method_failure_status"][_key(status)] += 1
                 out["method_failure_action"][_key(entry.get("action"))] += 1
-                for detail in entry.get("detail") or []:
+                detail_value = entry.get("detail")
+                for detail in (detail_value if isinstance(detail_value, list)
+                               else [detail_value] if detail_value else []):
                     out["method_failure_detail"][_key(detail)] += 1
-                cause = (entry.get("search_error") or {}).get("cause")
+                cause = _as_dict(entry.get("search_error")).get("cause")
                 if cause:
                     out["search_error_cause"][_key(cause)] += 1
             if kind == "retrieval":
                 out["recall_attempts"] += 1
-                for repair in (entry.get("conditions") or {}).get("repairs") or []:
+                for repair in _as_list(_as_dict(entry.get("conditions")).get("repairs")):
                     out["search_repairs"][_key(repair)] += 1
             elif kind == "method_failure" and entry.get("action") in ("recall", "switch"):
                 out["recall_attempts"] += 1
@@ -295,6 +390,7 @@ def aggregate_jsonl(path):
         "rejection_code": _counter(),
         "failure_stage": _counter(),
         "search_assessment": _counter(),
+        "broken_lines": 0,
     }
     with open(path, encoding="utf-8") as fh:
         for line in fh:
@@ -304,12 +400,16 @@ def aggregate_jsonl(path):
             try:
                 rec = json.loads(line)
             except ValueError:
+                out["broken_lines"] += 1
+                continue
+            if not isinstance(rec, dict):
+                out["broken_lines"] += 1
                 continue
             out["lines"] += 1
             out["kind"][_key(rec.get("kind"))] += 1
             if rec.get("kind") == "citation_assessment":
                 out["rejection_code"][_key(rec.get("rejection_code"))] += 1
-                assessment = rec.get("search_assessment") or {}
+                assessment = _as_dict(rec.get("search_assessment"))
                 if isinstance(assessment, dict):
                     out["search_assessment"][_key(assessment.get("assessment"))] += 1
             if rec.get("failure_stage"):
@@ -335,12 +435,14 @@ def _digest(value):
 
 
 def _table_rows(con, table):
+    if table not in _tables_present(con):
+        return None
     try:
-        rows = con.execute(f"SELECT id, body, updated FROM {table}").fetchall()
+        cursor = con.execute(f"SELECT id, body, updated FROM {table}")
     except sqlite3.Error:
         return None
     out = []
-    for row_id, body, updated in rows:
+    for row_id, body, updated in cursor:
         try:
             parsed = json.loads(body)
         except (TypeError, ValueError):
@@ -372,8 +474,10 @@ def _classify_episode(row):
         # expression cannot be separated from this record.
         return "search_no_fit", "previously_rejected_no_new_candidate_unseparated"
     if reason:
-        return "rejected_other_reason", reason
+        return "rejected_other_reason", _key(reason)
     score = row.get("holdout_score")
+    if isinstance(score, bool):
+        score = None
     if score is None:
         return "unclassifiable_missing_score", None
     if isinstance(score, (int, float)) and score > 0:
@@ -418,20 +522,29 @@ def _classify_experiment_error(error):
     return "other_error"
 
 
-def _node_count(ast):
-    if not isinstance(ast, dict):
+def _args(ast):
+    args = ast.get("args") if isinstance(ast, dict) else None
+    return [a for a in args if isinstance(a, dict)] if isinstance(args, list) else []
+
+
+def _node_count(ast, depth=0):
+    if not isinstance(ast, dict) or depth > 200:
         return 0
-    return 1 + sum(_node_count(child) for child in ast.get("args") or [])
+    return 1 + sum(_node_count(child, depth + 1) for child in _args(ast))
 
 
-def _structure(ast):
+def _structure(ast, depth=0):
+    if not isinstance(ast, dict) or depth > 200:
+        return [None, None, []]
     return [ast.get("op"), ast.get("type"),
-            [_structure(child) for child in ast.get("args") or []]]
+            [_structure(child, depth + 1) for child in _args(ast)]]
 
 
 def _subtrees(ast, path=()):
+    if not isinstance(ast, dict) or len(path) > 200:
+        return
     yield path, ast
-    for index, child in enumerate(ast.get("args") or []):
+    for index, child in enumerate(_args(ast)):
         yield from _subtrees(child, path + (index,))
 
 
@@ -441,10 +554,12 @@ def _free_locals(ast, bound=frozenset()):
     A subtree containing its own map/fold binder is extractable as a
     whole; only references to an enclosing binder block extraction.
     """
+    if not isinstance(ast, dict):
+        return set()
     op = ast.get("op")
     if op in ("item", "acc"):
         return set() if op in bound else {op}
-    args = ast.get("args") or []
+    args = _args(ast)
     found = set()
     for index, child in enumerate(args):
         inner = bound
@@ -456,16 +571,18 @@ def _free_locals(ast, bound=frozenset()):
     return found
 
 
-def _const_leaves(ast):
+def _const_leaves(ast, depth=0):
+    if not isinstance(ast, dict) or depth > 200:
+        return 0
     count = 1 if ast.get("op") == "const" else 0
-    return count + sum(_const_leaves(child) for child in ast.get("args") or [])
+    return count + sum(_const_leaves(child, depth + 1) for child in _args(ast))
 
 
 def _patterns(skills, key_fn, *, exact):
     """Repeated extractable subtrees with MDL-style net node saving."""
     occurrences = collections.defaultdict(list)
     for skill_id in sorted(skills):
-        program = skills[skill_id].get("executable_representation") or {}
+        program = _as_dict(skills[skill_id].get("executable_representation"))
         ast = program.get("ast")
         if not isinstance(ast, dict):
             continue
@@ -528,7 +645,7 @@ def _compression(skills, basis):
     op_counts = _counter()
     node_sizes = []
     for skill_id in sorted(skills):
-        program = skills[skill_id].get("executable_representation") or {}
+        program = _as_dict(skills[skill_id].get("executable_representation"))
         ast = program.get("ast")
         if not isinstance(ast, dict):
             continue
@@ -583,7 +700,8 @@ def _field_presence(rows, fields):
 
 
 def aggregate_dsl(path, since=None):
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    since = _validate_since(since)
+    con = _connect_ro(path)
     try:
         tables = {name: _table_rows(con, name) for name in (
             "learning_results", "evolution_candidates", "experiments",
@@ -591,13 +709,19 @@ def aggregate_dsl(path, since=None):
     finally:
         con.close()
 
-    def rows_of(name):
-        return [row for _, row, _ in (tables[name] or []) if row is not None]
+    def rows_of(name, *, windowed=False):
+        rows = [(row, updated) for _, row, updated in (tables[name] or [])
+                if row is not None]
+        if since and windowed:
+            # Window by the row's own timestamp, falling back to the
+            # table's updated column; undated rows are excluded from a
+            # windowed count rather than silently counted as current.
+            rows = [(row, updated) for row, updated in rows
+                    if str(row.get("recorded_at") or row.get("at")
+                           or updated or "") >= since]
+        return [row for row, _ in rows]
 
-    episodes = rows_of("learning_results")
-    if since:
-        episodes = [r for r in episodes
-                    if str(r.get("recorded_at") or "") >= since]
+    episodes = rows_of("learning_results", windowed=True)
     episode_outcome = _counter()
     episode_detail = _counter()
     attempts_at_budget = 0
@@ -605,7 +729,7 @@ def aggregate_dsl(path, since=None):
         category, detail = _classify_episode(row)
         episode_outcome[category] += 1
         if detail:
-            episode_detail[f"{category}:{detail}"] += 1
+            episode_detail[f"{category}:{_key(detail)}"] += 1
         if isinstance(row.get("attempts"), (int, float)) and row["attempts"] >= 40:
             attempts_at_budget += 1
     classifiable = sum(n for c, n in episode_outcome.items()
@@ -616,16 +740,16 @@ def aggregate_dsl(path, since=None):
                         "search_budget_exhausted")
     proof_episodes = sum(episode_outcome[c] for c in proof_categories)
 
-    candidates = rows_of("evolution_candidates")
+    candidates = rows_of("evolution_candidates", windowed=True)
     candidate_outcome = _counter()
     candidate_detail = _counter()
     for row in candidates:
         category, detail = _classify_candidate(row)
         candidate_outcome[category] += 1
         if detail:
-            candidate_detail[f"{category}:{detail}"] += 1
+            candidate_detail[f"{category}:{_key(detail)}"] += 1
 
-    experiments = rows_of("experiments")
+    experiments = rows_of("experiments", windowed=True)
     experiment_errors = _counter()
     experiment_passed = _counter()
     for row in experiments:
@@ -638,11 +762,11 @@ def aggregate_dsl(path, since=None):
     for row in episodes:
         method_used[_key(row.get("method") or None)] += 1
     method_proposed = _counter()
-    for row in rows_of("operational"):
+    for row in rows_of("operational", windowed=True):
         if row.get("kind") == "proposed_learning_method":
             method_proposed[_key(row.get("status") or None)] += 1
 
-    operational = rows_of("operational")
+    operational = rows_of("operational", windowed=True)
     operational_kind = _counter()
     operational_status = _counter()
     for row in operational:
@@ -660,8 +784,9 @@ def aggregate_dsl(path, since=None):
         if isinstance(gen, (int, float)) and (generation is None or gen > generation):
             generation = gen
             inherited_ids = genome.get("inherited_skill_ids")
-    if inherited_ids:
-        corpus = {sid: all_skills[sid] for sid in inherited_ids if sid in all_skills}
+    if isinstance(inherited_ids, list) and inherited_ids:
+        corpus = {sid: all_skills[sid] for sid in inherited_ids
+                  if isinstance(sid, str) and sid in all_skills}
         basis = f"inherited skills of max generation genome ({generation})"
         if not corpus:
             corpus, basis = all_skills, "all skills (inherited ids not in skills table)"
@@ -673,6 +798,12 @@ def aggregate_dsl(path, since=None):
 
     return {
         "schema": "eva-dsl-retro/1",
+        "since": since,
+        "scope": {
+            "windowed": ["episodes", "candidates", "experiments",
+                         "operational", "method_proposed_status"],
+            "cumulative_snapshot": ["compression", "missingness.skills"],
+        },
         "tables_present": {name: rows is not None
                            for name, rows in tables.items()},
         "episodes": {
@@ -762,18 +893,31 @@ def main(argv=None):
     parser.add_argument("--dsl", action="store_true",
                         help="add retrospective DSL expression-limit measurement")
     parser.add_argument("--out", help="write JSON report here instead of stdout")
+    parser.add_argument("--force", action="store_true",
+                        help="allow --out to overwrite an existing file")
     args = parser.parse_args(argv)
 
-    report = {"db": aggregate_db(args.db, since=args.since)}
-    if args.dsl:
-        report["dsl"] = aggregate_dsl(args.db, since=args.since)
-    if args.jsonl:
-        report["citation_jsonl"] = aggregate_jsonl(args.jsonl)
+    try:
+        report = {"db": aggregate_db(args.db, since=args.since)}
+        if args.dsl:
+            report["dsl"] = aggregate_dsl(args.db, since=args.since)
+        if args.jsonl:
+            report["citation_jsonl"] = aggregate_jsonl(args.jsonl)
+    except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True,
                       default=str)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(text + "\n")
+        target = Path(args.out)
+        if target.exists() and not args.force:
+            print(f"error: --out already exists (use --force to overwrite): {target}",
+                  file=sys.stderr)
+            return 2
+        temporary = target.with_name(target.name + ".tmp")
+        temporary.write_text(text + "\n", encoding="utf-8")
+        os.replace(temporary, target)
+        print(f"wrote {target}", file=sys.stderr)
     else:
         print(text)
     return 0

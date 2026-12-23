@@ -71,6 +71,7 @@ class Feed:
         self._seq = 0
         self._records = deque(maxlen=512)
         self._request_scope = {}
+        self._unobserved_reported = set()
         self._closed = False
 
     def publish(self, kind, data, *, revision=None):
@@ -104,7 +105,21 @@ class Feed:
             if kind == "reasoning_delta":
                 scope = self._request_scope.get(request)
                 if scope is None:
-                    return  # No original witness: do not even buffer the body.
+                    # No original witness: do not buffer the body, but do
+                    # record (once per request) that reasoning existed
+                    # before observation started, so "not observed" is
+                    # distinguishable from "the model exposed nothing".
+                    if request not in self._unobserved_reported:
+                        self._unobserved_reported.add(request)
+                        if len(self._unobserved_reported) > 512:
+                            self._unobserved_reported.pop(
+                                next(iter(self._unobserved_reported)))
+                        self._seq += 1
+                        self._records.append((self._seq, now(),
+                            "reasoning_unobserved",
+                            {"request_id": request,
+                             "reason": "queued_before_observation"}))
+                    return
                 values["memory_revision"] = scope
             self._seq += 1
             self._records.append((self._seq, now(), str(kind)[:64], values))
@@ -112,6 +127,7 @@ class Feed:
     def retire(self, request_id):
         with self._lock:
             self._request_scope.pop(request_id, None)
+            self._unobserved_reported.discard(request_id)
 
     def close(self):
         with self._lock:

@@ -6,6 +6,7 @@ label, change a split, select permissions, run code, or accept a candidate.
 from __future__ import annotations
 
 import asyncio
+import json
 from time import monotonic
 
 from ..intelligence.backends import InferenceUnavailable
@@ -39,6 +40,24 @@ DECISION = object_schema(
     task={"type": "string", "maxLength": 120},
 )
 
+MAX_REOPENINGS = 3
+
+
+def capability_fingerprint(store):
+    from ..learning.method_evidence import capability_fingerprint as _fp
+    return _fp(store)
+
+
+def _reopen_after_change(store, existing):
+    if existing.get("reopen_count", 0) >= MAX_REOPENINGS:
+        return False
+    recorded = existing.get("capability_fingerprint")
+    # A record from before fingerprints existed reopens once on the
+    # strength of whatever has changed since; the reopening itself is
+    # counted, so this cannot repeat unboundedly.
+    return recorded is None or recorded != capability_fingerprint(store)
+
+
 class ExperienceLearning:
     def __init__(self, store, deliberation, evolution, lock):
         self.store, self.deliberation, self.evolution, self.lock = store, deliberation, evolution, lock
@@ -65,13 +84,27 @@ class ExperienceLearning:
                 exclusions[reason]=exclusions.get(reason,0)+1
             from .independent_material import usable
             for ext in (".json",".csv"):
-                for key,doc in self.store.rows("observed_documents",512,status="complete",ext=ext):
+                # Paginate by id: a document library past one page must
+                # not silently drop later material from consideration.
+                cursor=""
+                documents=[]
+                while True:
+                    page=self.store.db.execute(
+                        "SELECT id,body FROM observed_documents WHERE id>? "
+                        "AND json_extract(body,'$.status')='complete' "
+                        "AND json_extract(body,'$.ext')=? "
+                        "ORDER BY id LIMIT 512",(cursor,ext)).fetchall()
+                    if not page:
+                        break
+                    cursor=page[-1][0]
+                    documents.extend((key,json.loads(body)) for key,body in page)
+                for key,doc in documents:
                     chars=doc.get("characters")
                     # No watch directory or reply attachment in this independent
                     # selection. A separately bound reply may train its own session.
                     if (doc.get("id")!=key or doc.get("manual_selection") is not True
                             or doc.get("cognition_reply_request") or type(chars) is not int
-                            or not 0<chars<=32000 or not isinstance(doc.get("sha256"),str)):
+                            or not 0<chars<=262144 or not isinstance(doc.get("sha256"),str)):
                         excluded("document_shape_or_selection")
                         continue
                     if doc.get("independent_ticket") and not usable(self.store, doc["independent_ticket"]):
@@ -344,11 +377,21 @@ class ExperienceLearning:
             async with self.lock:
                 source_check()
                 existing = self.store.get("operational", "learned:" + key,{})
-                if (existing.get("status") == "rejected"
-                        and existing.get("attempts", 0) < 3):
+                if existing.get("status") == "rejected" and (
+                        existing.get("attempts", 0) < 3
+                        or _reopen_after_change(self.store, existing)):
                     # A rejection is not a seal: with new skills, a new
                     # strategy or a larger search the same task may pass.
-                    # Attempts stay bounded so holdout is not mined.
+                    # Attempts stay bounded so holdout is not mined: past
+                    # three attempts, only a material change in inherited
+                    # skills or learning methods reopens the task, and
+                    # only a bounded number of times.
+                    if existing.get("attempts", 0) >= 3:
+                        self.store.put("operational", "learned:" + key, {
+                            **existing,
+                            "reopen_count": existing.get("reopen_count", 0) + 1,
+                            "capability_fingerprint":
+                                capability_fingerprint(self.store)})
                     existing = {}
                 ticket = group.get("_independent_ticket")
                 inherited_before = self.evolution.inherited() if ticket and not existing else {}

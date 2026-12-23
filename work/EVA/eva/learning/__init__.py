@@ -112,18 +112,14 @@ def composed_features(arg, output, skills):
         agenda = sorted(layer, key=lambda entry: -len(entry[1]))[:40]
 
 
-def _native_features(task, skills, strategy, recipes=()):
+def _legacy_features(task):
+    """Hand-shaped primitive features kept as one candidate family.
+
+    The typed search (typed_search) is the general mechanism; these
+    regression-flavoured shapes (hinge pivots, moments) remain available
+    in their own budget slot instead of heading the whole stream.
+    """
     arg = node("input", task.input_type)
-    for skill_id, known in skills.items():
-        if known["input_type"] == task.input_type and (known["output_type"] == task.output_type
-                                                       or task.output_type == "num"):
-            yield node("call", known["output_type"], arg, skill=skill_id)
-    for recipe in recipes[:8]:
-        yield recipe
-    if skills:
-        yield from composed_features(arg, task.output_type, skills)
-    if strategy == "reuse":
-        return
     yield arg
     if task.input_type == "num":
         yield node("abs", "num", arg)
@@ -142,13 +138,6 @@ def _native_features(task, skills, strategy, recipes=()):
         item = node("item", "text")
         yield node("map", "texts", arg, node("lower", "text", node("strip", "text", item)))
         yield node("sum", "num", node("map", "nums", arg, node("text_len", "num", item)))
-    # Mechanism ops (research/general evaluation families) are single
-    # candidates; try them before generic compositions so a growing
-    # catalogue cannot starve them out of the attempt budget.
-    for op, (params, output_type) in SIGNATURES.items():
-        if params == (task.input_type,) and output_type == task.output_type \
-                and op.startswith(("research_", "general_")):
-            yield node(op, output_type, arg)
     for op, (params, output_type) in SIGNATURES.items():
         if params == (task.input_type,):
             first = node(op, output_type, arg)
@@ -156,6 +145,61 @@ def _native_features(task, skills, strategy, recipes=()):
             for outer, (outer_params, final_type) in SIGNATURES.items():
                 if outer != op and outer_params == (output_type,) and final_type == task.output_type:
                     yield node(outer, final_type, first)
+
+
+def _native_features(task, skills, strategy, recipes=()):
+    """Candidate families interleaved round-robin, one slot each per round.
+
+    A growing skill catalogue, recipe list, or primitive stream can no
+    longer starve the other families out of the attempt budget: every
+    family presents its next candidate in turn, so the typed search's
+    best candidate, a direct skill call, a recipe, and a mechanism op
+    are all reached within the first few attempts however large any one
+    family grows.
+    """
+    arg = node("input", task.input_type)
+
+    def direct_skills():
+        for skill_id, known in skills.items():
+            if known["input_type"] == task.input_type and (
+                    known["output_type"] == task.output_type
+                    or task.output_type == "num"):
+                yield node("call", known["output_type"], arg, skill=skill_id)
+
+    def mechanism_ops():
+        # Mechanism ops (research/general evaluation families) are single
+        # candidates; their own slot keeps a growing catalogue from
+        # starving them out of the attempt budget.
+        for op, (params, output_type) in SIGNATURES.items():
+            if params == (task.input_type,) and output_type == task.output_type \
+                    and op.startswith(("research_", "general_")):
+                yield node(op, output_type, arg)
+
+    def typed_search():
+        if task.key in POLICY_SLOTS:
+            return
+        from .typed_search import search_candidates
+        yield from search_candidates(task, skills)
+
+    families = [direct_skills(), iter(recipes[:8]), mechanism_ops()]
+    if strategy == "reuse":
+        if skills:
+            families.append(composed_features(arg, task.output_type, skills))
+    else:
+        families.append(typed_search())
+        if skills:
+            families.append(composed_features(arg, task.output_type, skills))
+        families.append(_legacy_features(task))
+    active = list(families)
+    while active:
+        remaining = []
+        for family in active:
+            try:
+                yield next(family)
+            except StopIteration:
+                continue
+            remaining.append(family)
+        active = remaining
 
 
 def features(task, skills, strategy, recipes=()):

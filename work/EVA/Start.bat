@@ -8,4 +8,6 @@ if not exist "%EVA_PYTHON%" (
     exit /b 1
 )
 "%EVA_PYTHON%" -X utf8 -m eva %*
-exit /b %ERRORLEVEL%
+set "EVA_EXIT=%ERRORLEVEL%"
+if not "%EVA_EXIT%"=="0" (echo EVA exited with code %EVA_EXIT%. & pause)
+exit /b %EVA_EXIT%

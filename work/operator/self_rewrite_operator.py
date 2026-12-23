@@ -11,7 +11,13 @@ side:
                   probes compared with the pre-change baseline; passing
                   tests alone never adopt
   verdict         a human types the confirmation phrase and the verdict
-                  is signed with the evaluator key (never automatic)
+                  is signed with the evaluator key (manual path)
+  auto / watch    resident cycle like the supply process: evaluate each
+                  new proposal in isolation, sign the independent
+                  verdict automatically when the held-out probes pass
+                  (reject/hold otherwise), adopt while EVA is stopped
+                  (pre-start), and write the result back to EVA's
+                  profile so the next packet shows it
   adopt           only from a signed passing verdict, only while EVA is
                   stopped, with generation snapshot + post-adopt health
                   check and immediate rollback on failure
@@ -204,6 +210,81 @@ def _sanitize_test_result(result):
             if key not in {"expected", "got", "baseline", "probes"}}
 
 
+def _writeback(profile, record, state=None):
+    """Write the operator result back into EVA's archived proposal
+    record (WAL, one key, payload preserved) so EVA's next packet
+    shows status/feedback/verdict instead of silence.  Probe inputs
+    and expected values are never written back."""
+    if not profile or not isinstance(record, dict) \
+            or not HEX32.fullmatch(str(record.get("id", ""))):
+        return False
+    db_path = Path(profile) / "eva.db"
+    if not db_path.is_file():
+        return False
+    key = self_rewrite.PREFIX + record["id"]
+    try:
+        with sqlite3.connect(str(db_path), timeout=10) as db:
+            db.execute("PRAGMA busy_timeout=5000")
+            row = db.execute(
+                "SELECT body FROM operational WHERE id = ?",
+                (key,)).fetchone()
+            if not row:
+                return False
+            current = json.loads(row[0])
+            if not isinstance(current, dict) \
+                    or current.get("kind") != self_rewrite.KIND:
+                return False
+            verdict = record.get("verdict") or {}
+            updated = {**current,
+                       "status": record.get("status"),
+                       "reason": record.get("reason", ""),
+                       "feedback": record.get("feedback"),
+                       "test_result": _sanitize_test_result(
+                           record.get("test_result")),
+                       "verdict": ({k: verdict.get(k) for k in (
+                           "adopt", "evaluator", "evidence_ref", "at")}
+                           if verdict else current.get("verdict")),
+                       "generation": record.get("generation")
+                       or current.get("generation"),
+                       "history": record.get("history")
+                       or current.get("history"),
+                       "operator_status": (state or {}).get("status"),
+                       "operator_updated_at":
+                           datetime.now(timezone.utc).isoformat()}
+            db.execute("UPDATE operational SET body = ? WHERE id = ?",
+                       (json.dumps(updated, ensure_ascii=False), key))
+            db.commit()
+        return True
+    except (sqlite3.Error, ValueError):
+        return False
+
+
+def _sign_envelope(root, record, *, adopt, evaluator, evidence_ref,
+                   note=""):
+    key_path = root / "verdict" / "verdict.pem"
+    if key_path.is_symlink() or not key_path.is_file():
+        raise SystemExit("verdict key missing; run provision first")
+    key = load_pem_private_key(key_path.read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise SystemExit("verdict key is not Ed25519")
+    pinned = (root / "public" / "verdict.pub.hex").read_text(
+        encoding="utf8").strip()
+    if key.public_key().public_bytes_raw().hex() != pinned:
+        raise SystemExit("verdict key does not match pinned public key")
+    verdict = {
+        "format": VERDICT_FORMAT,
+        "proposal_id": record["id"],
+        "new_sha256": record["new_sha256"],
+        "adopt": bool(adopt),
+        "evidence_ref": evidence_ref,
+        "evaluator": evaluator,
+        "note": note,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    return {"verdict": verdict,
+            "signature": key.sign(canonical(verdict).encode()).hex()}
+
+
 # -- gate reconstruction -------------------------------------------------------
 
 def _gate(root, source_root):
@@ -358,6 +439,7 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
         "generation": (state or {}).get("generation"),
     }
     _save_state(root, state)
+    _writeback(profile, record, state)
     return {**record, "test_result": state["test_result"],
             "probes_run": len(selected)}
 
@@ -365,7 +447,8 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
 def sign_verdict(root, profile, source_root, proposal_id, *, adopt,
                  evaluator, evidence_ref=None, note="", input_fn=input,
                  out=print):
-    """Human-confirmed, evaluator-signed verdict.  Never automatic."""
+    """Human-confirmed, evaluator-signed verdict (manual path;
+    the resident auto cycle signs on probe evidence instead)."""
     archived = _find_archived(profile, proposal_id)
     gate, record, state = _reconstruct(root, profile, source_root, archived)
     if record["status"] != "pending_external_review":
@@ -422,6 +505,7 @@ def sign_verdict(root, profile, source_root, proposal_id, *, adopt,
              "target": record["target"], "status": record["status"],
              "reason": record.get("reason", ""), "verdict": envelope}
     _save_state(root, state)
+    _writeback(profile, record, state)
     return record
 
 
@@ -443,7 +527,150 @@ def adopt_proposal(root, profile, source_root, proposal_id):
              "adopted_at": datetime.now(timezone.utc).isoformat()
              if record["status"] == "adopted" else (state or {}).get("adopted_at")}
     _save_state(root, state)
+    _writeback(profile, record, state)
     return record
+
+
+AUTO_EVALUATOR = "independent-probe-evaluator"
+
+
+def _provision_if_needed(root, profile, source_root):
+    if (root / "verdict" / "verdict.pem").is_file() \
+            and probes_module.load_probes(root) is not None:
+        return None
+    return provision(root, profile, source_root)
+
+
+def auto_cycle(root, profile, source_root, *, timeout=60):
+    """One resident cycle: evaluate -> independent verdict -> adopt.
+
+    The verdict is automatic but not EVA's claim: it is signed with
+    the evaluator key only when the isolated copy passes compile-all,
+    startup import, and the held-out probes compared with the
+    pre-change baseline.  No probes selected means hold, not adopt.
+    Adoption lands only while EVA is stopped (pre-start); while EVA
+    runs, a passing proposal waits at ready_to_adopt.  Every outcome
+    is written back to EVA's profile record.
+    """
+    root = _check_root(root, profile, source_root)
+    provisioned = _provision_if_needed(root, profile, source_root)
+    results = []
+    for archived in archived_proposals(profile):
+        proposal_id = archived.get("id")
+        if not HEX32.fullmatch(str(proposal_id or "")):
+            continue
+        state = _load_state(root, proposal_id)
+        if state and state.get("status") in {
+                "adopted", "rolled_back", "rejected", "refused"}:
+            continue
+        if archived.get("status") in {
+                "adopted", "rolled_back", "rejected", "refused"}:
+            continue
+        try:
+            if not state or state.get("status") == "proposed":
+                record = evaluate_proposal(
+                    root, profile, source_root, proposal_id,
+                    timeout=timeout)
+                state = _load_state(root, proposal_id)
+            else:
+                _, record, state = _reconstruct(
+                    root, profile, source_root, archived)
+        except SystemExit as exc:
+            # Base moved / payload missing: hold with the reason
+            # recorded and returned to EVA, never crash the cycle.
+            held = {**(state or {}), "proposal_id": proposal_id,
+                    "target": archived.get("target"),
+                    "status": "held", "reason": str(exc)[:300]}
+            _save_state(root, held)
+            _writeback(profile, {**archived, "status": "held",
+                                 "reason": held["reason"]}, held)
+            results.append({"id": proposal_id, "status": "held",
+                            "reason": held["reason"]})
+            continue
+        if record["status"] == "pending_external_review":
+            test = (state or {}).get("test_result") or {}
+            probes_run = (state or {}).get("probes_run") or 0
+            if test.get("passed") is True and probes_run >= 1:
+                evidence = canonical({
+                    "proposal_id": record["id"],
+                    "test_result": test,
+                    "probes_run": probes_run,
+                    "probes_sha256": (state or {}).get("probes_sha256")})
+                envelope = _sign_envelope(
+                    root, record, adopt=True, evaluator=AUTO_EVALUATOR,
+                    evidence_ref="self-rewrite-probes:" + hashlib.sha256(
+                        evidence.encode()).hexdigest(),
+                    note="isolated compile-all + startup import + "
+                         "held-out probes vs baseline passed")
+                gate, record, state = _reconstruct(
+                    root, profile, source_root, archived)
+                record = gate.submit_verdict(
+                    record["id"], envelope["verdict"])
+                state = {**(state or {}), "proposal_id": record["id"],
+                         "target": record["target"],
+                         "status": record["status"],
+                         "reason": record.get("reason", ""),
+                         "verdict": envelope}
+                _save_state(root, state)
+                _writeback(profile, record, state)
+            else:
+                held = {**(state or {}), "status": "held_no_probes",
+                        "reason": "independent probes did not run; "
+                                  "holding instead of adopting"}
+                _save_state(root, held)
+                _writeback(profile, {**record, "reason": held["reason"]},
+                           held)
+                results.append({"id": proposal_id,
+                                "status": "held_no_probes"})
+                continue
+        if record["status"] == "ready_to_adopt":
+            if eva_running(profile):
+                results.append({"id": proposal_id,
+                                "status": "ready_to_adopt",
+                                "reason": "waiting_for_eva_stop_pre_start_adoption"})
+                continue
+            record = adopt_proposal(root, profile, source_root,
+                                    proposal_id)
+        results.append({"id": proposal_id, "status": record["status"],
+                        "reason": record.get("reason", ""),
+                        "generation": record.get("generation")})
+    return {"provisioned": provisioned, "results": results,
+            "eva_running": eva_running(profile)}
+
+
+def watch(root, profile, source_root, *, interval=30, timeout=60,
+          max_cycles=None, sleep=time.sleep, out=print):
+    """Resident loop, same shape as the supply process.  A lock file
+    keeps a second instance from racing the first."""
+    root = _check_root(root, profile, source_root)
+    root.mkdir(parents=True, exist_ok=True)
+    lock = root / "auto.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            pid = int(lock.read_text(encoding="utf8").strip())
+        except (OSError, ValueError):
+            pid = 0
+        if pid and _pid_alive(pid):
+            raise SystemExit(
+                f"self-rewrite auto already running (pid {pid})") from None
+        lock.unlink(missing_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    cycles = 0
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        while max_cycles is None or cycles < max_cycles:
+            result = auto_cycle(root, profile, source_root,
+                                timeout=timeout)
+            out(json.dumps(result, ensure_ascii=False))
+            cycles += 1
+            if max_cycles is None or cycles < max_cycles:
+                sleep(interval)
+    finally:
+        lock.unlink(missing_ok=True)
+    return {"cycles": cycles}
 
 
 def rollback(root, profile, source_root, generation=None):
@@ -460,19 +687,26 @@ def rollback(root, profile, source_root, generation=None):
                     state = {**state, "status": "rolled_back",
                              "generation": result["generation"]}
                     _save_state(root, state)
+                    _writeback(profile, {
+                        "id": manifest["proposal_id"],
+                        "status": "rolled_back", "reason": "rolled_back",
+                        "generation": result["generation"]}, state)
     return result
 
 
 def verify_startup(root, profile, source_root):
-    """Pre-start verification: healthy, or roll back until healthy."""
+    """Pre-start: adopt probe-passed proposals, then verify health,
+    rolling back adopted generations until the tree boots."""
     _refuse_if_running(profile, "verify-startup with rollback")
+    adopted = auto_cycle(root, profile, source_root)
     detail = self_rewrite.health_check_detail(source_root)
     if detail["passed"]:
-        return {"status": "healthy", "rolled_back": [], "detail": detail}
+        return {"status": "healthy", "rolled_back": [], "detail": detail,
+                "auto": adopted}
     gate = _gate(root, source_root)
     result = gate.verify_startup(
         lambda tree: self_rewrite.health_check(tree))
-    return {**result, "detail": detail}
+    return {**result, "detail": detail, "auto": adopted}
 
 
 def main(argv=None, *, input_fn=input, out=print):
@@ -499,6 +733,9 @@ def main(argv=None, *, input_fn=input, out=print):
     verdict_parser.add_argument("--evaluator", required=True)
     verdict_parser.add_argument("--evidence-ref", default="")
     verdict_parser.add_argument("--note", default="")
+    sub.add_parser("auto", help="one evaluate/verdict/adopt cycle")
+    watch_parser = sub.add_parser("watch", help="resident auto cycle")
+    watch_parser.add_argument("--interval", type=float, default=30)
     rollback_parser = sub.add_parser("rollback")
     rollback_parser.add_argument("--generation", default=None)
     sub.add_parser("verify-startup")
@@ -524,6 +761,11 @@ def main(argv=None, *, input_fn=input, out=print):
             input_fn=input_fn, out=out)
     elif args.command == "adopt":
         result = adopt_proposal(root, profile, source_root, args.proposal_id)
+    elif args.command == "auto":
+        result = auto_cycle(root, profile, source_root)
+    elif args.command == "watch":
+        result = watch(root, profile, source_root,
+                       interval=args.interval, out=out)
     elif args.command == "rollback":
         result = rollback(root, profile, source_root, args.generation)
     elif args.command == "verify-startup":

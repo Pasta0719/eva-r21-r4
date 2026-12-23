@@ -21,6 +21,10 @@ class Utterance:
     audio: np.ndarray
     first_voice: int
     last_voice: int
+    # Why capture ended early, when it did: "too_long" (turn limit) or
+    # "overflow" (device dropped frames).  The audio heard so far is
+    # still recognised instead of being silently discarded.
+    truncated: str = "" 
 
     def recognizer_audio(self):
         return normalized(self.audio)
@@ -54,7 +58,7 @@ def detector():
     return voiced
 
 
-def capture(stream, stop, voiced):
+def capture(stream, stop, voiced, on_event=None):
     context = deque(maxlen=16)
     before = deque(maxlen=PRE_ROLL)
     kept = []
@@ -65,9 +69,14 @@ def capture(stream, stop, voiced):
         raw, overflow = stream.read(FRAME)
         raw = raw[:,0].astype(np.float32, copy=True)
         if overflow or len(raw) != FRAME or not np.isfinite(raw).all():
-            # An interrupted voice cannot be submitted as an intact turn.
-            if kept or streak:
-                return None
+            if kept:
+                # Keep what was heard; flag it instead of dropping it.
+                if on_event:
+                    on_event("overflow")
+                return Utterance(np.concatenate(kept), first_voice,
+                                 last_voice, truncated="overflow")
+            if on_event:
+                on_event("overflow_idle")
             before.clear()
             context.clear()
             continue
@@ -81,6 +90,8 @@ def capture(stream, stop, voiced):
                 first_voice = (len(kept) - streak) * FRAME
                 last_voice = len(kept) * FRAME
             elif frame >= IDLE_LIMIT - 1:
+                if on_event:
+                    on_event("idle_timeout")
                 return None
         else:
             kept.append(raw)
@@ -94,18 +105,51 @@ def capture(stream, stop, voiced):
                     return Utterance(np.concatenate(kept), first_voice, last_voice)
                 return None
             if len(kept) >= TURN_LIMIT:
-                return None
+                # A long utterance is recognised up to the limit and
+                # flagged, not silently thrown away at 20 seconds.
+                if on_event:
+                    on_event("too_long")
+                return Utterance(np.concatenate(kept), first_voice,
+                                 last_voice, truncated="too_long")
+    if kept:
+        return Utterance(np.concatenate(kept), first_voice, last_voice,
+                         truncated="too_long")
+    if on_event:
+        on_event("idle_timeout")
     return None
 
 
-def record(index, stop):
+def resolve_device(sd, index, on_event=None):
+    """Validate the configured device index against the live list.
+
+    Device numbering shifts when hardware is plugged or unplugged; a
+    stale index falls back to the system default input instead of
+    failing every turn, and the fallback is reported via on_event.
+    """
+    query = getattr(sd, "query_devices", None)
+    if index is None or query is None:
+        return index
+    try:
+        devices = query()
+        info = devices[index] if isinstance(index, int) and 0 <= index < len(devices) else None
+    except Exception:
+        info = None
+    if info is not None and int(info.get("max_input_channels", 0)) > 0:
+        return index
+    if on_event:
+        on_event("device_fallback")
+    return None
+
+
+def record(index, stop, on_event=None):
     if stop.is_set():
         return None
     import sounddevice as sd
 
     voiced = detector()
+    index = resolve_device(sd, index, on_event)
     with sd.InputStream(samplerate=RATE, channels=1, dtype="float32", device=index) as stream:
-        return capture(stream, stop, voiced)
+        return capture(stream, stop, voiced, on_event=on_event)
 
 
 def save_diagnostic(profile, captured, audio, model):

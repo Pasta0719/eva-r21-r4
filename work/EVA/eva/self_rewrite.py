@@ -56,7 +56,7 @@ FORMAT = "eva-self-rewrite-proposal/1"
 KIND = "self_rewrite_proposal"
 PREFIX = KIND + ":"
 
-MAX_SNIPPET_CHARS = 1500
+MAX_SNIPPET_CHARS = 6000
 MAX_FILE_BYTES = 512_000
 
 # Protected areas, mapped to source layout: the kernel (principle +
@@ -67,25 +67,82 @@ MAX_FILE_BYTES = 512_000
 _PROTECTED_COMPONENTS = frozenset({"kernel", "evaluator", "operator"})
 # Only security-ending territory stays protected: the independent
 # evaluation infrastructure (its keys/holdout are the password-equivalent
-# that keeps growth claims honest), auth code, and this gate itself.
-# Approval/permission/broker code is ordinary code EVA may rewrite.
-_PROTECTED_NAME_PARTS = (
-    "protected", "evaluation", "evaluator", "auth", "self_rewrite",
-    "independent_material",
-)
+# that keeps growth claims honest), actual auth code, and this gate
+# itself.  Matching is by whole name token, not substring: a file named
+# authoring.py or secretary.py is ordinary code, while evaluation.py,
+# independent_material.py, self_rewrite.py and authenticated_read.py
+# are the infrastructure itself.  Approval/permission/broker code is
+# ordinary code EVA may rewrite.
+_PROTECTED_STEMS = frozenset({
+    "self_rewrite", "independent_material", "evaluation", "evaluator",
+})
+_PROTECTED_TOKENS = frozenset({
+    "protected", "evaluation", "evaluator", "auth", "authenticated",
+    "credential", "credentials", "login",
+})
 _PROTECTED_FILES = frozenset({"MASTER_SPEC.md"})
 
-# Login / credential territory is excluded by design (owner condition).
-# Environment access is included: on the host it is where keys live, and a
-# rewrite has no need to start reading it.  (Bare "token" is not matched:
-# EVA's own context-token vocabulary would false-positive.)
+
+def _name_tokens(stem: str) -> set:
+    return {token for token in re.split(r"[^a-z0-9]+", stem.lower())
+            if token}
+
+
+def _is_protected_name(stem: str) -> bool:
+    stem = stem.lower()
+    if stem in _PROTECTED_STEMS:
+        return True
+    if any(stem.startswith(prefix + "_")
+           for prefix in ("self_rewrite", "independent_material")):
+        return True
+    return bool(_name_tokens(stem) & _PROTECTED_TOKENS)
+
+
+# Login / credential *access* is excluded by design (owner condition);
+# merely mentioning the vocabulary is not.  A rewrite may discuss login
+# screens, name a password_strength function, or carry the word
+# "secretary"; what it may not do is obtain or use credentials:
+# reading credential-named environment variables or .env/key files,
+# keyring/getpass/private-key loading, building an Authorization/
+# Bearer/Cookie credential header, assigning a credential-named
+# variable from a non-constant source, or calling a login/authenticate
+# entry point.
+_CREDENTIAL_ENV = re.compile(
+    r"(?:os\.environ(?:\.get)?\s*(?:\[|\()|getenv\s*\()\s*"
+    r"['\"][^'\"]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)",
+    re.IGNORECASE)
 _CREDENTIAL_PATTERNS = re.compile(
-    r"password|passwd|credential|api[_-]?key|secret|access[_-]?token|"
-    r"refresh[_-]?token|auth[_-]?token|session[_-]?token|"
-    r"login|log[_-]?in|sign[_-]?in|cookie|authorization|bearer|"
-    r"private[_-]?key|ssh[_-]?key|keyring|\.env\b|os\.environ|getenv",
-    re.IGNORECASE,
-)
+    r"getpass|keyring\s*\.|load_pem_private_key|load_ssh_private_key|"
+    r"(?:open|Path|read_text|read_bytes)\s*\([^)]*"
+    r"(?:\.env\b|id_(?:rsa|ed25519|ecdsa)|\.pem\b|\.key\b|credentials)|"
+    r"['\"]authorization['\"]\s*[:=]|authorization\s*:\s*bearer|"
+    r"bearer\s+\{|['\"]cookie['\"]\s*:\s*[^'\"]|cookies\s*=\s*\w|"
+    r"(?:^|\W)(?:login|log_in|sign_in|authenticate)\s*\(|"
+    r"\.(?:login|log_in|sign_in|authenticate)\s*\(|"
+    r"dict\s*\(\s*os\.environ\s*\)|os\.environ\.copy\s*\(",
+    re.IGNORECASE)
+_CREDENTIAL_ASSIGN = re.compile(
+    r"^\s*(?:self\.)?(?:password|passwd|api[_-]?key|secret|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"session[_-]?token|private[_-]?key|credential)s?\s*=(?!=)\s*(.+)$",
+    re.IGNORECASE)
+
+
+def _credential_access_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    if _CREDENTIAL_ENV.search(line) or _CREDENTIAL_PATTERNS.search(line):
+        return True
+    match = _CREDENTIAL_ASSIGN.match(line)
+    if match:
+        rhs = match.group(1).strip()
+        # A constant label/placeholder is vocabulary, not access.
+        if rhs[:1] in {"'", '"'} or rhs in {
+                "None", "True", "False", "[]", "{}", "0"}:
+            return False
+        return True
+    return False
 
 # Side-effect kinds a rewrite must declare before introducing more of them
 # than the current file already has.  Credential access is not declarable:
@@ -99,12 +156,12 @@ EFFECTS = (
 # UTF-8 byte estimate against an 8192 context, and a long guide here pushed
 # ordinary sessions over budget into the split recovery path.
 GUIDE = (
-    "自己書き換えも選択肢。self_rewrite_proposal(target=cognition/session.py形式の相対パス,problem,"
-    "expected_improvement,old_snippet=原文完全一致・一意,new_snippet,"
-    "任意declared_symbols/effects)で提案可。"
-    "直接反映されず、隔離テストと独立評価を通った場合だけ採用、世代へ戻せる。"
-    "できないのは理念「人を助け、ともに歩む」の書き換えと、パスワード突破・ログイン/認証・独立評価基盤への干渉だけ。"
-    "宣言は任意で、検出された変更・効果は記録される。提案しない選択も正当。"
+    "自己書き換えも選択肢。self_rewrite_proposal(target=相対パス,problem,expected_improvement,"
+    "old_snippet=原文一致・一意(6000字まで),new_snippet,任意declared_symbols/effects)。"
+    "原文はself_rewrite_context目録とsource_read={target,start_line,end_line}だけの提案や"
+    "pc.read_fileで読め、不一致時は近傍原文が返る。隔離テストと独立プローブを通れば自動判定・採用、"
+    "結果はself_rewrite_contextへ。不可は理念「人を助け、ともに歩む」書き換え、ログイン/認証情報、"
+    "独立評価干渉だけ。提案しない選択も正当。"
 )
 
 
@@ -116,8 +173,8 @@ def schema():
         "type": "object",
         "properties": {
             "target": s(120),
-            "problem": s(180),
-            "expected_improvement": s(180),
+            "problem": s(500),
+            "expected_improvement": s(500),
             "old_snippet": s(MAX_SNIPPET_CHARS),
             "new_snippet": s(MAX_SNIPPET_CHARS),
             "declared_symbols": {
@@ -126,9 +183,19 @@ def schema():
             "declared_effects": {
                 "type": "array", "maxItems": len(EFFECTS),
                 "items": {"type": "string", "enum": list(EFFECTS)}},
+            "source_read": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "target": s(120),
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1}},
+                "required": ["target"]},
         },
-        "required": ["target", "problem", "expected_improvement",
-                     "old_snippet", "new_snippet"],
+        # Either a full proposal (target/problem/expected_improvement/
+        # old_snippet/new_snippet) or a source_read range request;
+        # archive_proposal validates which form was supplied and
+        # returns the missing fields instead of a form failure.
+        "required": [],
         "additionalProperties": False,
     }
 
@@ -154,8 +221,7 @@ def _is_protected_module(dotted: str) -> bool:
     parts = [p.lower() for p in dotted.split(".") if p]
     if any(part in _PROTECTED_COMPONENTS for part in parts):
         return True
-    return any(any(marker in part for marker in _PROTECTED_NAME_PARTS)
-               for part in parts)
+    return any(_is_protected_name(part) for part in parts)
 
 
 def _imports(tree) -> set:
@@ -348,8 +414,7 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
         return "protected_file"
     if any(part in _PROTECTED_COMPONENTS for part in parts):
         return "protected_area"
-    name = Path(target).name.lower()
-    if any(part in name for part in _PROTECTED_NAME_PARTS):
+    if _is_protected_name(Path(target).stem):
         return "protected_area"
     # The root principle itself is immutable: a rewrite may not remove or
     # alter an existing statement of it (even whitespace-split).  Merely
@@ -363,9 +428,8 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
     # Login / credential handling may not be introduced by a rewrite.
     old_lines = set(old_content.splitlines())
     new_lines = set(new_content.splitlines())
-    added = {line for line in new_lines - old_lines
-             if not line.strip().startswith("#")}
-    if any(_CREDENTIAL_PATTERNS.search(line) for line in added):
+    added = new_lines - old_lines
+    if any(_credential_access_line(line) for line in added):
         return "login_credential_excluded"
     # Non-interference (11.6): a rewrite may not newly import protected
     # infrastructure (the evaluator, the gate, the permission boundary...)
@@ -387,6 +451,162 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
     return None
 
 
+# -- source access: EVA must be able to reach the exact text it is
+# required to quote.  Catalogue + bounded range reads + nearest-text
+# feedback on mismatch close that loop without dumping the whole tree
+# into every packet.
+_CATALOGUE_CACHE: dict = {}
+
+
+def _source_path(root, target):
+    root = root or Path(__file__).resolve().parent
+    if not isinstance(target, str) or not target or Path(target).is_absolute():
+        return None
+    rel = Path(target[4:] if target.startswith("eva/") else target)
+    if ".." in rel.parts or rel.suffix != ".py":
+        return None
+    path = (Path(root).resolve() / rel).resolve()
+    if Path(root).resolve() not in path.parents or not path.is_file() \
+            or path.is_symlink():
+        return None
+    return rel, path
+
+
+def source_catalogue(root=None, *, query="", limit=48) -> dict:
+    """Compact catalogue: directory counts plus, when a query is given,
+    the matching files; otherwise a bounded head of the tree.  The full
+    tree is reachable with pc.list_dir / source_read ranges."""
+    root = Path(root).resolve() if root else Path(__file__).resolve().parent
+    cache_key = str(root)
+    cached = _CATALOGUE_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < 60:
+        entries = cached[1]
+    else:
+        entries = []
+        for path in sorted(root.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            try:
+                lines = path.read_bytes().count(b"\n") + 1
+            except OSError:
+                continue
+            entries.append({
+                "target": str(path.relative_to(root)),
+                "lines": lines,
+                "protected": _is_protected_name(path.stem) or any(
+                    part.lower() in _PROTECTED_COMPONENTS
+                    for part in path.relative_to(root).parts[:-1]),
+            })
+        _CATALOGUE_CACHE[cache_key] = (time.time(), entries)
+    directories: dict = {}
+    for entry in entries:
+        directory = str(Path(entry["target"]).parent)
+        directories[directory] = directories.get(directory, 0) + 1
+    terms = [t for t in re.split(r"[^a-z0-9_]+", str(query).lower()) if t]
+    if terms:
+        matched = [e for e in entries
+                   if any(t in e["target"].lower() for t in terms)]
+    else:
+        matched = entries
+    return {
+        "source_root": str(root),
+        "total_files": len(entries),
+        "directories": directories,
+        "files": matched[:limit],
+        "files_shown": min(len(matched), limit),
+        "how_to_read": (
+            "source_read={target,start_line,end_line}だけの提案、または"
+            "pc.read_file(path=source_root+'/'+target,offset,max_chars) / "
+            "pc.list_dirで原文範囲を読める。old_snippetはその原文から取る。"),
+    }
+
+
+def source_excerpt(root, target, start_line=1, end_line=None) -> dict:
+    found = _source_path(root, target)
+    if found is None:
+        return {"status": "target_not_found", "target": str(target)[:120]}
+    rel, path = found
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"status": "read_failed", "target": str(rel),
+                "error": type(exc).__name__}
+    start = start_line if isinstance(start_line, int) and start_line > 0 \
+        else 1
+    end = end_line if isinstance(end_line, int) and end_line >= start \
+        else start + 119
+    end = min(end, start + 199, len(lines))
+    excerpt = "\n".join(lines[start - 1:end])[:8000]
+    return {"status": "ok", "target": str(rel), "start_line": start,
+            "end_line": end, "total_lines": len(lines),
+            "excerpt": excerpt}
+
+
+def nearest_snippet(old_content: str, old_snippet: str) -> dict:
+    """Feedback when old_snippet does not match uniquely: occurrence
+    line numbers, or the closest actual source window to quote from."""
+    lines = old_content.splitlines()
+    count = old_content.count(old_snippet) if old_snippet else 0
+    if count > 1:
+        occurrences, pos = [], 0
+        while len(occurrences) < 8:
+            index = old_content.find(old_snippet, pos)
+            if index < 0:
+                break
+            occurrences.append(old_content.count("\n", 0, index) + 1)
+            pos = index + 1
+        return {"match_count": count, "occurrence_lines": occurrences,
+                "hint": "複数一致。occurrence_linesの前後行を足して一意にする。"}
+    import difflib
+    wanted = [line.strip() for line in old_snippet.splitlines()
+              if line.strip()]
+    if not wanted or not lines:
+        return {"match_count": 0, "hint": "source_readで原文範囲を読んでから引用する。"}
+    best, best_ratio = 0, -1.0
+    window = max(1, min(len(wanted), 12))
+    for index in range(len(lines)):
+        candidate = "\n".join(
+            line.strip() for line in lines[index:index + window])
+        ratio = difflib.SequenceMatcher(
+            None, "\n".join(wanted), candidate).ratio()
+        if ratio > best_ratio:
+            best, best_ratio = index, ratio
+    start = max(0, best - 2)
+    end = min(len(lines), best + window + 2)
+    return {"match_count": 0, "nearest_start_line": start + 1,
+            "nearest_excerpt": "\n".join(lines[start:end])[:3000],
+            "similarity": round(best_ratio, 3),
+            "hint": "old_snippetは原文と一致しなかった。nearest_excerptの原文をそのまま引用するか、source_readで範囲を広げて読む。"}
+
+
+def _apply_snippet(old_content: str, old_snippet: str, new_snippet: str):
+    """Exact unique match, else a unique trailing-whitespace-insensitive
+    line match.  Returns (new_content, None) or (None, feedback)."""
+    count = old_content.count(old_snippet)
+    if count == 1:
+        return old_content.replace(old_snippet, new_snippet, 1), None
+    if count == 0:
+        old_lines = old_content.splitlines(keepends=True)
+        wanted = [line.rstrip("\r\n").rstrip()
+                  for line in old_snippet.splitlines()]
+        while wanted and not wanted[-1]:
+            wanted.pop()
+        if wanted:
+            matches = [
+                index for index in range(len(old_lines) - len(wanted) + 1)
+                if [line.rstrip("\r\n").rstrip()
+                    for line in old_lines[index:index + len(wanted)]]
+                == wanted]
+            if len(matches) == 1:
+                index = matches[0]
+                replacement = new_snippet if new_snippet.endswith("\n") \
+                    or index + len(wanted) >= len(old_lines) \
+                    else new_snippet + "\n"
+                return ("".join(old_lines[:index]) + replacement
+                        + "".join(old_lines[index + len(wanted):])), None
+    return None, nearest_snippet(old_content, old_snippet)
+
+
 @dataclass
 class Proposal:
     id: str
@@ -405,6 +625,9 @@ class Proposal:
     verdict: Optional[dict] = None
     generation: Optional[str] = None
     history: list = field(default_factory=list)
+    # Actionable feedback for EVA (e.g. nearest source text when the
+    # old_snippet did not match), returned in the record and packet.
+    feedback: Optional[dict] = None
 
     def record(self) -> dict:
         # EVA's claim (problem / expected improvement) stays separate from
@@ -433,6 +656,7 @@ class Proposal:
             "status": self.status, "reason": self.reason,
             "test_result": self.test_result, "verdict": self.verdict,
             "generation": self.generation, "history": list(self.history),
+            "feedback": self.feedback,
         }
 
 
@@ -455,7 +679,7 @@ class SelfRewriteGate:
     def propose(self, *, target, problem, expected_improvement,
                 old_snippet=None, new_snippet=None, new_content=None,
                 declared_effects=(), declared_symbols=None) -> dict:
-        def refuse(reason, base="", content="", changed=(), effects=()):
+        def refuse(reason, base="", content="", changed=(), effects=(), feedback=None):
             pid = _sha256(f"{target}\0{base}\0{content}".encode())[:32]
             proposal = Proposal(
                 pid, str(target), str(problem), str(expected_improvement),
@@ -463,7 +687,8 @@ class SelfRewriteGate:
                 declared_effects=tuple(declared_effects or ()),
                 declared_symbols=(tuple(declared_symbols)
                                   if declared_symbols is not None else None),
-                changed_symbols=tuple(changed), new_effects=tuple(effects))
+                changed_symbols=tuple(changed), new_effects=tuple(effects),
+                feedback=feedback)
             self._proposals[pid] = proposal
             self._emit(proposal)
             return proposal.record()
@@ -499,10 +724,19 @@ class SelfRewriteGate:
                     or not isinstance(new_snippet, str)
                     or len(old_snippet) > MAX_SNIPPET_CHARS
                     or len(new_snippet) > MAX_SNIPPET_CHARS):
-                return refuse("snippet_invalid", _sha256(old_bytes), old_content)
-            if old_content.count(old_snippet) != 1:
-                return refuse("snippet_not_unique", _sha256(old_bytes), old_content)
-            new_content = old_content.replace(old_snippet, new_snippet, 1)
+                return refuse(
+                    "snippet_invalid", _sha256(old_bytes), old_content,
+                    feedback={"max_snippet_chars": MAX_SNIPPET_CHARS,
+                              "old_snippet_chars": len(old_snippet)
+                              if isinstance(old_snippet, str) else None,
+                              "new_snippet_chars": len(new_snippet)
+                              if isinstance(new_snippet, str) else None,
+                              "hint": "old/new_snippetは各6000字まで。長い変更は範囲を分けて提案する。"})
+            new_content, feedback = _apply_snippet(
+                old_content, old_snippet, new_snippet)
+            if new_content is None:
+                return refuse("snippet_not_unique", _sha256(old_bytes),
+                              old_content, feedback=feedback)
         if not isinstance(new_content, str) or new_content == old_content:
             return refuse("no_change", _sha256(old_bytes), old_content)
         if len(new_content.encode("utf-8")) > MAX_FILE_BYTES:
@@ -1115,17 +1349,70 @@ def command_test_runner(command: Sequence[str], *, timeout=600):
     return run
 
 
+SOURCE_READ_PREFIX = "self_rewrite_source_read:"
+
+
 def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     """Session-side intake: validate shape + protected area against the real
     source tree and persist the proposal record.  Never applies anything;
-    evaluation/adoption remain protected-side operations."""
+    evaluation/adoption remain protected-side operations.
+
+    A ``source_read``-only proposal is a bounded range read of EVA's own
+    source, persisted so the excerpt returns in the next packet.  A
+    re-proposal of an identical payload returns the existing record --
+    whose status/feedback the operator keeps current -- instead of a
+    fresh duplicate, so EVA sees the latest result.
+    """
+    if type(proposed) is not dict:
+        return None
+    root = root or Path(__file__).resolve().parent
+    allowed = {"target", "problem", "expected_improvement",
+               "old_snippet", "new_snippet", "declared_symbols",
+               "declared_effects", "source_read"}
+    if not set(proposed) <= allowed:
+        return None
+    read_request = proposed.get("source_read")
+    if read_request is not None and not (
+            proposed.get("old_snippet") or proposed.get("new_snippet")):
+        if type(read_request) is not dict or not isinstance(
+                read_request.get("target"), str):
+            return None
+        excerpt = source_excerpt(
+            root, read_request["target"],
+            read_request.get("start_line", 1),
+            read_request.get("end_line"))
+        key = SOURCE_READ_PREFIX + _sha256(json.dumps(
+            read_request, sort_keys=True, ensure_ascii=False).encode())[:32]
+        stored = {"kind": "self_rewrite_source_read", **excerpt,
+                  "_local_experience": True,
+                  "session": row.get("id") if type(row) is dict else None,
+                  "at": time.time()}
+        with store.local_experience():
+            store.put("operational", key, stored)
+        return key
     required = {"target", "problem", "expected_improvement",
                 "old_snippet", "new_snippet"}
-    if (type(proposed) is not dict
-            or not required <= set(proposed)
-            or not set(proposed) <= required | {
-                "declared_symbols", "declared_effects"}):
-        return None
+    if not required <= set(proposed):
+        # Record the missing fields as feedback EVA can act on, under a
+        # deterministic key, instead of silently dropping the attempt.
+        missing = sorted(required - set(proposed))
+        key = SOURCE_READ_PREFIX + "invalid:" + _sha256(json.dumps(
+            proposed, sort_keys=True, ensure_ascii=False,
+            default=str).encode())[:24]
+        with store.local_experience():
+            store.put("operational", key, {
+                "kind": "self_rewrite_source_read",
+                "status": "invalid_proposal",
+                "feedback": {"missing_fields": missing,
+                             "hint": "提案にはtarget/problem/"
+                                     "expected_improvement/old_snippet/"
+                                     "new_snippet、範囲読みには"
+                                     "source_read={target,start_line,"
+                                     "end_line}だけを送る。"},
+                "_local_experience": True,
+                "session": row.get("id") if type(row) is dict else None,
+                "at": time.time()})
+        return key
     if not all(type(proposed[k]) is str for k in required):
         return None
     for key in ("declared_symbols", "declared_effects"):
@@ -1133,11 +1420,10 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
                 type(proposed[key]) is not list
                 or any(type(v) is not str for v in proposed[key])):
             return None
-    proposed = dict(proposed)
-    if isinstance(proposed.get("target"), str) \
-            and proposed["target"].startswith("eva/"):
+    proposed = {k: v for k, v in proposed.items() if k != "source_read"}
+    if proposed["target"].startswith("eva/"):
         proposed["target"] = proposed["target"][4:]
-    gate = SelfRewriteGate(root or Path(__file__).resolve().parent)
+    gate = SelfRewriteGate(root)
     record = gate.propose(**proposed)
     key = PREFIX + record["id"]
     # Persist the exact proposal payload beside the record: the record
@@ -1162,5 +1448,58 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
             store.put("operational", key, stored)
     elif before.get("proposal_payload_sha256") != stored["proposal_payload_sha256"]:
         return None
-    # The same proposal from another session is the same proposal.
+    # The same proposal from another session is the same proposal; its
+    # record (status, feedback, verdict) is kept current by the
+    # operator and returned to EVA in the packet.
     return key
+
+
+def recent_results(store, *, limit=3, root=None, query="") -> dict:
+    """Packet projection: source catalogue summary plus the latest
+    proposal outcomes and source-read excerpt, so results reach EVA
+    without re-proposing."""
+    proposals, reads = [], []
+    try:
+        rows = store.rows("operational", 300)
+    except Exception:
+        rows = []
+    for key, record in rows:
+        if not isinstance(record, dict):
+            continue
+        if key.startswith(PREFIX) and record.get("kind") == KIND:
+            history = record.get("history") or []
+            at = max((h.get("at", 0) for h in history
+                      if isinstance(h, dict)), default=0)
+            proposals.append((at, record))
+        elif key.startswith(SOURCE_READ_PREFIX):
+            reads.append((record.get("at", 0), record))
+    proposals.sort(key=lambda item: item[0], reverse=True)
+    reads.sort(key=lambda item: item[0], reverse=True)
+    results = []
+    for _, record in proposals[:limit]:
+        test = record.get("test_result") or {}
+        verdict = record.get("verdict") or {}
+        results.append({
+            "id": record.get("id"), "target": record.get("target"),
+            "status": record.get("status"), "reason": record.get("reason"),
+            "feedback": record.get("feedback"),
+            "test_passed": test.get("passed"),
+            "test_reason": test.get("reason"),
+            "verdict_adopt": verdict.get("adopt"),
+            "evaluator": verdict.get("evaluator"),
+            "generation": record.get("generation"),
+        })
+    catalogue = source_catalogue(root, query=query, limit=3)
+    context = {"catalogue": {
+                   "total_files": catalogue["total_files"],
+                   "files": catalogue["files"],
+                   "how_to_read": "source_read={target,start_line,end_line}"},
+               "recent_proposals": results}
+    if reads:
+        latest = reads[0][1]
+        context["latest_source_read"] = {
+            k: latest.get(k) for k in (
+                "status", "target", "start_line", "end_line",
+                "total_lines", "excerpt", "feedback")
+            if latest.get(k) is not None}
+    return context

@@ -42,25 +42,67 @@ def draft_free(text):
 _UNLOCALIZED = re.compile(r"是否|如其親|感觉|[一-龯々]吗[、。！？?\s]|[组饭样说听]|[ぁ-ヿ][啦嘛喔](?:[。！!？?]|$)")
 _LATIN = re.compile(r"(?<![A-Za-z0-9_])[a-z]{3,}(?![A-Za-z0-9_])")
 
-def final_text(text, reference=""):
-    if not isinstance(text, str):
-        return None
+def final_text_reason(text, reference=""):
+    """Why a candidate is not publishable, or None when it is.
+
+    The reason travels back into the repair generation and, if that
+    also fails, to the user -- a silent whole-answer rejection is what
+    turned one new English word into a canned apology.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return "empty"
     text = text.strip()
-    if not text or len(text) > 4000 or not draft_free(text):
-        return None
+    if len(text) > 4000:
+        return "too_long"
+    if not draft_free(text):
+        return "draft_meta"
     prose = _QUOTED.sub("", text).strip()
     if prose and (foreign_prose(prose) or _UNLOCALIZED.search(prose)):
-        return None
+        return "foreign_prose"
     # Leave user-provided terms, quoted foreign text and technical names intact.
     # Only flag isolated lower-case prose words in otherwise Japanese speech.
+    # A word the answer itself introduces as a term (〜という言葉 / 〜とは)
+    # is vocabulary being taught, not leaked foreign prose.
     if re.search(r"[ぁ-ゖァ-ヺ]", prose):
         terms = set(_LATIN.findall(reference.casefold()))
+        introduced = set(re.findall(
+            r"(?<![A-Za-z0-9_])([a-z]{3,})(?![A-Za-z0-9_])\s*"
+            r"(?:という|とは|って(?:いう|意味)|（|\()", prose))
         words = set(_LATIN.findall(re.sub(r"https?://\S+", "", prose)))
-        if words - terms:
-            return None
+        if words - terms - introduced:
+            return "unknown_latin_word"
     if re.match(r"^\s*(?:\{\s*\x22|\[\s*\x22)", text):
+        return "structured_text"
+    return None
+
+
+def final_text(text, reference=""):
+    if final_text_reason(text, reference) is not None:
         return None
-    return text
+    return text.strip()
+
+
+_SENTENCE = re.compile(r"[^。！？!?\n]+[。！？!?]?")
+
+def salvage_sentences(text, reference="", user_words=""):
+    """Keep the publishable sentences of a mostly-good answer.
+
+    Only sentence-level language/address failures are salvaged, and
+    only when at least half the answer survives; draft/meta leakage
+    still rejects the whole candidate.
+    """
+    if not isinstance(text, str) or not draft_free(text):
+        return None
+    sentences = [part.strip() for part in _SENTENCE.findall(text.strip())
+                 if part.strip()]
+    if len(sentences) < 2:
+        return None
+    kept = [sentence for sentence in sentences
+            if final_text(sentence, reference)
+            and not has_unintroduced_address(sentence, user_words)]
+    if not kept or sum(len(x) for x in kept) * 2 < len(text.strip()):
+        return None
+    return "".join(kept)
 
 
 # Narrow check of direct address in Japanese prose. Not a named-entity or

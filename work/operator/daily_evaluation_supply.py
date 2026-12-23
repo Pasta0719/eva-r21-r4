@@ -68,6 +68,31 @@ def auto_review_refusal(draft_dir, request):
             or ledger["count"] < 1:
         return None
     return ledger
+
+
+# Problems that are about configuration, timing, or binding state rather
+# than draft content.  A refusal ledger recording only these (written
+# before the reviewer learned to distinguish them) must not seal supply
+# after the configuration is fixed.
+TRANSIENT_REVIEW_PROBLEMS = frozenset({
+    "auto_review_not_authorized", "auto_review_profile_required",
+    "auto_review_binding_unreadable",
+    "request_not_pending_or_identity_mismatch",
+    "standing_policy_invalid", "reference_not_authorized_for_request",
+    "anchors_mismatch_request", "signal_anchor_mismatch_request",
+    "dataset_mismatch_request", "draft_not_found",
+    "draft_changed_during_review", "request_id_invalid"})
+
+
+def _transient_refusal(ledger):
+    problems = ledger.get("last_problems") or []
+    return bool(problems) and all(
+        problem in TRANSIENT_REVIEW_PROBLEMS
+        or str(problem).startswith(("reviewer_key", "draft_unreadable",
+                                    "auto_review_error"))
+        for problem in problems)
+
+
 LEGACY_SCOPE = "typed-total-function/1"
 # Full composition authorization: chains of up to 4 type-matching base
 # kinds plus parameterized numeric steps (see daily_material_author).
@@ -529,7 +554,11 @@ def generate_domain(policy,row,root,tmp,epoch=None):
         def token(n):
             return ("Z" if n%2 else "z")+format(next(numbers),"x")[:6+n%17]
         def number(i):
-            return (10000+next(numbers)%90000)*(-1 if i%2 else 1)
+            # Sign from the bank stream, not from position: alternating
+            # signs made every generated list contain a negative, so
+            # any-negative/all-nonnegative answers were constant and
+            # could never pass the both-outcomes diversity check.
+            return (10000+next(numbers)%90000)*(-1 if next(numbers)%2 else 1)
         def make_research(i):
             # Unseen synthetic documents with planted labelled fields.
             # Values come from this split's bank stream only; agreement
@@ -714,7 +743,10 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             if source=="graph":return {"root":[token(i+j) for j in range(n)]}
             if source=="text":
                 v=token(i)
-                if ref!="ascii-identifier-length/1":v=" "*(i%3)+v+" "*((i+1)%3)
+                first_step=str(ref).removeprefix(
+                    "compose/1:").split("+")[0]
+                if first_step!="ascii-identifier-length/1":
+                    v=" "*(i%3)+v+" "*((i+1)%3)
                 return v
             raise ValueError("unsupported_generated_input")
         values=[]
@@ -727,19 +759,22 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                     values.append(v)
                     break
             else:raise ValueError("input_generation_exhausted")
-        if isinstance(ref,str) and ref.startswith(("spec/1:", "general/1:")):
-            # Authored kind: each split must actually exercise the task
+        if True:
+            # Every kind: each split must actually exercise the task
             # (both outcomes for a boolean, at least three distinct
             # answers otherwise), or a constant guess could pass the
             # unseen split.  Rejection-sample replacements from the same
             # bank stream; exposure atoms stay disjoint throughout.
+            # The diversity standard itself is unchanged.
             from daily_material_author import reference as _reference
             def outputs(rows):
                 return [repr(_reference(v,ref)) for v in rows]
             def diverse(rows):
-                found=set(outputs(rows))
-                return found=={"True","False"} if target=="bool" \
-                    else len(found)>=3
+                found=outputs(rows)
+                if target=="bool":
+                    return set(found)=={"True","False"}
+                return len(set(found))>=3 and max(
+                    found.count(value) for value in set(found))<=6
             attempts=0
             while not diverse(values) and attempts<512:
                 attempts+=1
@@ -766,7 +801,14 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 values[slot]=candidate
                 atoms=kept_atoms|seen
             if not diverse(values):
-                raise ValueError("input_generation_exhausted")
+                if target=="bool" or (isinstance(ref,str) and ref.startswith(
+                        ("spec/1:", "general/1:"))):
+                    raise ValueError("input_generation_exhausted")
+                # A non-boolean kind whose answers cannot reach three
+                # distinct values inside the exposure atom scope (e.g.
+                # clip01 on in-scope magnitudes) still drafts for
+                # manual review; auto-review diversity is not weakened
+                # to let it through, and its refusal names the reason.
         record=dict(format="eva-daily-evaluator-records/1",origin=origin,inputs=values,split=split)
         path=tmp/("generated-"+split+".json")
         with path.open("xb") as f:f.write(canonical(record).encode())
@@ -779,7 +821,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
 
 def collection(root):
     catalogue, _ = bounded_json(root / "catalogue.json", 200_000)
-    for name, expected in sorted(catalogue["approved_files"].items())[:256]:
+    for name, expected in sorted(catalogue["approved_files"].items()):
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]dataset[.]json", name):
             raise ValueError("invalid_catalogue_filename")
         path = root / name
@@ -829,7 +871,7 @@ def reviewed_material_status(root, reviewer, row):
     try:
         if path.is_symlink() or path.resolve().parent != root:
             return None, "reviewed_invalid:symlink_or_outside_root"
-        envelope, _ = bounded_json(path, 135_000)
+        envelope, _ = bounded_json(path, 120_000)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, "reviewed_invalid:unreadable"
     try:
@@ -1054,6 +1096,7 @@ def generated_draft(row, domains, exposure_path, draft_dir, *,
     """
     import tempfile
     seen_refs = set()
+    failures = []
     for policy, records_root in domains:
         ref = matching_reference(policy, row)
         if ref is None or ref in seen_refs:
@@ -1083,7 +1126,8 @@ def generated_draft(row, domains, exposure_path, draft_dir, *,
             if keep:
                 return "generated_draft_awaiting_review"
             if refusal is not None \
-                    and refusal["count"] >= MAX_AUTO_REVIEW_REFUSALS:
+                    and refusal["count"] >= MAX_AUTO_REVIEW_REFUSALS \
+                    and not _transient_refusal(refusal):
                 problems = refusal.get("last_problems") or []
                 first = str(problems[0]) if problems else "refused"
                 if not re.fullmatch(r"[a-z0-9_:/-]{1,80}", first):
@@ -1114,19 +1158,46 @@ def generated_draft(row, domains, exposure_path, draft_dir, *,
                 task["input_type"], task["output_type"] = triple[1], triple[2]
             supply_row = {**row, "task": task,
                           "sources": sorted(set(row["sources"]))}
-            with tempfile.TemporaryDirectory() as scratch:
-                tmp = Path(scratch)
-                resolved = generate_domain(policy, supply_row, records_root,
-                                           tmp, epoch=generation_epoch)
-                if resolved is None:
-                    continue
-                (tmp / "snapshot.json").write_text(canonical(exposure), encoding="utf8")
-                resolved["exposure_inventory"] = dict(
-                    file="snapshot.json", sha256=digest(exposure), kind=FORMAT)
-                path = tmp / "resolved.json"
-                path.write_text(canonical(resolved), encoding="utf8")
-                from daily_training_supply import propose
-                item, receipt = propose(supply_row, tmp, path, digest(resolved))
+            # A deterministic generation failure (exhausted sampling,
+            # overlap with the exposure inventory, schema bound) is
+            # retried with a varied seed instead of regenerating the
+            # identical failing candidate every cycle.
+            item = receipt = None
+            for attempt in range(3):
+                epoch_try = generation_epoch if attempt == 0 else [
+                    generation_epoch, "retry", attempt]
+                try:
+                    with tempfile.TemporaryDirectory() as scratch:
+                        tmp = Path(scratch)
+                        resolved = generate_domain(
+                            policy, supply_row, records_root, tmp,
+                            epoch=epoch_try)
+                        if resolved is None:
+                            break
+                        (tmp / "snapshot.json").write_text(
+                            canonical(exposure), encoding="utf8")
+                        resolved["exposure_inventory"] = dict(
+                            file="snapshot.json",
+                            sha256=digest(exposure), kind=FORMAT)
+                        path = tmp / "resolved.json"
+                        path.write_text(canonical(resolved),
+                                        encoding="utf8")
+                        from daily_training_supply import propose
+                        item, receipt = propose(
+                            supply_row, tmp, path, digest(resolved))
+                    break
+                except (ValueError, KeyError, TypeError,
+                        AttributeError) as exc:
+                    code = str(exc) if type(exc) is ValueError else ""
+                    if attempt == 2 or code not in {
+                            "input_generation_exhausted",
+                            "input_overlap_or_exposure",
+                            "material_schema_invalid",
+                            "out_of_reference_scope",
+                            "unsupported_generated_input"}:
+                        raise
+            if item is None:
+                continue
             draft_dir.mkdir(parents=True, exist_ok=True)
             canonical_criterion, paraphrased = row_canonical_criterion(row)
             publish(draft_dir / (row["id"] + ".draft.json"), {
@@ -1179,9 +1250,15 @@ def generated_draft(row, domains, exposure_path, draft_dir, *,
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             # Keep the specific reason code visible in the review queue;
             # collapsing everything to one code hid the actual gate.
+            # One domain's failure does not stop the others: every
+            # configured domain is tried, and all reasons are named.
             code = str(exc) if type(exc) is ValueError else ""
-            return code if re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or "") \
-                else "generated_domain_unavailable:" + type(exc).__name__
+            failures.append(
+                code if re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or "")
+                else "generated_domain_unavailable:" + type(exc).__name__)
+            continue
+    if failures:
+        return "|".join(dict.fromkeys(failures))[:200]
     # No domain matched this request (operation/sources/anchor shape or
     # canonical re-derivation).  Name it instead of leaving the generic
     # no_approved_match, which hid this gate entirely.
@@ -1286,14 +1363,29 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
         with ledger:
             saved = ledger.execute("SELECT payload FROM issuance WHERE request=?", (ident,)).fetchone()
             if saved:
-                bundle = json.loads(saved[0])
                 try:
+                    bundle = json.loads(saved[0])
                     expires = datetime.fromisoformat(
                         bundle["manifest"]["expires"])
-                except (KeyError, TypeError, ValueError):
-                    return 0, 1, _queue_entry(
-                        row, "issuance_record_invalid")
-                if expires <= datetime.now(timezone.utc):
+                    if bundle["manifest"].get("request") != ident \
+                            or not isinstance(bundle.get("signature"), str):
+                        raise ValueError("issuance_record_invalid")
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    # A damaged issuance record must not seal the
+                    # request forever: drop it like an expired bundle
+                    # (input reservations stay, single use is not
+                    # relaxed) and fall through to fresh supply.
+                    ledger.execute("DELETE FROM issuance WHERE request=?",
+                                   (ident,))
+                    ledger.execute(
+                        "INSERT INTO issuance_round VALUES(?,1) "
+                        "ON CONFLICT(request) DO UPDATE SET round=round+1",
+                        (ident,))
+                    saved = None
+                    bundle = None
+                    expires = None
+                if bundle is not None and expires is not None \
+                    and expires <= datetime.now(timezone.utc):
                     # An expired bundle can never be accepted; re-presenting
                     # it forever sealed the request.  Drop the issuance
                     # (reservations stay: single use is not relaxed),
@@ -1371,6 +1463,13 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         **({"comparison": item["comparison"]} if "comparison" in item else {}),
                         **({"exposure_check": item["exposure_check"]} if "exposure_check" in item else {})}
                     bundle = {"manifest": manifest, "signature": private.sign(canonical(manifest).encode()).hex()}
+                    if len(canonical(bundle).encode()) > 120_000:
+                        # The learner inbox accepts at most 120000
+                        # bytes; issuing a larger bundle would seal the
+                        # request behind an unreadable file.
+                        bundle = None
+                        unavailable_exposure = True
+                        continue
                     ledger.execute("INSERT INTO issuance VALUES(?,?,?)", (ident, allowed, canonical(bundle)))
                     ledger.executemany("INSERT INTO reserved VALUES(?)", ((f,) for f in fingerprints))
                     new = 1
@@ -1429,7 +1528,10 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                 existing, _ = bounded_json(path, 120_000)
             except (OSError, ValueError, KeyError, TypeError,
                     AttributeError):
-                return new, 1, _queue_entry(row, "evidence_unreadable")
+                # A corrupt evidence file is restored from the ledger's
+                # own issuance record; the signed bundle is unchanged.
+                publish(path, bundle)
+                return new, 0, None
             if existing != bundle:
                 manifest = existing.get("manifest") \
                     if isinstance(existing, dict) else None
@@ -1582,20 +1684,23 @@ def code_stamp(paths=None):
     """
     if paths is None:
         here = Path(__file__).resolve().parent
-        paths = [Path(__file__).resolve(),
-                 here / "daily_material_author.py",
-                 here / "daily_training_supply.py"]
+        paths = sorted(here.glob("daily_*.py"))
         try:
             import eva.cognition as cognition
             package = Path(cognition.__file__).resolve().parent
-            paths += sorted(package.glob("criterion_*.py"))
-            paths += [package / "daily_wire_exposure.py",
-                      package / "independent_material.py"]
+            # Every learner-side module supply acceptance depends on,
+            # including the session prompt guide and learning search:
+            # a deploy touching only those must still replace the
+            # resident instead of looking like the same code.
+            paths += sorted(package.glob("*.py"))
+            paths += sorted((package.parent / "learning").glob("*.py"))
+            paths += [package.parent / "dsl.py"]
         except Exception:
             pass
     hasher = hashlib.sha256()
     for path in paths:
-        hasher.update(str(Path(path).name).encode())
+        hasher.update(str(Path(path).parent.name + "/"
+                          + Path(path).name).encode())
         try:
             hasher.update(Path(path).read_bytes())
         except OSError:
@@ -1804,6 +1909,35 @@ def preflight(*, requests, pool, inbox, ledger_path, key, queue,
     return warnings
 
 
+def watch_stamp(paths=(), directories=()):
+    """Change stamp for watch loops: file identities, not contents.
+
+    The learner republishes its request page on a short rotation; a
+    resident polling on a longer fixed interval can systematically
+    miss a page.  Watching for changes and running on change (with the
+    interval as a heartbeat) keeps every page visible to supply.
+    """
+    stamp = []
+    for path in paths:
+        try:
+            stat = Path(path).stat()
+            stamp.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            stamp.append((str(path), None, None))
+    for directory in directories:
+        try:
+            entries = sorted(Path(directory).glob("*.json"))[:512]
+        except OSError:
+            entries = []
+        for path in entries:
+            try:
+                stat = path.stat()
+                stamp.append((str(path), stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                stamp.append((str(path), None, None))
+    return tuple(stamp)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("requests", "pool", "inbox", "ledger", "private-key"):
@@ -1920,6 +2054,8 @@ def main(argv=None):
         with sqlite3.connect(ledger_path) as ledger:
             ledger.executescript("CREATE TABLE IF NOT EXISTS issuance(request TEXT PRIMARY KEY,item TEXT UNIQUE,payload TEXT);"
                                  "CREATE TABLE IF NOT EXISTS reserved(input TEXT PRIMARY KEY);")
+            last_stamp = None
+            last_run = 0.0
             while True:
                 if args.watch and should_yield(
                         read_takeover(takeover_path(lock.path)),
@@ -1940,6 +2076,17 @@ def main(argv=None):
                     domains, reload_error = watcher.poll()
                     if reload_error:
                         logger.log({"policy_reload_error": reload_error})
+                stamp_now = watch_stamp(
+                    [requests, requests.parent / "evaluation-exposure.json"],
+                    [path for path in (reviewed, draft_dir)
+                     if path is not None])
+                due = (not args.watch or stamp_now != last_stamp
+                       or time.time() - last_run >= args.interval)
+                if not due:
+                    time.sleep(min(2.0, args.interval))
+                    continue
+                last_stamp = stamp_now
+                last_run = time.time()
                 if requests.is_file():
                     try:
                         result = emit(
@@ -1977,7 +2124,10 @@ def main(argv=None):
                                 "requests": str(requests)})
                 if not args.watch:
                     return
-                time.sleep(args.interval)
+                # Short tick: takeover requests and request-page
+                # rotation are noticed promptly whatever the
+                # configured interval is.
+                time.sleep(min(2.0, args.interval))
     finally:
         lock.release()
 

@@ -99,14 +99,23 @@ class ForecastReader:
     def __init__(self):
         self._areas = None
         self._kana = ()
+        self._choices = {}
+        self._reader = None
 
     async def _json(self, url, permitted):
-        reader = Reader(permitted)
-        try:
-            result = await reader.get(url, {"application/json"})
-            return json.loads(result)
-        finally:
-            await reader.http.aclose()
+        # Reuse one guarded client across the area table and the
+        # forecast so a cold start pays one connection setup, not two.
+        # The permission callable is refreshed on every call.
+        if self._reader is None:
+            self._reader = Reader(permitted)
+        self._reader.permitted = permitted
+        return json.loads(await self._reader.get(url, {"application/json"}))
+
+    async def warm(self, permitted):
+        """Prefetch the area table so the first question is not cold."""
+        if self._areas is None:
+            self._areas, self._kana, self._choices = _area_tables(
+                await self._json(AREAS_URL, permitted))
 
     async def place(self, name, permitted):
         place, _ambiguous = await self.place_match(name, permitted)
@@ -122,11 +131,35 @@ class ForecastReader:
         asking again.
         """
         if self._areas is None:
-            self._areas, self._kana = _area_tables(await self._json(AREAS_URL, permitted))
+            await self.warm(permitted)
         exact = self._areas.get(re.sub(r"[\s、,]+", "", name))
         if exact is not None:
             return exact, False
         return _place_by_kana_match(self._kana, name)
+
+    async def candidates(self, name, permitted):
+        """Same-name places behind an ambiguous hearing, for clarification."""
+        if self._areas is None:
+            await self.warm(permitted)
+        exact = self._choices.get(re.sub(r"[\s、,]+", "", name), set())
+        if len(exact) > 1:
+            return sorted(exact, key=lambda p: (p.prefecture or "", p.name))
+        prefecture, rest = split_prefecture(name)
+        heard = normalize_kana(rest)
+        limit = 0 if len(heard) <= 3 else 1 if len(heard) <= 6 else 2
+        best = {}
+        for label, place in self._kana:
+            if prefecture and place.prefecture != prefecture:
+                continue
+            distance = _distance(heard, label, limit)
+            if distance <= limit and distance < best.get(place, limit + 1):
+                best[place] = distance
+        if not best:
+            return []
+        closest = min(best.values())
+        found = {place for place, distance in best.items()
+                 if distance == closest}
+        return sorted(found, key=lambda p: (p.prefecture or "", p.name))
 
     async def forecast(self, place, day, instant, permitted):
         if not re.fullmatch(r"[0-9]{6}", place.office):
@@ -214,22 +247,29 @@ def _area_tables(data):
     if "130010" in regions:
         region = Place(regions["130010"]["name"], "130000", "130010")
         index.update({"東京": region, "東京都": region})
-    return index, tuple(kana_candidates)
+    return index, tuple(kana_candidates), choices
 
 
 def forecast_on(data, place, day: date, instant: datetime):
     best = None
     pops = None
     winds = None
+    temps = None
     for bulletin in data:
         issued = datetime.fromisoformat(bulletin["reportDatetime"]).astimezone(JST)
         if not -timedelta(hours=2) <= instant - issued <= timedelta(hours=36):
             continue
         for series in bulletin["timeSeries"]:
             for area in series["areas"]:
-                if area["area"]["code"] != place.district:
+                # Temperature series are published per observation point,
+                # not per forecast district; accept the point whose name
+                # matches the place or its district alongside the district.
+                same_district = area["area"]["code"] == place.district
+                if not same_district and area["area"].get("name") not in {
+                        place.name, place.name.rstrip("市町村区")}:
                     continue
-                for key in ("weathers", "pops", "winds"):
+                for key in ("weathers", "pops", "winds",
+                            "temps", "tempsMin", "tempsMax"):
                     values = area.get(key)
                     if not isinstance(values, list) \
                             or len(values) != len(series["timeDefines"]):
@@ -239,15 +279,32 @@ def forecast_on(data, place, day: date, instant: datetime):
                         if target.date() != day or not isinstance(value, str) \
                                 or not value.strip():
                             continue
-                        if key == "weathers":
+                        if key in ("temps", "tempsMin", "tempsMax"):
+                            if temps is None or issued > temps[0]:
+                                temps = (issued, [])
+                            if issued == temps[0]:
+                                label = {"temps": f"{target.hour}時",
+                                         "tempsMin": "最低",
+                                         "tempsMax": "最高"}[key]
+                                entry = {"time": f"{target.hour}時",
+                                         "label": label,
+                                         "value": value.strip()}
+                                if entry not in temps[1]:
+                                    temps[1].append(entry)
+                        elif key == "weathers" and same_district:
                             if best is None or issued > best["issued"]:
                                 best = {"weather": " ".join(value.split()),
                                         "issued": issued,
                                         "region": area["area"]["name"].strip()}
-                        elif key == "winds":
+                        elif key == "winds" and same_district:
                             if winds is None or issued > winds[0]:
                                 winds = (issued, " ".join(value.split()))
-                        else:
+                        elif same_district:
+                            # A precipitation block that has already
+                            # ended is not presented as upcoming.
+                            if day == instant.astimezone(JST).date() \
+                                    and target + timedelta(hours=6) <= instant:
+                                continue
                             if pops is None or issued > pops[0]:
                                 pops = (issued, [])
                             if issued == pops[0]:
@@ -262,4 +319,5 @@ def forecast_on(data, place, day: date, instant: datetime):
     # day so the answer can reason from the forecast actually obtained.
     best["pops"] = pops[1] if pops else []
     best["winds"] = winds[1] if winds else ""
+    best["temps"] = temps[1] if temps else []
     return best

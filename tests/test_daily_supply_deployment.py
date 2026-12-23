@@ -333,7 +333,7 @@ def test_powershell_wrappers_present_with_expected_parameters():
     assert "daily_evaluation_supply.py" in start and "--watch" in start
     register = (operator / "Register-Supply.ps1").read_text(encoding="utf8")
     assert "Register-ScheduledTask" in register
-    assert "RestartCount 999" in register
+    assert "RestartCount 20" in register
     daily = (ROOT / "work/EVA/Start-Daily.ps1").read_text(encoding="utf8")
     assert "$EvaluationRoot" in daily and "issuer.pub.hex" in daily
     assert "$SelfRewriteRoot" in daily and "verify-startup" in daily

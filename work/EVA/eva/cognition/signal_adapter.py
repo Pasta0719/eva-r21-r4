@@ -121,11 +121,11 @@ class Config:
     curiosity_min_strength: float = 0.4
     curiosity_stale_days: int = 7
     # admission / firing
-    admission_cooldown_hours: float = 6.0
+    admission_cooldown_hours: float = 2.0
     curiosity_quota_every: int = 4       # >=1 of every N admissions
-    refire_min_new_evidence: int = 5     # new failures before re-firing
-    scan_interval_minutes: int = 30
-    scan_min_new_entries: int = 50
+    refire_min_new_evidence: int = 3     # new failures before re-firing
+    scan_interval_minutes: int = 10
+    scan_min_new_entries: int = 20
     # threshold adaptation (false-positive driven only)
     adapt_min_outcomes: int = 8
     adapt_fp_raise_rate: float = 0.5
@@ -156,15 +156,38 @@ def _family(session: dict, entry: dict) -> str:
     if task.get("input_type") and task.get("output_type"):
         return f"learn:{task['input_type']}->{task['output_type']}"
     action = entry.get("action")
+    if entry.get("kind") == "pc_operation" and entry.get("capability"):
+        return f"pc:{entry['capability']}"
+    if entry.get("kind") == "self_rewrite_proposal":
+        return "self_rewrite"
     if action:
         return f"action:{action}"
     seed_table = (session.get("seed") or {}).get("table") or "unknown"
     return f"seed:{seed_table}:{entry.get('kind') or 'unknown'}"
 
 
+# PC-operation and self-rewrite outcomes are capability-relevant:
+# repeated refusals/failures are exactly the kind of gap the failure
+# channel exists to surface, and successes count as resolutions.
+PC_FAILURE_STATUSES = {"refused", "launch_failed",
+                       "pc_operation_not_offered"}
+SELF_REWRITE_FAILURE_STATUSES = {"refused", "rejected", "invalid_proposal",
+                                "archive_failed"}
+SELF_REWRITE_SUCCESS_STATUSES = {"proposed", "pending_external_review",
+                                 "ready_to_adopt", "adopted"}
+
+
 def classify_entry(entry: dict) -> str:
     """failure | infra_failure | success | neutral (deterministic)."""
     kind, status = entry.get("kind"), entry.get("status")
+    if kind == "pc_operation":
+        return "failure" if status in PC_FAILURE_STATUSES else "success"
+    if kind == "self_rewrite_proposal":
+        if status in SELF_REWRITE_FAILURE_STATUSES:
+            return "failure"
+        if status in SELF_REWRITE_SUCCESS_STATUSES:
+            return "success"
+        return "neutral"
     if kind in INFRA_KINDS or status in INFRA_STATUSES:
         return "infra_failure"
     if kind in SUCCESS_KINDS or status in SUCCESS_STATUSES:
@@ -195,6 +218,7 @@ def normalise_sessions(sessions: list[dict]) -> list[dict]:
                 "kind": entry.get("kind"),
                 "status": entry.get("status"),
                 "action": entry.get("action"),
+                "capability": entry.get("capability"),
                 "outcome": classify_entry(entry),
                 "family": _family(session, entry),
             })
@@ -529,6 +553,9 @@ def curiosity_candidates(interests, claims, skills, moment,
                          config: Config) -> list[dict]:
     out = []
     stale_before = moment - timedelta(days=config.curiosity_stale_days)
+    # Weekly evidence bucket: an unchanged curiosity target can fire
+    # again next week instead of being suppressed forever by its id.
+    week_bucket = int(moment.timestamp() // (7 * 86400))
     for interest_id, row in sorted((interests or {}).items()):
         if not isinstance(row, dict):
             continue
@@ -545,18 +572,21 @@ def curiosity_candidates(interests, claims, skills, moment,
         stale = last is None or last < stale_before
         if not stale and not (isinstance(gain, (int, float)) and gain >= 0.5):
             continue
+        subject = str(row.get("label") or row.get("subject")
+                      or row.get("name") or interest_id)[:80]
         evidence = {
-            "interest_id": interest_id,
+            "interest_id": interest_id, "interest_subject": subject,
             "uncertainty": uncertainty, "strength": strength,
             "last_activity": row.get("last_activity"),
             "recent_information_gain": gain,
-            "evidence_bucket": 0,
+            "evidence_bucket": week_bucket,
         }
-        label = "未解決のまま残る関心（不確実性が高い）"
+        label = f"未解決のまま残る関心「{subject}」（不確実性{uncertainty:.0%}・強さ{strength:.0%}）"
         experience = (
-            "信号アダプタの集計: 強さと不確実性がともに高い関心が、しばらく"
-            "活動のないまま残っている。研究効率とは無関係に、未知性と長期的"
-            "関心の観点で注意を向ける候補。候補を出すことは必須ではない。")
+            f"信号アダプタの集計: 関心「{subject}」は強さ{strength:.0%}・"
+            f"不確実性{uncertainty:.0%}とともに高く、しばらく活動のないまま"
+            "残っている。研究効率とは無関係に、未知性と長期的関心の観点で"
+            "注意を向ける候補。候補を出すことは必須ではない。")
         out.append(_candidate("curiosity", f"curiosity:interest:{interest_id}",
                               uncertainty + strength, 1.0, evidence, label,
                               experience,
@@ -569,24 +599,29 @@ def curiosity_candidates(interests, claims, skills, moment,
                           if isinstance(c, str)]
         if not contradictions:
             continue
-        evidence = {"claim_id": claim_id,
+        subject = str(row.get("label") or row.get("subject")
+                      or row.get("name") or claim_id)[:80]
+        evidence = {"claim_id": claim_id, "claim_subject": subject,
                     "contradiction_ids": contradictions[:10],
-                    "evidence_bucket": len(contradictions)
-                    // config.refire_min_new_evidence}
-        label = "既存知識との矛盾が未解決のまま残っている"
+                    "evidence_bucket": max(
+                        week_bucket,
+                        len(contradictions)
+                        // config.refire_min_new_evidence)}
+        label = (f"既存知識「{subject}」との矛盾{len(contradictions)}件が"
+                 "未解決のまま残っている")
         experience = (
-            "信号アダプタの集計: 矛盾リンクを持つ知識主張が未解決である。"
-            "どちらが正しいか、条件の違いかは未判定。候補を出すことは"
-            "必須ではない。")
+            f"信号アダプタの集計: 知識主張「{subject}」に矛盾リンクが"
+            f"{len(contradictions)}件あり未解決である。どちらが正しいか、"
+            "条件の違いかは未判定。候補を出すことは必須ではない。")
         out.append(_candidate("curiosity", f"curiosity:contradiction:{claim_id}",
                               1.0 + min(len(contradictions), 5) / 5, 1.0,
                               evidence, label, experience,
                               diversity={"contradiction": True}))
-    out.extend(_combination_candidates(skills or {}))
+    out.extend(_combination_candidates(skills or {}, week_bucket))
     return out
 
 
-def _combination_candidates(skills: dict) -> list[dict]:
+def _combination_candidates(skills: dict, week_bucket=0) -> list[dict]:
     """Type-compatible skill pairs that have never been combined.
     Deterministic and bounded; pairs already linked by a dependency in
     either direction are excluded."""
@@ -606,11 +641,14 @@ def _combination_candidates(skills: dict) -> list[dict]:
                 continue
             pair = tuple(sorted((a_id, b_id)))
             evidence = {"skills": list(pair),
-                        "via_type": a["output_type"], "evidence_bucket": 0}
-            label = "既存能力の未試行の組み合わせ（型が接続可能）"
+                        "via_type": a["output_type"],
+                        "evidence_bucket": week_bucket}
+            label = (f"既存能力の未試行の組み合わせ: {pair[0]} → {pair[1]}"
+                     f"（{a['output_type']}型で接続可能）")
             experience = (
-                "信号アダプタの集計: 出力型と入力型が接続可能な獲得済み能力の"
-                "組が、まだ組み合わされた記録がない。新しい可能性になるかは"
+                f"信号アダプタの集計: 獲得済み能力 {pair[0]} の出力"
+                f"（{a['output_type']}）と {pair[1]} の入力が接続可能だが、"
+                "まだ組み合わされた記録がない。新しい可能性になるかは"
                 "未判定。候補を出すことは必須ではない。")
             out.append(_candidate(
                 "curiosity", "curiosity:combination:" + digest(pair)[:16],
@@ -702,10 +740,10 @@ def choose_next(pending, state, moment, config: Config = Config()):
     the curiosity quota, and a same-family repeat penalty. Returns
     (candidate, new_state) or (None, state). Pure and deterministic."""
     state = dict(state or {})
-    pending = [c for c in pending if c.get("state") == "pending"
-               and (_parse_time(c.get("created_at")) is None
-                    or moment - _parse_time(c["created_at"])
-                    <= timedelta(days=30))]
+    # No silent expiry: a pending candidate stays choosable until it
+    # fires or is superseded by a newer bucket; aging (below) keeps
+    # old candidates from starving behind fresh ones.
+    pending = [c for c in pending if c.get("state") == "pending"]
     if not pending:
         return None, state
     last = _parse_time(state.get("last_admission_at"))
@@ -723,12 +761,12 @@ def choose_next(pending, state, moment, config: Config = Config()):
         age_days = 0.0
         created = _parse_time(c.get("created_at"))
         if created is not None:
-            age_days = min((moment - created).total_seconds() / 86400, 30)
+            age_days = max(0.0, (moment - created).total_seconds() / 86400)
         # Aging prevents indefinite starvation of low-score candidates
         # (spec section 10: audit unexplored clusters), capped so it
         # cannot dominate indefinitely.
         return (-(quota_bonus - repeat_penalty
-                  + min(age_days, 30) / 30 + c["score"] / 10),
+                  + min(age_days, 30) / 15 + c["score"] / 10),
                 c["cluster_key"])
 
     chosen = min(pending, key=rank)

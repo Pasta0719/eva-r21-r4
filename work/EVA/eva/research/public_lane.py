@@ -57,6 +57,12 @@ INTERVAL = 60
 WINDOW = 32
 FRONTIER_HISTORY = 2048
 QUIET_INTERVAL = 6 * 3600
+# No provider wait exceeds one hour: a 429's Retry-After is honoured
+# (capped), exponential failure backoff is capped, and a single Web
+# stop parks briefly instead of silencing the channel for six hours.
+MAX_BACKOFF = 3600
+WEB_PARK_SECONDS = 900
+WEB_ROBOTS_PARK_SECONDS = 3600
 DOI = re.compile(r"10\.\d{4,9}/[-._;()/:a-z0-9]+", re.I)
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(?:v\d{1,3})?")
 TERMS = re.compile(r"[a-z][a-z'-]{2,}|[一-龯ぁ-んァ-ヶー]{2,12}", re.I)
@@ -187,8 +193,15 @@ async def catalogue(http, *, query=None, permitted, provider="Crossref"):
         raise ValueError("public_provider_not_allowed")
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=7)
-    expression = ('all:"' + query + '"' if query else
-                  f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]")
+    if query:
+        # AND of terms, not an exact phrase: a multi-word public query
+        # almost never appears verbatim in a title/abstract.
+        terms = [term.strip(' "') for term in query.split()
+                 if term.strip(' "')]
+        expression = " AND ".join(f'all:"{term}"' for term in terms) \
+            if terms else f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]"
+    else:
+        expression = f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]"
     body = await download(http, ARXIV, {"search_query": expression, "max_results": 5, "sortBy": "submittedDate"},
                           permitted, {"application/atom+xml", "application/xml", "text/xml"})
     if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
@@ -212,14 +225,53 @@ def retry_after(response, clock):
 
     value = response.headers.get("Retry-After", "").strip()
     try:
-        return max(300, int(value) if value.isascii() and value.isdecimal()
-                   else parsedate_to_datetime(value).timestamp() - clock())
+        seconds = int(value) if value.isascii() and value.isdecimal() \
+            else parsedate_to_datetime(value).timestamp() - clock()
     except (OverflowError, TypeError, ValueError):
         return 300
+    return max(30, min(MAX_BACKOFF, seconds))
 
 
 def material_id(row):
     return digest([row["url"].casefold(), row["body"]])
+
+
+def _valid_batch(batch, provider):
+    """A batch daily.ingest can actually take.  Malformed batches are
+    pruned here so they are not re-scanned every two seconds forever."""
+    if not isinstance(batch, dict) or not isinstance(batch.get("sources"), list) \
+            or not batch["sources"]:
+        return False
+    for row in batch["sources"][:5]:
+        if not isinstance(row, dict):
+            return False
+        reference = row.get("doi") if provider == "Crossref" \
+            else row.get("reference")
+        if row.get("provider") != provider \
+                or not source_url(provider, reference) \
+                or row.get("url") != source_url(provider, reference) \
+                or not isinstance(row.get("title"), str) \
+                or not isinstance(row.get("body"), str):
+            return False
+    return True
+
+
+def _carry_batches(state, epoch, provider):
+    """Re-stamp batches fetched under a previous epoch to the current
+    grant (same provider still permitted) so a restart does not orphan
+    already-fetched material; prune batches ingestion can never take.
+    Re-ingesting an already-taken batch is harmless: daily dedupes by
+    source identity."""
+    carried = []
+    for batch in state.get("batches", []) or []:
+        if not _valid_batch(batch, provider):
+            continue
+        if batch.get("epoch") != epoch:
+            group = {k: v for k, v in batch.items() if k != "id"}
+            group["epoch"] = epoch
+            batch = {**group, "id": digest(group)}
+        carried.append(batch)
+    return carried[-WINDOW:]
 
 
 async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
@@ -230,12 +282,26 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
 
     saved = provider_state(root, provider)
     state = read(saved)
-    parked_until = state.get("parked_until", 0)
+    if state.get("epoch") not in (None, epoch):
+        # New grant after a restart: old backoff/park must not silence
+        # the channel, and fetched batches carry over (below).
+        state = {**state, "next": 0, "parked_until": 0,
+                 "parked_epoch": None, "failures": 0}
+    state = {**state, "epoch": epoch,
+             "batches": _carry_batches(state, epoch, provider)}
+    parked_until = min(state.get("parked_until", 0) or 0,
+                       clock() + MAX_BACKOFF)
     if state.get("parked_epoch") == epoch and not parked_until:
-        # Legacy parked state had no expiry and never resumed within an
-        # epoch; treat it as parked until its next scheduled time.
-        parked_until = state.get("next", 0)
-    if not permitted() or state.get("next", 0) > clock() or parked_until > clock():
+        parked_until = min(state.get("next", 0) or 0,
+                           clock() + MAX_BACKOFF)
+    next_at = min(state.get("next", 0) or 0, clock() + MAX_BACKOFF)
+    if not permitted():
+        return
+    if next_at > clock() or parked_until > clock():
+        # Persist the carried/pruned batches even while waiting, so
+        # ingestion can take them without another fetch cycle.
+        publish(saved, {**state, "next": next_at,
+                        "parked_until": parked_until})
         return
     state = {**state, "next": clock() + interval, "status": "requesting", "at": now(), "error": None}
     publish(saved, state)
@@ -286,64 +352,87 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
         misses = 0 if fresh else min(12, state.get("empty_streak", 0) + 1)
         seen_queries = [*state.get("attempted_queries", state.get("queries", [])), *([query] if query else [])]
         next_frontier = fresh if fresh else frontier
-        delay = interval if fresh else min(QUIET_INTERVAL, interval * (2 ** misses))
+        delay = interval if fresh else min(MAX_BACKOFF, interval * (2 ** misses))
         exhausted = not fresh and not choose(next_frontier, seen_queries)
         if exhausted:
-            delay = QUIET_INTERVAL
+            delay = MAX_BACKOFF
             next_frontier = []
         publish(saved, {**state, "frontier": next_frontier, "empty_streak": misses, "failures": 0,
                         "next": clock() + delay, "attempted_queries": seen_queries[-WINDOW:],
                         "seen_material": list(seen)[-FRONTIER_HISTORY:],
                         "parked_epoch": epoch if exhausted and misses >= 3 else None,
-                        "parked_until": clock() + QUIET_INTERVAL if exhausted and misses >= 3 else 0,
+                        "parked_until": clock() + MAX_BACKOFF if exhausted and misses >= 3 else 0,
                         "queries": [*state.get("queries", []), *([query] if query else [])][-WINDOW:],
                         "batches": receipts, "status": "read" if fresh else "no_new_evidence"})
     except (PermissionError, httpx.HTTPError, ValueError, KeyError, TypeError, OSError) as exc:
         if permitted():
             error = type(exc).__name__
             if provider == "Web" and isinstance(exc, browser_web.WebStopped):
+                # One stopped fetch (challenge/pacing/restricted) parks
+                # briefly; repeated stops back off up to the cap.  It
+                # no longer silences Web for six hours.
+                failures = min(10, state.get("failures", 0) + 1)
+                base = WEB_ROBOTS_PARK_SECONDS \
+                    if str(exc) == "web_robots_disallowed" \
+                    else WEB_PARK_SECONDS
+                park = min(MAX_BACKOFF, base * (2 ** (failures - 1)))
                 publish(saved, {**state, "status": "waiting_provider",
+                                "failures": failures,
                                 "parked_epoch": epoch,
-                                "parked_until": clock() + QUIET_INTERVAL,
-                                "next": clock() + QUIET_INTERVAL,
+                                "parked_until": clock() + park,
+                                "next": clock() + park,
                                 "error": str(exc)})
                 return
             if provider == "Web" and str(exc) in {"web_browser_dependency_missing",
                     "web_browser_start_failed", "web_browser_render_failed",
                     "web_search_frontend_or_query_invalid"}:
                 error = str(exc)
+            state["failures"] = min(10, state.get("failures", 0) + 1)
             if isinstance(exc, httpx.HTTPStatusError):
                 status = exc.response.status_code
                 error = f"HTTP {status}"
                 if status in (429, 503):
-                    state["next"] = max(state["next"], clock() + retry_after(exc.response, clock))
-            state["failures"] = min(10, state.get("failures", 0) + 1)
-            state["next"] = max(state["next"], clock() + interval * (2 ** state["failures"]))
+                    # The server's Retry-After wins over our exponential
+                    # guess (capped at one hour either way).
+                    state["next"] = clock() + retry_after(exc.response, clock)
+                    publish(saved, {**state, "status": "waiting_provider",
+                                    "error": error})
+                    return
+            state["next"] = clock() + min(
+                MAX_BACKOFF, interval * (2 ** state["failures"]))
             publish(saved, {**state, "status": "waiting_provider", "error": error})
 
 
 async def run(root, parent, born, web_frontend=None):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
             timeout=httpx.Timeout(12), headers={"User-Agent": user_agent()}) as http:
+        async def one(provider, epoch):
+            saved = provider_state(root, provider)
+            # Web discovery renders pages and legitimately takes longer
+            # than an API call; providers run concurrently so a slow
+            # channel no longer serialises the others behind it.
+            timeout = 120 if provider == "Web" else 45
+            try:
+                async with asyncio.timeout(timeout):
+                    await step(root, http, epoch, provider=provider,
+                               interval=INTERVAL if provider == "Crossref" else 180,
+                               web_frontend=web_frontend)
+            except TimeoutError:
+                state = read(saved)
+                if read(root / "permission.json").get("epoch") == epoch:
+                    publish(saved, {**state, "status": "waiting_provider",
+                                    "error": "TimeoutError",
+                                    "next": time.time() + 300})
         while parent_is_running(parent, born):
             grant = read(root / "permission.json")
             if epoch := grant.get("epoch"):
-                for provider in grant.get("providers", ["Crossref"]):
-                    if provider not in PROVIDERS:
-                        continue
-                    saved = provider_state(root, provider)
-                    try:
-                        async with asyncio.timeout(30):
-                            await step(root, http, epoch, provider=provider,
-                                       interval=INTERVAL if provider=="Crossref" else 180,
-                                       web_frontend=web_frontend)
-                    except TimeoutError:
-                        state = read(saved)
-                        if read(root / "permission.json").get("epoch") == epoch:
-                            publish(saved, {**state, "status": "waiting_provider", "error": "TimeoutError",
-                                            "next": max(state.get("next", 0), time.time() + 300)})
+                providers = [provider for provider
+                             in grant.get("providers", ["Crossref"])
+                             if provider in PROVIDERS]
+                await asyncio.gather(
+                    *(one(provider, epoch) for provider in providers),
+                    return_exceptions=True)
             await asyncio.sleep(2)
-
 
 def parent_is_running(parent, born):
     try:

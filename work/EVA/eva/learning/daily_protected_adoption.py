@@ -100,17 +100,32 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
         if measured:
             stages = measured.get("stages") or []
             strategy = measured.get("strategy")
+            # Evidence accrues to the method that was actually selected
+            # and executed, including an EVA-proposed method; the stage
+            # name alone would credit the wrong method.
+            method_id = measured.get("method") or strategy
             attempts = pending.get("attempts")
-            if (type(attempts) is not int or not 1 <= attempts <= 80 or not 1 <= len(stages) <= 2
+            if (type(attempts) is not int or not 1 <= attempts <= 1600
+                    or not 1 <= len(stages) <= 4
+                    or attempts != sum(stage.get("attempts", -1)
+                                       for stage in stages)
+                    or any(type(stage.get("attempts")) is not int
+                           or not 0 <= stage["attempts"]
+                           <= stage.get("budget", 40) for stage in stages)
                     or measured.get("training") != digest(task.training)
                     or strategy not in {"reuse", "compose", "novelty"}
+                    or not (method_id in {"reuse", "compose", "novelty"}
+                            or (isinstance(method_id, str)
+                                and method_id.startswith("method:")))
                     or stages[-1].get("strategy") != strategy
-                    or verdict["candidate"] not in stages[-1].get("frontier", ())):
+                    or not any(verdict["candidate"] in stage.get(
+                        "frontier", ()) for stage in stages)):
                 raise PermissionError("daily_protected_training_trace_invalid")
             from eva.evolution import dependencies
             result["attempts"] = attempts
             result["strategy"] = strategy
-            method = record_method(store, task, strategy, verdict["decision"] == "passed", attempts,
+            result["method"] = method_id
+            method = record_method(store, task, method_id, verdict["decision"] == "passed", attempts,
                 {"evaluation_scope": "protected_signed_verdict", "receipt_sha256": result["receipt_sha256"],
                  "used_skills": dependencies(nomination.program["ast"])}, admit_recipe=False)
         if verdict["decision"] == "passed":

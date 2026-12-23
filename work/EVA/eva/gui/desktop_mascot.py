@@ -36,9 +36,10 @@ class DesktopMascot(QWidget):
         self.rig = Rig()
         self.resize(340, 450)
         self.setMouseTracking(True)
+        self.pending_text = ""
         self.frames = QTimer(self)
         self.frames.timeout.connect(self.update)
-        self.frames.start(33)
+        self._frame_interval()
         self.listen = QTimer(self)
         self.listen.timeout.connect(self.maybe_listen)
         self.listen.start(125)
@@ -79,10 +80,22 @@ class DesktopMascot(QWidget):
             painter.drawText(QRect(14, body_height + 12, width - 28, 80),
                              int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter), self.caption)
 
+    def _frame_interval(self):
+        # 30fps only while actually animating speech/listening; idle
+        # rest does not need it, and hidden needs no frames at all.
+        if not self.isVisible():
+            self.frames.stop()
+            return
+        interval = 33 if self.phase in ("speaking", "listening") else 200
+        if not self.frames.isActive() or self.frames.interval() != interval:
+            self.frames.start(interval)
+
     def set_phase(self, phase):
         if self.phase == "speaking" and phase != "speaking":
             self.caption_until = max(self.caption_until, monotonic() + 3)
         self.phase = phase
+        self._frame_interval()
+        self.update()
 
     def set_caption(self, text):
         self.caption = text
@@ -98,8 +111,27 @@ class DesktopMascot(QWidget):
     def show_error(self, message):
         self.set_caption(str(message)[:180])
 
+    def show_voice_result(self, note):
+        # Heard text / discard reason (voice-last) stays visible instead
+        # of vanishing into the next turn.
+        self.set_caption(str(note)[:180])
+
     def set_ready(self, enabled):
         self.ready = enabled
+        if not enabled:
+            self.stop_listening()
+        self.update()
+
+    def _clamp_to_screen(self):
+        screen = (QApplication.screenAt(self.frameGeometry().center())
+                  or QApplication.primaryScreen())
+        if screen is None:
+            return
+        rect = screen.availableGeometry()
+        x = min(max(self.x(), rect.left()), max(rect.left(), rect.right() - self.width() + 1))
+        y = min(max(self.y(), rect.top()), max(rect.top(), rect.bottom() - self.height() + 1))
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
 
     def show_desktop(self):
         if not self.positioned:
@@ -110,7 +142,15 @@ class DesktopMascot(QWidget):
                           max(rect.top(), rect.bottom() - self.height() - 30))
             self.positioned = True
         self.show()
+        # A removed monitor / resolution change must not leave the
+        # mascot stranded off-screen.
+        self._clamp_to_screen()
+        self._frame_interval()
         self.raise_()
+
+    def hideEvent(self, event):
+        self.frames.stop()
+        super().hideEvent(event)
 
     def relocate(self):
         screen = QApplication.screenAt(self.cursor().pos()) or QApplication.primaryScreen()
@@ -133,14 +173,25 @@ class DesktopMascot(QWidget):
                 self.raise_()
 
     def chat(self):
-        if self.ready:
-            text, ok = self.foreground_dialog(lambda: QInputDialog.getText(None, "EVA", "メッセージ"))
-            if ok and text.strip():
-                self.owner._submit_chat(text.strip(), desktop_readback=True)
+        if not self.ready:
+            self.show_error("EVAに接続できていません。管理画面で状態を確認してください。")
+            return
+        text, ok = self.foreground_dialog(
+            lambda: QInputDialog.getText(None, "EVA", "メッセージ", text=self.pending_text))
+        if ok and text.strip():
+            if self.owner._submit_chat(text.strip(), desktop_readback=True):
+                self.pending_text = ""
+                self.set_caption("考え中…（右クリックで中断できます）")
+            else:
+                # Never lose the typed text on a refused submit.
+                self.pending_text = text.strip()
+                self.show_error("送信できませんでした。文は保持しています。再度開くと続きから送れます。")
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
         menu.addAction("チャット", self.chat).setEnabled(self.ready)
+        menu.addAction("対話を中断", self.owner._cancel_chat).setEnabled(
+            bool(getattr(self.owner, "chat_inflight", None)))
         menu.addAction("発話停止", self.owner._stop_speech)
         if getattr(self.owner, "_last_reply_has_sources", False):
             menu.addAction("出典", self.owner._show_dialogue_sources)
@@ -185,7 +236,12 @@ class DesktopMascot(QWidget):
             self.stop_listening()
             self.show_error(error)
         elif text:
-            self.owner._submit_chat(text, desktop_readback=True, from_microphone=True)
+            self.show_voice_result(f"聞き取り: {text}")
+            if not self.owner._submit_chat(text, desktop_readback=True, from_microphone=True):
+                self.pending_text = text
+                self.show_error(f"聞き取り「{text}」を送信できませんでした。チャットに保持しています。")
+        else:
+            self.show_voice_result("声が聞こえませんでした")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -217,6 +273,7 @@ class DesktopMascot(QWidget):
             self.press = None
             self.releaseMouse()
             event.accept()
+            self._clamp_to_screen()
             if not self.dragging:
                 self.toggle_mic()
         else:

@@ -79,8 +79,16 @@ class Evolution:
             if key and task.key != key:
                 continue
             old=self.store.get("operational","learned:"+task.key,{})
+            reopen=False
+            if old.get("status")=="rejected" and old.get("attempts",0)>=3 \
+                    and old.get("reopen_count",0)<3:
+                from ..learning.method_evidence import capability_fingerprint
+                recorded=old.get("capability_fingerprint")
+                reopen=recorded is None or \
+                    recorded!=capability_fingerprint(self.store)
             if not old or (explore and not task.key.startswith("lab:") and
-                           old.get("status")!="adopted" and old.get("attempts",0)<3):
+                           old.get("status")!="adopted" and
+                           (old.get("attempts",0)<3 or reopen)):
                 eligible.append(task)
         if not eligible:return None
         if key:return eligible[0]
@@ -487,6 +495,7 @@ class Evolution:
         setback_proofs = []
         complete_setback_evidence = True
         performed = False
+        last_rejection_reason = None
 
         def setback_ready():
             return callable(founder_admitted) and founder_admitted()
@@ -789,6 +798,7 @@ class Evolution:
                     "holdout_failed" if not result["passed"]
                     else getattr(self, "_regression_reason", None)
                     or "regression_failed")
+                last_rejection_reason = candidate["rejection_reason"]
                 with guarded_commit():
                     check_attempt_source()
                     self.store.put("evolution_candidates", key, candidate)
@@ -841,8 +851,13 @@ class Evolution:
                         registered_adoption(self.store,task,outcome.get("recipe"),candidate,recipes)
                         if accepted_typed is None:
                             commit_method_recipe(self.store,method,task,outcome)
+                        from ..learning.method_evidence import capability_fingerprint
+                        prior_learned=self.store.get("operational",learned_key,{})
                         self.store.put("operational", learned_key,
-                                       {"status": "adopted", "attempts": attempts_so_far() + 1})
+                                       {**prior_learned,"status": "adopted",
+                                        "attempts": attempts_so_far() + 1,
+                                        "capability_fingerprint":
+                                            capability_fingerprint(self.store)})
                         self.store.put("learning_results", result_id,
                                        {**learning, "status": "adopted", "generation": generation})
                         event_id=self.store.emit(CognitiveEvent("laboratory", "learning_result",
@@ -860,8 +875,30 @@ class Evolution:
                 return self.store.get("learning_results", result_id)
         with guarded_commit():
             check_attempt_source()
+            from ..learning.method_evidence import capability_fingerprint
+            prior_learned=self.store.get("operational",learned_key,{})
+            rejection_reason=(last_rejection_reason
+                              or ("holdout_failed" if performed else
+                                  "no_candidate_evaluated"))
+            current_fingerprint=capability_fingerprint(self.store)
+            # Count a reopening past three rejections here too, unless
+            # the experience path already counted it (it records the
+            # current fingerprint before the run).  Without this, the
+            # evolution-only path could reopen on every material change
+            # and the cap in next_task would never bind.
+            reopenings=prior_learned.get("reopen_count",0)
+            if (prior_learned.get("status")=="rejected"
+                    and prior_learned.get("attempts",0)>=3
+                    and prior_learned.get("capability_fingerprint")
+                    !=current_fingerprint):
+                reopenings+=1
             self.store.put("operational", learned_key,
-                           {"status": "rejected", "attempts": attempts_so_far() + 1})
+                           {**prior_learned,"status": "rejected",
+                            "attempts": attempts_so_far() + 1,
+                            "reopen_count": reopenings,
+                            "reason": rejection_reason,
+                            "capability_fingerprint":
+                                current_fingerprint})
             if complete_setback_evidence and setback_proofs and setback_ready():
                 from ..learning.ordinary_setback import complete, optional_proof
                 with optional_proof(self.store) as writable:
@@ -871,12 +908,21 @@ class Evolution:
             self.store.emit(CognitiveEvent("laboratory", "experiment_result",
                            {"text": task.description, "gain": 0.0}, uncertainty=.81, confidence=.95,
                            provenance={"private": not task.key.startswith("lab:"), "local_document": experiential}))
-        return {"status": "rejected", "task": task.key, "holdout_score": 0.,
+        return {"status": "rejected", "task": task.key,
+                "holdout_score": outcome.get("holdout_score", 0.),
                 "recipe_policy":trace,**({"component_revision":component_trace} if component_trace else {}),
                 # Only emitted after this ordinary search finished. A worker
                 # exception/interruption never claims a completed assessment.
                 **({"ordinary_candidate_evaluated":performed} if experience_attempt is not None else {}),
-                **({"reason":"no_new_training_candidate"} if previously_rejected and not performed else {})}
+                # A regression blocker (protected cases only the evaluator
+                # host can resolve, missing legacy cases) is named, not
+                # collapsed into a generic rejection: adoption stops, and
+                # the reason says exactly what would unblock it.
+                "reason": ("no_new_training_candidate"
+                           if previously_rejected and not performed else
+                           last_rejection_reason
+                           or ("holdout_failed" if performed
+                               else "no_candidate_evaluated"))}
 
     async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None):
         self._regression_reason = None

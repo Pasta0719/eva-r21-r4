@@ -56,8 +56,8 @@ BATCH_ARGUMENT = object_schema(id=STR(8),first={"type":"integer","minimum":1,"ma
     last={"type":"integer","minimum":1,"maximum":24})
 ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
-    input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(220),
-    method=STR(1000))
+    input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(1000),
+    method=STR(4000))
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
@@ -181,7 +181,7 @@ def learning_choices(app,row,trace=None):
         spec=g["spec"]
         affinity=related(anchor," ".join(spec[k] for k in ("dataset","criterion","context")))
         return (-own,-direct,-affinity,key)
-    return {f"D{i}":entry for i,entry in enumerate(sorted(groups.items(),key=rank)[:8],1)}
+    return {f"D{i}":entry for i,entry in enumerate(sorted(groups.items(),key=rank)[:16],1)}
 
 
 def learning_menu(choices):
@@ -646,7 +646,8 @@ def pc_packet_info(app,capabilities):
     return {"capabilities":list(capabilities),
             "apps":list(broker.launchable_apps()),
             "providers":sorted(pc_operation.DEFAULT_PROVIDERS),
-            "roots":list(broker.roots())}
+            "relative_base":broker.relative_base(),
+            "path_scope":"相対=relative_base基準、絶対可(認証情報・理念除く)。結果はpc_last_resultへ。"}
 
 
 def _pc_notice(app,text):
@@ -679,6 +680,18 @@ def _pc_typed_request(capability,request):
         return pc_operation.OpenUrlRequest(url=get("url"))
     if capability in {"pc.reveal_path","pc.open_file_readonly","pc.delete_path"}:
         return pc_operation.PathRequest(path=get("path"))
+    if capability=="pc.read_file":
+        offset=request.get("offset")
+        max_chars=request.get("max_chars")
+        return pc_operation.ReadFileRequest(
+            path=get("path"),
+            offset=offset if isinstance(offset,int) and offset>0 else 0,
+            max_chars=max_chars if isinstance(max_chars,int)
+            and max_chars>0 else pc_operation.DEFAULT_READ_CHARS)
+    if capability=="pc.list_dir":
+        return pc_operation.ListDirRequest(path=get("path"))
+    if capability=="pc.clipboard_read":
+        return pc_operation.ClipboardReadRequest()
     if capability=="pc.launch_app":
         args=request.get("args")
         return pc_operation.LaunchAppRequest(
@@ -699,34 +712,64 @@ def _pc_typed_request(capability,request):
     return None
 
 
+def _pc_prepare(app,row,plan,menu):
+    broker=_pc_broker(app)
+    request=plan.get("pc_request") if isinstance(plan.get("pc_request"),dict) else {}
+    capability=request.get("capability")
+    if broker is None or "pc_operate" not in menu or \
+            capability not in pc_capabilities(app,row):
+        return None,None,record(app.store,row,"method_failure",
+                      status="pc_operation_not_offered",action="pc_operate",
+                      capability=capability if isinstance(capability,str) else None,
+                      detail="pc_operateが提示されていないかcapabilityが選択肢にない。提示されたcapabilityから選ぶ。")
+    return broker,capability,None
+
+
+def _pc_finish(app,row,capability,receipt):
+    store=app.store
+    row=record(store,row,"pc_operation",status=receipt.status,
+               action="pc_operate",capability=capability,
+               reason=receipt.reason,detail=receipt.detail,
+               error=getattr(receipt,"error","") or None,
+               content=(getattr(receipt,"content","") or "")[:8000] or None,
+               url=receipt.url)
+    # A refused/failed attempt does not consume the action budget:
+    # EVA needs the remaining calls to act on the failure detail.
+    # (Reason calls still bound the loop.)
+    if receipt.status in {"presented","done"}:
+        row=save(store,row,action_calls=row["action_calls"]+1)
+        shown=receipt.url or receipt.detail or capability
+        _pc_notice(app,f"これだよ: {shown}（{capability}）")
+    return row
+
+
 def execute_pc_action(app,row,plan,menu):
     """EVA chose pc_operate: hand the typed proposal to the broker.
 
     Executes immediately, including private-context-derived search and
     clipboard text, deletion, overwrite, external write and purchase.
     Only credential/login territory and root-principle rewrite refuse.
+    Read-back content and failure detail are journaled and returned in
+    the next packet (pc_last_result).
     """
-    store=app.store
-    broker=_pc_broker(app)
-    request=plan.get("pc_request") if isinstance(plan.get("pc_request"),dict) else {}
-    capability=request.get("capability")
-    if broker is None or "pc_operate" not in menu or \
-            capability not in pc_capabilities(app,row):
-        return record(store,row,"method_failure",
-                      status="pc_operation_not_offered",action="pc_operate",
-                      capability=capability if isinstance(capability,str) else None)
-    typed=_pc_typed_request(capability,request)
-    receipt=broker.execute(capability,typed)
-    row=record(store,row,"pc_operation",status=receipt.status,
-               action="pc_operate",capability=capability,
-               reason=receipt.reason,detail=receipt.detail,
-               url=receipt.url)
-    row=save(store,row,action_calls=row["action_calls"]+1)
-    if receipt.status in {"presented","done"}:
-        shown=receipt.url or receipt.detail or capability
-        _pc_notice(app,f"これだよ: {shown}（{capability}）")
-    return row
+    broker,capability,refused=_pc_prepare(app,row,plan,menu)
+    if refused is not None:
+        return refused
+    request=plan.get("pc_request") or {}
+    receipt=broker.execute(capability,_pc_typed_request(capability,request))
+    return _pc_finish(app,row,capability,receipt)
 
+
+async def execute_pc_action_async(app,row,plan,menu):
+    """Async form: external writes / DNS / clipboard run in a thread
+    so a slow PC operation never stalls the cognition loop."""
+    broker,capability,refused=_pc_prepare(app,row,plan,menu)
+    if refused is not None:
+        return refused
+    request=plan.get("pc_request") or {}
+    typed=_pc_typed_request(capability,request)
+    receipt=await asyncio.to_thread(broker.execute,capability,typed)
+    return _pc_finish(app,row,capability,receipt)
 
 def pc_pending_approvals(app):
     """Legacy approval waits no longer exist.
@@ -1278,13 +1321,13 @@ def next_session(app):
     # gets redispatched forever as if it were a runnable session.
     base=None
     for state in ("waiting","paused","switched"):
-        for _,old in store.rows("operational",40,kind=KIND,state=state):
+        for _,old in store.rows("operational",200,kind=KIND,state=state):
             if autonomous and old.get("reason") in {"research_unresolved","scoped_approval_pending","scoped_approval_denied","scoped_owner_grant_observed","legacy_human_dependency_removed"}:
                 continue
             if evaluation_session(store,old):
                 continue
             prep=old.get("learning_preparation")
-            if not prep or old.get("learning_admission") or any(
+            if not prep or any(
                     e["kind"]=="skill_result" for e in old["journal"]):
                 continue
             # Include this session’s grounded training examples, never
@@ -1292,10 +1335,18 @@ def next_session(app):
             if base is None:
                 base=app.experience_learning.tables()
             if available:=ready_learning(app,old,learning_options(app,old,base=base)):
+                scope=sorted(available)
+                # A session already admitted once resumes again only
+                # when the arrived material scope actually changed;
+                # otherwise its pause stands and others are scanned.
+                if old.get("learning_admission") and \
+                        old.get("learning_admission_scope")==scope:
+                    continue
                 old=record(store,old,"learning_preparation",status="eligible_evaluation_sources_arrived",
-                           datasets=sorted(available))
+                           datasets=scope)
                 save(store,old,state="ready",stage="reason",pending=None,reason_calls=0,
-                     action_calls=0,failures=0,learning_admission=True)
+                     action_calls=0,failures=0,learning_admission=True,
+                     learning_admission_scope=scope)
                 break
     for key,old in ([] if autonomous else dialogue_threads(store)):
         seed=old["seed"]
@@ -1308,7 +1359,7 @@ def next_session(app):
     if autonomous and callable(getattr(app,"_protected_matched_learning_summary",None)):
         _admit_outcome_research(app,matched_only=True)
     ready=[]
-    for key,original in store.rows("operational",40,kind=KIND,state="ready"):
+    for key,original in store.rows("operational",200,kind=KIND,state="ready"):
         row=_normalized(original)
         if row is not original:
             # Migrate only touched legacy rows. Keep activity age and histories.
@@ -1321,7 +1372,7 @@ def next_session(app):
             ready.append(row)
     # Admit other work when the current activity is no longer gaining traction.
     # Another ready session need not wait for this one to hit its hard limits.
-    if not ready or (len(ready)<6 and any(
+    if not ready or (len(ready)<12 and any(
             policy.stalls(r) or (r["stage"]=="reason" and r["reason_calls"]>=2)
             for r in ready)):
         admitted=_admit(app)
@@ -1353,8 +1404,17 @@ def _dispatch(app,ready):
                 "skill_id":evidence["skill_id"],"scope":"normal_cognition_session",
                 "evidence":evidence},key=selection_id)
             trace={**trace,"selection_id":selection_id}
-        row={**row,"dispatch_selection":trace}
+        row={**row,"dispatch_selection":trace,"dispatch_skips":0}
         store.put("operational",row["id"],row)
+        # Starvation accounting: passed-over ready sessions gain
+        # priority in session_policy until they run.
+        if len(ready)>1:
+            for other in ready:
+                if other["id"]!=row["id"]:
+                    skips=other.get("dispatch_skips")
+                    store.put("operational",other["id"],
+                              {**other,"dispatch_skips":
+                               (skips if isinstance(skips,int) else 0)+1})
     return row
 
 
@@ -2098,6 +2158,24 @@ def packet_for(app,row,refs,*,include_memories=True):
             outcome["id"]=parent_result.STATUS_MARKER
         outcomes.append(outcome)
 
+    # Self-rewrite results + source catalogue and the last PC result
+    # (read-back content / failure detail) return here, so neither
+    # circuit ends in silence.  Catalogue files are matched to the
+    # current focus; the full tree is reachable via source_read/pc.
+    from .. import self_rewrite as _sr
+    try:
+        self_rewrite_context=_sr.recent_results(app.store,query=focus)
+    except Exception:
+        self_rewrite_context=None
+    pc_last=None
+    for entry in reversed(row["journal"]):
+        if entry.get("kind")=="pc_operation":
+            pc_last={k:entry.get(k) for k in
+                     ("capability","status","reason","detail","error","url")
+                     if entry.get(k)}
+            if entry.get("content"):
+                pc_last["content"]=entry["content"][:4000]
+            break
     def memory_for_model(card):
         view=memory.describe(card)
         if card["refs"][0]["table"]=="experience_learning":
@@ -2105,7 +2183,10 @@ def packet_for(app,row,refs,*,include_memories=True):
             # unlabelled replay result is not raw reasoner input.
             view.pop("暫定の処理結果",None)
         return {"id":card["id"],"record":view}
-    return {**({"parent_learning_result":measured} if measured is not None else {}),
+    return {**({"self_rewrite_context":self_rewrite_context}
+               if self_rewrite_context else {}),
+         **({"pc_last_result":pc_last} if pc_last else {}),
+         **({"parent_learning_result":measured} if measured is not None else {}),
          **({"signal_context":signal_adapter.presentation(seed)}
             if signal_adapter.is_signal_seed(seed) else {}),
          "current_eva":grounded_state.current(app.store),
@@ -2272,10 +2353,12 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         if not revalidate():
             raise PermissionError("split_input_changed")
     def omit_design():
+        # Only the design reflection leaves under budget pressure;
+        # self_rewrite_proposal stays choosable on every turn.
         return ({k:v for k,v in packet.items() if k!="self_structure"},
                 instructions,
                 {**schema,"properties":{k:v for k,v in schema["properties"].items()
-                                         if k not in {"design_finding","self_rewrite_proposal"}}})
+                                         if k!="design_finding"}})
 
     def unsent(result, previous):
         return (preview and result[-1]=="prompt_budget_exceeded"
@@ -2405,16 +2488,25 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         pkt=dict(completion)
         props=dict(narrow["properties"])
         if level>=1:
-            for name in ("design_finding","self_rewrite_proposal","evaluation_plan"):
+            for name in ("design_finding","evaluation_plan"):
                 if name not in narrow["required"]:
                     props.pop(name,None)
+        if level>=2 and "self_rewrite_proposal" in props:
+            # Keep the choice choosable under pressure; the guide names
+            # the fields and archive_proposal validates them with
+            # feedback, so the wire schema need not repeat them.
+            props["self_rewrite_proposal"]={"type":"object"}
+        if level>=3 and "self_rewrite_proposal" not in narrow["required"]:
+            props.pop("self_rewrite_proposal",None)
             if not packet.get("signal_context"):
                 props.pop("signal_review",None)
             pkt.pop("self_structure",None)
         if level>=2:
-            core={"current_eva","session","earlier_understanding","sources","memories",
+            core={"current_eva","session","available_actions","citation_mode","budget_phase",
+                  "earlier_understanding","sources","memories",
                   "search_error_feedback","citation_feedback","pending_search_review",
-                  "human_reply","dataset_identity","scoped_results"}
+                  "human_reply","dataset_identity","scoped_results",
+                  "self_rewrite_context","pc_last_result","pc_operation"}
             if action in {"prepare_learning","learn"}:
                 core|={"learning_preparation","parent_learning_result","evaluation_access"}
             if action in {"resume","learn","prepare_learning"}:
@@ -2424,6 +2516,11 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             if action=="calculate":
                 core.add("calculation_mode")
             pkt={k:v for k,v in pkt.items() if k in core}
+            context=pkt.get("self_rewrite_context") or {}
+            if not context.get("recent_proposals") and not context.get("source_read"):
+                # Catalogue-only context yields to evidence under deep
+                # pressure; actual results/read excerpts stay (A2/A4).
+                pkt.pop("self_rewrite_context",None)
             if isinstance(pkt.get("recent_outcomes"),list):
                 pkt["recent_outcomes"]=pkt["recent_outcomes"][-2:]
         if level>=3:
@@ -2439,7 +2536,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         schema={**narrow,"properties":props}
         instructions=session_prompt.completion_instructions(
             action,pkt,comparing,attachment)
-        if level>=1:
+        if level>=3:
             instructions=instructions.replace(session_prompt.SELF_REWRITE_GUIDE,"")
         return pkt,instructions,schema
     def complete_estimate(level):
@@ -2636,13 +2733,48 @@ def _reason_format_repair(row):
         return ""
     return {
         "required":"必須欄は省略しない。該当しない必須の文字列欄は空文字にする。",
-        "maxLength":"文字列は各欄の上限内に要約する。quoteは短い原文のまま。",
+        "maxLength":"文字列は各欄の上限内に要約する（learning_task.methodは4000字、criterion/operationは160字、datasetは64字）。quoteは短い原文のまま。",
         "enum":"actionはavailable_actionsにある値のみ。他の選択欄も指定された値を使う。",
         "type":"各欄の型をスキーマに合わせる。空文字とnullは同じではない。",
         "additionalProperties":"スキーマにない欄は追加しない。",
         "minItems":"配列は指定された最小件数を満たす。任意欄が不要なら省略する。",
         "maxItems":"配列は指定された最大件数を超えない。",
     }.get(previous.get("schema_rule"),"") + "スキーマに合うJSONオブジェクトのみ。説明やMarkdownを付けない。"
+
+
+def _public_provider_states(app):
+    """Per-provider public-lane state for the packet: status, error,
+    and seconds until the next attempt, so EVA can judge waiting vs
+    switching instead of guessing.  Read-only file projection."""
+    daily=getattr(app,"daily",None)
+    if daily is None or not getattr(daily,"public",None):
+        return None
+    import time as _time
+    from pathlib import Path as _Path
+    states={}
+    for name in getattr(daily,"public_providers",()) or ():
+        filename="state.json" if name=="Crossref" else f"state-{name.casefold()}.json"
+        try:
+            data=json.loads((_Path(daily.public)/filename).read_text(
+                encoding="utf-8"))
+        except Exception:
+            states[name]={"status":"unknown"}
+            continue
+        if not isinstance(data,dict):
+            states[name]={"status":"unknown"}
+            continue
+        entry={k:data.get(k) for k in
+               ("status","error","empty_streak","failures")
+               if data.get(k) is not None}
+        next_at=data.get("next") or 0
+        parked=data.get("parked_until") or 0
+        retry=max(next_at,parked)-_time.time()
+        if retry>0:
+            entry["retry_in_seconds"]=round(retry)
+        batches=data.get("batches") or []
+        entry["batches_waiting"]=len(batches) if isinstance(batches,list) else 0
+        states[name]=entry
+    return states or None
 
 
 async def _reason(app,row):
@@ -2700,7 +2832,12 @@ async def _reason(app,row):
             "session_state":"available" if public else (
                 "no_related_authorized_public_query" if research_status["state"]=="ready" else research_status["state"]),
             "providers_configured":list(daily.public_providers) if daily is not None
-                else research_status["providers_configured"]}
+                else research_status["providers_configured"],
+            **({"provider_states":states}
+               if (states:={k:v for k,v in
+                             (_public_provider_states(app) or {}).items()
+                             if v.get("status")!="ok"}) else {}),
+            **({"how_material_arrives":"publicは直接選ばず、届いた題材が活動として提示される。"} if daily is not None else {})}
     if row.get("specialist_context"):
         packet["specialists"]=specialists.wire(specialists.summarize(app,row))
     eligibility={}
@@ -2835,7 +2972,7 @@ async def _reason(app,row):
         menu.append("calculate")
     packet["evaluation_examples_available"]=bool(choices)
     if choices:
-        packet["datasets"]=learning_menu(choices)[:8]
+        packet["datasets"]=learning_menu(choices)
     if prep:=row.get("learning_preparation"):
         matching=[g for g in learning_options(app,row,include_incomplete=True).values()
                   if matches_learning(prep,g) or (row.get("independent_request")
@@ -2887,8 +3024,7 @@ async def _reason(app,row):
     citable=bool(packet.get("sources")
                  or any(m.get("record_id") for m in packet.get("memories") or [])
                  or signal_adapter.is_signal_seed(row.get("seed")))
-    if citable and not review and (not prep or prep_needs_revision
-                       or (bool(refs) and _preview_budget_route(store))):
+    if citable and not review:
         # Offered only when the grounded-gap gate can actually pass;
         # an offer with nothing citable is an empty promise. Placed
         # right after recall/calculate so it is not buried behind
@@ -2937,6 +3073,13 @@ async def _reason(app,row):
         packet.pop("datasets",None)
         for private_branch in ("social_state","approved_public_topic","parked"):
             packet.pop(private_branch,None)
+    # Substantive options first, exits last: menu order is presentation,
+    # and pc_operate/prepare_learning must not sit behind wait/finish.
+    _menu_order=["recall","calculate","prepare_learning","learn","public",
+                 "pc_operate","branch","resume","share","ask","social",
+                 "request_approval","defer","wait","finish","switch"]
+    menu=sorted(menu,key=lambda a:_menu_order.index(a)
+                if a in _menu_order else len(_menu_order))
     audit["offered_actions"]=list(menu)
     audit["preparation_gate"]=("offered" if "prepare_learning" in menu else
         "measured_learning_followup" if is_learning_followup else "verified_failure_needs_fresh_independent_scope" if review
@@ -2988,12 +3131,14 @@ async def _reason(app,row):
             "required":["capability"],
             "properties":{
                 "capability":{"enum":list(pc_caps)},
-                "query":STR(500),"provider":STR(300),"url":STR(1000),
-                "path":STR(500),"app":STR(300),
-                "args":{"type":"array","maxItems":20,"items":STR(300)},
-                "text":STR(2000),"name":STR(500),"content":STR(4000),
+                "query":STR(2000),"provider":STR(500),"url":STR(2000),
+                "path":STR(1000),"app":STR(500),
+                "args":{"type":"array","maxItems":20,"items":STR(1000)},
+                "text":STR(20000),"name":STR(1000),"content":STR(20000),
+                "offset":{"type":"integer","minimum":0},
+                "max_chars":{"type":"integer","minimum":1,"maximum":20000},
                 "method":{"enum":["POST","PUT","PATCH","DELETE"]},
-                "body":STR(4000),"content_type":STR(100)}}
+                "body":STR(20000),"content_type":STR(100)}}
     latest_search=next((e for e in reversed(row["journal"]) if e["kind"] in {"retrieval","retrieval_assessment"}),None)
     comparing=bool(latest_search and latest_search["kind"]=="retrieval" and
                    (latest_search.get("conditions") or {}).get("mode")=="compare")
@@ -3384,7 +3529,9 @@ async def _reason(app,row):
             row=record(store,row,"self_rewrite_proposal",
                        status=saved.get("status") or "invalid_proposal",
                        reason=saved.get("reason"),
-                       proposal=key,target=plan["self_rewrite_proposal"].get("target")
+                       feedback=saved.get("feedback"),
+                       proposal=key,target=(plan["self_rewrite_proposal"].get("target")
+                       or (plan["self_rewrite_proposal"].get("source_read") or {}).get("target"))
                        if isinstance(plan["self_rewrite_proposal"],dict) else None)
         except SQLiteError:
             row=record(store,row,"self_rewrite_proposal",
@@ -3480,7 +3627,7 @@ async def _reason(app,row):
     if is_learning_followup and action not in menu:
         return stop(app,row,"paused","learning_followup_action_not_permitted")
     if action=="pc_operate":
-        return execute_pc_action(app,row,plan,menu)
+        return await execute_pc_action_async(app,row,plan,menu)
     if autonomous and action in {"defer","request_approval","social","ask","share"}:
         if action in {"ask", "share"}:
             return park_research(app, row, "legacy_notice_withheld", witness=support)
@@ -3524,6 +3671,10 @@ async def _reason(app,row):
             task["input_type"]="texts"
         if not str(task.get("output_type") or "").strip():
             task["output_type"]="texts"
+        if isinstance(task.get("method"),str):
+            task["method"]=task["method"].strip()[:4000]
+        if isinstance(task.get("collection"),str):
+            task["collection"]=task["collection"].strip()[:1000]
         detail=[]
         signal_seed=signal_adapter.is_signal_seed(row.get("seed"))
         if "prepare_learning" not in menu: detail.append("not_offered")
@@ -3543,8 +3694,30 @@ async def _reason(app,row):
             return record(store,row,"method_failure",status="learning_preparation_requires_grounded_gap",
                           action=action,citation=citation,detail=detail)
         task={**task,"dataset":search_contract.normalized(task["dataset"])}
+        acceptance=session_prompt.criterion_acceptance(task)
         if task == (row.get("learning_preparation") or {}):
-            return record(store,row,"no_progress",status="equivalent_learning_preparation",action=action)
+            # Identical re-proposal is a dead end only when nothing
+            # changed.  If no independent request exists yet, or
+            # grounding/acceptance state moved, re-running the request
+            # creation is exactly the way out.
+            grounded_now=bool(row["seed"].get("origin_source_ids")
+                              or signal_seed
+                              or ((support or {}).get("ref") or {}).get(
+                                  "origin")=="stored_public_research")
+            acceptance_changed=acceptance.get("status")!=(
+                row.get("learning_task_acceptance") or {}).get("status")
+            if row.get("independent_request") and not acceptance_changed:
+                return record(store,row,"no_progress",
+                              status="equivalent_learning_preparation",
+                              action=action,
+                              detail="同一課題の独立資料要求は既にある。材料到着を待つか、根拠を変えて別課題を提案する。")
+            if not grounded_now and not acceptance_changed and any(
+                    e.get("kind")=="independent_request_failed"
+                    for e in row["journal"]):
+                return record(store,row,"no_progress",
+                              status="equivalent_learning_preparation",
+                              action=action,
+                              detail="同一課題は公開originが無いため要求を作れない。recallで公開資料の根拠を取るか、提供元の到着を待つか、別課題を提案する。")
         if str(task.get("method") or "").strip():
             # EVA may write in a new learning method. Registration makes it
             # a candidate compared on evidence; it is not adopted by claim.
@@ -3552,7 +3725,6 @@ async def _reason(app,row):
             register_proposed_method(
                 store, str(task["method"]).strip(),
                 f"{task.get('input_type')}>{task.get('output_type')}")
-        acceptance=session_prompt.criterion_acceptance(task)
         with store.transaction():
             provenance=support or (
                 {"origin_source_ids":row["seed"].get("origin_source_ids")}
@@ -3573,7 +3745,7 @@ async def _reason(app,row):
                 # A grounded proposal citing stored public research has an
                 # origin even when the session seed did not carry one;
                 # without this the proposal dead-ends with no request.
-                ref=support.get("ref") or {}
+                ref=(support or {}).get("ref") or {}
                 if ref.get("origin")=="stored_public_research" and ref.get("document_id"):
                     row=save(store,row,seed={**row["seed"],
                         "origin_source_ids":[ref["document_id"]]})
@@ -3590,6 +3762,14 @@ async def _reason(app,row):
                 identifier = request(store,row,task,plan["missing"],
                     protected=getattr(app.daily, "protected_training", None) is not None,
                     signal_anchor=anchor)
+                if not identifier and anchor:
+                    # The signal-anchor route is defined for the
+                    # non-protected supply; in protected-training mode
+                    # it must still create the request (held with its
+                    # reason if the triple is not authorised) instead
+                    # of dead-ending as origin_source_unverifiable.
+                    identifier = request(store,row,task,plan["missing"],
+                        protected=False,signal_anchor=anchor)
                 if identifier:
                     from .transfer_hint import remember
                     if "transfer_refs" in schema["properties"]:
@@ -3606,10 +3786,12 @@ async def _reason(app,row):
                                    acceptance=acceptance)
                     return stop(app,row,"waiting",reason)
                 row=record(store,row,"independent_request_failed",
-                           status="origin_source_unverifiable",action=action)
+                           status="origin_source_unverifiable",action=action,
+                           detail="originの公開資料を確認できなかった。recallで公開資料を引用し直すか、別課題を提案する。同一課題も根拠状態が変われば再提案できる。")
             elif getattr(app,"daily",None) is not None:
                 row=record(store,row,"independent_request_failed",
-                           status="no_verified_public_source",action=action)
+                           status="no_verified_public_source",action=action,
+                           detail="公開originが無いため独立資料要求を作れない。recallで公開資料の根拠を取るか、提供元(provider_states)の到着を待って再提案するか、別課題を提案する。")
             return row
     if action in {"ask","share"}:
         if action not in menu or action=="share" and not (support or any(x["kind"] in {"measured_result","skill_result"} for x in row["journal"])):

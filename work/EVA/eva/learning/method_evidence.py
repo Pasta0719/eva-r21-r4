@@ -278,17 +278,40 @@ def method_evidence(store, features):
     return evidence
 
 
-def score_method(entry):
-    """Wilson lower bound + exploration bonus - cost. Comparable across methods."""
+def score_method(entry, total_trials=0.0):
+    """Wilson lower bound + quality + exploration bonus - cost.
+
+    The exploration term is UCB-shaped: it grows with the total
+    evidence gathered across methods, so a method that has never been
+    tried eventually earns a trial slot instead of losing every tie to
+    the incumbent forever, and it shrinks as that method's own trials
+    accumulate.  Accuracy on unseen cases weighs as much as the success
+    bound, so a fast method that answers poorly cannot beat a slower
+    accurate one.
+    """
     trials = entry["trials"] if entry else 0.0
     successes = entry["successes"] if entry else 0.0
     mean_attempts = (entry["attempts"] / trials) if entry and trials else 40.0
-    exploration = 0.35 / math.sqrt(1.0 + trials)
+    exploration = 0.45 * math.sqrt(
+        math.log(2.0 + total_trials) / (1.0 + trials))
     cost = 0.002 * min(mean_attempts, 120.0)
-    # Accuracy on unseen cases weighs as much as the success bound, so a
-    # fast method that answers poorly cannot beat a slower accurate one.
     quality = (entry["quality"] / trials) if entry and trials else 0.0
     return _wilson_lower(successes, trials) + quality + exploration - cost
+
+
+def _score_parts(entry, total_trials):
+    trials = entry["trials"] if entry else 0.0
+    successes = entry["successes"] if entry else 0.0
+    mean_attempts = (entry["attempts"] / trials) if entry and trials else 40.0
+    return {
+        "wilson_lower": round(_wilson_lower(successes, trials), 4),
+        "quality": round(entry["quality"] / trials, 4)
+                   if entry and trials else 0,
+        "exploration": round(0.45 * math.sqrt(
+            math.log(2.0 + total_trials) / (1.0 + trials)), 4),
+        "mean_attempts": round(mean_attempts, 2),
+        "cost": round(0.002 * min(mean_attempts, 120.0), 4),
+    }
 
 
 def select_method(store, task, has_skills, stagnant=False):
@@ -307,6 +330,7 @@ def select_method(store, task, has_skills, stagnant=False):
     # stage and moves to its next stage; the outcome is recorded either
     # way, so the evidence, not the programme, decides its worth.
     evidence = method_evidence(store, task.features)
+    total_trials = sum(entry["trials"] for entry in evidence.values())
     receipt = {"kind": "method_selection_evidence", "task": task.key,
                "features": task.features, "stagnant": bool(stagnant),
                "methods": {}}
@@ -320,7 +344,11 @@ def select_method(store, task, has_skills, stagnant=False):
             "shapes": len(entry["shapes"]) if entry else 0,
             "quality": round(entry["quality"] / entry["trials"], 4)
                        if entry and entry["trials"] else 0,
-            "score": round(score_method(entry), 4),
+            "same_shape_trials": entry["same_shape_trials"] if entry else 0,
+            "stages": list(spec.get("stages") or []),
+            "budget": spec.get("budget"),
+            **_score_parts(entry, total_trials),
+            "score": round(score_method(entry, total_trials), 4),
         }
     if stagnant:
         # Stagnation favours exploration-leaning methods, including
@@ -333,9 +361,14 @@ def select_method(store, task, has_skills, stagnant=False):
         receipt["reason"] = "stagnation_exploration_bonus"
     else:
         receipt["reason"] = "highest_evidence_score"
+    # On an exact tie an untried EVA-proposed method goes first (that is
+    # the trial slot), then the compose incumbent among built-ins.
     chosen = max(methods, key=lambda name: (
-        receipt["methods"][name]["score"], name == "compose"))
+        receipt["methods"][name]["score"], name.startswith("method:"),
+        name == "compose"))
     receipt["chosen"] = chosen
+    receipt["total_trials"] = round(total_trials, 2)
+    receipt["chosen_evidence"] = receipt["methods"][chosen]
     try:
         store.put("operational",
                   "method-selection:" + digest([task.key, task.features]),
@@ -381,5 +414,27 @@ def refresh_method_status(store, method_id):
     if row.get("status") != status:
         store.put("operational", key, {**row, "status": status,
                                        "evidence_trials": trials,
-                                       "evidence_shapes": len(shapes)})
+                                       "evidence_shapes": len(shapes),
+                                       "evidence_successes": successes,
+                                       "evidence_quality":
+                                           round(quality / trials, 4)
+                                           if trials else 0,
+                                       "evidence_wilson_lower": round(
+                                           _wilson_lower(successes, trials),
+                                           4)})
     return status
+
+
+def capability_fingerprint(store):
+    """What could change a rejected task's outcome, as one digest.
+
+    Inherited skills and learning methods (adopted and EVA-proposed
+    candidates alike).  Re-running a sealed task is justified only when
+    this changed; otherwise it only mines the same holdout.
+    """
+    genome = store.genome()
+    proposed = sorted((method_id, spec.get("status"))
+                      for method_id, spec in proposed_methods(store).items())
+    return digest([sorted(genome.get("inherited_skill_ids", [])),
+                   sorted(genome.get("improvement_method_ids", [])),
+                   proposed])
