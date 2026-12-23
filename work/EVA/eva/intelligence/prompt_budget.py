@@ -38,7 +38,13 @@ class LocalUsage:
         if (self.disabled or len(self.samples) < 2
                 or not any(.55 * size <= raw <= 1.62 * size for size, _ in self.samples)):
             return None
-        factor = max(.48, 1.55 * max(tokens / size for size, tokens in self.samples))
+        # 30% headroom over the worst observed ratio, plus the template
+        # guard added by the caller. The previous 55% margin made the
+        # factor exceed the acceptance cap for ordinary Japanese/JSON
+        # payloads (ratio ~0.55), so calibration never engaged and the
+        # raw UTF-8 byte count -- roughly triple the token count for
+        # Japanese -- refused requests that fit the real context.
+        factor = max(.48, 1.30 * max(tokens / size for size, tokens in self.samples))
         return factor if factor < .85 else None
 
 

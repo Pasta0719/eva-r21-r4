@@ -386,9 +386,12 @@ def stage_packet(packet, phase, action=None):
 def completion_instructions(action, packet, comparing, attachment):
     # The selector has already considered alternatives. Keep one copy of
     # action-specific instructions; the normal validators remain unchanged.
+    from .session_search import WIRE_GUIDE as SEARCH_WIRE_GUIDE
     rules = {
-        "recall":"search_planのN=目録ID。linesは1資料・terms空・12行以内。compareは2語以上。",
-        "switch":"移動先を指定するならsearch_planのN=目録ID。",
+        # The full executable contract, not a summary of it: a terse rule
+        # here produced plans the validator refuses on form alone.
+        "recall":SEARCH_WIRE_GUIDE,
+        "switch":"移動先はsearch_planのN=目録IDで1資料を指定。",
         "prepare_learning":"不足を引用。learning_taskに教材名（既存なら目録の正式名）、操作・採点・分割計画。"+PREPARE_LEARNING_GUIDE,
         "learn":"適合するDを検討。採点例や正解は作らない。",
         "calculate":"calculation_goalに求める量。式やコマンドは禁止。",
