@@ -44,11 +44,39 @@ def numeric_keys(fields):
             if 10000<=n<=99999 and n==n.to_integral_value():
                 yield literal(str(int(n)))
 
+# Research documents: "label=value label=value" (documents joined by
+# " | " in a text input).  The exposure atoms are the planted values;
+# field labels are shared vocabulary, not holdout content.
+RESEARCH_DOC = re.compile(
+    r"[^\s=|]{1,30}=[A-Za-z0-9-]{1,60}"
+    r"(?: [^\s=|]{1,30}=[A-Za-z0-9-]{1,60})*")
+RESEARCH_VALUE = re.compile(r"[^\s=|]{1,30}=([A-Za-z0-9-]{1,60})")
+
+
+def research_atoms(value):
+    """Planted-value atoms for a research document input, or None."""
+    if type(value) is str:
+        docs = value.split(" | ")
+        if 1 <= len(docs) <= 6 and all(
+                RESEARCH_DOC.fullmatch(doc) for doc in docs):
+            return {literal(hit) for doc in docs
+                    for hit in RESEARCH_VALUE.findall(doc)}
+    if type(value) is list and 1 <= len(value) <= 6 and all(
+            type(doc) is str and RESEARCH_DOC.fullmatch(doc)
+            for doc in value):
+        return {literal(hit) for doc in value
+                for hit in RESEARCH_VALUE.findall(doc)}
+    return None
+
+
 def typed_atoms(value):
     if type(value) is int and 10000<=abs(value)<=99999:
         return {literal(str(abs(value)))}
     if type(value) is str and re.fullmatch(r" *[A-Za-z0-9-]{1,60} *",value):
         return {literal(value)}
+    atoms = research_atoms(value)
+    if atoms is not None:
+        return atoms
     if type(value) is dict and set(value)=={"root"}:
         value=value["root"]
     if type(value) is list and 1<=len(value)<=12 and all(type(x) in (int,str) for x in value):

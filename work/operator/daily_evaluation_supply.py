@@ -108,6 +108,26 @@ def spec_drift(policy):
     return not policy_spec(policy)
 
 
+# Research extraction/comparison authorization: document tasks (extract
+# conditions from several documents, list agreement/divergence) are
+# evaluable on unseen synthetic documents with planted fields.  Only
+# sensibility/preference wording stays outside.  Widening is the
+# operator's explicit provision --authorize-research; the reviewer
+# signature on the generated draft remains required either way.
+FULL_RESEARCH = {"grammar": "research/1", "version": 1}
+
+
+def policy_research(policy):
+    """True when the policy authorizes research extraction/comparison."""
+    value = policy.get("research_authoring") if isinstance(policy, dict) else None
+    return value == FULL_RESEARCH
+
+
+def research_drift(policy):
+    """True when research kinds are implemented but not authorized."""
+    return not policy_research(policy)
+
+
 def row_canonical_criterion(row):
     """Canonical criterion for a request row, re-derived operator-side.
 
@@ -119,6 +139,7 @@ def row_canonical_criterion(row):
     """
     from daily_material_author import REFERENCES
     from eva.cognition.criterion_paraphrase import canonicalize_criterion
+    from eva.cognition.criterion_research import research_from_wording
     from eva.cognition.criterion_spec import spec_from_wording
     task = row.get("task") or {}
     triples = tuple(REFERENCES.values())
@@ -137,6 +158,10 @@ def row_canonical_criterion(row):
             spec, _spec_status = spec_from_wording(candidate, source, target)
             if spec is not None and spec == task.get("criterion"):
                 return spec, True
+        research, _research_status = research_from_wording(
+            original, task.get("operation"), source, target)
+        if research is not None and research == task.get("criterion"):
+            return research, True
         return None, True
     canonical, status = canonicalize_criterion(
         task.get("criterion"), source, target, triples)
@@ -151,6 +176,12 @@ def row_canonical_criterion(row):
             spec, _spec_status = spec_from_wording(candidate, source, target)
             if spec is not None:
                 return spec, True
+        # Research extraction/comparison stated in the wording (legacy
+        # held requests included; acceptance widening re-judges them).
+        research, _research_status = research_from_wording(
+            task.get("criterion"), task.get("operation"), source, target)
+        if research is not None:
+            return research, True
         return None, False
     return canonical, status == "mapped"
 
@@ -217,6 +248,9 @@ def validate_standing_policy(policy, records_root=None, *, allow_legacy=False):
     if scope == STANDING_SCOPE and "spec_authoring" in policy and \
             not policy_spec(policy):
         problems.append("policy_spec_authoring")
+    if scope == STANDING_SCOPE and "research_authoring" in policy and \
+            not policy_research(policy):
+        problems.append("policy_research_authoring")
     if scope == LEGACY_SCOPE:
         operations = policy.get("operations")
         if (not isinstance(operations, list) or not operations
@@ -323,6 +357,12 @@ def matching_reference(policy, row):
         canonical, paraphrased = row_canonical_criterion(row)
         if canonical is None:
             return None
+        from eva.cognition.criterion_research import is_research
+        if is_research(canonical):
+            if policy.get("scope") != STANDING_SCOPE \
+                    or not policy_research(policy):
+                return None
+            return canonical
         from eva.cognition.criterion_spec import is_spec, spec_nondegenerate
         if is_spec(canonical):
             # Authored kind: explicit policy authorization plus the
@@ -409,7 +449,30 @@ def generate_domain(policy,row,root,tmp):
             return ("Z" if n%2 else "z")+format(next(numbers),"x")[:6+n%17]
         def number(i):
             return (10000+next(numbers)%90000)*(-1 if i%2 else 1)
+        def make_research(i):
+            # Unseen synthetic documents with planted labelled fields.
+            # Values come from this split's bank stream only; agreement
+            # and divergence both occur so a constant answer cannot pass.
+            labels = ["場強", "温度", "散乱", "対象者", "評価尺度", "用量",
+                      "期間", "所在地", "所属", "結論", "条件", "定義"]
+            start = next(numbers) % len(labels)
+            fields = [labels[(start + j) % len(labels)]
+                      for j in range(3 + i % 2)]
+            base = {label: token(j) for j, label in enumerate(fields)}
+            docs = []
+            for d in range(2 + i % 2):
+                order = fields[d % len(fields):] + fields[:d % len(fields)]
+                parts = []
+                for label in order:
+                    value = base[label]
+                    if d and (fields.index(label) + i) % 2 == 0:
+                        value = token(10 + d)
+                    parts.append(f"{label}={value}")
+                docs.append(" ".join(parts))
+            return docs if source == "texts" else " | ".join(docs)
         def make(i):
+            if isinstance(ref, str) and ref.startswith("research/1:"):
+                return make_research(i)
             n=2+i%6
             if source=="num":return number(i)
             if source=="nums":return [number(i+j) for j in range(n)]
@@ -577,9 +640,11 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     composite = parse_triple(*triple)
     if composite is not None and composite not in REFERENCES:
         implemented.append(composite)
+    from eva.cognition.criterion_research import is_research
     from eva.cognition.criterion_spec import is_spec
     authored = canonical is not None and is_spec(canonical)
-    if authored:
+    research = canonical is not None and is_research(canonical)
+    if authored or research:
         implemented.append(canonical)
     if not implemented:
         return OUTSIDE_TRIPLE
@@ -590,8 +655,10 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     if policies and not any(
             (ref in domain_references(policy)
              or _composition_authorized(policy, ref)
-             or (authored and ref == canonical and policy_spec(policy)))
-            and (authored or not paraphrased or policy_paraphrase(policy))
+             or (authored and ref == canonical and policy_spec(policy))
+             or (research and ref == canonical and policy_research(policy)))
+            and (authored or research or not paraphrased
+                 or policy_paraphrase(policy))
             for policy in policies for ref in implemented):
         return OUTSIDE_TRIPLE
     return "no_approved_match"
@@ -640,7 +707,16 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                         "criterion_original", row["task"].get("criterion")),
                     "canonical_criterion": canonical_criterion,
                     "mapper": FULL_PARAPHRASE["mapper"]}}
-                   if paraphrased and not str(canonical_criterion).startswith("spec/1:")
+                   if paraphrased and not str(canonical_criterion).startswith(
+                       ("spec/1:", "research/1:"))
+                   else {}),
+                **({"research": {
+                    "original_criterion": row["task"].get(
+                        "criterion_original", row["task"].get("criterion")),
+                    "operation": row["task"].get("operation"),
+                    "canonical_criterion": canonical_criterion,
+                    "grammar": FULL_RESEARCH["grammar"]}}
+                   if str(canonical_criterion).startswith("research/1:")
                    else {}),
                 **({"spec": {
                     "original_criterion": row["task"].get(
@@ -735,9 +811,15 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                 available = [approved, *candidates] if approved is not None else candidates
                 for allowed, item, spec, fingerprints in available:
                     canonical_criterion, _paraphrased = row_canonical_criterion(row)
+                    from daily_material_author import reference_triple
+                    accepted = {row["task"]["criterion"], canonical_criterion}
+                    if isinstance(canonical_criterion, str):
+                        triple = reference_triple(canonical_criterion)
+                        if triple is not None:
+                            accepted.add(triple[0])
                     if (not set(row["sources"]).intersection(item["research_anchors"]) or
                             any(row["task"][key] != spec[key] for key in ("dataset", "input_type", "output_type"))
-                            or spec["criterion"] not in (row["task"]["criterion"], canonical_criterion)):
+                            or spec["criterion"] not in accepted):
                         continue
                     compatible = True
                     if not permits_wire(item, row):

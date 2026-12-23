@@ -56,7 +56,10 @@ def screened(row, exposure, approved):
 def propose(row,records,policy,pin):
     request={"request":row["id"],"identity":row["identity"],"research_sources":row["sources"],
         **({"signal_anchor":row["signal_anchor"]} if row.get("signal_anchor") else {}),
-        "task":{k:row["task"][k] for k in FIELDS},"state":"requires_independent_review"}
+        "task":{**{k:row["task"][k] for k in FIELDS},
+                **{k:row["task"][k] for k in
+                   ("operation","criterion_original") if row["task"].get(k)}},
+        "state":"requires_independent_review"}
     return prepare(records,policy,pin,request)
 
 
@@ -97,7 +100,10 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
             approved=reviewed_material(reviewed,reviewer,row)
             if not approved and workspace:
                 queue={"request":ident,"identity":row["identity"],"research_sources":row["sources"],
-                       "task":{k:row["task"][k] for k in FIELDS},"state":"requires_independent_review"}
+                       "task":{**{k:row["task"][k] for k in FIELDS},
+                **{k:row["task"][k] for k in
+                   ("operation","criterion_original") if row["task"].get(k)}},
+        "state":"requires_independent_review"}
                 pending=workspace/(ident+".queue.json")
                 if not pending.exists():
                     publish(pending,{"format":"eva-independent-daily-review-queue/1","requests":[queue]})

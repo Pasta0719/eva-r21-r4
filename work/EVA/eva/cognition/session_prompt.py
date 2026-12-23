@@ -7,6 +7,8 @@ from ..self_rewrite import GUIDE as SELF_REWRITE_GUIDE
 from .criterion_paraphrase import MAPPER_ID, canonicalize_criterion
 from .criterion_spec import GRAMMAR_ID as SPEC_GRAMMAR_ID
 from .criterion_spec import spec_from_wording
+from .criterion_research import GRAMMAR_ID as RESEARCH_GRAMMAR_ID
+from .criterion_research import research_from_wording
 
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -98,9 +100,10 @@ AUTHORIZED_CRITERION_TRIPLES = (
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
-    "供給受理は小操作64種とその合成（型が合う順に→で最大4段）。言い換えも一意に写像できれば受理。"
+    "供給受理は小操作64種と合成（→最大4段）。言い換えも一意なら受理。"
     "一覧に無い操作は、偶数判定のような平易な言い方か、operationに仕様:式（例:spec/1:eq(mod(x,2),0)）で"
-    "定義できれば受理。範囲外は理由付きで保持され、適合資料の到着で再開できる。"
+    "定義できれば受理。範囲外は理由付き保持、適合資料で再開可。"
+    "資料の抽出・照合も受理。感性・好みのみ対象外。"
     "事実の知識不足はrecall/public、操作として切り出せる不足はprepare_learning、"
     "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
 )
@@ -439,13 +442,31 @@ def criterion_acceptance(task):
                 "paraphrase_mapping": mapping,
                 "spec_mapping": spec_status, "mapped_from": spec_from,
                 "mapper": SPEC_GRAMMAR_ID}
+    # Research extraction/comparison: not a calculation, but evaluable.
+    # The independent side generates unseen documents with planted fields
+    # and computes the extraction/agreement answer itself; only
+    # sensibility/preference wording stays outside.
+    research, research_status = research_from_wording(
+        triple[0], task.get("operation"), triple[1], triple[2])
+    if research is not None:
+        return {"status": "criterion_triple_authorized",
+                "criterion": triple[0], "input_type": triple[1],
+                "output_type": triple[2],
+                "canonical_criterion": research,
+                "paraphrase_mapping": mapping,
+                "spec_mapping": spec_status,
+                "research_mapping": research_status,
+                "mapped_from": "criterion",
+                "mapper": RESEARCH_GRAMMAR_ID}
     return {"status": "criterion_triple_outside_approved_references",
             "criterion": triple[0], "input_type": triple[1],
             "output_type": triple[2],
             "paraphrase_mapping": mapping,
             "spec_mapping": spec_status,
+            "research_mapping": research_status,
             "reason": "独立評価資料の供給は、正規の三つ組、一意に写像できる言い換え、"
-                      "または仕様として定義できる新しい操作を受理する。"
+                      "仕様として定義できる新しい操作、または資料の抽出・照合を受理する。"
+                      "感性・好みで決まる課題だけが対象外。"
                       "この課題は待機ではなく保持され、不受理理由が記録される。"
                       "仕様の形で定義し直すか、適合する独立資料が後から届けば再開できる。"}
 

@@ -37,6 +37,16 @@ SIGNATURES = {
     "first_text": (("texts",), "text"), "last_text": (("texts",), "text"),
     "append_num": (("nums", "num"), "nums"),
     "append_text": (("texts", "text"), "texts"),
+    # Research extraction/comparison over labelled-field documents
+    # (criterion_research): each document is "label=value label=value",
+    # a text input joins documents with " | ".  These are mechanism ops;
+    # which fields agree is computed from the input, never supplied.
+    "research_compare": (("texts",), "texts"),
+    "research_compare_text": (("text",), "texts"),
+    "research_extract": (("texts",), "texts"),
+    "research_extract_text": (("text",), "texts"),
+    "research_compare_join": (("texts",), "text"),
+    "research_extract_join": (("texts",), "text"),
 }
 MAX_ITEMS = 128
 MAX_TEXT = 4096
@@ -140,6 +150,41 @@ def skills_for_batch(programs, skills):
     return {key: skills[key] for key in sorted(referenced)}
 
 
+def _research_docs(value):
+    docs = value if isinstance(value, list) else value.split(" | ")
+    parsed = []
+    for doc in docs:
+        fields = []
+        for token in str(doc).split():
+            label, sep, val = token.partition("=")
+            if sep and label and val:
+                fields.append((label, val))
+        parsed.append(fields)
+    return parsed
+
+
+def _research_compare(value):
+    docs = _research_docs(value)
+    labels = []
+    for fields in docs:
+        for label, _val in fields:
+            if label not in labels:
+                labels.append(label)
+    out = []
+    for label in labels:
+        values = [dict(fields).get(label) for fields in docs]
+        agree = len(docs) >= 2 and all(v is not None for v in values) \
+            and len(set(values)) == 1
+        out.append(f"{label}={'一致' if agree else '分岐'}")
+    return out
+
+
+def _research_extract(value):
+    docs = _research_docs(value)
+    return [f"{index + 1}:{label}={val}"
+            for index, fields in enumerate(docs) for label, val in fields]
+
+
 OPERATIONS = {
     "add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.truediv,
     "abs": abs, "sqrt": math.sqrt, "clip01": lambda n: max(0., min(1., n)),
@@ -159,6 +204,12 @@ OPERATIONS = {
     "first_text": lambda v: v[0], "last_text": lambda v: v[-1],
     "append_num": lambda v, item: [*v, item],
     "append_text": lambda v, item: [*v, item],
+    "research_compare": _research_compare,
+    "research_compare_text": _research_compare,
+    "research_extract": _research_extract,
+    "research_extract_text": _research_extract,
+    "research_compare_join": lambda v: " ".join(_research_compare(v)),
+    "research_extract_join": lambda v: " ".join(_research_extract(v)),
 }
 
 
