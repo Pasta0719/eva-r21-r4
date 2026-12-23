@@ -208,9 +208,11 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
         values = [execute(candidate, x, skills) for x in inputs]
         ranking.append((score([value for value, _ in values], targets), fmean(cost for _, cost in values), candidate))
         attempts += 1
+    examined = 0
     for feature in features(task, skills, strategy, recipes):
-        if attempts >= budget:
+        if attempts >= budget or examined >= budget * 4:
             break
+        examined += 1
         if feature["type"] != task.output_type and not (task.output_type == "bool" and feature["type"] == "num"):
             continue
         fingerprint = digest(feature)
@@ -233,6 +235,10 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
                 quality = score([value for value, _ in evaluated], targets)
                 ranking.append((quality, fmean(cost for _, cost in evaluated), candidate, feature))
         except (ValueError, ArithmeticError, LookupError, TypeError):
+            # A domain-invalid candidate (sqrt of negative, mean of
+            # empty, division by zero) is not a usable trial; it must
+            # not starve later candidate families of the budget.
+            attempts -= 1
             continue
         if ranking and max(row[0] for row in ranking) >= .999999 and strategy != "novelty":
             break

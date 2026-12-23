@@ -7,7 +7,9 @@ def remember(store,request,plan,cards,offered,model):
     if not plan.get("hypothesis") or not isinstance(ids,list) or not 2<=len(ids)<=4:
         return
     delivered={c["id"]:c for c in cards if c["id"] in offered}
-    if any(not isinstance(i,str) or i not in delivered for i in ids) or len(set(ids))!=len(ids):
+    # One bad reference must not discard a valid head skill reference.
+    ids=[i for i in dict.fromkeys(ids) if isinstance(i,str) and i in delivered]
+    if len(ids)<2:
         return
     first=delivered[ids[0]]
     if first["kind"]!="acquisition" or first["refs"][0]["table"]!="skills":

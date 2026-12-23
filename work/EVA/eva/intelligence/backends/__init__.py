@@ -71,9 +71,48 @@ def _prompt_fingerprint(path, body):
 
 
 def structured(text, schema):
-    value = json.loads(text)
-    Draft202012Validator(schema).validate(value)
-    return value
+    # Form-only repairs: a code fence or surrounding prose around one
+    # JSON object, null for an empty string field, and an invalid
+    # optional field must not discard the whole response.  Required
+    # fields and identity fields are never repaired into validity;
+    # execution-side validation of a chosen action stays strict.
+    raw = text.strip().lstrip("\ufeff")
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[-1]
+        if raw.rstrip().endswith("```"):
+            raw = raw.rstrip()[:-3]
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        value = json.loads(raw[start:end + 1])
+    if isinstance(value, dict):
+        props = schema.get("properties") or {}
+        for key, spec in props.items():
+            if key in value and value.get(key) is None and isinstance(spec, dict) \
+                    and spec.get("type") == "string":
+                value[key] = ""
+    try:
+        Draft202012Validator(schema).validate(value)
+        return value
+    except Exception:
+        if not isinstance(value, dict):
+            raise
+        required = set(schema.get("required") or ())
+        trimmed = {k: v for k, v in value.items() if k in required}
+        # Keep valid optional fields; drop only the invalid ones.
+        for key, val in value.items():
+            if key in required:
+                continue
+            candidate = {**trimmed, key: val}
+            errors = [e for e in Draft202012Validator(schema).iter_errors(candidate)
+                      if list(e.absolute_path)[:1] == [key]]
+            if not errors:
+                trimmed[key] = val
+        Draft202012Validator(schema).validate(trimmed)
+        return trimmed
 
 
 def output_metadata(record, usage, *, finish=None, final_chars=None, reasoning_chars=None, terminal=None):

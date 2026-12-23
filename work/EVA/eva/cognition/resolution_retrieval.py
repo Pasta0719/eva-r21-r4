@@ -103,6 +103,7 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
     trace["duplicate_windows"]=0
     trace["examined_indexed_files"]=[]
     candidates=[]
+    partial_candidates=[]
     consumed=set(seen_content)|{content_key(r["text"]) for r in refs}
     exact_keys=set()
     used_ids=set(seen_ids)
@@ -141,6 +142,18 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
             feedback.observe(hits)
         if exact.get("origin")=="stored_public_research":
             coverage(normalized(exact["file"]),hits)
+        if direct and mode=="terms" and hits and not hits.issuperset(terms) and (
+                not targets or normalized(exact["file"]) in targets):
+            # Partial match: kept aside and used only when no window in
+            # the whole search contains every term.  It is navigation,
+            # never criterion evidence (assessment checks the quote).
+            already=not distinct(exact,refs)
+            if not already and content_key(plain) not in consumed:
+                key=identity(exact)
+                if key not in exact_keys:
+                    exact_keys.add(key)
+                    partial_candidates.append(((len(hits),rank),exact,hits))
+            return
         if direct and ((mode=="terms" and not hits.issuperset(terms))
                        or (mode=="compare" and not hits)
                        or targets and normalized(exact["file"]) not in targets):
@@ -323,10 +336,11 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
                     plain=normalized(part)
                     hits={t for t in terms if has_term(t,plain)}
                     if mode=="terms" and not hits.issuperset(terms):
-                        # Windows reaching consider() are observed there;
-                        # observe only the near misses rejected here, and
-                        # only inside the named-file scope.
-                        if not targets or normalized(doc["filename"]) in targets:
+                        if hits and (not targets or normalized(doc["filename"]) in targets):
+                            consider({"document_id":doc["id"],"sha256":doc["sha256"],
+                                      "chunk_id":f"{prefix}:{i:08d}","offset":offset,
+                                      "end_offset":offset+len(part),"text":part},0,named=named)
+                        elif not targets or normalized(doc["filename"]) in targets:
                             feedback.observe(hits)
                         continue
                     if mode=="compare" and not hits:
@@ -383,6 +397,17 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
                 and (mode=="lines" or sum(r["sha256"]==ref["sha256"] for r in picked)<2)):
             picked.append(ref)
             covered.update(hits)
+    if direct and mode=="terms" and not picked and partial_candidates:
+        for _rank,ref,hits in sorted(partial_candidates,key=lambda item:item[0],reverse=True):
+            if len(picked)>=MAX_ADDITIONS:
+                break
+            if distinct(ref,picked) and not any(redundant_window(ref,r) for r in picked):
+                picked.append(ref)
+                covered.update(hits)
+        if picked:
+            trace["match_level"]="partial"
+            trace["matched_term_indexes"]=[i for i,t in enumerate(terms) if t in covered]
+            trace["missing_term_indexes"]=[i for i,t in enumerate(terms) if t not in covered]
     if mode=="lines":
         first,last=conditions["lines"]
         trace["requested_lines_without_new_excerpt"]=sorted(set(range(first,last+1))-

@@ -76,12 +76,20 @@ def test_public_research_selects_only_current_wire_spans(tmp_path, monkeypatch, 
             assert entry["submitted_citation"]["quote"] is None
             expected={"valid":"span_selected","three":"span_selected","bad_id":"invalid_unknown_citation_span_id",
                       "mixed":"span_selected","abstain":"not_provided",
-                      "duplicate":"invalid_citation_span_list","empty_part":"invalid_citation_span_list",
-                      "overlimit":"invalid_citation_span_list"}
+                      # Separator/duplication/over-limit tail are form only;
+                      # the primary span binds as declared.
+                      "duplicate":"span_selected","empty_part":"span_selected",
+                      "overlimit":"span_selected"}
             assert entry["citation"]==expected[selection]
             search=next(e for e in final["journal"] if e["kind"]=="retrieval_assessment")
-            assert search["status"]=="no_new_information" and search["provenance"] is None
-            if selection in {"valid","three","mixed"}:
+            if selection in {"valid","three","mixed","duplicate","empty_part","overlimit"}:
+                # Empty search adds nothing new, but a grounded citation of
+                # a prior source is still recorded as progress.
+                assert search["status"]=="interpretation_on_prior_source_after_empty_search"
+                assert search["provenance"] is not None
+            else:
+                assert search["status"]=="no_new_information" and search["provenance"] is None
+            if selection in {"valid","three","mixed","duplicate","empty_part","overlimit"}:
                 assert entry["status"]=="provisional_grounded"
                 assert entry["provenance"]["quote"]==quote
                 assert entry["provenance"]["ref"]["origin"]=="stored_public_research"

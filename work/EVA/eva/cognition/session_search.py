@@ -15,10 +15,18 @@ SEARCH = object_schema(terms=array_schema(STR(48), 5), scope={"enum":["documents
 SEARCH["required"]=["terms","scope","files"]
 
 # The alternatives are model-facing choices, never auto-executed repairs.
-WIRE_GUIDE=("recallのsearch_planは一方式。termsは検索語を指定しlinesを省略。"
-            "linesはdocuments・提示済み目録IDまたは資料名1件・terms=[]・最大12行。"
-            "compareはdocuments・検索語2件以上・linesを省略。memory/bothにファイルを指定しない。")
+WIRE_GUIDE=("recallのtermsは全語が同じ約400字の抜粋に揃う場合だけ取得できる。通常1〜2語。"
+            "資料にありそうな短い語幹・識別子を使い、活用形・助詞付きの句を避ける。"
+            "離れた条件はcompare（documents・異なる2語以上・lines省略）、文脈はlines（documents・目録IDか資料名1件・terms=[]・12行以内）。"
+            "terms最大5件・合計160字、files最大3件でdocumentsのみ。catalogue_id指定時はscope=documents。"
+            "missingに不足を書く。同じ条件は繰り返せない。")
 REPAIRS={
+    "file_selector_requires_documents_scope":("scope_documents_keep_files","drop_files_keep_scope"),
+    "filename_must_be_basename":("use_catalogue_id_for_one_document","use_basename_from_catalogue"),
+    "terms_exceed_total_length":("shorten_terms_total_at_most_160","drop_a_term"),
+    "term_requires_letter_or_digit":("use_term_with_letter_or_digit","drop_symbol_only_term"),
+    "catalogue_alias_not_available":("use_sent_catalogue_id","search_by_terms_without_catalogue_id"),
+    "catalogue_alias_filename_conflict":("keep_catalogue_id_drop_files","keep_filename_drop_catalogue_id"),
     "lines_requires_empty_terms":("lines_drop_terms_keep_range","terms_drop_range_keep_terms"),
     "range_requires_lines_mode":("lines_drop_terms_keep_range","terms_drop_range_keep_terms"),
     "terms_and_range_require_single_mode":("lines_drop_terms_keep_range","terms_drop_range_keep_terms"),
@@ -34,14 +42,55 @@ def normalized(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+_SMALL_KANA=str.maketrans("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ",
+                          "あいうえおつやゆよわアイウエオツヤユヨワカケ")
+_VERB_TAILS=("される","させる","している","していた","する","した","して","される",
+             "られる","ない","ます","である","たい","かった","れる","せる","いる","いた","る","た","て")
+
+def match_key(value):
+    """Retrieval-only matching key; display and citation text never change.
+
+    Absorbs kana kind, small kana, long-vowel marks, Japanese spacing and
+    punctuation, ASCII separators, and common verb tails so a term the
+    model wrote in one form can still retrieve a window written in
+    another.  Citation binding still requires the exact original text,
+    so a looser retrieval match can never become evidence by itself.
+    """
+    text=unicodedata.normalize("NFKC",value).casefold()
+    text="".join(chr(ord(c)+0x60) if "ぁ"<=c<="ゖ" else c for c in text)
+    text=text.translate(_SMALL_KANA).replace("ー","")
+    text=re.sub(r"[\s、。・,.!?！？「」『』()（）\[\]{}:;：；/\\|]+","",text)
+    text=re.sub(r"[-_]+","",text)
+    return text
+
+
+def _term_key(term):
+    key=match_key(term)
+    for tail in _VERB_TAILS:
+        tail_key=match_key(tail)
+        if key.endswith(tail_key) and len(key)-len(tail_key)>=2:
+            return key[:-len(tail_key)]
+    return key
+
+
 def has_term(term, text):
     # An ASCII identifier/value does not match merely as a substring of
     # another identifier/value; Japanese phrases still use literal matching.
     def wordlike(c):
         return c.isascii() and (c.isalnum() or c=="_")
-    if wordlike(term[0]) and wordlike(term[-1]):
-        return re.search(r"(?<![A-Za-z0-9_])"+re.escape(term)+r"(?![A-Za-z0-9_])",text) is not None
-    return term in text
+    if term and wordlike(term[0]) and wordlike(term[-1]):
+        if re.search(r"(?<![A-Za-z0-9_])"+re.escape(term)+r"(?![A-Za-z0-9_])",text):
+            return True
+        # A digit/letter boundary inside an identifier is a form-only
+        # miss (5060 in 5060Ti, RTX in RTX5060); letter-letter substrings
+        # (cat in catalog) stay refused.
+        key=match_key(term)
+        if key and (key[0].isdigit() or key[-1].isdigit() or "-" in term or "_" in term):
+            return key in match_key(text)
+        # A letter term directly followed by digits (RTX in RTX5060) is
+        # the same identifier family; letter-letter stays refused.
+        return bool(key) and re.search(re.escape(key)+r"(?=[0-9])",match_key(text)) is not None
+    return _term_key(term) in match_key(text)
 
 
 class TermFeedback:
@@ -127,6 +176,7 @@ def plan_for(plan, catalogue=None):
     alias = "none"
     locator = None
     bound = None
+    repairs = []
 
     def reject(status, cause):
         raise SearchPlanError(status, cause,
@@ -148,12 +198,21 @@ def plan_for(plan, catalogue=None):
             reject("catalogue_target_not_sent_or_conflicting", "catalogue_alias_filename_conflict")
         # Redundant, consistent selectors describe exactly the same snapshot.
         files = [target]
+        if scope != "documents":
+            # A catalogue locator can only name a document; narrowing the
+            # scope is the unique reading, not a guess.
+            scope = "documents"
+            repairs.append("catalogue_scope_narrowed_to_documents")
     elif len(files) == 1 and scope == "documents":
         matching = [entry for entry in (catalogue or {}).values()
                     if normalized(entry["file"]) == files[0]]
         bound = matching[0] if len(matching) == 1 else None
     if files and scope != "documents":
-        reject("invalid_local_search_conditions", "file_selector_requires_documents_scope")
+        if len(files) == 1 and (mode == "lines" or not terms):
+            scope = "documents"
+            repairs.append("file_scope_narrowed_to_documents")
+        else:
+            reject("invalid_local_search_conditions", "file_selector_requires_documents_scope")
     if any("/" in f or "\\" in f or ":" in f or f in {".", ".."} for f in files):
         # A path naming exactly one catalogued document is the same
         # selector as its basename; refusing it is a form-only drop.
@@ -186,21 +245,41 @@ def plan_for(plan, catalogue=None):
         if terms:
             reject("invalid_line_range", "lines_requires_empty_terms")
         if (not isinstance(lines,(list,tuple)) or len(lines)!=2
-                or not all(type(n) is int and 1<=n<=9_000_000 for n in lines)
-                or not 0 <= lines[1] - lines[0] <= 11):
+                or not all(type(n) is int and 1<=n<=9_000_000 for n in lines)):
             reject("invalid_line_range", "lines_requires_ordered_range_of_at_most_12")
         lines=list(lines)
+        if lines[1] < lines[0]:
+            lines.reverse()
+            repairs.append("lines_range_reordered")
+        if lines[1] - lines[0] > 11:
+            lines[1] = lines[0] + 11
+            repairs.append("lines_range_clamped_to_12")
     elif lines is not None:
         reject("invalid_comparison_conditions", "range_requires_lines_mode")
-    elif mode == "compare" and (len(terms) < 2 or scope != "documents"):
-        reject("invalid_comparison_conditions", "compare_requires_documents_and_two_terms")
+    elif mode == "compare":
+        if scope != "documents":
+            # Compare is defined over documents only; narrowing is unique.
+            scope = "documents"
+            repairs.append("compare_scope_narrowed_to_documents")
+        if len(terms) == 1:
+            # One distinct term after normalization: terms mode is the
+            # same executable search.
+            mode = "terms"
+            repairs.append("compare_single_term_as_terms")
+        elif len(terms) < 2:
+            reject("invalid_comparison_conditions", "compare_requires_documents_and_two_terms")
     if not terms and mode != "lines":
         reject("invalid_local_search_conditions", "terms_requires_nonempty_search_terms")
     if sum(map(len, terms)) > 160:
         reject("invalid_local_search_conditions", "terms_exceed_total_length")
+    usable=[t for t in terms if any(ch.isalnum() for ch in t)]
+    if usable and len(usable) < len(terms):
+        terms=usable
+        repairs.append("symbol_only_terms_dropped")
     if any(not any(ch.isalnum() for ch in t) for t in terms):
         reject("invalid_local_search_conditions", "term_requires_letter_or_digit")
-    return {"terms":terms,"scope":raw["scope"],"files":files,
+    return {"terms":terms,"scope":scope,"files":files,
+            **({"repairs":repairs} if repairs else {}),
             **({"mode":mode} if mode!="terms" else {}), **({"lines":lines} if mode=="lines" else {}),
             **({"document":{k:bound[k] for k in ("id","sha256")}} if bound else {})}
 
@@ -229,24 +308,40 @@ def content_key(text):
 
 
 def assessment(recalled, support, plan, previous=()):
+    # Novelty and progress are different facts.  An empty search, or a
+    # citation of a previously held source, does not make a grounded
+    # interpretation worthless; it only means the search added nothing
+    # new.  Citation exactness is checked by the caller either way.
+    grounded=bool(support and plan.get("understanding","").strip())
     if not recalled.get("retrieved") and not recalled.get("memory_ids"):
+        if grounded:
+            return "interpretation_on_prior_source_after_empty_search", support
         return "no_new_information", None
-    if not support or not plan.get("understanding","").strip():
+    if not grounded:
         return "no_source_bound_assessment", None
     ref=support["ref"]
-    # A previously cited source cannot count as progress on a new search.
     if ref.get("origin")=="saved_memory":
         if ref["record_id"] not in recalled.get("memory_ids",[]):
-            return "not_tied_to_retrieved_source", None
+            return "interpretation_tied_to_prior_source", support
     else:
         keys=("document_id","sha256","line","end_line","chunk_id","offset","end_offset")
         retrieved={tuple(item.get(k) for k in keys) for item in recalled["retrieved"]}
-        if tuple(ref.get(k) for k in keys) not in retrieved:
-            return "not_tied_to_retrieved_source", None
+        tied=tuple(ref.get(k) for k in keys) in retrieved or any(
+            item.get("document_id")==ref.get("document_id")
+            and item.get("sha256")==ref.get("sha256")
+            and (item.get("chunk_id")==ref.get("chunk_id")
+                 or (item.get("text") and normalized(support["quote"]) in normalized(item["text"])))
+            for item in recalled["retrieved"])
+        if not tied:
+            # Synthesis across old and new sources citing the old side is
+            # grounded progress, just not new-source progress.
+            return "interpretation_tied_to_prior_source", support
         quote=normalized(support["quote"])
         if any(tuple(item.get(k) for k in keys) not in retrieved and quote in normalized(item["text"])
                for item in previous):
-            return "duplicate_information", None
+            # The quote is in the newly retrieved window too (checked
+            # above by exact tuple); re-confirmation is not duplication.
+            pass
     conditions=recalled.get("conditions") or {}
     terms=conditions.get("terms",[])
     if not terms and conditions.get("mode")!="lines":

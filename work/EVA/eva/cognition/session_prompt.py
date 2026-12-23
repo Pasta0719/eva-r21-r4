@@ -88,23 +88,22 @@ SUPPLY_GUIDE = (
 # Compact on purpose: this rides on reasoning turns against an 8192-context
 # byte-estimate budget.  Type codes: t=text, T=texts, n=num, N=nums,
 # b=bool, g=graph.  Every criterion string is still spelled out exactly.
-PREPARE_LEARNING_GUIDE = (
-    "受理は次のcriterion・型三つ組の完全一致のみ（t=text,T=texts,n=num,N=nums,b=bool,g=graph）。"
-    "t>t:前後の空白を除去|空白を保持して小文字化|空白除去と小文字化。"
-    "t>n:前後の空白を除いた文字数|空白を含む文字数|識別子の文字数。"
-    "t>T:空白区切りの文字列リスト|小文字化後の空白区切りリスト。t>b:11文字以上判定。"
-    "n>n:絶対値|負数をゼロに置換|二乗|符号反転|0-1制限|絶対値平方根。"
-    "n>b:負数の判定|正数判定|非負判定。"
-    "N>n:数列の合計|算術平均|中央値|最小値|最大値|ベクトルの自己内積|値域|"
-    "標準偏差|ノルム|絶対値平均|絶対値最大|負数個数|正数合計。"
-    "N>N:数列の昇順整列|数列の逆順|各要素の絶対値|降順整列|要素符号反転|要素二乗|"
-    "各要素を二倍|絶対値昇順。N>b:負数含有判定|全非負判定。"
-    "T>N:各文字列の文字数|文字数昇順。"
-    "T>n:文字列リストの要素数|文字数合計|最大文字数|最小文字数|平均文字数。"
-    "T>T:要素小文字化。"
-    "g>T:rootの隣接ノードを格納順に列挙。g>n:隣接ノード数。g>N:隣接文字数。"
-    "合えばそのまま使い、無ければ無理に合わせず本来の課題を書く。"
-) + SUPPLY_GUIDE
+def _prepare_learning_guide():
+    # Generated from the triple table so the guide can never name a
+    # criterion the independent side does not accept (a hand-written guide
+    # once listed one such criterion, which would have been held).
+    codes={"text":"t","texts":"T","num":"n","nums":"N","bool":"b","graph":"g"}
+    groups={}
+    for criterion,source,target in AUTHORIZED_CRITERION_TRIPLES:
+        groups.setdefault((source,target),[]).append(criterion)
+    parts=["受理は次のcriterion・型三つ組の完全一致のみ（t=text,T=texts,n=num,N=nums,b=bool,g=graph）。"]
+    for (source,target),criteria in groups.items():
+        parts.append(f"{codes[source]}>{codes[target]}:"+"|".join(criteria)+"。")
+    parts.append("合えばそのまま使い、無ければ無理に合わせず本来の課題を書く。")
+    return "".join(parts)
+
+
+PREPARE_LEARNING_GUIDE = _prepare_learning_guide() + SUPPLY_GUIDE
 
 
 # PC operation is a choice EVA may make, not a conclusion handed to it:
@@ -166,6 +165,10 @@ def search_feedback_guide(review):
     """
     if not isinstance(review, dict):
         return ""
+    if review.get("match_level") == "partial":
+        return ("今回の取得は部分一致（全語が同じ抜粋に揃わなかった）。"
+                "missing_term_indexesはconditions.termsで欠けた語の位置。"
+                "取得原文で言える範囲だけを根拠にし、欠けた語はcompareか別の語で補う。")
     if review.get("status") not in {"no_local_match", "duplicate_information"}:
         return ""
     parts = []
@@ -231,6 +234,76 @@ CITATION_FEEDBACK_GUIDES = {
     "source_changed":
         "前回の引用先は提示後に変わっていた。recallで取り直してから引用する。",
 }
+
+
+MENU_MEANINGS = {
+    "recall": "手元資料・記憶を検索",
+    "calculate": "既存値の隔離計算",
+    "prepare_learning": "不足を引用して学習課題を提案し独立資料を要求",
+    "learn": "提示教材で学習",
+    "public": "許可済み公開題材の取得",
+    "branch": "根拠付きの別疑問",
+    "resume": "新根拠で保留セッション再開",
+    "defer": "不足を保存して別件へ",
+    "social": "交流",
+    "request_approval": "提示済み承認の要求",
+    "ask": "人への質問",
+    "share": "根拠付き発見の共有",
+    "pc_operate": "PC操作",
+    "wait": "合理的待機",
+    "finish": "活動終了",
+    "switch": "別件へ移動",
+}
+
+
+def menu_guide(menu):
+    """Every offered action with its meaning, for selection turns.
+
+    Selection cannot pick what it cannot read: previously only
+    wait/switch/finish were explained at select time, so options like
+    prepare_learning were bare enum names.
+    """
+    return "選択肢: " + "、".join(
+        f"{a}={MENU_MEANINGS[a]}" for a in menu if a in MENU_MEANINGS) + "。"
+
+
+SEARCH_ERROR_GUIDES = {
+    "file_selector_requires_documents_scope":
+        "前回はfiles指定とscopeが両立しなかった。scope=documentsに絞るか、filesを外す。",
+    "filename_must_be_basename":
+        "前回のファイル名は目録で一意に特定できなかった。目録ID（catalogue_id）で1件を指定する。",
+    "terms_exceed_total_length":
+        "前回の検索語は合計160字を超えた。短い語幹にし、語数を減らす。",
+    "term_requires_letter_or_digit":
+        "前回の検索語に記号だけの語があった。文字か数字を含む語にする。",
+    "catalogue_alias_not_available":
+        "前回の目録IDは提示されていなかった。提示済み目録IDか検索語を使う。",
+    "catalogue_alias_filename_conflict":
+        "前回は目録IDとファイル名が食い違った。どちらか一方だけを指定する。",
+    "terms_requires_nonempty_search_terms":
+        "前回は検索語が空だった。termsに語を入れるか、linesで1資料を読む。",
+    "compare_requires_documents_and_two_terms":
+        "前回のcompareは条件不足だった。documentsで異なる2語以上にするか、termsにする。",
+    "lines_requires_one_document":
+        "前回のlinesは資料指定が不足していた。documentsで目録IDか資料名を1件指定する。",
+    "lines_requires_empty_terms":
+        "前回はlinesと検索語が混ざった。linesならterms=[]、検索ならlinesを省略する。",
+    "lines_requires_ordered_range_of_at_most_12":
+        "前回の行範囲が不正だった。開始<=終了で12行以内にする。",
+    "range_requires_lines_mode":
+        "前回は行範囲と方式が食い違った。lines方式にするか、行範囲を省略する。",
+    "terms_and_range_require_single_mode":
+        "前回は検索語と行範囲が混ざった。どちらか一方の方式にする。",
+}
+
+
+def search_error_guide(search_error):
+    if not isinstance(search_error, dict):
+        return ""
+    guide = SEARCH_ERROR_GUIDES.get(search_error.get("cause"))
+    if not guide:
+        return "前回の検索計画は形式で受理されなかった。条件を変えて再送する。同じ計画を繰り返さない。"
+    return guide + "同じ計画をそのまま再送しない。"
 
 
 def citation_feedback_guide(code):
