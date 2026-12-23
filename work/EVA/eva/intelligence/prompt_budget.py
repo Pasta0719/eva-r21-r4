@@ -96,7 +96,7 @@ def pack(req, render, factor=None, *, retain_optional=False):
             if isinstance(data.get(child),list):
                 valid=packet_ids(data).get(parent,set())
                 rows=data[child]
-                data[child]=[r for r in rows if r[ref].split(".",1)[0] in valid]
+                data[child]=[r for r in rows if isinstance(r,dict) and isinstance(r.get(ref),str) and r[ref].split(".",1)[0] in valid]
                 removed["packet."+child]=removed.get("packet."+child,0)+len(rows)-len(data[child])
 
     def wire():

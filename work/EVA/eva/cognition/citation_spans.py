@@ -69,13 +69,24 @@ def resolve(token, registry, offered, current):
 
 
 def selections(value):
-    """Bounded ordered list. No extraction from prose, normalization or fallback."""
-    tokens = tuple(part.strip() for part in value.split(","))
-    if len(tokens) == 1:
-        return tokens
-    if len(tokens) > MAX_PRIMARY_SPANS or any(not token for token in tokens) or len(set(tokens)) != len(tokens):
-        raise CitationError("invalid_citation_span_list")
-    return tokens
+    """Bounded ordered list.
+
+    Separator and duplication differences are form only: Japanese and
+    full-width commas, surrounding brackets, empty parts, and repeated
+    IDs describe the same selection as the canonical comma list.  The
+    primary (first) span is never changed; extras beyond the bound are
+    dropped from the tail, never promoted.
+    """
+    text = value.strip().strip("[]【】")
+    parts = re.split(r"[,、，\s]+", text)
+    tokens = []
+    for part in parts:
+        token = part.strip().strip("[]【】")
+        if token and token not in tokens:
+            tokens.append(token)
+    if not tokens:
+        return ("",)
+    return tuple(tokens[:MAX_PRIMARY_SPANS])
 
 
 def bind_primary(tokens, bind_one):

@@ -79,7 +79,14 @@ def request(store, row, task, missing, *, protected=False):
     identifier = digest([row["id"], task, cited, "protected_training/1"] if protected
                         else [row["id"], task, cited])
     key = REQUEST + ":" + identifier
-    if not store.get("operational", key):
+    existing = store.get("operational", key)
+    if existing and existing.get("supply_state") == "held" and not protected:
+        # Acceptance may have widened since the request was held; the
+        # request identity stays, the held state is re-judged.
+        if criterion_acceptance(task)["status"] == "criterion_triple_authorized":
+            store.put("operational", key, {k: v for k, v in existing.items()
+                        if k not in {"supply_state", "held_reason", "held_at"}})
+    if not existing:
         acceptance = criterion_acceptance(task)
         held = {}
         # Protected training supply is not triple-gated: it serves the
@@ -222,7 +229,7 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
         raise ValueError("evaluation_request_unbound")
     if store.get("operational", "daily-evaluation-authority", {}).get("signer") != signer:
         raise ValueError("evaluation_signer_unconfigured")
-    if value["research_sources"] != wants["sources"] or not all(source(store, ref) for ref in wants["sources"]):
+    if sorted(value["research_sources"]) != sorted(wants["sources"]) or not all(source(store, ref) for ref in wants["sources"]):
         raise ValueError("evaluation_research_provenance")
     expiry = datetime.fromisoformat(value["expires"])
     if expiry.tzinfo is None or expiry <= datetime.fromtimestamp(time.time() if at is None else at, timezone.utc):
