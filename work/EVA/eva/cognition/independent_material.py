@@ -110,6 +110,10 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
         if is_general(task["criterion"]):
             _criterion, _source, _target = general_triple(task["criterion"])
             task = {**task, "input_type": _source, "output_type": _target}
+        from .criterion_research import is_research, research_triple
+        if is_research(task["criterion"]):
+            _criterion, _source, _target = research_triple(task["criterion"])
+            task = {**task, "input_type": _source, "output_type": _target}
     if not cited and not anchor:
         return None
     if any(not source(store, item) for item in cited):
@@ -203,6 +207,71 @@ def hold_expired(app, *, at=None):
             held += hold_request(store, wants, "independent_material_wait_limit_exceeded",
                                  at=moment)
     return held
+
+
+def rejudge_held(store):
+    """Re-judge held requests against current acceptance, every cycle.
+
+    Acceptance widens over time (new evaluation families); a request
+    held as outside the approved references must not stay held until
+    the learner happens to re-propose the identical task.  Only the
+    outside-references hold is cleared here: an authorization-missing
+    hold is the deployed policy's state and clears when supply can
+    actually draft/issue (its stale notice is withdrawn then).
+    """
+    from . import session
+    rows = store.db.execute("""SELECT id,body FROM operational
+        WHERE json_extract(body,'$.kind')=?
+        AND json_extract(body,'$.status')='pending_independent_material'
+        AND json_extract(body,'$.supply_state')='held'
+        AND json_extract(body,'$.held_reason')=
+            'criterion_triple_outside_approved_references'
+        ORDER BY json_extract(body,'$.at') LIMIT 48""", (REQUEST,)).fetchall()
+    cleared = 0
+    for key, body in rows:
+        wants = json.loads(body)
+        task = wants.get("task") or {}
+        acceptance = criterion_acceptance(task)
+        if acceptance["status"] != "criterion_triple_authorized":
+            continue
+        updated_task = task
+        if acceptance.get("canonical_criterion"):
+            updated_task = {**task,
+                "criterion": acceptance["canonical_criterion"],
+                "criterion_original": task.get("criterion_original",
+                                               task.get("criterion")),
+                "paraphrase_mapped_from": acceptance.get("mapped_from"),
+                "paraphrase_mapper": acceptance.get("mapper")}
+            from .criterion_general import general_triple, is_general
+            from .criterion_research import is_research, research_triple
+            for is_family, triple_of in ((is_general, general_triple),
+                                         (is_research, research_triple)):
+                if is_family(updated_task["criterion"]):
+                    _c, _src, _dst = triple_of(updated_task["criterion"])
+                    updated_task = {**updated_task, "input_type": _src,
+                                    "output_type": _dst}
+        with store.transaction():
+            if store.get("operational", key) != wants:
+                continue
+            store.put("operational", key, {
+                k: v for k, v in {**wants, "task": updated_task}.items()
+                if k not in {"supply_state", "held_reason", "held_at",
+                             "supply_rejection"}})
+            current = store.get("operational", wants.get("session") or "", {})
+            if current.get("independent_request") == wants["id"]:
+                current = session.record(
+                    store, current, "learning_task_acceptance",
+                    status=acceptance["status"], acceptance=acceptance)
+                if (current.get("state") == "waiting"
+                        and current.get("reason") == HELD_REASON):
+                    current = session.save(store, current, state="waiting",
+                                           reason=PENDING_REASON,
+                                           learning_task_acceptance=acceptance)
+                else:
+                    current = session.save(
+                        store, current, learning_task_acceptance=acceptance)
+            cleared += 1
+    return cleared
 
 
 def request_page(store, kind, cursor):
@@ -496,6 +565,12 @@ class Inbox:
         wants = app.store.get("operational", REQUEST + ":" + stem, {})
         if not wants or wants.get("identity") != notice["identity"]:
             raise ValueError("supply_notice_unbound")
+        if (notice["reason"] == "criterion_triple_outside_approved_references"
+                and criterion_acceptance(wants.get("task") or {})["status"]
+                == "criterion_triple_authorized"):
+            # Stale notice from before acceptance widened; re-holding on
+            # every restart would seal a now-supplyable request forever.
+            return
         hold_request(app.store, wants, notice["reason"],
                      rejection={"reason": notice["reason"], "at": notice.get("at")})
 

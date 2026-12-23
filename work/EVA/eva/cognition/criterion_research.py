@@ -70,15 +70,18 @@ def research_from_wording(criterion, operation, source, target):
     considered together, because EVA often puts the extraction act in the
     operation and a compressed label in the criterion (or vice versa).
     """
-    if target not in ("text", "texts") or source not in ("text", "texts"):
-        return None, "unmapped"
+    # Declared types are form, not meaning: a research act stated with
+    # numeric or missing types is still extraction/comparison over
+    # documents, evaluated in the family's text form.
+    if source not in ("text", "texts"):
+        source = "texts"
+    if target not in ("text", "texts"):
+        target = "texts"
     texts = [t for t in (criterion, operation)
              if isinstance(t, str) and t.strip()]
     if not texts:
         return None, "unmapped"
     joined = " ".join(texts)
-    if len(joined) > 600:
-        return None, "unmapped"
     # Exact canonical wording always maps.
     for kind, canonical in (("compare", COMPARE_CRITERION),
                             ("extract", EXTRACT_CRITERION)):

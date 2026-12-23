@@ -1067,7 +1067,17 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         # Definitive non-acceptance is recorded back to the
                         # learner, signed, so it holds instead of waiting.
                         publish_supply_notice(inbox, private, row, reason)
-                    elif draft_dir is not None and generated_domains:
+                    else:
+                        # Supplyable now (draft, waiting material, or wire
+                        # state): withdraw any stale held notice so the
+                        # learner is not re-held on every restart.
+                        try:
+                            (inbox / (ident + ".supply.json")).unlink()
+                        except OSError:
+                            pass
+                    if not (reason == OUTSIDE_TRIPLE or reason.startswith(
+                            "supply_authorization_missing_")) \
+                            and draft_dir is not None and generated_domains:
                         drafted = generated_draft(
                             row, generated_domains,
                             requests.parent / "evaluation-exposure.json", draft_dir)

@@ -137,8 +137,6 @@ def general_from_wording(criterion, operation, source, target):
     if not texts:
         return None, "unmapped"
     joined = " ".join(texts)
-    if len(joined) > 1200:
-        return None, "unmapped"
     # An explicitly stated evaluation plan is how a new kind of task
     # declares its check; it is honoured for any family.
     plan = _PLAN.search(joined)
@@ -157,9 +155,7 @@ def general_from_wording(criterion, operation, source, target):
         return None, "unmapped"
     # Universal fallback: decompose the output into cited fact lines.
     # Any analysis, report, description or investigation over material
-    # can be checked this way; refusing it for its form would break the
-    # principle.  Only a task with no text side at all stays unmapped
-    # here (calculation/spec families cover those).
-    if source in ("text", "texts") or target in ("text", "texts"):
-        return general_reference_id("claims"), "claims"
-    return None, "unmapped"
+    # can be checked this way; refusing it for its form (including the
+    # declared types) would break the principle.  Taste-only wording
+    # above is the only refusal.
+    return general_reference_id("claims"), "claims"

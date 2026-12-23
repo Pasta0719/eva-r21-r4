@@ -266,8 +266,10 @@ def make_request(store, key, criterion="絶対値"):
 
 
 def test_outside_triple_request_is_held_not_waiting(tmp_path):
+    # Taste-only wording is the only outside-references hold left;
+    # non-taste wording maps to general evaluation instead.
     store, key = learner_store(tmp_path)
-    ident = make_request(store, key, criterion="未知の操作")
+    ident = make_request(store, key, criterion="論述の質")
     wants = store.get("operational", REQUEST + ":" + ident)
     assert wants["status"] == "pending_independent_material"  # late supply can revive
     assert wants["supply_state"] == "held"
@@ -336,7 +338,7 @@ def test_supply_notice_holds_and_bad_signature_is_refused(tmp_path):
     notice = {"format": independent_material.SUPPLY_NOTICE_FORMAT,
               "request": ident, "identity": store.identity()["id"],
               "state": "held",
-              "reason": "criterion_triple_outside_approved_references",
+              "reason": "supply_authorization_missing_general",
               "at": datetime.now(timezone.utc).isoformat()}
     app = SimpleNamespace(store=store)
     forged = canonical({"notice": notice, "signature": "0" * 128}).encode()

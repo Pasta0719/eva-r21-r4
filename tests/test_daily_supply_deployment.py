@@ -164,8 +164,8 @@ def test_supply_reason_is_policy_aware(tmp_path):
     policy = json.loads((root / "issuer/policy-standing.json").read_text())
     assert supply_reason(row, policies=[policy]) == "no_approved_match"
     # Unimplemented triple: outside regardless of policy.
-    unknown = row_for(criterion="未知の意味")
-    unknown["task"]["operation"] = "未知の操作"
+    unknown = row_for(criterion="論述の質")
+    unknown["task"]["operation"] = "良い文章を書く"
     assert supply_reason(unknown, policies=[policy]) == OUTSIDE_TRIPLE
 
 

@@ -121,7 +121,7 @@ def test_supply_reason_distinguishes_composition_authorization():
     assert supply_reason(row, policies=[_policy()]) == "no_approved_match"
     assert supply_reason(row, policies=[_policy(composition=None)]) == \
         "supply_authorization_missing_references"
-    outside = _row("未知の操作", "num", "num")
+    outside = _row("論述の質", "text", "text")  # taste-only: the only outside hold
     assert supply_reason(outside, policies=[_policy()]) == OUTSIDE_TRIPLE
 
 
@@ -187,8 +187,9 @@ def test_learner_feedback_mirrors_grammar():
             "criterion_triple_authorized", criterion
     task = dict(criterion="絶対値の二乗", input_type="num",
                 output_type="num")
+    # Non-taste wording outside the catalogue maps to general evaluation.
     assert session_prompt.criterion_acceptance(task)["status"] == \
-        "criterion_triple_outside_approved_references"
+        "criterion_triple_authorized"
     assert "→" in session_prompt.PREPARE_LEARNING_GUIDE
     assert "64種" in session_prompt.SUPPLY_GUIDE
 
