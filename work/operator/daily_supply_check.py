@@ -166,10 +166,13 @@ def check_supply(root, profile=None, *, strict_references=False):
     if profile is not None:
         profile = Path(profile)
         requests = profile / "evaluation-requests.json"
+        pending = 0
         if requests.exists():
             try:
                 rows = json.loads(
                     requests.read_text(encoding="utf8")).get("requests", [])
+                pending = sum(1 for row in rows
+                              if row.get("status") == "pending_independent_material")
                 info("profile requests", str([
                     (row.get("id", "")[:8], row.get("status"),
                      row.get("supply_state"), row.get("held_reason"))
@@ -183,10 +186,25 @@ def check_supply(root, profile=None, *, strict_references=False):
         if exposure.exists():
             try:
                 data = json.loads(exposure.read_text(encoding="utf8"))
-                info("exposure", f"{data.get('format', data.get('status'))} "
-                                 f"calls={data.get('calls')}")
+                if data.get("status") == "incomplete" and pending:
+                    # Incomplete exposure blocks every generated draft;
+                    # passing the check here hid the actual gate.
+                    report(False, "exposure complete",
+                           f"reason={data.get('reason')} pending={pending}")
+                elif data.get("status") == "incomplete":
+                    info("exposure incomplete (no pending requests)",
+                         f"reason={data.get('reason')}")
+                else:
+                    info("exposure", f"{data.get('format', data.get('status'))} "
+                                     f"calls={data.get('calls')} "
+                                     f"epoch={data.get('epoch')}")
             except (OSError, ValueError):
                 report(False, "profile evaluation-exposure.json parses")
+        elif pending:
+            report(False, "exposure complete",
+                   f"evaluation-exposure.json missing pending={pending}")
+        else:
+            info("no evaluation-exposure.json yet (no pending requests)")
         status = profile / "daily-status.json"
         if status.exists():
             try:
@@ -196,6 +214,9 @@ def check_supply(root, profile=None, *, strict_references=False):
                                   f"inbox_enabled={evaluation.get('inbox_enabled')}")
             except (OSError, ValueError):
                 report(False, "profile daily-status.json parses")
+    if profile is None:
+        info("profile not given",
+             "request/exposure state NOT checked; pass --profile")
     lines.append("RESULT: " + ("FAIL " + ", ".join(failures) if failures
                                else "all static checks passed"))
     return not failures, lines

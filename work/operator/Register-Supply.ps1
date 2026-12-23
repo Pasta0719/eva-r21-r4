@@ -37,6 +37,11 @@ Register-ScheduledTask -TaskName $TaskName -Action $action `
     -Trigger $trigger -Settings $settings -Force | Out-Null
 Write-Output "Registered $TaskName (profile=$Profile root=$Root)."
 if ($Start) {
+    # Replace any running instance: an old process keeps old code and the
+    # old profile/root, and the single-instance lock would refuse the new
+    # one, so re-registering alone never took effect.
+    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch { }
+    Start-Sleep -Seconds 2
     Start-ScheduledTask -TaskName $TaskName
     Write-Output "Started $TaskName. Check with Status-Supply.ps1."
 }

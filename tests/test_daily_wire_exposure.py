@@ -9,8 +9,12 @@ from eva.cognition import daily_wire_exposure as exposure
 
 def test_no_empty_legacy_inventory_and_cold_resume(tmp_path):
     path = tmp_path / "wire.db"
-    assert exposure.WireExposure(path, "id").snapshot([], set()) is None
-    assert not path.exists()
+    # An existing profile starts an exposure epoch instead of never
+    # recording; no snapshot exists until the first captured call.
+    legacy = exposure.WireExposure(path, "id")
+    assert legacy.snapshot([], set()) is None
+    assert legacy.status_reason() == "wire_no_calls_in_epoch"
+    legacy.close(); path.unlink()
     wire = exposure.WireExposure(path, "id", fresh=True)
     assert wire.snapshot([], set()) is None
     asyncio.run(wire.before_request(httpx.Request("POST", "http://local",
@@ -27,7 +31,7 @@ def test_no_empty_legacy_inventory_and_cold_resume(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["attachment", "capacity", "malformed"])
-def test_capture_gaps_cannot_be_cleared_by_more_work(tmp_path, monkeypatch, case):
+def test_capture_gaps_roll_epoch_with_gap_on_record(tmp_path, monkeypatch, case):
     path = tmp_path / "wire.db"
     wire = exposure.WireExposure(path, "id", fresh=True)
     if case == "attachment":
@@ -40,10 +44,15 @@ def test_capture_gaps_cannot_be_cleared_by_more_work(tmp_path, monkeypatch, case
     asyncio.run(wire.before_request(httpx.Request("POST", "http://local", **data)))
     wire.close()
     new = exposure.WireExposure(path, "id")
+    # The gap stays on record and closes the epoch; the next captured
+    # request opens a new epoch instead of sealing supply forever.
+    assert new.snapshot([], set()) is None
+    assert new.status_reason().startswith("wire_capture_gap:")
+    monkeypatch.setattr(exposure, "MAX_TOKENS", 6000)
     asyncio.run(new.before_request(httpx.Request("POST", "http://local", json={"input": "new"})))
-    with pytest.raises(ValueError, match="inventory_incomplete"):
-        new.rejects(["new"])
+    snap = new.snapshot([], set())
+    assert snap["epoch"] == 2 and snap["gap_reason"]
+    assert new.rejects(["new"])
     new.close()
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT calls, incomplete FROM coverage").fetchone() == (0, 1)
-        assert not db.execute("SELECT id FROM tokens").fetchall()
+        assert db.execute("SELECT calls, incomplete, epoch FROM coverage").fetchone() == (1, 0, 2)

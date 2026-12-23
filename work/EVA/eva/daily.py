@@ -407,19 +407,24 @@ class Daily:
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             if self.inbox is not None or self.protected_training is not None:
                 exposure = None
+                exposure_reason = "wire_unavailable"
                 if self.wire is not None and requests:
                     try:
-                        exposure = self.wire.typed_snapshot(requests, visible_examples(app.store))
-                    except (ValueError, sqlite3.Error):
-                        pass
+                        seen = visible_examples(app.store)
+                        exposure = self.wire.typed_snapshot(requests, seen)
+                        exposure_reason = self.wire.status_reason(requests, seen)
+                    except (ValueError, sqlite3.Error) as exc:
+                        exposure_reason = type(exc).__name__
                 if exposure is None and requests:
-                    # Draft generation needs a complete exposure snapshot;
-                    # record why it is unavailable instead of stalling
-                    # silently with requests held for no visible reason.
-                    app.store.put("operational", "daily-evaluation-ingress",
+                    # Record the specific reason under its own key so it
+                    # does not overwrite inbox ingestion failures.
+                    app.store.put("operational", "daily-evaluation-exposure",
                                   {"at": now(), "status": "unavailable",
-                                   "reason": "evaluation_exposure_incomplete"})
-                publish(self.directory / "evaluation-exposure.json", exposure or {"status": "incomplete"})
+                                   "reason": "evaluation_exposure_incomplete:"
+                                             + str(exposure_reason)})
+                publish(self.directory / "evaluation-exposure.json",
+                        exposure or {"status": "incomplete",
+                                     "reason": exposure_reason})
             if requests:
                 publish(self.directory / "evaluation-requests.json", {"format": "eva-evaluation-requests/1",
                     "requests": requests})
