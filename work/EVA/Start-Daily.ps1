@@ -2,6 +2,11 @@
 # Crossref, Wikipedia, arXiv and general Web search (Wiby frontend).
 # -PublicProvider narrows that set; -WebFrontend overrides the search page.
 # Queries are derived from public material only, never from dialogue.
+# -EvaluationRoot C:\EVA-Eval derives the evaluation inbox and signer from
+# the provisioned evaluator root (inbox + public\issuer.pub.hex).
+# -SelfRewriteRoot C:\EVA-SelfRewrite runs the self-rewrite pre-start
+# verification (health check, automatic generation rollback if the tree
+# does not boot) before EVA starts; a still-unhealthy tree refuses to start.
 [CmdletBinding()]
 param(
     [string]$Profile = "",
@@ -15,7 +20,9 @@ param(
     [string]$ProtectedTrainingInbox = "",
     [string]$EvaluationSigner = "",
     [string]$ProtectedVerdictInbox = "",
-    [string]$ProtectedVerdictSigner = ""
+    [string]$ProtectedVerdictSigner = "",
+    [string]$EvaluationRoot = "",
+    [string]$SelfRewriteRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,6 +49,30 @@ if ($MetaApproval -or $MetaSigner) {
     if (-not $MetaApproval -or -not $MetaSigner) { throw "Provide MetaApproval and MetaSigner together." }
     $arguments += @("--meta-approval", [IO.Path]::GetFullPath($MetaApproval), "--meta-signer", $MetaSigner)
 }
+if ($EvaluationRoot) {
+    if ($ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
+    $derivedInbox = Join-Path $EvaluationRoot "inbox"
+    $signerFile = Join-Path $EvaluationRoot "public\issuer.pub.hex"
+    if (-not (Test-Path -LiteralPath $derivedInbox -PathType Container)) {
+        throw "Evaluation inbox missing: $derivedInbox. Provision the evaluator root first."
+    }
+    if (-not (Test-Path -LiteralPath $signerFile -PathType Leaf)) {
+        throw "Issuer public key missing: $signerFile. Provision the evaluator root first."
+    }
+    $derivedSigner = (Get-Content -LiteralPath $signerFile -Raw).Trim()
+    if ($derivedSigner -notmatch '^[0-9a-f]{64}$') {
+        throw "Issuer public key file is not 64 lower-case hex digits."
+    }
+    if ($EvaluationInbox -and
+            [IO.Path]::GetFullPath($EvaluationInbox) -ne [IO.Path]::GetFullPath($derivedInbox)) {
+        throw "EvaluationInbox disagrees with EvaluationRoot."
+    }
+    if ($EvaluationSigner -and $EvaluationSigner -ne $derivedSigner) {
+        throw "EvaluationSigner disagrees with EvaluationRoot."
+    }
+    $EvaluationInbox = $derivedInbox
+    $EvaluationSigner = $derivedSigner
+}
 if ($EvaluationInbox -and $ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
 if ($ProtectedTrainingInbox) {
     if (-not $EvaluationSigner) { throw "Provide ProtectedTrainingInbox and EvaluationSigner together." }
@@ -58,6 +89,21 @@ if ($ProtectedVerdictInbox -or $ProtectedVerdictSigner) {
     }
     $arguments += @("--protected-verdict-inbox", [IO.Path]::GetFullPath($ProtectedVerdictInbox),
                     "--protected-verdict-signer", $ProtectedVerdictSigner)
+}
+if ($SelfRewriteRoot) {
+    # Pre-start verification: if an adopted self-rewrite broke startup,
+    # roll back generations until the tree is healthy; refuse to start
+    # on a still-unhealthy tree instead of crash-looping inside EVA.
+    $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+    $operator = Join-Path $repoRoot 'work\operator\self_rewrite_operator.py'
+    if (-not (Test-Path -LiteralPath $operator -PathType Leaf)) {
+        throw "Self-rewrite operator missing: $operator"
+    }
+    $env:PYTHONPATH = "$(Join-Path $repoRoot 'work\EVA');$(Join-Path $repoRoot 'work\operator')"
+    & $Python -B -X utf8 $operator --root $SelfRewriteRoot --profile $dailyRoot verify-startup
+    if ($LASTEXITCODE -ne 0) {
+        throw "Self-rewrite pre-start verification failed; EVA not started. Inspect with self_rewrite_operator.py verify-startup."
+    }
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {

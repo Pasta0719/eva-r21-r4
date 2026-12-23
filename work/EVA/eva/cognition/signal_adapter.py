@@ -672,10 +672,9 @@ def should_scan(state: dict, journal_entries_total: int, moment,
 def seed_for(candidate: dict) -> dict:
     """Seed compatible with session.new(). No origin_source_ids: signal
     evidence is EVA's own log, not a public source, and provenance must
-    not be fabricated. Consequence (by design): prepare_learning in a
-    signal session records learning_preparation but does not create an
-    independent-material request until stage 2 supplies a route for
-    experience-derived tasks."""
+    not be fabricated. prepare_learning in a signal session may create
+    an independent-material request anchored only by a hash of this
+    candidate (see independent_material.request signal_anchor)."""
     return {
         "table": SEED_TABLE,
         "record": candidate["id"],
@@ -820,7 +819,8 @@ SIGNAL_GUIDE = (
     "必須ではなく、出さないことも正常な成果として記録される。集計が誤検知だと"
     "判断する場合はsignal_reviewにfalse_positiveと申告できる（申告しない限り"
     "誤検知とは記録されない）。信号由来の対象は探索トラックであり、来歴を"
-    "捏造しないため独立資料要求や能力採用には直接接続しない。根拠が必要なら"
+    "捏造しない。操作の不足として切り出せるならprepare_learningで独立資料要求を"
+    "要求できる（受理は三つ組完全一致のみ、供給待ちに入る）。知識の不足なら"
     "recallで自分の記録・資料を引くこと。"
 )
 
@@ -838,7 +838,7 @@ def presentation(seed: dict) -> dict:
         "cluster_key": seed.get("cluster_key"),
         "candidate_id": seed.get("signal_candidate_id") or seed.get("record"),
         "provenance": "own_structured_logs_not_a_public_source",
-        "independent_material_request": "not_connected_exploration_only",
+        "independent_material_request": "available_via_prepare_learning",
         "choice": SIGNAL_GUIDE,
     }
 

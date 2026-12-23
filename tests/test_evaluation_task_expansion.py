@@ -89,11 +89,11 @@ def expected(ref, value):
 
 
 def test_expanded_families_are_diverse_and_within_policy_limit():
-    assert len(REFERENCES) == 51
-    assert len(set(REFERENCES.values())) == 51
+    assert len(REFERENCES) == 57
+    assert len(set(REFERENCES.values())) == 57
     assert set(session_prompt.AUTHORIZED_CRITERION_TRIPLES) == set(REFERENCES.values())
     # A standing-domain policy may name at most 64 meaning kinds.
-    assert len(domain_references({"references": list(REFERENCES)})) == 51
+    assert len(domain_references({"references": list(REFERENCES)})) == 57
     by_pair = Counter((source, target)
                       for _criterion, source, target in REFERENCES.values())
     # Every input family and several output families are represented,

@@ -31,8 +31,31 @@ class LocalUsage:
     def observe(self, raw, tokens, limit):
         if (self.disabled or type(raw) is not int or type(tokens) is not int
                 or not 384 <= raw or not 0 < tokens <= limit):
-            return
+            return False
         self.samples = [*self.samples[-11:], (raw, tokens)]
+        return True
+
+    def restore(self, samples, disabled, limit):
+        """Restore persisted samples, re-validating each one as observe() does.
+
+        Persisted values are never trusted as-is: malformed or out-of-range
+        entries are dropped, and factor() conditions are unchanged, so a
+        restored profile still needs two comparable samples to engage.
+        """
+        restored = []
+        if isinstance(samples, list):
+            for entry in samples[-12:]:
+                if (isinstance(entry, (list, tuple)) and len(entry) == 2
+                        and type(entry[0]) is int and type(entry[1]) is int
+                        and 384 <= entry[0] and 0 < entry[1] <= limit):
+                    restored.append((entry[0], entry[1]))
+        self.samples = restored
+        self.disabled = bool(disabled)
+        return self
+
+    def snapshot(self):
+        return {"samples": [list(pair) for pair in self.samples],
+                "disabled": bool(self.disabled)}
 
     def factor(self, raw):
         if (self.disabled or len(self.samples) < 2

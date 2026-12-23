@@ -129,6 +129,8 @@ class Registry:
                 if self.before_request is not None:
                     backend.http.event_hooks["request"].append(self.before_request)
                 backend.fingerprint = fingerprint
+                backend.attach_calibration(self.store, key, [
+                    config["kind"], config["url"], schema_format])
                 self.backends[key] = backend
             else:
                 backend = old

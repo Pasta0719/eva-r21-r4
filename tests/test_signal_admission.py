@@ -275,7 +275,7 @@ class Presentation(unittest.TestCase):
         self.assertEqual(view["provenance"],
                          "own_structured_logs_not_a_public_source")
         self.assertEqual(view["independent_material_request"],
-                         "not_connected_exploration_only")
+                         "available_via_prepare_learning")
         guide = view["choice"]
         for phrase in ("命令ではない", "人を助け、ともに歩む", "断る",
                        "必須ではなく", "false_positive", "探索トラック",

@@ -1,0 +1,223 @@
+"""Provision ordinary-route evaluation supply (issuer/reviewer keys, banks, policy).
+
+Repository version of the deployment proposal script.  Run once on the
+operator PC; re-running is idempotent and never overwrites an existing key,
+bank, or policy.  The one deliberate mutation is ``--sync-references``:
+when new semantic kinds have been implemented since provisioning, it
+expands an existing standing policy's ``references`` to every implemented
+kind, leaving the banks (and every other field) untouched, after backing
+the previous policy up beside it.  Widening the approval scope is that
+explicit operator action only -- supply/check merely report the drift.
+
+The evaluator root must live outside the repository and outside the EVA
+profile (and neither may live inside the root): issuer/reviewer private
+keys and bank seeds must not sit where EVA reads its own files or where a
+git commit could pick them up.  Private keys are written only under the
+root and are never printed.
+"""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+from eva.kernel import canonical, digest
+from daily_evaluation_supply import (
+    paths_overlap, reference_drift, validate_standing_policy)
+from daily_material_author import REFERENCES
+
+SPLITS = ("training", "holdout", "replay")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DIRS = ("inbox", "issuer", "issuer/pool", "issuer/records",
+        "reviewer", "reviewer/drafts", "reviewer/reviewed", "public", "tools")
+
+
+def write_new(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
+def write_atomic(path, data):
+    temporary = path.with_suffix(path.suffix + ".pending")
+    temporary.write_bytes(data)
+    temporary.replace(path)
+
+
+def ensure_key(path):
+    if path.exists():
+        if path.is_symlink():
+            raise SystemExit(f"refusing symlinked key file: {path}")
+        key = load_pem_private_key(path.read_bytes(), password=None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise SystemExit(f"not an Ed25519 private key: {path}")
+        return key, False
+    key = Ed25519PrivateKey.generate()
+    write_new(path, key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    return key, True
+
+
+def _create_policy(root, references):
+    banks = {}
+    for split in SPLITS:
+        bank = {"split": split, "seed": os.urandom(32).hex(),
+                "origin": f"generated-bank-{split}-v1"}
+        bank_path = root / "issuer" / "records" / (split + ".json")
+        if bank_path.exists():
+            raise SystemExit(
+                f"bank exists but policy does not; inspect manually: {bank_path}")
+        write_new(bank_path, canonical(bank).encode())
+        banks[split] = {"file": split + ".json", "sha256": digest(bank)}
+    return {
+        "format": "eva-generated-domain/1",
+        "references": references,
+        "context": "typed evidence",
+        "metric": "existing-protected-lab/1",
+        "generation": "bounded-disjoint/1",
+        "scope": "standing-domain/1",
+        "exposure_inventory": "stopped-wire/1",
+        "basis": "standing semantic scope approved by the owner; generated inputs, "
+                 "dual-implementation oracle, exposure screening, single use, "
+                 "separate reviewer signature required before issuance",
+        "banks": banks,
+    }
+
+
+def _sync_references(root, policy_path, policy):
+    """Expand references to all implemented kinds; banks stay untouched."""
+    target = sorted(REFERENCES)
+    if sorted(policy.get("references") or []) == target:
+        return policy, False, None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    backup = policy_path.with_name(
+        policy_path.name + f".bak-{stamp}")
+    suffix = 1
+    while backup.exists():
+        suffix += 1
+        backup = policy_path.with_name(
+            policy_path.name + f".bak-{stamp}-{suffix}")
+    write_new(backup, policy_path.read_bytes())
+    synced = {**policy, "references": target}
+    problems = validate_standing_policy(synced, root / "issuer" / "records")
+    if problems:
+        raise SystemExit(
+            "synced policy would be invalid: " + ", ".join(problems))
+    write_atomic(policy_path, canonical(synced).encode())
+    return synced, True, backup
+
+
+def provision(root, *, references=None, sync_references=False,
+              profile=None, repo_root=None):
+    """Create/fill the evaluator layout under ``root``; returns a report dict
+    containing public keys and counts only, never secret values."""
+    root = Path(root).resolve()
+    repo = Path(repo_root).resolve() if repo_root else REPO_ROOT
+    if paths_overlap(root, repo):
+        raise SystemExit(
+            "evaluator root must be outside the repository "
+            f"(root={root}, repo={repo})")
+    if profile is not None and paths_overlap(root, Path(profile).resolve()):
+        raise SystemExit(
+            "evaluator root must be outside the EVA profile "
+            f"(root={root}, profile={Path(profile).resolve()})")
+    if references is not None and sync_references:
+        raise SystemExit(
+            "--references and --sync-references are mutually exclusive")
+    if references is not None:
+        unknown = [ref for ref in references if ref not in REFERENCES]
+        if unknown or not references:
+            raise SystemExit(f"unknown references: {unknown}")
+    for name in DIRS:
+        (root / name).mkdir(parents=True, exist_ok=True)
+
+    issuer, issuer_new = ensure_key(root / "issuer" / "issuer.pem")
+    reviewer, reviewer_new = ensure_key(root / "reviewer" / "reviewer.pem")
+    issuer_pub = issuer.public_key().public_bytes_raw().hex()
+    reviewer_pub = reviewer.public_key().public_bytes_raw().hex()
+    if issuer_pub == reviewer_pub:
+        raise SystemExit(
+            "issuer and reviewer keys must differ; remove one and re-run")
+    for name, value in (("issuer.pub.hex", issuer_pub),
+                        ("reviewer.pub.hex", reviewer_pub)):
+        write_atomic(root / "public" / name, (value + "\n").encode())
+
+    catalogue = root / "issuer" / "pool" / "catalogue.json"
+    if not catalogue.exists():
+        write_new(catalogue, canonical({"approved_files": {}}).encode())
+
+    policy_path = root / "issuer" / "policy-standing.json"
+    policy_created = policy_synced = False
+    backup = None
+    if policy_path.exists():
+        try:
+            policy = json.loads(policy_path.read_text(encoding="utf8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(
+                f"existing policy unreadable ({type(exc).__name__}); "
+                f"inspect manually: {policy_path}") from None
+        problems = validate_standing_policy(
+            policy, root / "issuer" / "records")
+        if problems:
+            raise SystemExit(
+                "existing policy invalid (" + ", ".join(problems) +
+                f"); left unchanged: {policy_path}")
+        if sync_references:
+            policy, policy_synced, backup = _sync_references(
+                root, policy_path, policy)
+    else:
+        policy = _create_policy(
+            root, list(references) if references else sorted(REFERENCES))
+        problems = validate_standing_policy(
+            policy, root / "issuer" / "records")
+        if problems:  # created banks are already on disk; never write a bad policy
+            raise SystemExit(
+                "created policy invalid: " + ", ".join(problems))
+        write_new(policy_path, canonical(policy).encode())
+        policy_created = True
+
+    return {
+        "root": str(root),
+        "issuer_public_key": issuer_pub,
+        "issuer_key_created": issuer_new,
+        "reviewer_public_key": reviewer_pub,
+        "reviewer_key_created": reviewer_new,
+        "authorized_references": list(policy.get("references") or []),
+        "missing_references": reference_drift(policy),
+        "policy_created": policy_created,
+        "policy_synced": policy_synced,
+        "policy_backup": str(backup) if backup else None,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True,
+                        help="evaluator root, e.g. C:\\EVA-Eval "
+                             "(outside profile and repo)")
+    parser.add_argument("--profile", type=Path,
+                        help="EVA profile dir; root must not overlap it")
+    parser.add_argument("--references", default="",
+                        help="comma-separated meaning kinds to authorize "
+                             "on first provision; default: all implemented")
+    parser.add_argument("--sync-references", action="store_true",
+                        help="expand an existing policy's references to all "
+                             "implemented kinds (banks unchanged, previous "
+                             "policy backed up beside it)")
+    args = parser.parse_args(argv)
+    references = ([item.strip() for item in args.references.split(",")
+                   if item.strip()] or None)
+    report = provision(args.root, references=references,
+                       sync_references=args.sync_references,
+                       profile=args.profile)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
