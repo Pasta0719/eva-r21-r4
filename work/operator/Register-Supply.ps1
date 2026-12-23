@@ -59,9 +59,13 @@ $argument = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Profile "{1}" -Root
     $startScript, $Profile, $Root, $Repo
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# Parallel, not the IgnoreNew default: a replacement start while the old
+# wrapper is still shutting down must not be silently discarded.  The
+# ledger lock and takeover protocol arbitrate between instances.
 $settings = New-ScheduledTaskSettingsSet -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+    -MultipleInstances Parallel `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $TaskName -Action $action `
     -Trigger $trigger -Settings $settings -Force | Out-Null

@@ -956,7 +956,10 @@ def generated_draft(row, domains, exposure_path, draft_dir):
             code = str(exc) if type(exc) is ValueError else ""
             return code if re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or "") \
                 else "generated_domain_unavailable:" + type(exc).__name__
-    return None
+    # No domain matched this request (operation/sources/anchor shape or
+    # canonical re-derivation).  Name it instead of leaving the generic
+    # no_approved_match, which hid this gate entirely.
+    return "matching_reference_unavailable" if domains else None
 
 
 def publish_supply_notice(inbox, private, row, reason):
