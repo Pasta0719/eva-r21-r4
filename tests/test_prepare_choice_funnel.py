@@ -19,7 +19,8 @@ def plan(**kw):
 def test_path_filename_with_terms_reduces_to_basename():
     out = session_search.plan_for(plan(files=["docs/sub/a.md"]))
     assert out["files"] == ["a.md"]
-    assert "path_reduced_to_basename" in out["repairs"]
+    # Path form and basename form are the same condition/fingerprint.
+    assert out == session_search.plan_for(plan(files=["a.md"]))
 
 
 def test_windows_path_filename_with_terms_reduces():
@@ -33,16 +34,24 @@ def test_path_filename_uncatalogued_still_executes_with_terms():
     assert out["files"] == ["unknown.md"]
 
 
-def test_lines_path_without_catalogue_binding_still_refuses():
-    try:
-        session_search.plan_for(
-            {"search_plan": {"terms": [], "scope": "documents",
-                             "files": ["docs/a.md"], "mode": "lines",
-                             "lines": [1, 5]}})
-    except session_search.SearchPlanError as error:
-        assert error.details["cause"] == "filename_must_be_basename"
-    else:
-        raise AssertionError("lines without unique binding must refuse")
+def test_lines_path_without_catalogue_executes_as_basename():
+    out = session_search.plan_for(
+        {"search_plan": {"terms": [], "scope": "documents",
+                         "files": ["docs/a.md"], "mode": "lines",
+                         "lines": [1, 5]}})
+    assert out["files"] == ["a.md"] and out["mode"] == "lines"
+
+
+def test_line_reference_and_traversal_forms():
+    out = session_search.plan_for(plan(files=["dir/file.py:10-20"]))
+    assert out["files"] == ["file.py"]
+    for bad in ("../user.txt", "study: results", "docs/"):
+        try:
+            session_search.plan_for(plan(files=[bad]))
+        except session_search.SearchPlanError as error:
+            assert error.details["cause"] == "filename_must_be_basename"
+        else:
+            raise AssertionError(f"{bad} must refuse")
 
 
 def test_wire_guide_states_basename_rule():
