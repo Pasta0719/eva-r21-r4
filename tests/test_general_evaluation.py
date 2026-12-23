@@ -163,7 +163,7 @@ def test_matching_requires_explicit_policy_general():
     assert matching_reference(_policy(general=None), legacy) is None
     assert supply_reason(legacy, policies=[_policy()]) == "no_approved_match"
     assert supply_reason(legacy, policies=[_policy(general=None)]) == \
-        OUTSIDE_TRIPLE
+        "supply_authorization_missing_general"
     # A canonical string the wording does not reproduce is not trusted.
     forged = _row("general/1:plan", operation,
                   criterion_original=criterion,

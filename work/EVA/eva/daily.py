@@ -220,8 +220,19 @@ class Daily:
                 "skills": len(store.genome()["inherited_skill_ids"]),
                 "activity": store.get("operational", "activity_dispatch", {}).get("decision"),
                 "backup": self.backup_status,
+                "backup_at": getattr(self, "backup_at", None),
                 "evaluation": {"inbox_enabled": self.inbox is not None,
                     "ingress": store.get("operational", "daily-evaluation-ingress", {})},
+                "self_rewrite_pending": sum(
+                    1 for key, row in store.rows("operational", 200)
+                    if key.startswith("self_rewrite_proposal:")
+                    and isinstance(row, dict)
+                    and row.get("status") in {"proposed",
+                        "pending_external_review", "ready_to_adopt"}),
+                "pc_approvals_pending": sum(
+                    1 for key, row in store.rows("operational", 200)
+                    if key.startswith("pc_operation_pending_approval:")
+                    and isinstance(row, dict) and row.get("status") == "pending"),
                 "backends": [{"kind": row["kind"], "status": row.get("status")} for _, row in
                              store.rows("intelligence_backends") if row.get("enabled")],
                 "public": {"enabled": bool(self.epoch), "status": latest.get("status") if self.epoch else "disabled",
@@ -274,6 +285,7 @@ class Daily:
             app.store.checkpoint()
             app.store.backup()
             self.backup_status = "saved"
+            self.backup_at = now()
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             self.backup_status = type(exc).__name__
 
@@ -394,7 +406,7 @@ class Daily:
                 exposure = None
                 if self.wire is not None and requests:
                     try:
-                        exposure = self.wire.snapshot(requests, visible_examples(app.store))
+                        exposure = self.wire.typed_snapshot(requests, visible_examples(app.store))
                     except (ValueError, sqlite3.Error):
                         pass
                 publish(self.directory / "evaluation-exposure.json", exposure or {"status": "incomplete"})

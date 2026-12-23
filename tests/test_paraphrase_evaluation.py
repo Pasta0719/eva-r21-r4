@@ -136,7 +136,7 @@ def test_matching_requires_explicit_policy_paraphrase():
     assert matching_reference(_policy(paraphrase=None), row) is None
     assert supply_reason(row, policies=[_policy()]) == "no_approved_match"
     assert supply_reason(row, policies=[_policy(paraphrase=None)]) == \
-        OUTSIDE_TRIPLE
+        "supply_authorization_missing_paraphrase"
     # Legacy row: criterion itself is free wording.
     legacy = _row("入力された数列の合計を求める", "nums", "num")
     assert matching_reference(_policy(), legacy) == "sum/1"

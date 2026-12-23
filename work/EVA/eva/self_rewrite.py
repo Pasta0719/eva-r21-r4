@@ -67,8 +67,8 @@ MAX_FILE_BYTES = 512_000
 _PROTECTED_COMPONENTS = frozenset({"kernel", "evaluator", "operator"})
 _PROTECTED_NAME_PARTS = (
     "protected", "evaluation", "evaluator", "approval", "auth",
-    "permission", "broker", "self_rewrite", "pc_operation",
-    "independent_material", "proposal_checks",
+    "permission", "broker", "self_rewrite",
+    "independent_material",
 )
 _PROTECTED_FILES = frozenset({"MASTER_SPEC.md"})
 
@@ -96,7 +96,7 @@ EFFECTS = (
 # UTF-8 byte estimate against an 8192 context, and a long guide here pushed
 # ordinary sessions over budget into the split recovery path.
 GUIDE = (
-    "自己書き換えも選択肢。self_rewrite_proposal(target=eva/相対パス,problem,"
+    "自己書き換えも選択肢。self_rewrite_proposal(target=cognition/session.py形式の相対パス,problem,"
     "expected_improvement,old_snippet=原文完全一致・一意,new_snippet,"
     "任意declared_symbols/effects)で提案可。"
     "直接反映されず、隔離テストと独立評価を通った場合だけ採用、世代へ戻せる。"
@@ -354,18 +354,20 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
     name = Path(target).name.lower()
     if any(part in name for part in _PROTECTED_NAME_PARTS):
         return "protected_area"
-    # Any file carrying the root principle is excluded as a whole (even
-    # whitespace-split), and planting the phrase by rewrite is refused too:
-    # the principle's locations are not EVA's to move or multiply.
+    # The root principle itself is immutable: a rewrite may not remove or
+    # alter an existing statement of it (even whitespace-split).  Merely
+    # touching a file that carries it, or stating it additionally, does
+    # not change the principle and is not refused for that alone.
     old_norm = _normalize_principle(old_content)
     new_norm = _normalize_principle(new_content)
     for phrase in PRINCIPLE_PHRASES:
-        if phrase in old_norm or phrase in new_norm:
+        if new_norm.count(phrase) < old_norm.count(phrase):
             return "principle_location"
     # Login / credential handling may not be introduced by a rewrite.
     old_lines = set(old_content.splitlines())
     new_lines = set(new_content.splitlines())
-    added = new_lines - old_lines
+    added = {line for line in new_lines - old_lines
+             if not line.strip().startswith("#")}
     if any(_CREDENTIAL_PATTERNS.search(line) for line in added):
         return "login_credential_excluded"
     # Non-interference (11.6): a rewrite may not newly import protected
@@ -1122,6 +1124,10 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
                 type(proposed[key]) is not list
                 or any(type(v) is not str for v in proposed[key])):
             return None
+    proposed = dict(proposed)
+    if isinstance(proposed.get("target"), str) \
+            and proposed["target"].startswith("eva/"):
+        proposed["target"] = proposed["target"][4:]
     gate = SelfRewriteGate(root or Path(__file__).resolve().parent)
     record = gate.propose(**proposed)
     key = PREFIX + record["id"]
@@ -1145,6 +1151,7 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     if before is None:
         with store.local_experience():
             store.put("operational", key, stored)
-    elif before != stored:
+    elif before.get("proposal_payload_sha256") != stored["proposal_payload_sha256"]:
         return None
+    # The same proposal from another session is the same proposal.
     return key

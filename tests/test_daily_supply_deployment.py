@@ -150,7 +150,7 @@ def test_supply_reason_is_policy_aware(tmp_path):
     row = row_for()
     # Implemented but not authorized by the deployed policy: held, not an
     # indefinite no_approved_match wait.
-    assert supply_reason(row, policies=[policy]) == OUTSIDE_TRIPLE
+    assert supply_reason(row, policies=[policy]) == "supply_authorization_missing_references"
     # Without configured policies the pool-only behaviour is unchanged.
     assert supply_reason(row) == "no_approved_match"
     # An approved-pool path takes precedence over the policy gap.

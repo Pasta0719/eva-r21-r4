@@ -120,7 +120,7 @@ def test_supply_reason_distinguishes_composition_authorization():
     row = _row("各要素の絶対値→数列の合計", "nums", "num")
     assert supply_reason(row, policies=[_policy()]) == "no_approved_match"
     assert supply_reason(row, policies=[_policy(composition=None)]) == \
-        OUTSIDE_TRIPLE
+        "supply_authorization_missing_references"
     outside = _row("未知の操作", "num", "num")
     assert supply_reason(outside, policies=[_policy()]) == OUTSIDE_TRIPLE
 

@@ -3,7 +3,7 @@
 # including reference-drift display).
 [CmdletBinding()]
 param(
-    [string]$Profile = 'C:\EVA-Test\profile-20261223b',
+    [string]$Profile = '',
     [string]$Root = 'C:\EVA-Eval',
     [string]$Repo = '',
     [string]$Python = '',
@@ -13,6 +13,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $Repo) { $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
+# Default matches Start-Daily.ps1's default profile; pass -Profile explicitly for any other profile.
+if (-not $Profile) { $Profile = Join-Path $Repo 'work\EVA\daily-profile' }
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($task) {
     $info = Get-ScheduledTaskInfo -TaskName $TaskName

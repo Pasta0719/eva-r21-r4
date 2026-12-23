@@ -617,7 +617,7 @@ class Evolution:
             if recipes and not ready():
                 return stop_unmeasured("unverified",attempts)
             work = [(proposal, None) for proposal in islice((p for p in candidates
-                    if digest(p["program"]) not in previously_rejected), 0, 4)]
+                    if digest(p["program"]) not in previously_rejected), 0, 6)]
             if trace_ordinary_search:
                 ordinary_search.append({"strategy": strategy, "attempts": attempts,
                                         "frontier": [digest(item["program"]) for item, _ in work]})
@@ -762,6 +762,10 @@ class Evolution:
                     accepted_typed = typed
                     break
                 candidate["status"] = "rejected"
+                candidate["rejection_reason"] = (
+                    "holdout_failed" if not result["passed"]
+                    else getattr(self, "_regression_reason", None)
+                    or "regression_failed")
                 with guarded_commit():
                     check_attempt_source()
                     self.store.put("evolution_candidates", key, candidate)
@@ -852,7 +856,9 @@ class Evolution:
                 **({"reason":"no_new_training_candidate"} if previously_rejected and not performed else {})}
 
     async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None):
+        self._regression_reason = None
         if self.store.identity()["principle"] != PRINCIPLE:
+            self._regression_reason = "principle_mismatch"
             return False
         for key in genome["inherited_skill_ids"]:
             if admitted is not None and not admitted():
@@ -863,16 +869,19 @@ class Evolution:
                 # No file reads or receipt resolution in the learner process.
                 cases = protected_rows.get(key) if protected_rows is not None else None
                 if cases is None:
+                    self._regression_reason = "protected_regression_unresolved:" + key
                     return False
                 inputs, expected = cases
             else:
                 inputs, expected = saved.get("regression_inputs"), saved.get("regression_outputs")
             if not inputs or not expected:
+                self._regression_reason = "regression_cases_missing:" + key
                 return False
             result, = await evaluate_worker([skills[key]], inputs, skills, self.lab.scratch,
                                             **worker_authority(source_check,admitted,transaction=self.store.transaction))
             if ((admitted is not None and not admitted())
                     or score(result.get("outputs", []), expected) < .99999):
+                self._regression_reason = "regression_mismatch:" + key
                 return False
         return True
 

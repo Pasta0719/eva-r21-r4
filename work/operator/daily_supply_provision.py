@@ -270,6 +270,11 @@ def main(argv=None):
                              "(unseen prose worlds; explicit scope "
                              "widening, banks unchanged, previous "
                              "policy backed up)")
+    parser.add_argument("--authorize-all", action="store_true",
+                        help="authorize every implemented evaluation kind "
+                             "(references, composition, paraphrase, spec, "
+                             "research and general) in one explicit action, "
+                             "so no grant is silently left behind")
     parser.add_argument("--sync-references", action="store_true",
                         help="expand an existing policy's references to all "
                              "implemented kinds (banks unchanged, previous "
@@ -278,11 +283,11 @@ def main(argv=None):
     references = ([item.strip() for item in args.references.split(",")
                    if item.strip()] or None)
     report = provision(args.root, references=references,
-                       sync_references=args.sync_references,
-                       authorize_paraphrase=args.authorize_paraphrase,
-                       authorize_spec=args.authorize_spec,
-                       authorize_research=args.authorize_research,
-                       authorize_general=args.authorize_general,
+                       sync_references=args.sync_references or args.authorize_all,
+                       authorize_paraphrase=args.authorize_paraphrase or args.authorize_all,
+                       authorize_spec=args.authorize_spec or args.authorize_all,
+                       authorize_research=args.authorize_research or args.authorize_all,
+                       authorize_general=args.authorize_general or args.authorize_all,
                        profile=args.profile)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

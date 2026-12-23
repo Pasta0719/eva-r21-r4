@@ -5,7 +5,7 @@
 # process), so a manual -Once check cannot race the resident process.
 [CmdletBinding()]
 param(
-    [string]$Profile = 'C:\EVA-Test\profile-20261223b',
+    [string]$Profile = '',
     [string]$Root = 'C:\EVA-Eval',
     [string]$Repo = '',
     [string]$Python = '',
@@ -14,6 +14,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $Repo) { $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
+# Default matches Start-Daily.ps1's default profile; pass -Profile explicitly for any other profile.
+if (-not $Profile) { $Profile = Join-Path $Repo 'work\EVA\daily-profile' }
 if (-not $Python) { $Python = Join-Path $Repo 'work\EVA\.venv\Scripts\python.exe' }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python 3.12 environment missing. Run work\EVA\Setup-Daily.ps1 first."

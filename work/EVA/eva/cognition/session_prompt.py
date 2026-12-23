@@ -104,7 +104,7 @@ SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給。自作不要。"
     "小操作64種と合成（→最大4段）、言い換え、仕様:式（例:spec/1:eq(mod(x,2),0)）も受理。"
     "抽出・照合・要約・推論・説明・計画・予測・選択など感性・好みで決まるもの以外はすべて受理"
-    "（plan/1:plan等で評価方法の宣言も可）。感性のみ理由付き保持、適合資料で再開可。"
+    "（plan/1:claims|infer|plan|predict|select|translate等で評価方法の宣言も可）。感性のみ理由付き保持、適合資料で再開可。"
     "知識不足はrecall/public、操作の不足はprepare_learning、保存のみならdefer。"
 )
 
@@ -482,9 +482,14 @@ def criterion_acceptance(task):
             "spec_mapping": spec_status,
             "research_mapping": research_status,
             "general_mapping": general_status,
-            "reason": "独立評価資料の供給は、感性・好みで決まる課題以外すべてを受理する。"
+            "reason": ("独立評価資料の供給は、感性・好みで決まる課題以外すべてを受理する。"
                       "この課題は感性・好みで決まるため対象外で、保持され理由が記録される。"
-                      "確かめられる部分に分けて提案し直せば再開できる。"}
+                      "確かめられる部分に分けて提案し直せば再開できる。"
+                      if general_status == "taste" else
+                      "この課題は今の写像では評価方法を決められなかったため保持され、"
+                      "理由が記録される。感性・好みで決まる課題ではない。"
+                      "plan/1:<family>で評価方法を宣言するか、確かめられる部分に"
+                      "分けて提案し直せば再開できる。")}
 
 
 def preview_budget_packet(packet, *, phase=None, action=None):

@@ -58,10 +58,19 @@ def check_draft(envelope, request):
         from daily_material_author import REFERENCES
         from eva.cognition.criterion_paraphrase import canonicalize_criterion
         triple = reference_triple(ref)
+        wording = ((paraphrase or {}).get("operation")
+                   if isinstance(paraphrase, dict)
+                   and paraphrase.get("mapped_from") == "operation"
+                   else (paraphrase or {}).get("original_criterion"))
         mapped, _status = canonicalize_criterion(
-            (paraphrase or {}).get("original_criterion"),
-            triple[1], triple[2], tuple(REFERENCES.values())) \
+            wording, triple[1], triple[2], tuple(REFERENCES.values())) \
             if isinstance(paraphrase, dict) else (None, "unmapped")
+        if mapped != triple[0] and isinstance(paraphrase, dict):
+            # Older envelopes may not carry mapped_from; try the operation
+            # wording too, exactly as supply re-derives it.
+            mapped, _status = canonicalize_criterion(
+                paraphrase.get("operation"), triple[1], triple[2],
+                tuple(REFERENCES.values()))
         if (not isinstance(paraphrase, dict)
                 or mapped != triple[0]
                 or paraphrase.get("canonical_criterion") != triple[0]
@@ -138,7 +147,12 @@ def check_draft(envelope, request):
     if draft.get("exposure_check") != CHECK:
         problems.append("exposure_check")
     anchors = draft.get("research_anchors")
-    if (not isinstance(anchors, list) or not anchors
+    signal_anchor = envelope.get("signal_anchor") or draft.get("signal_anchor")
+    signal_bound = (isinstance(signal_anchor, str)
+                    and HEX.fullmatch(signal_anchor)
+                    and draft.get("signal_anchor") == signal_anchor)
+    if (not isinstance(anchors, list)
+            or (not anchors and not signal_bound)
             or any(not isinstance(item, str) or not HEX.fullmatch(item)
                    for item in anchors)):
         problems.append("research_anchors")

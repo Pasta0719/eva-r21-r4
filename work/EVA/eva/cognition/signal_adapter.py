@@ -664,7 +664,11 @@ def should_scan(state: dict, journal_entries_total: int, moment,
             minutes=config.scan_interval_minutes):
         return False
     seen = _int((state or {}).get("journal_entries_seen"))
-    return journal_entries_total - seen >= config.scan_min_new_entries or last is None
+    # The journal total is taken over a bounded recent window, so it can
+    # stop growing while activity continues; a day without a scan always
+    # rescans instead of silently never firing again.
+    return (journal_entries_total - seen >= config.scan_min_new_entries
+            or last is None or moment - last >= timedelta(days=1))
 
 
 # --- Admission (firing) --------------------------------------------------
@@ -698,7 +702,10 @@ def choose_next(pending, state, moment, config: Config = Config()):
     the curiosity quota, and a same-family repeat penalty. Returns
     (candidate, new_state) or (None, state). Pure and deterministic."""
     state = dict(state or {})
-    pending = [c for c in pending if c.get("state") == "pending"]
+    pending = [c for c in pending if c.get("state") == "pending"
+               and (_parse_time(c.get("created_at")) is None
+                    or moment - _parse_time(c["created_at"])
+                    <= timedelta(days=30))]
     if not pending:
         return None, state
     last = _parse_time(state.get("last_admission_at"))
@@ -869,7 +876,7 @@ def _save_state(store, state: dict) -> None:
 def ready_signal_session(store):
     """An already-ready signal session blocks further signal admission
     (flow control: at most one signal session waiting to run)."""
-    for _, row in store.rows("operational", 40, kind="cognition_session",
+    for _, row in store.rows("operational", 500, kind="cognition_session",
                              state="ready"):
         if is_signal_seed(row.get("seed")):
             return row
@@ -898,7 +905,7 @@ def admit_next(store, create_session, *, moment=None,
     state = _load_state(store)
     config = config or Config(multipliers=state.get("multipliers") or {})
     pending = [row for _, row in store.rows(
-        "operational", 200, kind=CANDIDATE_KIND)
+        "operational", 1000, kind=CANDIDATE_KIND)
         if isinstance(row, dict) and row.get("state") == "pending"]
     while pending:
         chosen, new_state = choose_next(pending, state, moment, config)

@@ -136,7 +136,7 @@ def test_matching_requires_explicit_policy_research():
     assert matching_reference(_policy(research=None), legacy) is None
     assert supply_reason(legacy, policies=[_policy()]) == "no_approved_match"
     assert supply_reason(legacy, policies=[_policy(research=None)]) == \
-        OUTSIDE_TRIPLE
+        "supply_authorization_missing_research"
     # A canonical string the wording does not reproduce is not trusted.
     forged = _row("research/1:texts>texts:extract", operation,
                   source, target, criterion_original=criterion,

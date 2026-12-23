@@ -60,21 +60,27 @@ class ExperienceLearning:
         # snapshot. Put current authority in the cache key, including ABA.
         with self.store.transaction():
             docs=[]
+            exclusions={}
+            def excluded(reason):
+                exclusions[reason]=exclusions.get(reason,0)+1
             from .independent_material import usable
             for ext in (".json",".csv"):
-                for key,doc in self.store.rows("observed_documents",48,status="complete",ext=ext):
+                for key,doc in self.store.rows("observed_documents",512,status="complete",ext=ext):
                     chars=doc.get("characters")
                     # No watch directory or reply attachment in this independent
                     # selection. A separately bound reply may train its own session.
                     if (doc.get("id")!=key or doc.get("manual_selection") is not True
                             or doc.get("cognition_reply_request") or type(chars) is not int
                             or not 0<chars<=32000 or not isinstance(doc.get("sha256"),str)):
+                        excluded("document_shape_or_selection")
                         continue
                     if doc.get("independent_ticket") and not usable(self.store, doc["independent_ticket"]):
+                        excluded("independent_ticket_unusable")
                         continue
                     try:
                         docs.append((key,doc,indexed_stamp(self.store,doc)))
                     except ReadDenied:
+                        excluded("source_authority")
                         continue
             stamp=tuple((key,binding) for key,_,binding in docs)
             if self.cached and stamp==self.cached[0]:
@@ -87,15 +93,18 @@ class ExperienceLearning:
                     continue
                 parts=list(chunks(self.store,doc))
                 if not parts or any(not p for p in parts):
+                    excluded("chunk_missing")
                     continue
                 body="".join(p["text"] for p in parts)
                 if len(body)!=doc["characters"]:
+                    excluded("character_count_mismatch")
                     continue
                 try:
                     parsed=parse_selected_table(body,doc["ext"])
                 except (ValueError,TypeError,UnicodeError,OverflowError):
                     parsed=None
                 if not parsed:
+                    excluded("table_parse_failed")
                     continue
                 spec,split,records=parsed
                 seen.add(material)
@@ -104,6 +113,10 @@ class ExperienceLearning:
                     "_source_bindings":{}, **({"_independent_ticket": ticket} if ticket else {})})
                 group[split].append((key,doc["sha256"],records))
                 group["_source_bindings"][key]=binding
+            self.store.put("operational","learning_material_exclusions",
+                           {"kind":"learning_material_exclusions",
+                            "exclusions":exclusions,"documents":len(docs),
+                            "groups":len(groups)})
             self.cached=stamp,groups
             return groups
 
@@ -229,7 +242,7 @@ class ExperienceLearning:
                 if split=="training" and key in group.get("human_training_ids",())
                 else {"document_id":key,"sha256":sha}) for key,sha,_ in files]
             pairs = [pair for _,_,records in files for pair in records]
-            if len(pairs) > (4 if split=="replay" else 36):
+            if len(pairs) > 36:
                 raise ValueError("too_many_examples")
             keys=[input_key(pair[0]) for pair in pairs]
             if all_inputs.intersection(keys) or len(set(keys))!=len(keys):
@@ -316,7 +329,9 @@ class ExperienceLearning:
                 entries, sources = self._examples(group)
             # One experiment per dataset revision, even if multiple overlapping goals suggest it.
             key = task_key(group, entries)
-            task = Task(key, "観測された例からの限定操作", group["spec"]["input_type"],
+            task = Task(key, (group["spec"].get("criterion") or "観測された例からの限定操作")
+                        + " [" + str(group["spec"].get("dataset") or "") + "]",
+                        group["spec"]["input_type"],
                         group["spec"]["output_type"], entries["training"], entries["holdout"])
             task.validate()
         except ReadDenied:
@@ -329,6 +344,12 @@ class ExperienceLearning:
             async with self.lock:
                 source_check()
                 existing = self.store.get("operational", "learned:" + key,{})
+                if (existing.get("status") == "rejected"
+                        and existing.get("attempts", 0) < 3):
+                    # A rejection is not a seal: with new skills, a new
+                    # strategy or a larger search the same task may pass.
+                    # Attempts stay bounded so holdout is not mined.
+                    existing = {}
                 ticket = group.get("_independent_ticket")
                 inherited_before = self.evolution.inherited() if ticket and not existing else {}
                 origin_id=row.get("origin_id")

@@ -122,7 +122,8 @@ def test_matching_requires_explicit_policy_spec():
         "spec/1:num>bool:eq(mod(x,2),0)"
     assert matching_reference(_policy(spec=None), row) is None
     assert supply_reason(row, policies=[_policy()]) == "no_approved_match"
-    assert supply_reason(row, policies=[_policy(spec=None)]) == OUTSIDE_TRIPLE
+    assert supply_reason(row, policies=[_policy(spec=None)]) == \
+        "supply_authorization_missing_spec"
     # Legacy row: criterion itself is the plain wording.
     legacy = _row("偶数かどうか", "num", "bool")
     assert matching_reference(_policy(), legacy) == \
