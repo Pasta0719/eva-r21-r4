@@ -18,7 +18,7 @@ SEARCH["required"]=["terms","scope","files"]
 WIRE_GUIDE=("recallのtermsは全語が同じ約400字の抜粋に揃う場合だけ取得できる。通常1〜2語。"
             "資料にありそうな短い語幹・識別子を使い、活用形・助詞付きの句を避ける。"
             "離れた条件はcompare（documents・異なる2語以上・lines省略）、文脈はlines（documents・目録IDか資料名1件・terms=[]・12行以内）。"
-            "terms最大5件・合計160字、files最大3件でdocumentsのみ。catalogue_id指定時はscope=documents。"
+            "terms最大5件・合計160字、files最大3件。filesはdocuments部分の絞り込みで、scope=bothでは記憶も検索する。catalogue_id指定時はscope=documents。"
             "missingに不足を書く。同じ条件は繰り返せない。")
 REPAIRS={
     "file_selector_requires_documents_scope":("scope_documents_keep_files","drop_files_keep_scope"),
@@ -208,11 +208,20 @@ def plan_for(plan, catalogue=None):
                     if normalized(entry["file"]) == files[0]]
         bound = matching[0] if len(matching) == 1 else None
     if files and scope != "documents":
-        if len(files) == 1 and (mode == "lines" or not terms):
+        if mode in {"lines", "compare"} or (len(files) == 1 and not terms):
+            # lines/compare are documents-only by definition; narrowing
+            # is the unique reading.
             scope = "documents"
             repairs.append("file_scope_narrowed_to_documents")
-        else:
-            reject("invalid_local_search_conditions", "file_selector_requires_documents_scope")
+        elif scope == "memory" and terms:
+            # files can only narrow documents; keeping both intents
+            # means searching memory plus the named documents.
+            scope = "both"
+            repairs.append("file_scope_widened_to_both")
+        # scope=both with files+terms is executable as-is: the
+        # retrieval layer narrows documents by files and searches
+        # memory by terms. Refusing it was a form-only drop of the
+        # most natural recall shape.
     if any("/" in f or "\\" in f or ":" in f or f in {".", ".."} for f in files):
         # A path naming exactly one catalogued document is the same
         # selector as its basename; refusing it is a form-only drop.
@@ -270,12 +279,12 @@ def plan_for(plan, catalogue=None):
             reject("invalid_comparison_conditions", "compare_requires_documents_and_two_terms")
     if not terms and mode != "lines":
         reject("invalid_local_search_conditions", "terms_requires_nonempty_search_terms")
-    if sum(map(len, terms)) > 160:
-        reject("invalid_local_search_conditions", "terms_exceed_total_length")
     usable=[t for t in terms if any(ch.isalnum() for ch in t)]
     if usable and len(usable) < len(terms):
         terms=usable
         repairs.append("symbol_only_terms_dropped")
+    if sum(map(len, terms)) > 160:
+        reject("invalid_local_search_conditions", "terms_exceed_total_length")
     if any(not any(ch.isalnum() for ch in t) for t in terms):
         reject("invalid_local_search_conditions", "term_requires_letter_or_digit")
     return {"terms":terms,"scope":scope,"files":files,

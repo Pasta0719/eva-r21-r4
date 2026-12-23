@@ -99,6 +99,16 @@ def aggregate_db(path, since=None):
         "learning_task_acceptance_status": _counter(),
         "learning_preparation_status": _counter(),
         "method_failure_status": _counter(),
+        # Funnel: offered is in session_input_history (not aggregated
+        # here); selected/decoded/dropped must be separable or a zero
+        # learning_preparation count cannot be attributed.
+        "selected_action": _counter(),
+        "method_failure_action": _counter(),
+        "method_failure_detail": _counter(),
+        "search_error_cause": _counter(),
+        "search_repairs": _counter(),
+        "budget_phase_error": _counter(),
+        "recall_attempts": 0,
     }
 
     for (body,) in rows:
@@ -138,6 +148,7 @@ def aggregate_db(path, since=None):
                 out["retrieval_assessment_status"][_key(status)] += 1
             elif kind == "interpretation":
                 out["interpretation_status"][_key(status)] += 1
+                out["selected_action"][_key(entry.get("action"))] += 1
                 out["citation_code"][_key(entry.get("citation"))] += 1
                 for rejection in entry.get("citation_rejections") or []:
                     if isinstance(rejection, dict):
@@ -156,12 +167,27 @@ def aggregate_db(path, since=None):
                         out["inference_failure_stage"][
                             _key(attempt.get("failure_stage"))] += 1
                         out["inference_error"][_key(attempt.get("error"))] += 1
+                        out["budget_phase_error"][
+                            _key(attempt.get("budget_phase")) + "/" +
+                            _key(attempt.get("error"))] += 1
             elif kind == "learning_task_acceptance":
                 out["learning_task_acceptance_status"][_key(status)] += 1
             elif kind == "learning_preparation":
                 out["learning_preparation_status"][_key(status)] += 1
             elif kind == "method_failure":
                 out["method_failure_status"][_key(status)] += 1
+                out["method_failure_action"][_key(entry.get("action"))] += 1
+                for detail in entry.get("detail") or []:
+                    out["method_failure_detail"][_key(detail)] += 1
+                cause = (entry.get("search_error") or {}).get("cause")
+                if cause:
+                    out["search_error_cause"][_key(cause)] += 1
+            if kind == "retrieval":
+                out["recall_attempts"] += 1
+                for repair in (entry.get("conditions") or {}).get("repairs") or []:
+                    out["search_repairs"][_key(repair)] += 1
+            elif kind == "method_failure" and entry.get("action") in ("recall", "switch"):
+                out["recall_attempts"] += 1
     return {k: (_counter_dict(v) if isinstance(v, collections.Counter) else v)
             for k, v in out.items()}
 

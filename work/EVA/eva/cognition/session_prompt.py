@@ -239,12 +239,12 @@ CITATION_FEEDBACK_GUIDES = {
 MENU_MEANINGS = {
     "recall": "手元資料・記憶を検索",
     "calculate": "既存値の隔離計算",
-    "prepare_learning": "不足を引用して学習課題を提案し独立資料を要求",
+    "prepare_learning": "根拠引用が前提。不足を学習課題化して独立資料を要求（実行可能教材が無い時の学習経路）",
     "learn": "提示教材で学習",
     "public": "許可済み公開題材の取得",
     "branch": "根拠付きの別疑問",
     "resume": "新根拠で保留セッション再開",
-    "defer": "不足を保存して別件へ",
+    "defer": "不足を保存して離れる（学習課題化はしない）",
     "social": "交流",
     "request_approval": "提示済み承認の要求",
     "ask": "人への質問",
@@ -503,6 +503,8 @@ def completion_instructions(action, packet, comparing, attachment):
     if packet.get("citation_feedback"):
         lines.append(citation_feedback_guide(
             packet["citation_feedback"].get("code")))
+    if packet.get("search_error_feedback"):
+        lines.append(search_error_guide(packet["search_error_feedback"]))
     if packet.get("dataset_identity"):
         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
     if comparing:
