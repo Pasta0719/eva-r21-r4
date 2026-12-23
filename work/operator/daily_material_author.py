@@ -53,26 +53,119 @@ METHODS={
     "lengths/1":("各文字列の文字数","texts","nums","map"),
     "count/1":("文字列リストの要素数","texts","num","list_len"),
     "neighbors/1":("rootの隣接ノードを格納順に列挙","graph","texts","neighbors"),
+    # Composite semantics: still one exact triple per meaning kind, with a
+    # DSL expression and a second, independent oracle implementation below.
+    # They widen the task families (sign, scale, dispersion, order,
+    # aggregation, text/graph structure) without relaxing any acceptance
+    # rule: exact triple, dual oracle, exposure and single-use all stay.
+    "square/1":("二乗","num","num","square"),
+    "negation/1":("符号反転","num","num","negate"),
+    "positive/1":("正数判定","num","bool","positive"),
+    "nonnegative/1":("非負判定","num","bool","nonnegative"),
+    "clip01/1":("0-1制限","num","num","clip01"),
+    "sqrt-absolute/1":("絶対値平方根","num","num","sqrt_abs"),
+    "range/1":("値域","nums","num","range"),
+    "stdev/1":("標準偏差","nums","num","stdev"),
+    "norm/1":("ノルム","nums","num","norm"),
+    "mean-absolute/1":("絶対値平均","nums","num","mean_abs"),
+    "max-absolute/1":("絶対値最大","nums","num","max_abs"),
+    "count-negative/1":("負数個数","nums","num","count_negative"),
+    "sum-positive/1":("正数合計","nums","num","sum_positive"),
+    "descending/1":("降順整列","nums","nums","descending"),
+    "negate-list/1":("要素符号反転","nums","nums","negate_list"),
+    "square-list/1":("要素二乗","nums","nums","square_list"),
+    "absolute-sorted/1":("絶対値昇順","nums","nums","abs_sorted"),
+    "any-negative/1":("負数含有判定","nums","bool","any_negative"),
+    "all-nonnegative/1":("全非負判定","nums","bool","all_nonnegative"),
+    "length-over-10/1":("11文字以上判定","text","bool","length_over_10"),
+    "total-length/1":("文字数合計","texts","num","total_length"),
+    "max-length/1":("最大文字数","texts","num","max_length"),
+    "min-length/1":("最小文字数","texts","num","min_length"),
+    "mean-length/1":("平均文字数","texts","num","mean_length"),
+    "lower-list/1":("要素小文字化","texts","texts","lower_list"),
+    "sorted-lengths/1":("文字数昇順","texts","nums","sorted_lengths"),
+    "neighbor-count/1":("隣接ノード数","graph","num","neighbor_count"),
+    "neighbor-lengths/1":("隣接文字数","graph","nums","neighbor_lengths"),
 }
 REFERENCES.update({k:v[:3] for k,v in METHODS.items()})
 
-def method_answer(name,value):
-    from eva.dsl import execute,node,typecheck
-    from eva.cognition.daily_wire_exposure import typed_atoms
-    _,source,target,op=METHODS[name]
-    if not typecheck(value,source):raise ValueError("method_input_type")
-    typed_atoms(value)
+def _method_ast(op,source,target):
+    """DSL expression for a meaning kind.  This is the learner-side form;
+    the oracle answer is computed separately in _method_expected()."""
+    from eva.dsl import node
     x=node("input",source)
     zero=node("const","num",value=0)
-    args=[x]
-    if op=="lt":args.append(zero)
-    if op=="if":args=[node("lt","bool",x,zero),zero,x]
-    if op=="map":args.append(node("abs" if source=="nums" else "text_len","num",node("item",source[:-1])))
-    if op=="dot":args.append(x)
-    if op=="neighbors":args.append(node("const","text",value="root"))
-    answer,_=execute(dict(input_type=source,output_type=target,ast=node(op,target,*args)),value)
-    # Second implementation independent of the DSL interpreter and learner.
+    item_num=node("item","num")
+    item_text=node("item","text")
+    def mapped(expr,kind):
+        return node("map",kind,x,expr)
+    def lengths():
+        return mapped(node("text_len","num",item_text),"nums")
+    def neighbors():
+        return node("neighbors","texts",x,node("const","text",value="root"))
+    expressions={
+        "abs":node("abs","num",x),
+        "lt":node("lt","bool",x,zero),
+        "if":node("if","num",node("lt","bool",x,zero),zero,x),
+        "sum":node("sum","num",x),"mean":node("mean","num",x),
+        "median":node("median","num",x),"min":node("min","num",x),
+        "max":node("max","num",x),"sort":node("sort","nums",x),
+        "reverse":node("reverse","nums",x),"dot":node("dot","num",x,x),
+        "neighbors":neighbors(),
+        "square":node("mul","num",x,x),
+        "negate":node("sub","num",zero,x),
+        "positive":node("lt","bool",zero,x),
+        "nonnegative":node("not","bool",node("lt","bool",x,zero)),
+        "clip01":node("clip01","num",x),
+        "sqrt_abs":node("sqrt","num",node("abs","num",x)),
+        "range":node("sub","num",node("max","num",x),node("min","num",x)),
+        "stdev":node("stdev","num",x),"norm":node("norm","num",x),
+        "mean_abs":node("mean","num",mapped(node("abs","num",item_num),"nums")),
+        "max_abs":node("max","num",mapped(node("abs","num",item_num),"nums")),
+        "count_negative":node("fold","num",x,zero,
+            node("if","num",node("lt","bool",item_num,zero),
+                 node("add","num",node("acc","num"),node("const","num",value=1)),
+                 node("acc","num"))),
+        "sum_positive":node("fold","num",x,zero,
+            node("if","num",node("lt","bool",zero,item_num),
+                 node("add","num",node("acc","num"),item_num),node("acc","num"))),
+        "descending":node("reverse","nums",node("sort","nums",x)),
+        "negate_list":mapped(node("sub","num",zero,item_num),"nums"),
+        "square_list":mapped(node("mul","num",item_num,item_num),"nums"),
+        "abs_sorted":node("sort","nums",mapped(node("abs","num",item_num),"nums")),
+        "any_negative":node("fold","bool",x,node("const","bool",value=False),
+            node("or","bool",node("acc","bool"),node("lt","bool",item_num,zero))),
+        "all_nonnegative":node("fold","bool",x,node("const","bool",value=True),
+            node("and","bool",node("acc","bool"),
+                 node("not","bool",node("lt","bool",item_num,zero)))),
+        "length_over_10":node("lt","bool",node("const","num",value=10),
+                              node("text_len","num",x)),
+        "total_length":node("sum","num",lengths()),
+        "max_length":node("max","num",lengths()),
+        "min_length":node("min","num",lengths()),
+        "mean_length":node("mean","num",lengths()),
+        "lower_list":mapped(node("lower","text",item_text),"texts"),
+        "sorted_lengths":node("sort","nums",lengths()),
+        "neighbor_count":node("list_len","num",neighbors()),
+        "neighbor_lengths":node("map","nums",neighbors(),
+                                node("text_len","num",item_text)),
+    }
+    if op=="map":
+        return mapped(node("abs" if source=="nums" else "text_len","num",
+                           node("item",source[:-1])),target)
+    if op=="list_len":
+        return node("list_len","num",x)
+    return expressions[op]
+
+def _method_expected(op,source,value):
+    """Second implementation, independent of the DSL interpreter/learner."""
+    import math,statistics
     v=value
+    if source=="num":
+        return {"abs":max(v,-v),"lt":v<0,"if":max(v,0),"square":v*v,
+            "negate":-v,"positive":v>0,"nonnegative":not v<0,
+            "clip01":0.0 if v<0 else 1.0 if v>1 else float(v),
+            "sqrt_abs":math.sqrt(max(v,-v))}[op]
     if source=="nums":
         ordered=[]
         total=squared=0
@@ -80,13 +173,47 @@ def method_answer(name,value):
             ordered.insert(sum(b<=a for b in ordered),a)
             total+=a
             squared+=a*a
-        half=len(v)//2
-        expected={"sum":total,"mean":total/len(v),"median":(ordered[half]+ordered[(len(v)-1)//2])/2,
-            "min":ordered[0],"max":ordered[-1],"sort":ordered,"reverse":v[::-1],"dot":squared,
-            "map":[a if a>=0 else -a for a in v]}[op]
-    elif source=="num":expected={"abs":max(v,-v),"lt":v<0,"if":max(v,0)}[op]
-    elif source=="texts":expected=[len(a.encode("ascii")) for a in v] if op=="map" else sum(1 for a in v)
-    else:expected=list(v["root"])
+        absolute=[a if a>=0 else -a for a in v]
+        return {"sum":total,"mean":statistics.fmean(v),
+            "median":statistics.median(v),
+            "min":ordered[0],"max":ordered[-1],"sort":ordered,
+            "reverse":v[::-1],"dot":squared,"map":absolute,
+            "range":ordered[-1]-ordered[0],"stdev":statistics.pstdev(v),
+            "norm":math.hypot(*v),
+            "mean_abs":statistics.fmean(absolute),"max_abs":max(absolute),
+            "count_negative":sum(1 for a in v if a<0),
+            "sum_positive":sum(a for a in v if a>0),
+            "descending":ordered[::-1],"negate_list":[-a for a in v],
+            "square_list":[a*a for a in v],
+            "abs_sorted":sorted(absolute),
+            "any_negative":any(a<0 for a in v),
+            "all_nonnegative":all(not a<0 for a in v)}[op]
+    if source=="text":
+        return len(v.encode("ascii"))>10
+    if source=="texts":
+        lengths=[len(a.encode("ascii")) for a in v]
+        return {"map":lengths,"list_len":sum(1 for _ in v),
+            "total_length":sum(lengths),"max_length":max(lengths),
+            "min_length":min(lengths),"mean_length":statistics.fmean(lengths),
+            "lower_list":[a.lower() for a in v],
+            "sorted_lengths":sorted(lengths)}[op]
+    neighbors=list(v["root"])
+    return {"neighbors":neighbors,"neighbor_count":len(neighbors),
+        "neighbor_lengths":[len(a.encode("ascii")) for a in neighbors]}[op]
+
+def method_answer(name,value):
+    from eva.dsl import execute,typecheck
+    from eva.cognition.daily_wire_exposure import typed_atoms
+    _,source,target,op=METHODS[name]
+    if not typecheck(value,source):raise ValueError("method_input_type")
+    if source=="text" and (len(value)>96 or not RECORD.fullmatch(value)):
+        raise ValueError("out_of_reference_scope")
+    if source in ("nums","texts") and not value:
+        raise ValueError("out_of_reference_scope")
+    typed_atoms(value)
+    answer,_=execute(dict(input_type=source,output_type=target,
+                          ast=_method_ast(op,source,target)),value)
+    expected=_method_expected(op,source,value)
     if not typecheck(answer,target) or answer!=expected:raise ValueError("inconsistent_reference_calculation")
     return expected
 

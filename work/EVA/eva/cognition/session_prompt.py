@@ -49,28 +49,61 @@ AUTHORIZED_CRITERION_TRIPLES = (
     ("各文字列の文字数", "texts", "nums"),
     ("文字列リストの要素数", "texts", "num"),
     ("rootの隣接ノードを格納順に列挙", "graph", "texts"),
+    ("二乗", "num", "num"),
+    ("符号反転", "num", "num"),
+    ("正数判定", "num", "bool"),
+    ("非負判定", "num", "bool"),
+    ("0-1制限", "num", "num"),
+    ("絶対値平方根", "num", "num"),
+    ("値域", "nums", "num"),
+    ("標準偏差", "nums", "num"),
+    ("ノルム", "nums", "num"),
+    ("絶対値平均", "nums", "num"),
+    ("絶対値最大", "nums", "num"),
+    ("負数個数", "nums", "num"),
+    ("正数合計", "nums", "num"),
+    ("降順整列", "nums", "nums"),
+    ("要素符号反転", "nums", "nums"),
+    ("要素二乗", "nums", "nums"),
+    ("絶対値昇順", "nums", "nums"),
+    ("負数含有判定", "nums", "bool"),
+    ("全非負判定", "nums", "bool"),
+    ("11文字以上判定", "text", "bool"),
+    ("文字数合計", "texts", "num"),
+    ("最大文字数", "texts", "num"),
+    ("最小文字数", "texts", "num"),
+    ("平均文字数", "texts", "num"),
+    ("要素小文字化", "texts", "texts"),
+    ("文字数昇順", "texts", "nums"),
+    ("隣接ノード数", "graph", "num"),
+    ("隣接文字数", "graph", "nums"),
 )
 
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
-    "仕組み:要求すると独立評価側が訓練・未見評価・再利用の資料を供給する。自作不要。"
-    "範囲外や長期未着の課題は待機でなく保持され理由が記録される。保持は棄却でなく、"
-    "適合資料の到着で再開できる。"
+    "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
+    "範囲外・長期未着は理由付きで保持され、適合資料の到着で再開できる。"
 )
 
+# Compact on purpose: this rides on reasoning turns against an 8192-context
+# byte-estimate budget.  Type codes: t=text, T=texts, n=num, N=nums,
+# b=bool, g=graph.  Every criterion string is still spelled out exactly.
 PREPARE_LEARNING_GUIDE = (
-    "独立評価資料の供給が受理できるのは、criterion・input_type・output_typeの三つ組が"
-    "次の正規文字列と完全一致する場合だけ（言い換え不可）。"
-    "text→text:前後の空白を除去／空白を保持して小文字化／空白除去と小文字化。"
-    "text→num:前後の空白を除いた文字数／空白を含む文字数／識別子の文字数。"
-    "text→texts:空白区切りの文字列リスト／小文字化後の空白区切りリスト。"
-    "num→num:絶対値／負数をゼロに置換。num→bool:負数の判定。"
-    "nums→num:数列の合計／算術平均／中央値／最小値／最大値／ベクトルの自己内積。"
-    "nums→nums:数列の昇順整列／数列の逆順／各要素の絶対値。"
-    "texts→nums:各文字列の文字数。texts→num:文字列リストの要素数。"
-    "graph→texts:rootの隣接ノードを格納順に列挙。"
-    "研究内容に合うものがあればその文字列をそのまま使う。合うものが無ければ、"
-    "無理に合わせず本来の課題を書き、不受理理由の記録を受け取る。"
+    "受理は次のcriterion・型三つ組の完全一致のみ（t=text,T=texts,n=num,N=nums,b=bool,g=graph）。"
+    "t>t:前後の空白を除去|空白を保持して小文字化|空白除去と小文字化。"
+    "t>n:前後の空白を除いた文字数|空白を含む文字数|識別子の文字数。"
+    "t>T:空白区切りの文字列リスト|小文字化後の空白区切りリスト。t>b:11文字以上判定。"
+    "n>n:絶対値|負数をゼロに置換|二乗|符号反転|0-1制限|絶対値平方根。"
+    "n>b:負数の判定|正数判定|非負判定。"
+    "N>n:数列の合計|算術平均|中央値|最小値|最大値|ベクトルの自己内積|値域|"
+    "標準偏差|ノルム|絶対値平均|絶対値最大|負数個数|正数合計。"
+    "N>N:数列の昇順整列|数列の逆順|各要素の絶対値|降順整列|要素符号反転|要素二乗|"
+    "各要素を二倍|絶対値昇順。N>b:負数含有判定|全非負判定。"
+    "T>N:各文字列の文字数|文字数昇順。"
+    "T>n:文字列リストの要素数|文字数合計|最大文字数|最小文字数|平均文字数。"
+    "T>T:要素小文字化。"
+    "g>T:rootの隣接ノードを格納順に列挙。g>n:隣接ノード数。g>N:隣接文字数。"
+    "合えばそのまま使い、無ければ無理に合わせず本来の課題を書く。"
 ) + SUPPLY_GUIDE
 
 
