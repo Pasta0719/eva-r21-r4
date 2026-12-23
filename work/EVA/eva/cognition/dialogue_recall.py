@@ -1,4 +1,17 @@
-"""Bounded local recall of actual human turns and their linked replies."""
+"""Bounded local recall of actual human turns and their linked replies.
+
+Conversation context is not gated on the follow-up containing a reference
+marker or sharing vocabulary with the previous turn: elliptical follow-ups
+("雪は降らない？", "で、どうすればいい？") are ordinary conversation, and
+deciding from the surface form whether history may be shown is what made
+EVA forget the topic mid-conversation.  Instead the recent contiguous
+exchange window is always supplied to the local model, together with
+information obtained during those turns (public-lookup source excerpts
+recorded in the reply provenance), and the model decides relevance.
+Explicit period/topic recall of older turns keeps its previous behaviour.
+History never leaves the local route: callers exclude it for remote chat,
+and local-document / evaluation provenance stays ineligible here.
+"""
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -15,6 +28,14 @@ TRANSFORM = re.compile(r"(?:短|簡単|平易|易し|やさし|分かりやす|�
 REFERENT = re.compile(r"(?:さっき|ついさっき|先ほど|直前|先刻|先の|今の|前回|以前|あの|その|それ).{0,20}(?:話|点|こと|部分|件|内容|説明|どう)")
 NAME_FOLLOWUP = re.compile(r"(?:[一-龯々ァ-ヺー]{2,}さん|その人).{0,16}誰|誰.{0,16}(?:[一-龯々ァ-ヺー]{2,}さん|のこと)")
 EDITORIAL = re.compile(r"^(?:すみません|ごめん(?:なさい)?|悪いけど|ええと|ねえ|あの)[、，,。\s]*")
+
+# A conversation window ends at a long silence; a window whose latest turn
+# is older than this is not silently attached to a new conversation, though
+# an explicit reference can still recall it through recall() below.
+WINDOW_GAP = timedelta(hours=6)
+WINDOW_AGE = timedelta(hours=12)
+MAX_TURNS = 6
+MAX_HISTORY_CHARS = 3600
 
 
 def eligible(store, row):
@@ -67,33 +88,32 @@ def _voice_repair(text, turns, replies, incoming):
     return [{"role": "user", "text": original}], "voice_repair"
 
 
-def recall(store, text, before_turn):
-    limited = EDITORIAL.sub("", text.strip())
-    period = window(limited)
-    reference = bool(ANAPHORA.match(limited) or REFERENT.search(limited) or REVISIT.search(limited)
-                     or TRANSFORM.search(limited) or NAME_FOLLOWUP.search(limited))
+def _parse_at(value):
+    try:
+        at = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _turn_rows(store, before_turn, lo="", hi="9999", limit=48):
     incoming = store.get("episodes", before_turn, {}) if before_turn else {}
     bound = incoming.get("timestamp") or "9999"
     sequence = incoming.get("dialogue_sequence") or 0
-    if period:
-        lo, hi = period
-    else:
-        lo, hi = "", "9999"
     turns = [(key, row) for key, body in store.db.execute("""
         SELECT id,body FROM episodes WHERE json_extract(body,'$.kind')='dialogue'
         AND json_extract(body,'$.timestamp')>=? AND json_extract(body,'$.timestamp')<?
         AND (json_extract(body,'$.timestamp')<? OR (json_extract(body,'$.timestamp')=?
              AND json_extract(body,'$.dialogue_sequence')<?))
-        ORDER BY json_extract(body,'$.timestamp') DESC, json_extract(body,'$.dialogue_sequence') DESC, id DESC LIMIT 48
-        """, (lo, hi, bound, bound, sequence)) if eligible(store, row := json.loads(body))]
-    if not turns:
-        # A quotation tied to an instruction in this very turn is already a
-        # possible referent. Avoid an unsupported missing-history inference.
-        supplied = re.search(r"「[^」]+」|『[^』]+』|\"[^\"]+\"", limited)
-        return [], "missing" if period or reference and not supplied else None
+        ORDER BY json_extract(body,'$.timestamp') DESC, json_extract(body,'$.dialogue_sequence') DESC, id DESC LIMIT ?
+        """, (lo, hi, bound, bound, sequence, limit)) if eligible(store, row := json.loads(body))]
+    return turns, incoming
 
-    keys = [key for key, _ in turns]
+
+def _reply_rows(store, keys):
     replies = defaultdict(list)
+    if not keys:
+        return replies
     for key, body in store.db.execute("""
         SELECT id,body FROM episodes WHERE json_extract(body,'$.kind')='assistant'
         AND json_extract(body,'$.provenance.conversation_event') IN (SELECT value FROM json_each(?))
@@ -102,10 +122,91 @@ def recall(store, text, before_turn):
         row = json.loads(body)
         if eligible(store, row):
             replies[row["provenance"]["conversation_event"]].append((key, row))
+    return replies
+
+
+def _render(chosen, replies):
+    """Chronological turns plus information obtained while answering them."""
+    out = []
+    for key, row in chosen:
+        out.append({"role": "user", "text": row["text"][:800]})
+        if replies[key]:
+            answer = replies[key][0][1]
+            out.append({"role": "assistant", "text": answer["text"][:800]})
+            # Obtained information is part of the conversation state, not
+            # only the sentence that summarised it: a follow-up may ask
+            # about a detail the summary dropped.
+            sources = (answer.get("provenance") or {}).get("dialogue_web_sources") or []
+            for source in sources[:2]:
+                if not isinstance(source, dict):
+                    continue
+                excerpt = " ".join(str(source.get("excerpt") or "").split())
+                if not excerpt:
+                    continue
+                title = " ".join(str(source.get("title") or "").split())
+                label = f"取得済み情報（{title}）: " if title else "取得済み情報: "
+                out.append({"role": "source", "text": (label + excerpt)[:700]})
+    # Bound the window by dropping the oldest messages first; the latest
+    # exchange is the one a follow-up most likely continues.
+    while len(out) > 2 and sum(len(row["text"]) for row in out) > MAX_HISTORY_CHARS:
+        out.pop(0)
+    return out
+
+
+def recent(store, before_turn, *, max_turns=MAX_TURNS):
+    """The recent contiguous conversation window, oldest first.
+
+    Returns [] when there is no eligible turn, or when the latest turn is
+    too old to belong to the current conversation.
+    """
+    turns, incoming = _turn_rows(store, before_turn, limit=48)
+    if not turns:
+        return []
+    reference_at = _parse_at(incoming.get("timestamp")) or datetime.now(timezone.utc)
+    latest_at = _parse_at(turns[0][1].get("timestamp"))
+    if latest_at is None or reference_at - latest_at > WINDOW_AGE:
+        return []
+    window_turns = [turns[0]]
+    for key, row in turns[1:]:
+        if len(window_turns) >= max_turns:
+            break
+        newer_at = _parse_at(window_turns[-1][1].get("timestamp"))
+        at = _parse_at(row.get("timestamp"))
+        if at is None or newer_at is None or newer_at - at > WINDOW_GAP:
+            break
+        window_turns.append((key, row))
+    window_turns.reverse()
+    return _render(window_turns, _reply_rows(store, [key for key, _ in window_turns]))
+
+
+def recall(store, text, before_turn):
+    limited = EDITORIAL.sub("", text.strip())
+    period = window(limited)
+    reference = bool(ANAPHORA.match(limited) or REFERENT.search(limited) or REVISIT.search(limited)
+                     or TRANSFORM.search(limited) or NAME_FOLLOWUP.search(limited))
+    if period:
+        lo, hi = period
+    else:
+        lo, hi = "", "9999"
+    turns, incoming = _turn_rows(store, before_turn, lo, hi)
+    if not turns:
+        # A quotation tied to an instruction in this very turn is already a
+        # possible referent. Avoid an unsupported missing-history inference.
+        supplied = re.search(r"「[^」]+」|『[^』]+』|\"[^\"]+\"", limited)
+        return [], "missing" if period or reference and not supplied else None
+
+    replies = _reply_rows(store, [key for key, _ in turns])
 
     if not period:
         if repaired := _voice_repair(text, turns, replies, incoming):
             return repaired
+        # Ordinary continuation: supply the recent window unconditionally.
+        # Reference/topic evidence only labels the status; it no longer
+        # decides whether the conversation may be remembered at all.
+        window_turns = recent(store, before_turn)
+        if window_turns:
+            topical = any(topic_score(limited, row["text"]) >= .22 for row in window_turns)
+            return window_turns, "matched" if reference or topical else "recent"
 
     # Topic matching includes actual answers. Recency breaks ties for topical
     # lookups, while deixis and answer transformations refer to the latest turn.
@@ -126,9 +227,5 @@ def recall(store, text, before_turn):
         chosen = ranked[:1] if scores[ranked[0][0]] >= .35 and not REVISIT.search(limited) else turns[:1]
     else:
         chosen = [(key, row) for key, row in ranked if scores[key] >= .22][:1]
-    out = []
-    for key, row in chosen:
-        out.append({"role": "user", "text": row["text"][:800]})
-        if replies[key]:
-            out.append({"role": "assistant", "text": replies[key][0][1]["text"][:800]})
+    out = _render(chosen, replies)
     return out, "matched" if out else None

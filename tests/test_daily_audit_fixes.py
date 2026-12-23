@@ -67,8 +67,11 @@ def test_japanese_history_rephrasing_period_and_privacy(tmp_path):
                 assert ctx["conversation_history"][-1]["text"] == "北側から入ります。"
             _, ctx = app._dialogue_context("昨日の相談内容はどうでしたか。")
             assert "閉じています" in ctx["conversation_history"][-1]["text"]
+            # Recent conversation is always supplied to the local model;
+            # relevance is the model's call, not a surface-form gate. It
+            # still never leaves for a remote provider (asserted below).
             _, ctx = app._dialogue_context("ラベンダーの栽培条件は？")
-            assert "conversation_history" not in ctx
+            assert ctx["conversation_history"][-1]["text"] == "北側から入ります。"
             app.configure(allow_remote_chat=True)
             assert "conversation_history" not in app._dialogue_context("さっきの話を言い換えて。")[1]
         finally:

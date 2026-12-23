@@ -447,5 +447,14 @@ async def respond(app, bundle, turn, trace):
     if weather is not None:
         return weather
     if terms := search_terms(bundle.query):
+        # A referential follow-up ("その店の営業時間は？") names its topic
+        # only through the conversation. Searching the demonstrative itself
+        # cannot work, and private conversation text must not become search
+        # terms, so continue the conversation with its retained history and
+        # obtained information instead.
+        if re.search(r"それ|その|あれ|あの|そこ|あそこ|さっき|先ほど|同じ", bundle.query):
+            from .dialogue_recall import recent
+            if recent(app.store, turn):
+                return None
         return await _web(app, bundle.query, terms, turn, trace, allowed, bundle.provenance)
     return None
