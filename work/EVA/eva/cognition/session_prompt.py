@@ -82,7 +82,10 @@ AUTHORIZED_CRITERION_TRIPLES = (
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
+    "供給受理は文字列・数値・数列・グラフの小操作51種の三つ組完全一致のみ。"
     "範囲外・長期未着は理由付きで保持され、適合資料の到着で再開できる。"
+    "不足が資料に無い知識ならrecall/public、実行できない操作ならprepare_learning、"
+    "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
 )
 
 # Compact on purpose: this rides on reasoning turns against an 8192-context
@@ -155,7 +158,7 @@ def input_channels_guide(providers=None):
     )
 
 
-def search_feedback_guide(review):
+def search_feedback_guide(review, prepare_offered=False):
     """Actionable reading of a zero-result search receipt.
 
     Mechanism disclosure only, like the criterion guide: the retrieval
@@ -202,6 +205,9 @@ def search_feedback_guide(review):
     if not parts:
         return ""
     parts.append("同じsearch_planは繰り返さない。取得0件を進展とみなさない。")
+    if prepare_offered:
+        parts.append("取得で埋まらない操作の不足なら、根拠を引用してprepare_learningで"
+                     "学習課題化する、deferで保存して離れる、も選択肢。")
     return "".join(parts)
 
 
@@ -239,7 +245,7 @@ CITATION_FEEDBACK_GUIDES = {
 MENU_MEANINGS = {
     "recall": "手元資料・記憶を検索",
     "calculate": "既存値の隔離計算",
-    "prepare_learning": "根拠引用が前提。不足を学習課題化して独立資料を要求（実行可能教材が無い時の学習経路）",
+    "prepare_learning": "実行できない操作の不足を根拠引用のうえ学習課題化し独立資料を要求（供給待ちに入る。実行可能教材が無い時の学習経路）",
     "learn": "提示教材で学習",
     "public": "許可済み公開題材の取得",
     "branch": "根拠付きの別疑問",
@@ -297,19 +303,26 @@ SEARCH_ERROR_GUIDES = {
 }
 
 
-def search_error_guide(search_error):
+def search_error_guide(search_error, prepare_offered=False):
     if not isinstance(search_error, dict):
         return ""
     guide = SEARCH_ERROR_GUIDES.get(search_error.get("cause"))
     if not guide:
         return "前回の検索計画は形式で受理されなかった。条件を変えて再送する。同じ計画を繰り返さない。"
+    if prepare_offered:
+        guide += ("取得で埋まらない操作の不足なら、根拠を引用してprepare_learningで"
+                  "学習課題化する、deferで保存して離れる、も選択肢。")
     return guide + "同じ計画をそのまま再送しない。"
 
 
-def citation_feedback_guide(code):
-    return CITATION_FEEDBACK_GUIDES.get(
+def citation_feedback_guide(code, prepare_offered=False):
+    guide = CITATION_FEEDBACK_GUIDES.get(
         code,
         "前回は引用を照合できなかった。提示された引用可能なIDと原文を照合し、不足ならrecall。")
+    if prepare_offered:
+        guide += ("取得で埋まらない操作の不足なら、根拠を引用してprepare_learningで"
+                  "学習課題化する、deferで保存して離れる、も選択肢。")
+    return guide
 
 
 def criterion_acceptance(task):
@@ -497,14 +510,16 @@ def completion_instructions(action, packet, comparing, attachment):
         lines.append("検索結果の原文で進展と不足を確認。")
         if packet["pending_search_review"].get("public_term_partition"):
             lines.append(PUBLIC_TERM_PARTITION_GUIDE)
-        guide = search_feedback_guide(packet["pending_search_review"])
+        guide = search_feedback_guide(packet["pending_search_review"], "prepare_learning" in (packet.get("available_actions") or []))
         if guide:
             lines.append(guide)
     if packet.get("citation_feedback"):
         lines.append(citation_feedback_guide(
-            packet["citation_feedback"].get("code")))
+            packet["citation_feedback"].get("code"),
+            "prepare_learning" in (packet.get("available_actions") or [])))
     if packet.get("search_error_feedback"):
-        lines.append(search_error_guide(packet["search_error_feedback"]))
+        lines.append(search_error_guide(packet["search_error_feedback"],
+            "prepare_learning" in (packet.get("available_actions") or [])))
     if packet.get("dataset_identity"):
         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
     if comparing:
