@@ -1,7 +1,30 @@
+# Desktop EVA is the same daily EVA as Start-Daily.ps1, plus the mascot
+# and AivisSpeech. It must not silently narrow the public input channels,
+# drop the evaluation supply / self-rewrite wiring, or fall back to a
+# different AivisSpeech speaker than the old mascot used.
+#
+# Defaults match the provisioned daily deployment when it is present:
+#   -PublicResearch alone opens Crossref, Wikipedia, arXiv and Web.
+#   EvaluationRoot defaults to C:\EVA-Eval when its inbox and issuer
+#   public key exist; SelfRewriteRoot defaults to <EvaluationRoot>\self-rewrite
+#   when that folder exists. Pass -NoEvaluation / -NoSelfRewrite to opt out,
+#   or pass the roots explicitly. EVA_PROFILE, EVA_EVALUATION_ROOT,
+#   EVA_SELF_REWRITE_ROOT and EVA_AIVIS_VOICE_CONFIG provide the same values
+#   through the environment.
+# The old mascot voice.json (Downloads\EVA-Mascot-v3.2, then v3.1) is
+# resolved here and handed to the speech code explicitly. If it cannot be
+# found, startup stops instead of speaking in a different voice; pass
+# -VoiceConfig <path> to point at it, or -AllowDefaultVoice to accept the
+# first AivisSpeech speaker.
 [CmdletBinding()]
 param([string]$Python = "", [switch]$NoWeb, [switch]$VoiceDiagnostics, [string]$VoiceModel = "",
       [string]$Profile = "", [string]$ProtectedTrainingInbox = "", [string]$EvaluationSigner = "",
-      [string]$ProtectedVerdictInbox = "", [string]$ProtectedVerdictSigner = "")
+      [string]$ProtectedVerdictInbox = "", [string]$ProtectedVerdictSigner = "",
+      [string]$EvaluationRoot = "", [string]$SelfRewriteRoot = "",
+      [string]$EvaluationInbox = "", [string]$MetaApproval = "", [string]$MetaSigner = "",
+      [string[]]$PublicProvider = @(), [string]$WebFrontend = "",
+      [string]$VoiceConfig = "", [switch]$AllowDefaultVoice,
+      [switch]$NoEvaluation, [switch]$NoSelfRewrite)
 
 $ErrorActionPreference = "Stop"
 $app = Join-Path $PSScriptRoot "work\EVA"
@@ -28,30 +51,138 @@ if ($VoiceModel) {
         throw 'The specified VoiceModel folder does not contain model.bin.'
     }
 }
+if ($NoWeb -and ($PublicProvider.Count -gt 0 -or $WebFrontend)) {
+    throw 'NoWeb cannot be combined with PublicProvider or WebFrontend.'
+}
+if ($NoEvaluation -and ($EvaluationRoot -or $EvaluationInbox)) {
+    throw 'NoEvaluation cannot be combined with EvaluationRoot or EvaluationInbox.'
+}
+if ($NoSelfRewrite -and $SelfRewriteRoot) {
+    throw 'NoSelfRewrite cannot be combined with SelfRewriteRoot.'
+}
+
+if (-not $Profile -and $env:EVA_PROFILE) { $Profile = $env:EVA_PROFILE }
+if (-not $EvaluationRoot -and $env:EVA_EVALUATION_ROOT) { $EvaluationRoot = $env:EVA_EVALUATION_ROOT }
+if (-not $SelfRewriteRoot -and $env:EVA_SELF_REWRITE_ROOT) { $SelfRewriteRoot = $env:EVA_SELF_REWRITE_ROOT }
+
+function Test-ProvisionedEvaluationRoot([string]$Root) {
+    return $Root -and
+        (Test-Path -LiteralPath (Join-Path $Root 'inbox') -PathType Container) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'public\issuer.pub.hex') -PathType Leaf)
+}
+if (-not $NoEvaluation -and -not $EvaluationRoot -and -not $EvaluationInbox -and
+        -not $ProtectedTrainingInbox -and (Test-ProvisionedEvaluationRoot 'C:\EVA-Eval')) {
+    $EvaluationRoot = 'C:\EVA-Eval'
+}
+if (-not $NoSelfRewrite -and -not $SelfRewriteRoot) {
+    $candidates = @()
+    if ($EvaluationRoot) { $candidates += Join-Path $EvaluationRoot 'self-rewrite' }
+    $candidates += 'C:\EVA-Eval\self-rewrite'
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Container) {
+            $SelfRewriteRoot = $candidate
+            break
+        }
+    }
+}
+
+function Get-DownloadsFolders {
+    $folders = @()
+    try {
+        $shellFolders = Get-ItemProperty -LiteralPath `
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' `
+            -ErrorAction Stop
+        $known = $shellFolders.'{374DE290-123F-4565-9164-39C4925E467B}'
+        if ($known) { $folders += [Environment]::ExpandEnvironmentVariables($known) }
+    } catch {
+        # Fall through to the profile-relative locations below.
+    }
+    if ($HOME) { $folders += Join-Path $HOME 'Downloads' }
+    if ($env:USERPROFILE) { $folders += Join-Path $env:USERPROFILE 'Downloads' }
+    return @($folders | Select-Object -Unique)
+}
+
+if (-not $VoiceConfig -and $env:EVA_AIVIS_VOICE_CONFIG) {
+    $VoiceConfig = $env:EVA_AIVIS_VOICE_CONFIG
+}
+if (-not $VoiceConfig -and -not $AllowDefaultVoice) {
+    foreach ($downloads in Get-DownloadsFolders) {
+        foreach ($version in @('EVA-Mascot-v3.2', 'EVA-Mascot-v3.1')) {
+            $candidate = Join-Path $downloads "$version\voice.json"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $VoiceConfig = $candidate
+                break
+            }
+        }
+        if ($VoiceConfig) { break }
+    }
+}
+if ($VoiceConfig) {
+    $VoiceConfig = (Resolve-Path -LiteralPath $VoiceConfig).Path
+    try {
+        $voice = Get-Content -LiteralPath $VoiceConfig -Raw | ConvertFrom-Json
+    } catch {
+        throw "AivisSpeech voice config is not readable JSON: $VoiceConfig"
+    }
+    $speaker = $voice.speaker
+    $speakerIsInteger = ($speaker -is [int]) -or ($speaker -is [long]) -or
+        (($speaker -is [double]) -and $speaker -eq [Math]::Floor($speaker))
+    if (-not $speakerIsInteger) {
+        throw "AivisSpeech voice config has no integer speaker: $VoiceConfig"
+    }
+} elseif (-not $AllowDefaultVoice) {
+    throw ('Old mascot voice.json not found under Downloads\EVA-Mascot-v3.2 or ' +
+           'Downloads\EVA-Mascot-v3.1. Pass -VoiceConfig <path> so EVA keeps ' +
+           'the old speaker, or -AllowDefaultVoice to accept the first speaker.')
+}
 
 $priorSpeech = $env:EVA_DESKTOP_SPEECH
 $priorDiagnostics = $env:EVA_VOICE_DIAGNOSTICS
 $priorModel = $env:EVA_WHISPER_MODEL
+$priorVoiceConfig = $env:EVA_AIVIS_VOICE_CONFIG
 $dailyOptions = @{ Python = $Python }
 if ($Profile) { $dailyOptions.Profile = [IO.Path]::GetFullPath($Profile) }
 if ($ProtectedTrainingInbox) { $dailyOptions.ProtectedTrainingInbox = [IO.Path]::GetFullPath($ProtectedTrainingInbox) }
 if ($EvaluationSigner) { $dailyOptions.EvaluationSigner = $EvaluationSigner }
 if ($ProtectedVerdictInbox) { $dailyOptions.ProtectedVerdictInbox = [IO.Path]::GetFullPath($ProtectedVerdictInbox) }
 if ($ProtectedVerdictSigner) { $dailyOptions.ProtectedVerdictSigner = $ProtectedVerdictSigner }
+if ($EvaluationRoot) { $dailyOptions.EvaluationRoot = [IO.Path]::GetFullPath($EvaluationRoot) }
+if ($SelfRewriteRoot) { $dailyOptions.SelfRewriteRoot = [IO.Path]::GetFullPath($SelfRewriteRoot) }
+if ($EvaluationInbox) { $dailyOptions.EvaluationInbox = [IO.Path]::GetFullPath($EvaluationInbox) }
+if ($MetaApproval) { $dailyOptions.MetaApproval = [IO.Path]::GetFullPath($MetaApproval) }
+if ($MetaSigner) { $dailyOptions.MetaSigner = $MetaSigner }
+if ($PublicProvider.Count -gt 0) { $dailyOptions.PublicProvider = $PublicProvider }
+if ($WebFrontend) { $dailyOptions.WebFrontend = $WebFrontend }
+
+$providerLabel = if ($NoWeb) { 'off' }
+    elseif ($PublicProvider.Count -gt 0) { $PublicProvider -join ',' }
+    else { 'Crossref,Wikipedia,arXiv,Web' }
+Write-Output ("=== Desktop EVA target: profile={0} evaluationRoot={1} selfRewriteRoot={2} " +
+    "publicProviders={3} voiceConfig={4} ===" -f `
+    $(if ($Profile) { [IO.Path]::GetFullPath($Profile) } else { '(daily default)' }), `
+    $(if ($EvaluationRoot) { [IO.Path]::GetFullPath($EvaluationRoot) } else { '(none)' }), `
+    $(if ($SelfRewriteRoot) { [IO.Path]::GetFullPath($SelfRewriteRoot) } else { '(none)' }), `
+    $providerLabel, `
+    $(if ($VoiceConfig) { $VoiceConfig } else { '(default speaker)' }))
+
 Push-Location -LiteralPath $app
 try {
     $env:EVA_DESKTOP_SPEECH = "aivis"
     $env:EVA_VOICE_DIAGNOSTICS = if ($VoiceDiagnostics) { "1" } else { "0" }
     if ($VoiceModel) { $env:EVA_WHISPER_MODEL = $VoiceModel }
+    if ($VoiceConfig) { $env:EVA_AIVIS_VOICE_CONFIG = $VoiceConfig }
     if ($NoWeb) {
         & (Join-Path $app 'Start-Daily.ps1') @dailyOptions
     } else {
-        & (Join-Path $app 'Start-Daily.ps1') @dailyOptions -PublicResearch -PublicProvider Crossref,Web -WebFrontend 'https://wiby.me/'
+        # -PublicResearch alone opens every public input channel, exactly
+        # like the normal daily start. Do not narrow the provider list here.
+        & (Join-Path $app 'Start-Daily.ps1') @dailyOptions -PublicResearch
     }
     exit $LASTEXITCODE
 } finally {
     $env:EVA_DESKTOP_SPEECH = $priorSpeech
     $env:EVA_VOICE_DIAGNOSTICS = $priorDiagnostics
     $env:EVA_WHISPER_MODEL = $priorModel
+    $env:EVA_AIVIS_VOICE_CONFIG = $priorVoiceConfig
     Pop-Location
 }

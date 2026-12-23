@@ -87,7 +87,13 @@ def search_terms(question):
 
 def permitted(app):
     daily = app.daily
-    return bool(daily and daily.web_frontend and daily.protected_training is None and daily.inbox is None
+    # The independent-material inbox is part of normal operation, not a
+    # reason to turn public lookup off: search terms come only from the
+    # owner's public question (private terms are rejected in search_terms),
+    # and the public research lane already runs alongside the inbox.
+    # Protected-training mode stays excluded; it is a separate evaluation
+    # protocol whose profile must not take in outside answers.
+    return bool(daily and daily.web_frontend and daily.protected_training is None
                 and not app.closed and app.store.get("permissions", "web", {}).get("enabled") is True)
 
 
