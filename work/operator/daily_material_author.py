@@ -93,8 +93,214 @@ METHODS={
     "double-list/1":("各要素を二倍","nums","nums","double_list"),
     "concat-self/1":("同じ文字列の連結","text","text","concat_self"),
     "count-over-3/1":("要素数が3より大きい判定","texts","bool","count_over_3"),
+    # Type-graph gaps: sign/count aggregation, texts->text joining (so text
+    # steps can follow a list), and a reciprocal. 64 kinds in total, which
+    # is the standing-policy reference cap; further breadth comes from the
+    # composition grammar below, not from more enumeration.
+    "count-positive/1":("正数個数","nums","num","count_positive"),
+    "sum-negative/1":("負数合計","nums","num","sum_negative"),
+    "min-absolute/1":("絶対値最小","nums","num","min_abs"),
+    "max-plus-min/1":("最大値と最小値の和","nums","num","max_plus_min"),
+    "sign-list/1":("各要素の符号","nums","nums","sign_list"),
+    "join-texts/1":("文字列リストの連結","texts","text","join_texts"),
+    "reciprocal/1":("逆数","num","num","reciprocal"),
 }
 REFERENCES.update({k:v[:3] for k,v in METHODS.items()})
+
+# --- Composition grammar -------------------------------------------------
+# Breadth beyond the 64 enumerated kinds comes from composition, not from
+# relaxing acceptance: a criterion may chain base kinds whose types line
+# up, written canonically as "A\u2192B" / "A\u2192B\u2192C" (at most
+# MAX_COMPOSE_STEPS steps), plus three parameterized numeric steps
+# ("K\u500d", "K\u3092\u52a0\u3048\u308b", "K\u3088\u308a\u5927\u304d\u3044\u5224\u5b9a").
+# Every step keeps its dual-implementation oracle; the composition is a
+# plain function composition of independently checked steps.  A chain is
+# accepted only if it is type-correct, has no identical adjacent step, is
+# not statically degenerate, and produces varying, in-range outputs on
+# probe inputs drawn from the generated-input distribution -- a constant
+# or overflowing chain would make holdout evaluation meaningless, so it
+# stays outside acceptance (held with a reason, like any outside triple).
+COMPOSE_PREFIX = "compose/1:"
+MAX_COMPOSE_STEPS = 4
+_PARAM_PATTERNS = (
+    ("scale", re.compile(r"([2-9]|1[0-2])\u500d")),
+    ("add", re.compile(r"(-?[1-9][0-9]{0,4})\u3092\u52a0\u3048\u308b")),
+    ("threshold", re.compile(r"(-?[0-9]{1,6})\u3088\u308a\u5927\u304d\u3044\u5224\u5b9a")),
+)
+_CRITERION_TO_REF = {criterion: ref for ref, (criterion, _s, _t)
+                     in REFERENCES.items()}
+_SPLIT_STEPS = {"dsl-split/1", "dsl-lower-split/1"}
+_LENGTH1_SENSITIVE = {"count/1", "count-over-3/1"}
+
+
+def _param_step(part):
+    for kind, pattern in _PARAM_PATTERNS:
+        match = pattern.fullmatch(part)
+        if match:
+            return f"{kind}:{int(match.group(1))}"
+    return None
+
+
+def step_triple(step):
+    """(criterion, source, target) for one base or parameterized step."""
+    if step in REFERENCES:
+        return REFERENCES[step]
+    kind, _, raw = step.partition(":")
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    if kind == "scale" and 2 <= value <= 12:
+        return (f"{value}\u500d", "num", "num")
+    if kind == "add" and value and abs(value) <= 99999:
+        return (f"{value}\u3092\u52a0\u3048\u308b", "num", "num")
+    if kind == "threshold" and abs(value) <= 999999:
+        return (f"{value}\u3088\u308a\u5927\u304d\u3044\u5224\u5b9a", "num", "bool")
+    return None
+
+
+def _chain_ok(steps):
+    if not 1 <= len(steps) <= MAX_COMPOSE_STEPS:
+        return False
+    triples = [step_triple(step) for step in steps]
+    if any(triple is None for triple in triples):
+        return False
+    if any(a == b for a, b in zip(steps, steps[1:])):
+        return False
+    if any(triples[i][2] != triples[i + 1][1]
+           for i in range(len(triples) - 1)):
+        return False
+    for i, step in enumerate(steps):
+        if step in _LENGTH1_SENSITIVE and any(
+                earlier in _SPLIT_STEPS for earlier in steps[:i]):
+            return False
+        if step == "length-over-10/1" and i and steps[i - 1] in (
+                "concat-self/1", "join-texts/1"):
+            return False
+        if step == "clip01/1" and i and steps[i - 1] in (
+                "absolute/1", "square/1", "sqrt-absolute/1"):
+            return False
+    return True
+
+
+def parse_criterion_steps(criterion):
+    """Canonical criterion string -> step ids, or None if not in grammar."""
+    if not isinstance(criterion, str) or not criterion or len(criterion) > 200:
+        return None
+    steps = []
+    for part in criterion.split("\u2192"):
+        step = _CRITERION_TO_REF.get(part) or _param_step(part)
+        if step is None:
+            return None
+        steps.append(step)
+    return steps if _chain_ok(steps) else None
+
+
+def composition_reference_id(steps):
+    if len(steps) == 1 and steps[0] in REFERENCES:
+        return steps[0]
+    return COMPOSE_PREFIX + "+".join(steps)
+
+
+def reference_triple(reference_id):
+    """(criterion, source, target) for a base or composite reference id."""
+    if not isinstance(reference_id, str):
+        return None
+    if reference_id in REFERENCES:
+        return REFERENCES[reference_id]
+    if not reference_id.startswith(COMPOSE_PREFIX):
+        return None
+    steps = reference_id[len(COMPOSE_PREFIX):].split("+")
+    if not _chain_ok(steps):
+        return None
+    triples = [step_triple(step) for step in steps]
+    return ("\u2192".join(triple[0] for triple in triples),
+            triples[0][1], triples[-1][2])
+
+
+_PROBES = {
+    "num": [12345, -23456, 34567, -45678, 56789, -67890, 78901, -89012],
+    "nums": [[-12345, 23456], [54321, -43210, 32109],
+             [-11111, -22222, 33333, -44444],
+             [98765, -87654, 76543, -65432, 54321],
+             [-13579, 24680, -35791, 46802, -57913, 68024],
+             [10203, -30405, 50607, -70809, 80910, -91011, 11112]],
+    "text": ["  AbC-12345  ", "z9x8y7w6v5u4", " QwErTy-99 ", "a1b2c3d4e5f6g7h8",
+             "  Zx9Yw8  ", "MnBvCx-1234567"],
+    "texts": [["AbC-123", "z9x8y7"], ["QwErTy", "aSdF-99", "ZxCvBn123"],
+              ["a1b2", "C3d4E5", "f6G7h8I9", "J0k1"],
+              ["LongerToken99", "x9", "Mid-Token7", "q", "AnotherOne88"]],
+    "graph": [{"root": ["NodeA-1", "b2"]},
+              {"root": ["x9Y8", "YyZz-9999", "LongerNode333"]},
+              {"root": ["a1", "B2c3", "d4E5f6", "G7h8I9j0"]}],
+}
+_PROBE_CACHE = {}
+
+
+def _nondegenerate(steps):
+    """Varying, computable outputs on generated-distribution probes."""
+    key = tuple(steps)
+    if key not in _PROBE_CACHE:
+        source = step_triple(steps[0])[1]
+        outputs = set()
+        ok = True
+        for value in _PROBES[source]:
+            try:
+                outputs.add(canonical(_apply_steps(value, steps)))
+            except (ValueError, TypeError, KeyError, ArithmeticError):
+                ok = False
+                break
+        _PROBE_CACHE[key] = ok and len(outputs) >= 2
+    return _PROBE_CACHE[key]
+
+
+def parse_triple(criterion, source, target):
+    """Reference id if this exact triple is supply-acceptable, else None.
+
+    A single base kind resolves to its enumerated id; a parameterized step
+    or a composition resolves to a composite id.  Degenerate or
+    overflowing chains resolve to None (outside acceptance).
+    """
+    steps = parse_criterion_steps(criterion)
+    if steps is None:
+        return None
+    triples = [step_triple(step) for step in steps]
+    if triples[0][1] != source or triples[-1][2] != target:
+        return None
+    if len(steps) == 1 and steps[0] in REFERENCES:
+        return steps[0]
+    if not _nondegenerate(steps):
+        return None
+    return composition_reference_id(steps)
+
+
+def _param_answer(step, value):
+    from eva.dsl import execute, node, typecheck
+    kind, _, raw = step.partition(":")
+    amount = int(raw)
+    x = node("input", "num")
+    const = node("const", "num", value=amount)
+    if kind == "scale":
+        ast, target, expected = node("mul", "num", const, x), "num", amount * value
+    elif kind == "add":
+        ast, target, expected = node("add", "num", const, x), "num", amount + value
+    else:
+        ast, target, expected = node("lt", "bool", const, x), "bool", value > amount
+    answer, _ = execute({"input_type": "num", "output_type": target,
+                         "ast": ast}, value)
+    if not typecheck(answer, target) or answer != expected:
+        raise ValueError("inconsistent_reference_calculation")
+    return expected
+
+
+def _apply_steps(value, steps):
+    for index, step in enumerate(steps):
+        if step in REFERENCES:
+            value = reference(value, step, _internal=index > 0)
+        else:
+            value = _param_answer(step, value)
+    return value
+
 
 def _method_ast(op,source,target):
     """DSL expression for a meaning kind.  This is the learner-side form;
@@ -162,6 +368,22 @@ def _method_ast(op,source,target):
         "concat_self":node("concat","text",x,x),
         "count_over_3":node("lt","bool",node("const","num",value=3),
                             node("list_len","num",x)),
+        "count_positive":node("fold","num",x,zero,
+            node("if","num",node("lt","bool",zero,item_num),
+                 node("add","num",node("acc","num"),node("const","num",value=1)),
+                 node("acc","num"))),
+        "sum_negative":node("fold","num",x,zero,
+            node("if","num",node("lt","bool",item_num,zero),
+                 node("add","num",node("acc","num"),item_num),node("acc","num"))),
+        "min_abs":node("min","num",mapped(node("abs","num",item_num),"nums")),
+        "max_plus_min":node("add","num",node("max","num",x),node("min","num",x)),
+        "sign_list":mapped(node("if","num",node("lt","bool",item_num,zero),
+            node("const","num",value=-1),
+            node("if","num",node("lt","bool",zero,item_num),
+                 node("const","num",value=1),zero)),"nums"),
+        "join_texts":node("fold","text",x,node("const","text",value=""),
+            node("concat","text",node("acc","text"),item_text)),
+        "reciprocal":node("div","num",node("const","num",value=1),x),
     }
     if op=="map":
         return mapped(node("abs" if source=="nums" else "text_len","num",
@@ -178,7 +400,8 @@ def _method_expected(op,source,value):
         return {"abs":max(v,-v),"lt":v<0,"if":max(v,0),"square":v*v,
             "negate":-v,"positive":v>0,"nonnegative":not v<0,
             "clip01":0.0 if v<0 else 1.0 if v>1 else float(v),
-            "sqrt_abs":math.sqrt(max(v,-v)),"double":2*v}[op]
+            "sqrt_abs":math.sqrt(max(v,-v)),"double":2*v,
+            "reciprocal":1/v}[op]
     if source=="nums":
         ordered=[]
         total=squared=0
@@ -201,7 +424,11 @@ def _method_expected(op,source,value):
             "abs_sorted":sorted(absolute),
             "any_negative":any(a<0 for a in v),
             "all_nonnegative":all(not a<0 for a in v),
-            "first":v[0],"last":v[-1],"double_list":[2*a for a in v]}[op]
+            "first":v[0],"last":v[-1],"double_list":[2*a for a in v],
+            "count_positive":sum(1 for a in v if a>0),
+            "sum_negative":sum(a for a in v if a<0),
+            "min_abs":min(absolute),"max_plus_min":ordered[-1]+ordered[0],
+            "sign_list":[(a>0)-(a<0) for a in v]}[op]
     if source=="text":
         return {"length_over_10":len(v.encode("ascii"))>10,
                 "concat_self":v+v}[op]
@@ -212,21 +439,26 @@ def _method_expected(op,source,value):
             "min_length":min(lengths),"mean_length":statistics.fmean(lengths),
             "lower_list":[a.lower() for a in v],
             "sorted_lengths":sorted(lengths),
-            "count_over_3":len(v)>3}[op]
+            "count_over_3":len(v)>3,"join_texts":"".join(v)}[op]
     neighbors=list(v["root"])
     return {"neighbors":neighbors,"neighbor_count":len(neighbors),
         "neighbor_lengths":[len(a.encode("ascii")) for a in neighbors]}[op]
 
-def method_answer(name,value):
+def method_answer(name,value,_internal=False):
     from eva.dsl import execute,typecheck
     from eva.cognition.daily_wire_exposure import typed_atoms
     _,source,target,op=METHODS[name]
     if not typecheck(value,source):raise ValueError("method_input_type")
-    if source=="text" and (len(value)>96 or not RECORD.fullmatch(value)):
-        raise ValueError("out_of_reference_scope")
-    if source in ("nums","texts") and not value:
-        raise ValueError("out_of_reference_scope")
-    typed_atoms(value)
+    if not _internal:
+        # Scope/atom checks bind generated *inputs* to the exposure scope.
+        # A derived intermediate value in a composition is not an exposed
+        # input, so only the first step carries them; every step still
+        # dual-checks DSL execution against the independent oracle.
+        if source=="text" and (len(value)>96 or not RECORD.fullmatch(value)):
+            raise ValueError("out_of_reference_scope")
+        if source in ("nums","texts") and not value:
+            raise ValueError("out_of_reference_scope")
+        typed_atoms(value)
     answer,_=execute(dict(input_type=source,output_type=target,
                           ast=_method_ast(op,source,target)),value)
     expected=_method_expected(op,source,value)
@@ -246,12 +478,18 @@ def exact(root, spec):
     return data, actual
 
 
-def reference(value, reference_id="ascii-trim-lower/1"):
+def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
+    if isinstance(reference_id, str) and reference_id.startswith(COMPOSE_PREFIX):
+        steps = reference_id[len(COMPOSE_PREFIX):].split("+")
+        if not _chain_ok(steps):
+            raise ValueError("unsupported_reference")
+        return _apply_steps(value, steps)
     if reference_id in METHODS:
-        return method_answer(reference_id,value)
+        return method_answer(reference_id,value,_internal=_internal)
     if reference_id in TYPED:
         from eva.dsl import SIGNATURES, execute, typecheck
-        if type(value) is not str or len(value)>96 or not RECORD.fullmatch(value):
+        if type(value) is not str or (not _internal and
+                (len(value)>96 or not RECORD.fullmatch(value))):
             raise ValueError("out_of_reference_scope")
         _,source,target,steps=TYPED[reference_id]
         node={"op":"input","type":source}
@@ -261,18 +499,21 @@ def reference(value, reference_id="ascii-trim-lower/1"):
                 raise ValueError("reference_type_changed")
             node={"op":name,"type":output,"args":[node]}
         result,_=execute({"input_type":source,"output_type":target,"ast":node},value)
-        raw=value.encode("ascii")
-        trimmed=raw.replace(b" ",b"")
-        expected={"dsl-strip/1":trimmed.decode(),"dsl-lower/1":raw.lower().decode(),
-            "dsl-strip-length/1":len(trimmed),"dsl-raw-length/1":len(raw),
-            "dsl-split/1":[trimmed.decode()],"dsl-lower-split/1":[trimmed.lower().decode()]}[reference_id]
+        # General semantics; on the single-token input scope these agree
+        # with the earlier space-removal spelling, and they stay correct
+        # for derived intermediate text in a composition.
+        expected={"dsl-strip/1":value.strip(),"dsl-lower/1":value.lower(),
+            "dsl-strip-length/1":len(value.strip()),"dsl-raw-length/1":len(value),
+            "dsl-split/1":value.split(),
+            "dsl-lower-split/1":value.lower().split()}[reference_id]
         if not typecheck(result,target) or canonical(expected)!=canonical(result):
             raise ValueError("inconsistent_reference_calculation")
         return expected
     if reference_id == "ascii-identifier-length/1":
         # The journal covers a whole standalone ASCII field, not substrings,
         # arbitrary Unicode, or a concatenation of several fields.
-        if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+        if not isinstance(value, str) or (not _internal
+                and not IDENTIFIER.fullmatch(value)):
             raise ValueError("out_of_reference_scope")
         expected = len(value)
         if expected != sum(1 for _ in value.encode("ascii")):
@@ -280,11 +521,13 @@ def reference(value, reference_id="ascii-trim-lower/1"):
         return expected
     if reference_id != "ascii-trim-lower/1":
         raise ValueError("unsupported_reference")
-    if not isinstance(value, str) or len(value) > 96 or not RECORD.fullmatch(value):
+    if not isinstance(value, str) or (not _internal and
+            (len(value) > 96 or not RECORD.fullmatch(value))):
         raise ValueError("out_of_reference_scope")
     # A second implementation spells out the finite ASCII reference.
-    expected = value.strip(" ").lower()
-    chars = [chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in value if c != " "]
+    expected = value.strip().lower()
+    chars = [chr(ord(c) + 32) if "A" <= c <= "Z" else c
+             for c in value.strip()]
     if expected != "".join(chars):
         raise ValueError("inconsistent_reference_calculation")
     return expected
@@ -301,8 +544,9 @@ def prepare(root, policy_path, pin, request):
         raise ValueError("evaluator_policy_digest_mismatch")
     reference_id = policy.get("reference")
     if (policy.get("format") != "eva-daily-material-author-policy/1" or
-            type(reference_id) is not str or reference_id not in REFERENCES or
-            tuple(policy.get(field) for field in FIELDS[1:]) != REFERENCES[reference_id]):
+            type(reference_id) is not str or
+            tuple(policy.get(field) for field in FIELDS[1:]) !=
+            reference_triple(reference_id)):
         raise ValueError("unsupported_reference")
     if (request.get("state") != "requires_independent_review" or
             not HEX.fullmatch(request["request"]) or

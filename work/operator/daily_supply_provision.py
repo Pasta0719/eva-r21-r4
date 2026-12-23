@@ -27,7 +27,8 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from eva.kernel import canonical, digest
 from daily_evaluation_supply import (
-    paths_overlap, reference_drift, validate_standing_policy)
+    FULL_COMPOSITION, composition_drift, paths_overlap, reference_drift,
+    validate_standing_policy)
 from daily_material_author import REFERENCES
 
 SPLITS = ("training", "holdout", "replay")
@@ -77,6 +78,7 @@ def _create_policy(root, references):
     return {
         "format": "eva-generated-domain/1",
         "references": references,
+        "composition": dict(FULL_COMPOSITION),
         "context": "typed evidence",
         "metric": "existing-protected-lab/1",
         "generation": "bounded-disjoint/1",
@@ -90,9 +92,11 @@ def _create_policy(root, references):
 
 
 def _sync_references(root, policy_path, policy):
-    """Expand references to all implemented kinds; banks stay untouched."""
+    """Expand references to all implemented kinds and authorize the full
+    composition grammar; banks stay untouched."""
     target = sorted(REFERENCES)
-    if sorted(policy.get("references") or []) == target:
+    if (sorted(policy.get("references") or []) == target
+            and not composition_drift(policy)):
         return policy, False, None
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     backup = policy_path.with_name(
@@ -103,7 +107,8 @@ def _sync_references(root, policy_path, policy):
         backup = policy_path.with_name(
             policy_path.name + f".bak-{stamp}-{suffix}")
     write_new(backup, policy_path.read_bytes())
-    synced = {**policy, "references": target}
+    synced = {**policy, "references": target,
+              "composition": dict(FULL_COMPOSITION)}
     problems = validate_standing_policy(synced, root / "issuer" / "records")
     if problems:
         raise SystemExit(
@@ -189,6 +194,8 @@ def provision(root, *, references=None, sync_references=False,
         "reviewer_key_created": reviewer_new,
         "authorized_references": list(policy.get("references") or []),
         "missing_references": reference_drift(policy),
+        "composition": policy.get("composition"),
+        "composition_drift": composition_drift(policy),
         "policy_created": policy_created,
         "policy_synced": policy_synced,
         "policy_backup": str(backup) if backup else None,

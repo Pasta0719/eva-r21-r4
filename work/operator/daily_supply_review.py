@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from eva.kernel import canonical
 from eva.cognition.daily_wire_exposure import CHECK
-from daily_material_author import REFERENCES, reference
+from daily_material_author import reference, reference_triple
 
 HEX = re.compile(r"[0-9a-f]{64}")
 SPLITS = ("training", "holdout", "replay")
@@ -47,7 +47,7 @@ def check_draft(envelope, request):
     if not isinstance(envelope.get("identity"), str) or not envelope["identity"]:
         problems.append("identity")
     ref = envelope.get("reference")
-    if ref not in REFERENCES:
+    if reference_triple(ref) is None:
         problems.append("reference")
         return problems
     draft = envelope.get("draft") or {}
@@ -79,7 +79,7 @@ def check_draft(envelope, request):
         schema = table.get("schema") or {}
         triple = (schema.get("criterion"), schema.get("input_type"),
                   schema.get("output_type"))
-        if table.get("split") != split or triple != REFERENCES[ref]:
+        if table.get("split") != split or triple != reference_triple(ref):
             problems.append(f"{split}_schema_or_split")
             continue
         rows = table.get("rows") or []
@@ -153,7 +153,7 @@ def sign_draft(root, request, *, input_fn=input, out=print):
         "request": request,
         "identity": envelope.get("identity"),
         "reference": envelope.get("reference"),
-        "criterion_triple": REFERENCES.get(envelope.get("reference")),
+        "criterion_triple": reference_triple(envelope.get("reference")),
         "research_anchors": draft.get("research_anchors"),
         "provenance": draft.get("provenance"),
         "rows": {split: len((material.get(split) or {}).get("rows") or [])

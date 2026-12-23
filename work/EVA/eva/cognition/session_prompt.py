@@ -83,13 +83,20 @@ AUTHORIZED_CRITERION_TRIPLES = (
     ("各要素を二倍", "nums", "nums"),
     ("同じ文字列の連結", "text", "text"),
     ("要素数が3より大きい判定", "texts", "bool"),
+    ("正数個数", "nums", "num"),
+    ("負数合計", "nums", "num"),
+    ("絶対値最小", "nums", "num"),
+    ("最大値と最小値の和", "nums", "num"),
+    ("各要素の符号", "nums", "nums"),
+    ("文字列リストの連結", "texts", "text"),
+    ("逆数", "num", "num"),
 )
 
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
-    "供給受理は文字列・数値・数列・グラフの小操作57種の三つ組完全一致のみ。"
-    "範囲外・長期未着は理由付きで保持され、適合資料の到着で再開できる。"
+    "供給受理は小操作64種とその合成（型が合う順に→で最大4段）のみ。"
+    "範囲外は理由付きで保持され、適合資料の到着で再開できる。"
     "事実の知識不足はrecall/public、操作として切り出せる不足はprepare_learning、"
     "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
 )
@@ -108,7 +115,12 @@ def _prepare_learning_guide():
     parts=["受理は次のcriterion・型三つ組の完全一致のみ（t=text,T=texts,n=num,N=nums,b=bool,g=graph）。"]
     for (source,target),criteria in groups.items():
         parts.append(f"{codes[source]}>{codes[target]}:"+"|".join(criteria)+"。")
-    parts.append("合えばそのまま使い、無ければ無理に合わせず本来の課題を書く。")
+    parts.append(
+        "合成可:型が合う順に→で最大4段（例:各要素の絶対値→数列の合計、"
+        "文字列リストの連結→空白を含む文字数）。数値段は2-12倍、"
+        "±99999を加える、Kより大きい判定も可。同じ段の連続・定数化・"
+        "溢れる合成は不受理。合えばそのまま使い、無ければ無理に合わせず"
+        "本来の課題を書く。")
     return "".join(parts)
 
 
@@ -331,6 +343,42 @@ def citation_feedback_guide(code, prepare_offered=False):
     return guide
 
 
+_PARAM_STEP_PATTERNS = (
+    (re.compile(r"([2-9]|1[0-2])倍"), "num", "num"),
+    (re.compile(r"-?[1-9][0-9]{0,4}を加える"), "num", "num"),
+    (re.compile(r"-?[0-9]{1,6}より大きい判定"), "num", "bool"),
+)
+_TRIPLE_BY_CRITERION = {criterion: (source, target)
+                        for criterion, source, target
+                        in AUTHORIZED_CRITERION_TRIPLES}
+
+
+def _composed_triple_authorized(criterion, source, target):
+    if not isinstance(criterion, str) or not criterion:
+        return False
+    parts = criterion.split("→")
+    if not 1 <= len(parts) <= 4:
+        return False
+    if len(parts) == 1 and parts[0] in _TRIPLE_BY_CRITERION:
+        return False  # single base kind: handled by exact triple match
+    chain = []
+    for part in parts:
+        if part in _TRIPLE_BY_CRITERION:
+            chain.append(_TRIPLE_BY_CRITERION[part])
+            continue
+        matched = [(src, dst) for pattern, src, dst in _PARAM_STEP_PATTERNS
+                   if pattern.fullmatch(part)]
+        if len(matched) != 1:
+            return False
+        chain.append(matched[0])
+    if any(a == b for a, b in zip(parts, parts[1:])):
+        return False
+    if chain[0][0] != source or chain[-1][1] != target:
+        return False
+    return all(chain[i][1] == chain[i + 1][0]
+               for i in range(len(chain) - 1))
+
+
 def criterion_acceptance(task):
     """Report whether a proposed task triple is supply-acceptable.
 
@@ -339,7 +387,7 @@ def criterion_acceptance(task):
     independent evaluation infrastructure.
     """
     triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
-    if triple in AUTHORIZED_CRITERION_TRIPLES:
+    if triple in AUTHORIZED_CRITERION_TRIPLES or _composed_triple_authorized(*triple):
         return {"status": "criterion_triple_authorized",
                 "criterion": triple[0], "input_type": triple[1],
                 "output_type": triple[2]}
