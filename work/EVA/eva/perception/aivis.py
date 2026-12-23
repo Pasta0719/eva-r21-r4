@@ -21,23 +21,42 @@ MAX_WAV = 24 * 1024 * 1024
 SYNTHESIS_TIMEOUT = httpx.Timeout(90.0, connect=5.0, write=5.0, pool=5.0)
 
 
-def mascot_voice(home):
+def _read_voice_config(path):
+    with path.open("rb") as f:
+        raw = f.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("旧EVAの音声設定が大きすぎます。")
+    try:
+        value = json.loads(raw)
+    except (UnicodeError, ValueError):
+        raise ValueError("旧EVAの音声設定を読み取れません。") from None
+    if not isinstance(value, dict):
+        raise ValueError("旧EVAの音声設定が不正です。")
+    return value
+
+
+def mascot_voice(home, environ=None):
+    """Old mascot speaker settings, read-only.
+
+    Start-Desktop-EVA.ps1 resolves the old voice.json (including a
+    redirected Downloads folder) and passes it as EVA_AIVIS_VOICE_CONFIG.
+    An explicitly named config that is missing or unreadable is an error,
+    never a silent switch to a different speaker. Without the variable,
+    the historical Downloads locations are searched as before.
+    """
+    environ = os.environ if environ is None else environ
+    explicit = environ.get("EVA_AIVIS_VOICE_CONFIG")
+    if explicit:
+        try:
+            return _read_voice_config(Path(explicit))
+        except FileNotFoundError:
+            raise ValueError("旧EVAの音声設定が見つかりません。") from None
     for version in ("EVA-Mascot-v3.2", "EVA-Mascot-v3.1"):
         path = Path(home) / "Downloads" / version / "voice.json"
         try:
-            with path.open("rb") as f:
-                raw = f.read(8193)
+            return _read_voice_config(path)
         except FileNotFoundError:
             continue
-        if len(raw) > 8192:
-            raise ValueError("旧EVAの音声設定が大きすぎます。")
-        try:
-            value = json.loads(raw)
-        except (UnicodeError, ValueError):
-            raise ValueError("旧EVAの音声設定を読み取れません。") from None
-        if not isinstance(value, dict):
-            raise ValueError("旧EVAの音声設定が不正です。")
-        return value
     return {}
 
 
