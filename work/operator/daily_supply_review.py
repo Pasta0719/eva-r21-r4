@@ -67,6 +67,28 @@ def check_draft(envelope, request):
                 or paraphrase.get("canonical_criterion") != triple[0]
                 or paraphrase.get("mapper") != "deterministic-synonym/1"):
             problems.append("paraphrase_mapping")
+    spec = envelope.get("spec")
+    if spec is not None:
+        # The reviewer sees the authored expression and the original
+        # wording, and re-derives the spec from that wording; a spec
+        # the extraction does not reproduce is not signable.  Answers
+        # below are recomputed by the dual oracle either way.
+        from eva.cognition.criterion_spec import spec_from_wording
+        triple = reference_triple(ref)
+        derived = None
+        if isinstance(spec, dict) and triple is not None:
+            for wording in (spec.get("original_criterion"),
+                            spec.get("operation")):
+                derived, _status = spec_from_wording(
+                    wording, triple[1], triple[2])
+                if derived == ref:
+                    break
+        if (not isinstance(spec, dict) or derived != ref
+                or spec.get("canonical_criterion") != ref
+                or spec.get("grammar") != "spec/1"):
+            problems.append("spec_mapping")
+    elif isinstance(ref, str) and ref.startswith("spec/1:"):
+        problems.append("spec_mapping")
     draft = envelope.get("draft") or {}
     if not isinstance(draft, dict):
         return problems + ["draft_not_object"]
@@ -172,6 +194,7 @@ def sign_draft(root, request, *, input_fn=input, out=print):
         "reference": envelope.get("reference"),
         "criterion_triple": reference_triple(envelope.get("reference")),
         "paraphrase": envelope.get("paraphrase"),
+        "spec": envelope.get("spec"),
         "research_anchors": draft.get("research_anchors"),
         "provenance": draft.get("provenance"),
         "rows": {split: len((material.get(split) or {}).get("rows") or [])

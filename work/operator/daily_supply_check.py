@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from daily_evaluation_supply import (
-    composition_drift, domain_references, paraphrase_drift,
+    composition_drift, domain_references, paraphrase_drift, spec_drift,
     reference_drift,
     validate_standing_policy)
 from daily_material_author import REFERENCES
@@ -91,6 +91,13 @@ def check_supply(root, profile=None, *, strict_references=False):
                 " --authorize-paraphrase if intended)")
             if strict_references:
                 failures.append("paraphrase drift")
+        if spec_drift(policy):
+            lines.append(
+                "DRIFT spec_authoring_not_authorized"
+                "  (expand with daily_supply_provision.py"
+                " --authorize-spec if intended)")
+            if strict_references:
+                failures.append("spec authoring drift")
         unknown = sorted(set(refs) - set(REFERENCES))
         if unknown:
             report(False, "policy references implemented",

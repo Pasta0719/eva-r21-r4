@@ -28,9 +28,10 @@ def test_acceptance_authorized_triple():
 
 def test_acceptance_outside_references_records_reason():
     result = session_prompt.criterion_acceptance(
-        {"criterion": "偶数かどうか", "input_type": "num", "output_type": "bool"})
+        {"criterion": "論述の質", "operation": "良い文章を書く",
+         "input_type": "text", "output_type": "text"})
     assert result["status"] == "criterion_triple_outside_approved_references"
-    assert result["criterion"] == "偶数かどうか"
+    assert result["criterion"] == "論述の質"
     assert result["reason"]
 
 

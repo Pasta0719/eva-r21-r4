@@ -87,6 +87,27 @@ def paraphrase_drift(policy):
     return not policy_paraphrase(policy)
 
 
+# Authored-kind authorization: a task outside the enumerated kinds may
+# be stated as a bounded typed expression (criterion_spec) or extracted
+# from plain wording for common new meanings, but only when the standing
+# policy explicitly authorizes that grammar version.  Widening is the
+# operator's explicit provision --authorize-spec; without it, authored
+# requests are held exactly as before.  The reviewer signature on the
+# generated draft remains required either way.
+FULL_SPEC = {"grammar": "spec/1", "version": 1}
+
+
+def policy_spec(policy):
+    """True when the policy authorizes authored spec kinds."""
+    value = policy.get("spec_authoring") if isinstance(policy, dict) else None
+    return value == FULL_SPEC
+
+
+def spec_drift(policy):
+    """True when authored kinds are implemented but not authorized."""
+    return not policy_spec(policy)
+
+
 def row_canonical_criterion(row):
     """Canonical criterion for a request row, re-derived operator-side.
 
@@ -98,6 +119,7 @@ def row_canonical_criterion(row):
     """
     from daily_material_author import REFERENCES
     from eva.cognition.criterion_paraphrase import canonicalize_criterion
+    from eva.cognition.criterion_spec import spec_from_wording
     task = row.get("task") or {}
     triples = tuple(REFERENCES.values())
     source, target = task.get("input_type"), task.get("output_type")
@@ -107,18 +129,29 @@ def row_canonical_criterion(row):
             if task.get("paraphrase_mapped_from") == "operation" else original
         canonical, _status = canonicalize_criterion(
             wording, source, target, triples)
-        if canonical is None or canonical != task.get("criterion"):
-            return None, True
-        return canonical, True
+        if canonical is not None and canonical == task.get("criterion"):
+            return canonical, True
+        # Authored kind: re-derive the spec from the original wording
+        # (or the operation wording); never trust the learner's string.
+        for candidate in (wording, original, task.get("operation")):
+            spec, _spec_status = spec_from_wording(candidate, source, target)
+            if spec is not None and spec == task.get("criterion"):
+                return spec, True
+        return None, True
     canonical, status = canonicalize_criterion(
         task.get("criterion"), source, target, triples)
     if canonical is None:
         # Operation wording may carry the spec when the criterion does not.
         canonical, status = canonicalize_criterion(
             task.get("operation"), source, target, triples)
-        if canonical is None:
-            return None, False
-        return canonical, True
+        if canonical is not None:
+            return canonical, True
+        # Authored kind stated in the criterion or the operation.
+        for candidate in (task.get("criterion"), task.get("operation")):
+            spec, _spec_status = spec_from_wording(candidate, source, target)
+            if spec is not None:
+                return spec, True
+        return None, False
     return canonical, status == "mapped"
 
 
@@ -181,6 +214,9 @@ def validate_standing_policy(policy, records_root=None, *, allow_legacy=False):
     if scope == STANDING_SCOPE and "paraphrase" in policy and \
             not policy_paraphrase(policy):
         problems.append("policy_paraphrase")
+    if scope == STANDING_SCOPE and "spec_authoring" in policy and \
+            not policy_spec(policy):
+        problems.append("policy_spec_authoring")
     if scope == LEGACY_SCOPE:
         operations = policy.get("operations")
         if (not isinstance(operations, list) or not operations
@@ -287,6 +323,15 @@ def matching_reference(policy, row):
         canonical, paraphrased = row_canonical_criterion(row)
         if canonical is None:
             return None
+        from eva.cognition.criterion_spec import is_spec, spec_nondegenerate
+        if is_spec(canonical):
+            # Authored kind: explicit policy authorization plus the
+            # degeneracy probe; the draft still needs reviewer signing.
+            if policy.get("scope") != STANDING_SCOPE \
+                    or not policy_spec(policy) \
+                    or not spec_nondegenerate(canonical):
+                return None
+            return canonical
         if paraphrased and not policy_paraphrase(policy):
             return None
         triple = (canonical, task["input_type"], task["output_type"])
@@ -364,24 +409,67 @@ def generate_domain(policy,row,root,tmp):
             return ("Z" if n%2 else "z")+format(next(numbers),"x")[:6+n%17]
         def number(i):
             return (10000+next(numbers)%90000)*(-1 if i%2 else 1)
+        def make(i):
+            n=2+i%6
+            if source=="num":return number(i)
+            if source=="nums":return [number(i+j) for j in range(n)]
+            if source=="texts":return [token(i+j) for j in range(n)]
+            if source=="graph":return {"root":[token(i+j) for j in range(n)]}
+            if source=="text":
+                v=token(i)
+                if ref!="ascii-identifier-length/1":v=" "*(i%3)+v+" "*((i+1)%3)
+                return v
+            raise ValueError("unsupported_generated_input")
         values=[]
         for i in range(8):
             for _ in range(128):
-                n=2+i%6
-                if source=="num":v=number(i)
-                elif source=="nums":v=[number(i+j) for j in range(n)]
-                elif source=="texts":v=[token(i+j) for j in range(n)]
-                elif source=="graph":v={"root":[token(i+j) for j in range(n)]}
-                elif source=="text":
-                    v=token(i)
-                    if ref!="ascii-identifier-length/1":v=" "*(i%3)+v+" "*((i+1)%3)
-                else:raise ValueError("unsupported_generated_input")
+                v=make(i)
                 seen=typed_atoms(v)
                 if not atoms&seen:
                     atoms.update(seen)
                     values.append(v)
                     break
             else:raise ValueError("input_generation_exhausted")
+        if isinstance(ref,str) and ref.startswith("spec/1:"):
+            # Authored kind: each split must actually exercise the task
+            # (both outcomes for a boolean, at least three distinct
+            # answers otherwise), or a constant guess could pass the
+            # unseen split.  Rejection-sample replacements from the same
+            # bank stream; exposure atoms stay disjoint throughout.
+            from daily_material_author import reference as _reference
+            def outputs(rows):
+                return [repr(_reference(v,ref)) for v in rows]
+            def diverse(rows):
+                found=set(outputs(rows))
+                return found=={"True","False"} if target=="bool" \
+                    else len(found)>=3
+            attempts=0
+            while not diverse(values) and attempts<512:
+                attempts+=1
+                candidate=make(8+attempts)
+                seen=typed_atoms(candidate)
+                current=outputs(values)
+                try:
+                    answer=repr(_reference(candidate,ref))
+                except (ValueError,TypeError,KeyError,ArithmeticError):
+                    continue
+                if answer in current:
+                    continue
+                # Replace a row whose answer is duplicated, freeing its
+                # atoms only when no kept row shares them.
+                slot=next((i for i,out in enumerate(current)
+                           if current.count(out)>1),None)
+                if slot is None:
+                    break
+                kept_atoms=set()
+                for i,v in enumerate(values):
+                    if i!=slot:kept_atoms.update(typed_atoms(v))
+                if kept_atoms&seen:
+                    continue
+                values[slot]=candidate
+                atoms=kept_atoms|seen
+            if not diverse(values):
+                raise ValueError("input_generation_exhausted")
         record=dict(format="eva-daily-evaluator-records/1",origin=origin,inputs=values,split=split)
         path=tmp/("generated-"+split+".json")
         with path.open("xb") as f:f.write(canonical(record).encode())
@@ -489,6 +577,10 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     composite = parse_triple(*triple)
     if composite is not None and composite not in REFERENCES:
         implemented.append(composite)
+    from eva.cognition.criterion_spec import is_spec
+    authored = canonical is not None and is_spec(canonical)
+    if authored:
+        implemented.append(canonical)
     if not implemented:
         return OUTSIDE_TRIPLE
     if unavailable_exposure:
@@ -497,8 +589,9 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
         return "approved_material_consumed"
     if policies and not any(
             (ref in domain_references(policy)
-             or _composition_authorized(policy, ref))
-            and (not paraphrased or policy_paraphrase(policy))
+             or _composition_authorized(policy, ref)
+             or (authored and ref == canonical and policy_spec(policy)))
+            and (authored or not paraphrased or policy_paraphrase(policy))
             for policy in policies for ref in implemented):
         return OUTSIDE_TRIPLE
     return "no_approved_match"
@@ -546,7 +639,16 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                     "original_criterion": row["task"].get(
                         "criterion_original", row["task"].get("criterion")),
                     "canonical_criterion": canonical_criterion,
-                    "mapper": FULL_PARAPHRASE["mapper"]}} if paraphrased else {}),
+                    "mapper": FULL_PARAPHRASE["mapper"]}}
+                   if paraphrased and not str(canonical_criterion).startswith("spec/1:")
+                   else {}),
+                **({"spec": {
+                    "original_criterion": row["task"].get(
+                        "criterion_original", row["task"].get("criterion")),
+                    "operation": row["task"].get("operation"),
+                    "canonical_criterion": canonical_criterion,
+                    "grammar": FULL_SPEC["grammar"]}}
+                   if str(canonical_criterion).startswith("spec/1:") else {}),
                 "candidate_sha256": receipt["candidate_sha256"],
                 "draft": item, "receipt": receipt})
             return "generated_draft_awaiting_review"
@@ -676,6 +778,8 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                             "research_sources": row["sources"],
                             **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}),
                             "task": {key: row["task"][key] for key in ("dataset", "criterion", "input_type", "output_type")},
+                            **({"operation": row["task"]["operation"]}
+                               if row["task"].get("operation") else {}),
                             **({"criterion_original": row["task"]["criterion_original"]}
                                if row["task"].get("criterion_original") else {}),
                             "state": "requires_independent_review",

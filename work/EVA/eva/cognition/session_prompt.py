@@ -5,6 +5,8 @@ import re
 
 from ..self_rewrite import GUIDE as SELF_REWRITE_GUIDE
 from .criterion_paraphrase import MAPPER_ID, canonicalize_criterion
+from .criterion_spec import GRAMMAR_ID as SPEC_GRAMMAR_ID
+from .criterion_spec import spec_from_wording
 
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -97,7 +99,8 @@ AUTHORIZED_CRITERION_TRIPLES = (
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
     "供給受理は小操作64種とその合成（型が合う順に→で最大4段）。言い換えも一意に写像できれば受理。"
-    "範囲外は理由付きで保持され、適合資料の到着で再開できる。"
+    "一覧に無い操作は、偶数判定のような平易な言い方か、operationに仕様:式（例:spec/1:eq(mod(x,2),0)）で"
+    "定義できれば受理。範囲外は理由付きで保持され、適合資料の到着で再開できる。"
     "事実の知識不足はrecall/public、操作として切り出せる不足はprepare_learning、"
     "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
 )
@@ -121,7 +124,11 @@ def _prepare_learning_guide():
         "文字列リストの連結→空白を含む文字数）。数値段は2-12倍、"
         "±99999を加える、Kより大きい判定も可。同じ段の連続・定数化・"
         "溢れる合成は不受理。合えばそのまま使い、無ければ無理に合わせず"
-        "本来の課題を書く。")
+        "本来の課題を書く。一覧に無い操作は平易な言い方（偶数かどうか、7の倍数、"
+        "偶数個数、大文字化など）か、operationに仕様:式で定義する。式はxを入力とし"
+        "add/sub/mul/div/mod/abs/lt/eq/and/or/not/if/map/fold等を型が合う形で組み合わせる"
+        "（例:spec/1:eq(mod(x,2),0)、fold(x,0,if(eq(mod(item,2),0),add(acc,1),acc))）。"
+        "定数化・そのまま返すだけの式は不受理。")
     return "".join(parts)
 
 
@@ -414,13 +421,33 @@ def criterion_acceptance(task):
                 "canonical_criterion": canonical,
                 "paraphrase_mapping": mapping, "mapped_from": mapped_from,
                 "mapper": MAPPER_ID}
+    # Authored kind: a meaning outside the catalogue, stated in plain
+    # words for common new meanings or as a bounded typed expression.
+    # The independent side re-derives the spec from the original
+    # wording and still requires reviewer signing; this is feedback.
+    spec, spec_status = spec_from_wording(triple[0], triple[1], triple[2])
+    spec_from = "criterion"
+    if spec is None and task.get("operation"):
+        spec, spec_status = spec_from_wording(
+            task.get("operation"), triple[1], triple[2])
+        spec_from = "operation"
+    if spec is not None:
+        return {"status": "criterion_triple_authorized",
+                "criterion": triple[0], "input_type": triple[1],
+                "output_type": triple[2],
+                "canonical_criterion": spec,
+                "paraphrase_mapping": mapping,
+                "spec_mapping": spec_status, "mapped_from": spec_from,
+                "mapper": SPEC_GRAMMAR_ID}
     return {"status": "criterion_triple_outside_approved_references",
             "criterion": triple[0], "input_type": triple[1],
             "output_type": triple[2],
             "paraphrase_mapping": mapping,
-            "reason": "独立評価資料の供給は、正規の三つ組か、一意に写像できる言い換えだけを受理する。"
+            "spec_mapping": spec_status,
+            "reason": "独立評価資料の供給は、正規の三つ組、一意に写像できる言い換え、"
+                      "または仕様として定義できる新しい操作を受理する。"
                       "この課題は待機ではなく保持され、不受理理由が記録される。"
-                      "適合する独立資料が後から届けば保持から再開できる。"}
+                      "仕様の形で定義し直すか、適合する独立資料が後から届けば再開できる。"}
 
 
 def preview_budget_packet(packet, *, phase=None, action=None):
