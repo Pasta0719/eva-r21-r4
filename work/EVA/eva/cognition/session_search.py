@@ -162,6 +162,33 @@ def diagnostic(error):
     return {"search_error": error.details} if isinstance(error, SearchPlanError) else {}
 
 
+def _basename_selector(value):
+    """Basename of a path-form selector, or None if it must refuse.
+
+    Path form and basename form are the same selector: the retrieval
+    layer only equality-matches observed filenames/titles and never
+    opens a filesystem path. Traversal segments and title-like colons
+    (``study: results``) refuse; a trailing line reference
+    (``file.py:123``, ``dir/file.py:10-20``) is stripped.
+    """
+    text=value.strip(" \"'`")
+    text=re.sub(r":\d+(?:-\d+)?$","",text)
+    if ".." in re.split(r"[/\\]",text):
+        return None
+    if "/" in text or "\\" in text:
+        base=re.split(r"[/\\]",text)[-1]
+        base=re.sub(r"^[^:]{1,3}:","",base) if re.match(r"^[A-Za-z]:",base) else base
+    elif ":" in text:
+        head,_,tail=text.partition(":")
+        if len(head)==1 and head.isalpha() and tail:
+            base=tail
+        else:
+            return None
+    else:
+        base=text
+    return base if base and base not in {".",".."} else None
+
+
 def plan_for(plan, catalogue=None):
     """Normalize only executable fields, never interpret prose as executable instructions."""
     raw = plan.get("search_plan")
@@ -194,7 +221,7 @@ def plan_for(plan, catalogue=None):
         if not bound:
             reject("catalogue_target_not_sent_or_conflicting", "catalogue_alias_not_available")
         target = normalized(bound["file"])
-        if files and files != [target]:
+        if files and [_basename_selector(f) for f in files] != [target]:
             reject("catalogue_target_not_sent_or_conflicting", "catalogue_alias_filename_conflict")
         # Redundant, consistent selectors describe exactly the same snapshot.
         files = [target]
@@ -223,29 +250,24 @@ def plan_for(plan, catalogue=None):
         # memory by terms. Refusing it was a form-only drop of the
         # most natural recall shape.
     if any("/" in f or "\\" in f or ":" in f or f in {".", ".."} for f in files):
-        # A path is the same selector as its basename. With terms (or
-        # several files) files only narrows the document search by
-        # basename, and the retrieval layer already excludes ambiguous
-        # same-name snapshots, so reducing to the basename cannot widen
-        # access. The catalogue shown to the model is capped and budget
-        # trimmed, so requiring a catalogue match here refused the
-        # natural path form whenever the document was not listed.
-        # Lines mode is different: it reads one snapshot, so it still
-        # needs a unique catalogue binding.
+        # Reduce path form to the basename selector the model could
+        # have written directly; identical conditions and fingerprint,
+        # so no repair is recorded. Uncatalogued basenames execute and
+        # return explicit_not_observed feedback instead of a form
+        # failure loop; ambiguous same-name snapshots are excluded by
+        # the retrieval layer. A unique catalogue match still binds
+        # the snapshot for lines/switch.
         resolved=[]
         for f in files:
-            base=re.split(r"[/\\:]",f.strip(" \"'`"))[-1]
-            if not base or base in {".", ".."}:
+            base=_basename_selector(f)
+            if base is None:
                 reject("invalid_local_search_conditions", "filename_must_be_basename")
             matching=[entry for entry in (catalogue or {}).values()
                       if normalized(entry["file"])==base]
             if len(matching)==1 and bound is None and len(files)==1:
                 bound=matching[0]
-            elif len(matching)!=1 and (mode=="lines" or (not terms and len(files)==1)):
-                reject("invalid_local_search_conditions", "filename_must_be_basename")
             resolved.append(base)
         files=sorted(set(resolved))
-        repairs.append("path_reduced_to_basename")
     if declared_mode is None and lines is not None and terms:
         reject("invalid_comparison_conditions", "terms_and_range_require_single_mode")
     if (len(files) == 1 and scope == "documents" and not terms
