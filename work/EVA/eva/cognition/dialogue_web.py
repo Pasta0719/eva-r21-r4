@@ -14,7 +14,7 @@ from ..kernel import now
 from ..research import browser_web
 from ..research.jma_dialogue import JST, normalize_kana, split_prefecture
 
-WEATHER = re.compile(r"天気|天候|予報|降水|気温|降雪|積雪|(?:雨|雪|晴れ|くもり|曇り)(?:は|が)?降")
+WEATHER = re.compile(r"天気|天候|予報|降水|気温|降雪|積雪|傘|(?:雨|雪|晴れ|くもり|曇り)(?:は|が)?降")
 # Voice recognition returns the weather phrase itself in kana as often as
 # the place name ("明日の天気" heard as アジスタンテンキ).  Intent is
 # therefore also matched on the kana-normalised hearing, the same folding
@@ -43,7 +43,7 @@ PLACE_FOLLOW = re.compile(
 # りますか) are not place names; dropping them lets the stored region apply.
 _JUNK_PLACE = re.compile(
     r"^(?:る|り|れ|ます|ました|ません|でしょう|かな|かも|どう|何|いつ|どこ|"
-    r"さっき|先ほど|その.*|同じ.*|ここ|そこ|あそこ|雨|晴れ|曇り|くもり|雪|"
+    r"確率|傘|.*要.*|いる|必要|さっき|先ほど|その.*|同じ.*|ここ|そこ|あそこ|雨|晴れ|曇り|くもり|雪|"
     r"あるいは|.*あるい.*|または|それとも|闇|やみ|.*らない.*|.*降る.*)$"
     r"|^(?:り|る)(?:ます|ました|ません)")
 PLACE = re.compile(r"[一-龯々ぁ-んァ-ヶー]{1,32}")
@@ -301,7 +301,7 @@ def _day_label(day, today):
     return f"{name}（{day.month}月{day.day}日）" if name else f"{day.month}月{day.day}日"
 
 
-def _stored_forecast_answer(state, day, provenance, today=None):
+def _stored_forecast(state, day, provenance):
     stored = state.get("forecast") or {}
     if stored.get("day") != day.isoformat() or not stored.get("weather"):
         return None
@@ -313,8 +313,101 @@ def _stored_forecast_answer(state, day, provenance, today=None):
         "retrieved_at": stored.get("retrieved_at", ""), "forecast_date": stored["day"],
         "issued_at": stored.get("issued", ""), "excerpt": stored["weather"],
         "location": stored.get("place_name"), "prefecture": stored.get("prefecture")}]
-    return (f"さっき確認した予報では、{_day_label(day, today or day)}、{label}は"
-            f"{stored['weather']}の予報です。", "public_lookup_jma")
+    return label, stored
+
+
+def _weather_fallback(question, label, day, today, forecast, stored=False):
+    """Question-shaped answer used only when the model cannot answer.
+
+    Even the fallback addresses what was asked (snow, rain, umbrella,
+    probability) instead of repeating one template for every question.
+    """
+    weather = forecast["weather"]
+    head = f"{_day_label(day, today)}、{label}は"
+    if stored:
+        head = f"さっき確認した予報では、{head}"
+    pops = forecast.get("pops") or []
+    if "雪" in question:
+        if "雪" in weather:
+            return f"{head}雪の予報です（{weather}）。"
+        return f"{head}雪ではなく、{weather}の予報です。"
+    if "傘" in question:
+        if "雨" in weather or "雪" in weather:
+            return f"{head}{weather}の予報なので、傘があった方がよさそうです。"
+        return f"{head}{weather}の予報なので、傘は必要なさそうです。"
+    if re.search(r"確率|何%|何パーセント", question) and pops:
+        detail = "、".join(f"{row['time']}から{row['value']}%" for row in pops)
+        return f"{head}{weather}の予報で、降水確率は{detail}です。"
+    if "雨" in question:
+        if "雨" in weather:
+            return f"{head}雨が降る予報です（{weather}）。"
+        return f"{head}雨ではなく、{weather}の予報です。"
+    if re.search(r"風", question) and forecast.get("winds"):
+        return f"{head}{weather}の予報で、風は{forecast['winds']}です。"
+    return f"{head}{weather}の予報です。"
+
+
+async def _answer_weather(app, question, turn, trace, label, day, today,
+                          forecast, stored=False):
+    """Reason about the obtained forecast instead of reciting it.
+
+    The forecast is fetched deterministically from the JMA, but the
+    reply is the model's: it answers the point actually asked (snow or
+    rain, umbrella, probability), interprets misheard words from the
+    context, and grounds every number in the forecast facts.  A reply
+    that fails grounding, or no model at all, falls back to the
+    question-shaped deterministic answer above.
+    """
+    facts = {"質問": question,
+             "対象日": _day_label(day, today),
+             "地域": label,
+             "天気": forecast["weather"],
+             "降水確率": [{"時刻": row["time"], "確率": row["value"] + "%"}
+                          for row in forecast.get("pops") or []],
+             "風": forecast.get("winds") or "",
+             "さっき確認した予報": stored}
+    request = InferenceRequest("chat", [
+        {"role": "system", "content": (
+            "EVAとして、気象庁の予報だけを根拠に、質問へ日本語の話し言葉で"
+            "1〜3文で答えます。予報文をそのまま繰り返すだけにせず、"
+            "聞かれた点（雪か雨か、傘が要るか、降水確率など）にまず答え、"
+            "根拠として予報を短く添えます。予報に雪と書かれていなければ"
+            "「雪の予報ではなく」と言ってよいです。予報にないことは断定せず、"
+            "数字は与えられた予報にあるものだけを使います。"
+            "聞き違いと思われる語は文脈で解釈し、確認質問で終わらせません。"
+            "URLは出しません。")},
+        {"role": "user", "content": json.dumps(facts, ensure_ascii=False)},
+    ], request_id=turn + ":weather-answer", local_only=True, priority=0,
+       token_budget=420, timeout=60, retry_length=False)
+    try:
+        async with asyncio.timeout(64):
+            answer, model = await app.router.generate(request)
+    except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
+        trace.stage("reasoning", "weather_synthesis_failed",
+                    error_type=type(error).__name__)
+        return (_weather_fallback(question, label, day, today, forecast, stored),
+                "public_lookup_jma")
+    answer = answer.strip() if isinstance(answer, str) else ""
+
+    def numbers(parts):
+        normalized = unicodedata.normalize("NFKC", " ".join(parts))
+        return set(re.findall(r"\d+(?:[.,]\d+)*", normalized))
+
+    grounded = numbers([answer]) - numbers([question]) <= numbers(
+        [json.dumps(facts, ensure_ascii=False)])
+    # A snow/rain question must be answered about snow/rain, not with a
+    # generic recital that happens to be grounded.
+    addressed = all(word in answer for word in ("雪", "雨", "傘")
+                    if word in question)
+    if (not answer or len(answer) > 300 or not grounded or not addressed
+            or re.search(r"https?://|www\.|\x60{3}", answer, re.I)
+            or not re.search(r"[ぁ-んァ-ヶ]", answer)):
+        trace.stage("reasoning", "weather_synthesis_rejected",
+                    grounded=grounded, addressed=addressed)
+        return (_weather_fallback(question, label, day, today, forecast, stored),
+                "public_lookup_jma")
+    trace.stage("reasoning", "weather_synthesis", model=model)
+    return answer, model
 
 
 async def _weather(app, text, turn, trace, allowed, provenance, instant):
@@ -327,8 +420,26 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     names, day, recall = request
     if day is None:
         return "何日の天気を知りたいですか？", "public_lookup_clarification"
+    today = instant.astimezone(JST).date()
+    # A bare word after a forecast ("板橋区は？") is a new region only if
+    # it resolves to one.  An unresolved fragment with no weather, date
+    # or reference marker is misheard conversation, not a weather
+    # question to answer with the stored region's forecast.
+    weather_marker = bool(_weather_intent(text) or WHEN.search(text)
+                          or CONTEXT_REF.search(text)
+                          or RECALL_FORECAST.search(text)
+                          or re.search(r"降る|降ります|晴れる|曇る", text))
+
+    async def stored_answer():
+        found = _stored_forecast(state, day, provenance)
+        if found is None:
+            return None
+        label, stored = found
+        return await _answer_weather(app, text, turn, trace, label, day,
+                                     today, stored, stored=True)
+
     if recall:
-        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date())
+        stored = await stored_answer()
         if stored is not None:
             trace.stage("retrieval", "public_lookup_read", provider="jma",
                         date=day.isoformat(), source_count=1, stored=True)
@@ -354,9 +465,10 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
         app.store.put("operational", "dialogue-weather", pending_place)
         return "どこの天気ですか？", "public_lookup_clarification"
     if not allowed():
-        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date())
-        if stored is not None and names[0] == state.get("place"):
-            return stored
+        if names[0] == state.get("place"):
+            stored = await stored_answer()
+            if stored is not None:
+                return stored
         # Investigation is off: an explicit request is told so, but an
         # ordinary question continues the conversation with the
         # information already obtained instead of ending there.
@@ -381,6 +493,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
             if place is not None and ambiguous:
                 place = None
             if place is None and not ambiguous and not resolved and state.get("place") \
+                    and weather_marker \
                     and all(re.fullmatch(r"[ぁ-んァ-ヶー]+", name) for name in names):
                 # Every candidate is a kana fragment matching nothing:
                 # misheard words around the question, not a new region.
@@ -389,6 +502,12 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
                 stored_place, _amb = await resolve(state["place"])
                 if stored_place is not None:
                     place, names = stored_place, (state["place"],)
+            if place is None and not ambiguous and not resolved \
+                    and not weather_marker and not state.get("need_place"):
+                # No weather marker and nothing resolved: this was not a
+                # weather question.  Hand it back to the conversation
+                # instead of reciting the previous forecast at it.
+                return None
             if place is None:
                 heard_prefecture = next((split_prefecture(name)[0] for name in names
                                          if split_prefecture(name)[0]), "")
@@ -408,13 +527,11 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
             browser_web.check(allowed)
     except (httpx.HTTPError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
         trace.stage("retrieval", "public_lookup_unavailable", provider="jma", error_type=type(error).__name__)
-        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date()) \
-            if names[0] == state.get("place") else None
+        stored = await stored_answer() if names[0] == state.get("place") else None
         return stored or ("気象庁の予報を確認できませんでした。", "public_lookup_unavailable")
     if forecast is None:
         trace.stage("retrieval", "no_matching_forecast", provider="jma", date=day.isoformat())
-        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date()) \
-            if names[0] == state.get("place") else None
+        stored = await stored_answer() if names[0] == state.get("place") else None
         return stored or ("その日の気象庁の予報を確認できませんでした。", "public_lookup_unavailable")
     region = forecast["region"]
     retrieved_at = now()
@@ -425,6 +542,8 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
         "at": instant.isoformat(), "prefecture": place.prefecture or "",
         "forecast": {"day": day.isoformat(), "region": region,
                      "weather": forecast["weather"], "url": url,
+                     "pops": forecast.get("pops") or [],
+                     "winds": forecast.get("winds") or "",
                      "issued": forecast["issued"].isoformat(),
                      "retrieved_at": retrieved_at,
                      "place_name": place.name, "prefecture": place.prefecture}})
@@ -436,8 +555,8 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     # Naming the municipality lets the owner hear how a misrecognised
     # place name was understood, instead of only the forecast district.
     label = region if place.name == region else f"{place.name}（{region}）"
-    return (f"{_day_label(day, instant.astimezone(JST).date())}、{label}は"
-            f"{forecast['weather']}の予報です。", "public_lookup_jma")
+    return await _answer_weather(app, text, turn, trace, label, day, today,
+                                 forecast)
 
 
 def _passage(body, terms):

@@ -74,6 +74,10 @@ def test_text_and_voice_web_through_chat_with_private_and_failure_paths(tmp_path
             if req.request_id.endswith(":public-rephrase"):
                 assert packet == {"話題":"ASCII table","引用":[QUOTE]}
                 return "地球の音と画像が収められています。","local-fixture"
+            if req.request_id.endswith(":weather-answer"):
+                # The obtained forecast is reasoned about, not recited.
+                assert packet["天気"] == "晴れ"
+                return f"{packet['対象日']}、{packet['地域']}は晴れて穏やかそうです。","local-fixture"
             assert set(packet) == {"query","jst_date","jst_tomorrow","pages"}
             assert "単独の秘密" not in req.messages[-1]["content"]
             assert "file:///C:/" in packet["pages"][0]["text"]
