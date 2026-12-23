@@ -31,6 +31,21 @@ PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV, "Web"
 # dialogue, model context or private material (MASTER_SPEC section 9).
 DEFAULT_PROVIDERS = ("Crossref", "Wikipedia", "arXiv", "Web")
 DEFAULT_WEB_FRONTEND = browser_web.WIBY
+# Wikimedia blocks API clients whose User-Agent carries no contact
+# information (HTTP 403). Identify the client and give the public project
+# page as the contact; the owner may override it with EVA_WIKIMEDIA_CONTACT
+# (an email address or URL), matching the interactive research path.
+DEFAULT_CONTACT = "https://github.com/Pasta0719/eva-r21-r4"
+
+
+def user_agent(contact=None):
+    if contact is None:
+        contact = os.environ.get("EVA_WIKIMEDIA_CONTACT", "")
+    contact = contact.strip() if isinstance(contact, str) else ""
+    if not (contact and contact.isascii() and contact.isprintable()
+            and len(contact) <= 200 and not set(contact) & set("()<>\"")):
+        contact = DEFAULT_CONTACT
+    return f"EVA-Local/1.2 ({contact}; read-only public research)"
 # What each channel is, in the words presented to EVA when it chooses.
 PROVIDER_MEANINGS = {
     "Crossref": "論文の書誌と要旨",
@@ -133,10 +148,10 @@ def choose(rows, previous):
     return max(names, default=(0, ""))[1]
 
 
-async def download(http, url, params, permitted, allowed_media):
+async def download(http, url, params, permitted, allowed_media, headers=None):
     if not permitted():
         raise PermissionError("public_research_revoked")
-    async with http.stream("GET", url, params=params) as response:
+    async with http.stream("GET", url, params=params, headers=headers) as response:
         response.raise_for_status()
         if response.headers.get("content-type", "").partition(";")[0] not in allowed_media:
             raise ValueError("public_provider_media_type")
@@ -161,7 +176,9 @@ async def catalogue(http, *, query=None, permitted, provider="Crossref"):
                 "exintro": 1, "explaintext": 1, "exlimit": 5, "maxlag": 5}
         args.update({"generator": "search", "gsrnamespace": 0, "gsrsearch": query, "gsrlimit": 5}
                     if query else {"generator": "random", "grnnamespace": 0, "grnlimit": 5})
-        data = json.loads(await download(http, WIKIPEDIA, args, permitted, {"application/json"}))
+        agent = user_agent()
+        data = json.loads(await download(http, WIKIPEDIA, args, permitted, {"application/json"},
+                                         headers={"User-Agent": agent, "Api-User-Agent": agent}))
         if "error" in data:
             raise ValueError("public_provider_error")
         return [row for item in data.get("query", {}).get("pages", [])[:12] if
@@ -298,7 +315,7 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
 
 async def run(root, parent, born, web_frontend=None):
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
-            timeout=httpx.Timeout(12), headers={"User-Agent": "EVA-Local/1.2 (read-only research)"}) as http:
+            timeout=httpx.Timeout(12), headers={"User-Agent": user_agent()}) as http:
         while parent_is_running(parent, born):
             grant = read(root / "permission.json")
             if epoch := grant.get("epoch"):

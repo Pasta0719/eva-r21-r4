@@ -162,3 +162,43 @@ def test_default_selection_reaches_every_provider(tmp_path, monkeypatch):
         assert seen_frontends and seen_frontends[0][0] == web.WIBY
         assert "river" in seen_frontends[0][1]
     asyncio.run(run())
+
+
+def test_wikipedia_requests_carry_contact_user_agent(monkeypatch):
+    """Wikimedia 403s API clients without contact info in the User-Agent."""
+    monkeypatch.delenv("EVA_WIKIMEDIA_CONTACT", raising=False)
+    assert lane.DEFAULT_CONTACT in lane.user_agent()
+    monkeypatch.setenv("EVA_WIKIMEDIA_CONTACT", "owner@example.org")
+    assert "owner@example.org" in lane.user_agent()
+    monkeypatch.setenv("EVA_WIKIMEDIA_CONTACT", "bad (contact) <x>")
+    assert lane.DEFAULT_CONTACT in lane.user_agent()
+    monkeypatch.delenv("EVA_WIKIMEDIA_CONTACT")
+
+    seen = {}
+
+    def handle(request):
+        seen.update(request.headers)
+        return httpx.Response(200, json={"query": {"pages": [
+            {"pageid": 7, "title": "River",
+             "extract": "A river is a natural flowing watercourse."}]}})
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle)) as http:
+            rows = await lane.catalogue(http, query=None,
+                                        permitted=lambda: True,
+                                        provider="Wikipedia")
+        assert rows and rows[0]["provider"] == "Wikipedia"
+    asyncio.run(run())
+    assert lane.DEFAULT_CONTACT in seen["user-agent"]
+    assert seen["api-user-agent"] == seen["user-agent"]
+
+
+def test_setup_installs_web_browser_dependency_by_default():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / "work" / "EVA"
+    setup = (root / "Setup-Daily.ps1").read_text(encoding="utf-8")
+    assert '".[test,web-browser]"' in setup
+    assert "NoWebBrowser" in setup
+    start = (root / "Start-Daily.ps1").read_text(encoding="utf-8")
+    assert "playwright" in start and "Setup-Daily.ps1" in start

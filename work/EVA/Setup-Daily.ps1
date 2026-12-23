@@ -1,5 +1,8 @@
+# Web search is a default public input channel, so its browser dependency
+# (Playwright, driving the installed Edge on Windows) is installed by
+# default. Pass -NoWebBrowser only for a setup that will never enable Web.
 [CmdletBinding()]
-param([string]$Python = "", [switch]$WebBrowser)
+param([string]$Python = "", [switch]$WebBrowser, [switch]$NoWebBrowser)
 
 $ErrorActionPreference = "Stop"
 if (-not $Python) {
@@ -18,7 +21,7 @@ if (-not (Test-Path -LiteralPath $dailyPython -PathType Leaf)) {
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    $package = if ($WebBrowser) { ".[test,web-browser]" } else { ".[test]" }
+    $package = if ($NoWebBrowser) { ".[test]" } else { ".[test,web-browser]" }
     & $dailyPython -m pip --disable-pip-version-check install $package
     if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 } finally {

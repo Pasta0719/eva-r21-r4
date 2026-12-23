@@ -24,6 +24,14 @@ if (-not $Python) { $Python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python 3.12 environment missing. Run Setup-Daily.ps1 first."
 }
+# Web is enabled by default under -PublicResearch; fail loudly here instead
+# of leaving the provider stuck in waiting_provider at runtime.
+if ($PublicResearch -and ($PublicProvider.Count -eq 0 -or $PublicProvider -contains "Web")) {
+    & $Python -c "import playwright.async_api" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Web provider dependency (Playwright) is not installed. Run Setup-Daily.ps1, or narrow providers with -PublicProvider."
+    }
+}
 $dailyRoot = [System.IO.Path]::GetFullPath($Profile)
 $arguments = @("-B", "-X", "utf8", "-m", "eva", "--daily", "--data-dir", $dailyRoot,
     "--experiment-dir", (Join-Path $dailyRoot "experiments"))
