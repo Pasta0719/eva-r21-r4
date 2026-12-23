@@ -68,6 +68,60 @@ def composition_drift(policy):
     return policy_composition(policy) != (4, True)
 
 
+# Paraphrase authorization: free wording may be mapped onto a canonical
+# kind by the deterministic synonym mapper, but only when the standing
+# policy explicitly authorizes that mapper version.  Widening is the
+# operator's explicit provision --authorize-paraphrase; without it,
+# paraphrased requests are held exactly as before.
+FULL_PARAPHRASE = {"mapper": "deterministic-synonym/1", "version": 1}
+
+
+def policy_paraphrase(policy):
+    """True when the policy authorizes the implemented paraphrase mapper."""
+    value = policy.get("paraphrase") if isinstance(policy, dict) else None
+    return value == FULL_PARAPHRASE
+
+
+def paraphrase_drift(policy):
+    """True when paraphrase mapping is implemented but not authorized."""
+    return not policy_paraphrase(policy)
+
+
+def row_canonical_criterion(row):
+    """Canonical criterion for a request row, re-derived operator-side.
+
+    Returns (canonical, paraphrased).  The learner's canonical string is
+    never trusted: when the original wording is carried, the mapping is
+    recomputed here and must reproduce it; a legacy row whose criterion
+    is itself free wording is mapped directly.  (None, False) when the
+    wording does not map unambiguously.
+    """
+    from daily_material_author import REFERENCES
+    from eva.cognition.criterion_paraphrase import canonicalize_criterion
+    task = row.get("task") or {}
+    triples = tuple(REFERENCES.values())
+    source, target = task.get("input_type"), task.get("output_type")
+    original = task.get("criterion_original")
+    if original:
+        wording = task.get("operation") \
+            if task.get("paraphrase_mapped_from") == "operation" else original
+        canonical, _status = canonicalize_criterion(
+            wording, source, target, triples)
+        if canonical is None or canonical != task.get("criterion"):
+            return None, True
+        return canonical, True
+    canonical, status = canonicalize_criterion(
+        task.get("criterion"), source, target, triples)
+    if canonical is None:
+        # Operation wording may carry the spec when the criterion does not.
+        canonical, status = canonicalize_criterion(
+            task.get("operation"), source, target, triples)
+        if canonical is None:
+            return None, False
+        return canonical, True
+    return canonical, status == "mapped"
+
+
 def domain_references(policy):
     """Semantic kinds a generated-domain policy authorizes, in policy order.
 
@@ -124,6 +178,9 @@ def validate_standing_policy(policy, records_root=None, *, allow_legacy=False):
             policy_composition(policy) is None
             or set(policy["composition"]) != {"max_steps", "parameterized"}):
         problems.append("policy_composition")
+    if scope == STANDING_SCOPE and "paraphrase" in policy and \
+            not policy_paraphrase(policy):
+        problems.append("policy_paraphrase")
     if scope == LEGACY_SCOPE:
         operations = policy.get("operations")
         if (not isinstance(operations, list) or not operations
@@ -227,7 +284,12 @@ def matching_reference(policy, row):
                 return None
         elif policy.get("scope") != STANDING_SCOPE:
             return None
-        triple = (task["criterion"], task["input_type"], task["output_type"])
+        canonical, paraphrased = row_canonical_criterion(row)
+        if canonical is None:
+            return None
+        if paraphrased and not policy_paraphrase(policy):
+            return None
+        triple = (canonical, task["input_type"], task["output_type"])
         matches = [ref for ref in domain_references(policy)
                    if REFERENCES.get(ref) == triple]
         if len(matches) == 1:
@@ -420,6 +482,9 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     from daily_material_author import REFERENCES, parse_triple
     task = row.get("task") or {}
     triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
+    canonical, paraphrased = row_canonical_criterion(row)
+    if canonical is not None:
+        triple = (canonical, triple[1], triple[2])
     implemented = [ref for ref, value in REFERENCES.items() if value == triple]
     composite = parse_triple(*triple)
     if composite is not None and composite not in REFERENCES:
@@ -431,8 +496,9 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     if compatible:
         return "approved_material_consumed"
     if policies and not any(
-            ref in domain_references(policy)
-            or _composition_authorized(policy, ref)
+            (ref in domain_references(policy)
+             or _composition_authorized(policy, ref))
+            and (not paraphrased or policy_paraphrase(policy))
             for policy in policies for ref in implemented):
         return OUTSIDE_TRIPLE
     return "no_approved_match"
@@ -472,9 +538,15 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                 from daily_training_supply import propose
                 item, receipt = propose(row, tmp, path, digest(resolved))
             draft_dir.mkdir(parents=True, exist_ok=True)
+            canonical_criterion, paraphrased = row_canonical_criterion(row)
             publish(draft_dir / (row["id"] + ".draft.json"), {
                 "format": "eva-daily-generated-draft/1", "request": row["id"],
                 "identity": row["identity"], "reference": ref,
+                **({"paraphrase": {
+                    "original_criterion": row["task"].get(
+                        "criterion_original", row["task"].get("criterion")),
+                    "canonical_criterion": canonical_criterion,
+                    "mapper": FULL_PARAPHRASE["mapper"]}} if paraphrased else {}),
                 "candidate_sha256": receipt["candidate_sha256"],
                 "draft": item, "receipt": receipt})
             return "generated_draft_awaiting_review"
@@ -560,8 +632,10 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                 approved = reviewed_material(reviewed_dir, reviewer, row) if reviewed_dir is not None else None
                 available = [approved, *candidates] if approved is not None else candidates
                 for allowed, item, spec, fingerprints in available:
+                    canonical_criterion, _paraphrased = row_canonical_criterion(row)
                     if (not set(row["sources"]).intersection(item["research_anchors"]) or
-                            any(row["task"][key] != spec[key] for key in ("dataset", "criterion", "input_type", "output_type"))):
+                            any(row["task"][key] != spec[key] for key in ("dataset", "input_type", "output_type"))
+                            or spec["criterion"] not in (row["task"]["criterion"], canonical_criterion)):
                         continue
                     compatible = True
                     if not permits_wire(item, row):
@@ -602,6 +676,8 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                             "research_sources": row["sources"],
                             **({"signal_anchor": row["signal_anchor"]} if row.get("signal_anchor") else {}),
                             "task": {key: row["task"][key] for key in ("dataset", "criterion", "input_type", "output_type")},
+                            **({"criterion_original": row["task"]["criterion_original"]}
+                               if row["task"].get("criterion_original") else {}),
                             "state": "requires_independent_review",
                             "reason": reason}
                     continue

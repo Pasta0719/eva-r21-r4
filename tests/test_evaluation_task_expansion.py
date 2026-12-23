@@ -174,7 +174,9 @@ def test_generated_supply_covers_every_reference(tmp_path):
             assert len(generated["inputs"]) == 8
             for value in generated["inputs"]:
                 reference(value, ref)
-        # A paraphrased criterion is still refused: no relaxation.
+        # A paraphrased criterion is refused without explicit paraphrase
+        # authorization in the policy: no silent relaxation.
         paraphrased = {**row, "task": {**row["task"],
-                                       "criterion": criterion + "を求める"}}
+                                       "criterion": criterion + "を求める",
+                                       "operation": "言い換えた課題"}}
         assert matching_reference(policy, paraphrased) is None

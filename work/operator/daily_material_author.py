@@ -538,6 +538,25 @@ def exposed(raw,wire,exposure):
     from eva.cognition.daily_wire_exposure import typed_atoms
     return exposure.get("typed_capture")!="bounded-atoms/1" or bool(typed_atoms(raw)&wire)
 
+def _criterion_matches(policy, request):
+    """Policy criterion equals the requested wording or its canonical form.
+
+    The mapping is re-derived here from the original wording; a canonical
+    string that the mapper does not reproduce from the original (or from
+    the operation wording) does not match.
+    """
+    from eva.cognition.criterion_paraphrase import (
+        canonicalize_criterion, criteria_equivalent)
+    triples = tuple(REFERENCES.values())
+    task = request["task"]
+    if criteria_equivalent(policy["criterion"], task["criterion"],
+                           task["input_type"], task["output_type"], triples):
+        return True
+    canonical, _status = canonicalize_criterion(
+        task.get("operation"), task["input_type"], task["output_type"],
+        triples)
+    return canonical == policy["criterion"]
+
 def prepare(root, policy_path, pin, request):
     policy, policy_digest = bounded_json(policy_path, 32_000)
     if not HEX.fullmatch(pin) or policy_digest != pin:
@@ -550,7 +569,9 @@ def prepare(root, policy_path, pin, request):
         raise ValueError("unsupported_reference")
     if (request.get("state") != "requires_independent_review" or
             not HEX.fullmatch(request["request"]) or
-            any(policy[key] != request["task"][key] for key in FIELDS) or
+            any(policy[key] != request["task"][key]
+                for key in ("dataset", "input_type", "output_type")) or
+            not _criterion_matches(policy, request) or
             sorted(set(policy["research_sources"])) != request["research_sources"] or
             policy.get("signal_anchor") != request.get("signal_anchor") or
             bool(request["research_sources"]) == bool(request.get("signal_anchor")) or

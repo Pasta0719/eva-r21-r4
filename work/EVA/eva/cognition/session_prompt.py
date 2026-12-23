@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from ..self_rewrite import GUIDE as SELF_REWRITE_GUIDE
+from .criterion_paraphrase import MAPPER_ID, canonicalize_criterion
 
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -95,7 +96,7 @@ AUTHORIZED_CRITERION_TRIPLES = (
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
-    "供給受理は小操作64種とその合成（型が合う順に→で最大4段）のみ。"
+    "供給受理は小操作64種とその合成（型が合う順に→で最大4段）。言い換えも一意に写像できれば受理。"
     "範囲外は理由付きで保持され、適合資料の到着で再開できる。"
     "事実の知識不足はrecall/public、操作として切り出せる不足はprepare_learning、"
     "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
@@ -112,7 +113,7 @@ def _prepare_learning_guide():
     groups={}
     for criterion,source,target in AUTHORIZED_CRITERION_TRIPLES:
         groups.setdefault((source,target),[]).append(criterion)
-    parts=["受理は次のcriterion・型三つ組の完全一致のみ（t=text,T=texts,n=num,N=nums,b=bool,g=graph）。"]
+    parts=["受理は次のcriterion・型三つ組（t=text,T=texts,n=num,N=nums,b=bool,g=graph）。言い換え・自然文も一意に写像できれば可（例:数列の合計を求める）。"]
     for (source,target),criteria in groups.items():
         parts.append(f"{codes[source]}>{codes[target]}:"+"|".join(criteria)+"。")
     parts.append(
@@ -382,7 +383,7 @@ def _composed_triple_authorized(criterion, source, target):
 def criterion_acceptance(task):
     """Report whether a proposed task triple is supply-acceptable.
 
-    This mirrors the independent side's exact-match gate for feedback only;
+    This mirrors the independent side's acceptance gate for feedback only;
     it does not change acceptance itself, which remains with the
     independent evaluation infrastructure.
     """
@@ -391,10 +392,33 @@ def criterion_acceptance(task):
         return {"status": "criterion_triple_authorized",
                 "criterion": triple[0], "input_type": triple[1],
                 "output_type": triple[2]}
+    # Paraphrase: free wording that maps unambiguously onto a canonical
+    # kind (or composition) is supply-acceptable under its canonical
+    # form; the original wording is carried along and the independent
+    # side re-derives the mapping before supplying anything.  Ambiguous
+    # or unmapped wording stays outside, held with the reason recorded.
+    canonical, mapping = canonicalize_criterion(
+        triple[0], triple[1], triple[2], AUTHORIZED_CRITERION_TRIPLES)
+    mapped_from = "criterion"
+    if canonical is None and task.get("operation"):
+        canonical, mapping = canonicalize_criterion(
+            task.get("operation"), triple[1], triple[2],
+            AUTHORIZED_CRITERION_TRIPLES)
+        mapped_from = "operation"
+    if canonical is not None and (
+            (canonical, triple[1], triple[2]) in AUTHORIZED_CRITERION_TRIPLES
+            or _composed_triple_authorized(canonical, triple[1], triple[2])):
+        return {"status": "criterion_triple_authorized",
+                "criterion": triple[0], "input_type": triple[1],
+                "output_type": triple[2],
+                "canonical_criterion": canonical,
+                "paraphrase_mapping": mapping, "mapped_from": mapped_from,
+                "mapper": MAPPER_ID}
     return {"status": "criterion_triple_outside_approved_references",
             "criterion": triple[0], "input_type": triple[1],
             "output_type": triple[2],
-            "reason": "独立評価資料の供給は正規の三つ組と完全一致する課題だけを受理する。"
+            "paraphrase_mapping": mapping,
+            "reason": "独立評価資料の供給は、正規の三つ組か、一意に写像できる言い換えだけを受理する。"
                       "この課題は待機ではなく保持され、不受理理由が記録される。"
                       "適合する独立資料が後から届けば保持から再開できる。"}
 
