@@ -9,17 +9,22 @@ explicit ``daily_supply_provision.py --sync-references`` decision.  Pass
 ``--strict-references`` to make drift fail the check.
 """
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey, Ed25519PublicKey)
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+from eva.kernel import canonical
 from daily_evaluation_supply import (
-    composition_drift, domain_references, paraphrase_drift,
-    general_drift, research_drift, spec_drift,
-    reference_drift,
+    code_stamp, composition_drift, domain_references, holder_path,
+    paraphrase_drift, general_drift, read_holder, research_drift,
+    spec_drift, reference_drift, supply_reason,
     validate_standing_policy)
 from daily_material_author import REFERENCES
 
@@ -38,6 +43,12 @@ def check_supply(root, profile=None, *, strict_references=False):
 
     def info(label, detail=""):
         lines.append(f"INFO {label}" + (f"  {detail}" if detail else ""))
+
+    info("evaluator root", str(root))
+    if profile is not None:
+        info("profile", str(Path(profile).resolve()))
+    pending_rows = []
+    policy_obj = None
 
     for name in ("inbox", "issuer", "issuer/pool", "issuer/records",
                  "reviewer", "reviewer/drafts", "reviewer/reviewed", "public"):
@@ -71,6 +82,7 @@ def check_supply(root, profile=None, *, strict_references=False):
     try:
         policy = json.loads(
             (root / "issuer/policy-standing.json").read_text(encoding="utf8"))
+        policy_obj = policy
         problems = validate_standing_policy(
             policy, root / "issuer" / "records")
         refs = domain_references(policy)
@@ -150,14 +162,57 @@ def check_supply(root, profile=None, *, strict_references=False):
                 encoding="utf8").strip())
         except OSError:
             info("supply lock file present")
+    holder = read_holder(holder_path(lock))
+    current_stamp = code_stamp()
+    if holder:
+        info("supply resident holder",
+             f"pid={holder.get('pid')} stamp={holder.get('stamp')} "
+             f"started_at={holder.get('started_at')} "
+             f"current_stamp={current_stamp}")
+    else:
+        info("supply resident holder",
+             f"absent current_stamp={current_stamp}")
     queue = root / "issuer/review-queue.json"
     if queue.exists():
         try:
             rows = json.loads(queue.read_text(encoding="utf8")).get("requests", [])
             info("review queue", str([(row.get("request", "")[:8],
                                         row.get("reason")) for row in rows]))
-        except (OSError, ValueError):
+            for row in rows:
+                reason = str(row.get("reason") or "")
+                if reason.startswith(("reviewed_invalid:", "supply_error:",
+                                      "pool_unavailable:",
+                                      "supply_authorization_missing_")) \
+                        or reason in ("issued_bundle_replaced",
+                                      "evidence_unreadable",
+                                      "issuance_record_invalid"):
+                    report(False, "review queue reason",
+                           f"{str(row.get('request', ''))[:8]} {reason}")
+        except (OSError, ValueError, AttributeError):
             report(False, "review queue parses")
+    # A signed review that does not bind the current draft candidate
+    # (stale candidate after reissue) is not a signed draft.
+    for draft_path in sorted((root / "reviewer/drafts").glob("*.draft.json")):
+        request = draft_path.name.removesuffix(".draft.json")
+        reviewed_path = root / "reviewer/reviewed" / (request + ".review.json")
+        if not reviewed_path.exists():
+            continue
+        try:
+            candidate = json.loads(
+                draft_path.read_text(encoding="utf8")).get("candidate_sha256")
+            reviewed_envelope = json.loads(
+                reviewed_path.read_text(encoding="utf8"))
+            approval = reviewed_envelope.get("approval") or {}
+            reviewed_candidate = hashlib.sha256(canonical(
+                reviewed_envelope["draft"]).encode()).hexdigest()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            report(False, "signed review binds current draft",
+                   request[:8] + " unreadable")
+            continue
+        if approval.get("candidate_sha256") != candidate \
+                or reviewed_candidate != candidate:
+            report(False, "signed review binds current draft",
+                   request[:8] + " candidate mismatch (re-sign needed)")
     for label, pattern in (("drafts", "reviewer/drafts/*.draft.json"),
                            ("signed reviews", "reviewer/reviewed/*.review.json"),
                            ("inbox evidence", "inbox/*.evidence.json"),
@@ -171,8 +226,10 @@ def check_supply(root, profile=None, *, strict_references=False):
             try:
                 rows = json.loads(
                     requests.read_text(encoding="utf8")).get("requests", [])
-                pending = sum(1 for row in rows
-                              if row.get("status") == "pending_independent_material")
+                pending_rows = [row for row in rows if isinstance(row, dict)
+                                and row.get("status")
+                                == "pending_independent_material"]
+                pending = len(pending_rows)
                 info("profile requests", str([
                     (row.get("id", "")[:8], row.get("status"),
                      row.get("supply_state"), row.get("held_reason"))
@@ -198,6 +255,20 @@ def check_supply(root, profile=None, *, strict_references=False):
                     info("exposure", f"{data.get('format', data.get('status'))} "
                                      f"calls={data.get('calls')} "
                                      f"epoch={data.get('epoch')}")
+                    if pending:
+                        covered = set(data.get("requests") or [])
+                        mismatch = [
+                            str(row.get("id", ""))[:8]
+                            for row in pending_rows
+                            if row.get("id") not in covered
+                            or row.get("identity") != data.get("identity")]
+                        if data.get("format") != "eva-daily-wire-exposure/1" \
+                                or not isinstance(data.get("calls"), int) \
+                                or data.get("calls", 0) < 1 or mismatch:
+                            report(False, "exposure matches pending requests",
+                                   f"format={data.get('format')} "
+                                   f"calls={data.get('calls')} "
+                                   f"uncovered={mismatch}")
             except (OSError, ValueError):
                 report(False, "profile evaluation-exposure.json parses")
         elif pending:
@@ -205,6 +276,65 @@ def check_supply(root, profile=None, *, strict_references=False):
                    f"evaluation-exposure.json missing pending={pending}")
         else:
             info("no evaluation-exposure.json yet (no pending requests)")
+        # Per pending request: authorization drift that actually blocks
+        # it, invalid inbox evidence, and stale held notices fail here
+        # instead of looking like an ordinary wait.
+        for row in pending_rows:
+            ident = str(row.get("id") or "")
+            if policy_obj is not None:
+                reason = supply_reason(row, policies=[policy_obj])
+                if reason.startswith("supply_authorization_missing_"):
+                    report(False, "pending request authorized",
+                           f"{ident[:8]} {reason}")
+            evidence = root / "inbox" / (ident + ".evidence.json")
+            if evidence.exists():
+                problem = None
+                try:
+                    bundle = json.loads(evidence.read_text(encoding="utf8"))
+                    manifest = bundle["manifest"]
+                    expires = datetime.fromisoformat(manifest["expires"])
+                    if manifest.get("request") != ident \
+                            or manifest.get("identity") != row.get("identity"):
+                        problem = "binding mismatch"
+                    elif expires <= datetime.now(timezone.utc):
+                        problem = f"expired {manifest['expires']}"
+                    elif pubs.get("issuer"):
+                        Ed25519PublicKey.from_public_bytes(
+                            bytes.fromhex(pubs["issuer"])).verify(
+                            bytes.fromhex(bundle["signature"]),
+                            canonical(manifest).encode())
+                except InvalidSignature:
+                    problem = "signature invalid"
+                except (OSError, ValueError, KeyError, TypeError,
+                        AttributeError) as exc:
+                    problem = "unreadable " + type(exc).__name__
+                if problem:
+                    report(False, "inbox evidence valid",
+                           f"{ident[:8]} {problem}")
+            notice_path = root / "inbox" / (ident + ".supply.json")
+            if notice_path.exists() and policy_obj is not None:
+                try:
+                    notice = json.loads(
+                        notice_path.read_text(encoding="utf8"))["notice"]
+                    reason = supply_reason(row, policies=[policy_obj])
+                    if reason != notice.get("reason"):
+                        report(False, "inbox supply notice current",
+                               f"{ident[:8]} notice={notice.get('reason')} "
+                               f"current={reason}")
+                except (OSError, ValueError, KeyError, TypeError,
+                        AttributeError):
+                    report(False, "inbox supply notice current",
+                           ident[:8] + " unreadable")
+        if pending:
+            if not holder:
+                report(False, "supply resident holder",
+                       f"absent with {pending} pending request(s); "
+                       "start the supply resident")
+            elif holder.get("stamp") != current_stamp:
+                report(False, "supply resident code stamp",
+                       f"holder pid={holder.get('pid')} "
+                       f"stamp={holder.get('stamp')} "
+                       f"current_stamp={current_stamp}")
         status = profile / "daily-status.json"
         if status.exists():
             try:
@@ -212,6 +342,17 @@ def check_supply(root, profile=None, *, strict_references=False):
                 evaluation = data.get("evaluation") or {}
                 info("eva stage", f"{data.get('stage')} "
                                   f"inbox_enabled={evaluation.get('inbox_enabled')}")
+                ingress = evaluation.get("ingress") or {}
+                if ingress.get("status") in ("rejected_or_unavailable",
+                                             "unavailable"):
+                    detail = (f"status={ingress.get('status')} "
+                              f"reason={ingress.get('reason')} "
+                              f"file={ingress.get('file')} "
+                              f"at={ingress.get('at')}")
+                    if pending:
+                        report(False, "evaluation ingress", detail)
+                    else:
+                        info("evaluation ingress last failure", detail)
             except (OSError, ValueError):
                 report(False, "profile daily-status.json parses")
     if profile is None:

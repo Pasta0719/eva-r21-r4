@@ -173,10 +173,14 @@ def learning_choices(app,row,trace=None):
                                  reasoning.get("hypothesis"),reasoning.get("goal")]))[:800]
     def rank(item):
         key,g=item
+        # Material issued for this session's own request is never pushed
+        # out of the menu by other datasets.
+        own=bool(g.get("_independent_ticket")
+                 and g.get("_independent_ticket")==row.get("independent_request"))
         direct=bool(linked & {doc for doc,_,_ in g["training"]})
         spec=g["spec"]
         affinity=related(anchor," ".join(spec[k] for k in ("dataset","criterion","context")))
-        return (-direct,-affinity,key)
+        return (-own,-direct,-affinity,key)
     return {f"D{i}":entry for i,entry in enumerate(sorted(groups.items(),key=rank)[:8],1)}
 
 

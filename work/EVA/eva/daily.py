@@ -394,7 +394,7 @@ class Daily:
                 try:
                     await self.inbox.poll(app, self.directory / "evaluation-material")
                     refresh(app)
-                except OSError as exc:
+                except Exception as exc:  # never let the inbox loop die silently
                     app.store.put("operational", "daily-evaluation-ingress",
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             from .cognition.independent_material import request_page
@@ -402,7 +402,7 @@ class Daily:
             if self.protected_training is not None:
                 try:
                     await self.protected_training.poll(app, self.directory / "evaluation-nominations")
-                except OSError as exc:
+                except Exception as exc:  # record and keep cycling
                     app.store.put("operational", "daily-evaluation-ingress",
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             if self.inbox is not None or self.protected_training is not None:

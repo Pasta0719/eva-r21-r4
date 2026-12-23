@@ -10,7 +10,9 @@ if ($state.format -ne "eva-daily/1" -or -not $state.instance) { throw "Invalid d
 if ($state.stage -eq "stopped") { Write-Output "EVA is already stopped."; return }
 if ($state.stage -ne "running") { throw "EVA has no running daily instance." }
 if (-not (Get-Process -Id $state.pid -ErrorAction SilentlyContinue)) {
-    throw "Last running process is gone. Keep the profile and inspect eva.log before restarting."
+    Write-Output "EVA process $($state.pid) is already gone; nothing to stop."
+    Write-Output "Keep the profile, inspect eva.log, then restart with Start-Daily.ps1 -Profile '$Profile'."
+    return
 }
 $request = Join-Path $Profile "daily-stop.json"
 $temporary = Join-Path $Profile ("daily-stop-" + [guid]::NewGuid().ToString("N") + ".pending")

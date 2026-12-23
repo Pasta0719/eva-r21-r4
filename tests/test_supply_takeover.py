@@ -115,8 +115,10 @@ def test_one_shot_never_requests_takeover(tmp_path):
 
 def test_generated_draft_names_matching_failure(tmp_path):
     from daily_evaluation_supply import generated_draft
-    # Operation missing: matching_reference refuses, and the reason must
-    # say so instead of collapsing to no_approved_match.
+    # Operation missing but the original wording re-derives the same
+    # reference: matching must not refuse (acceptance/supply condition
+    # consistency).  The failure here is the missing exposure file, and
+    # the reason must name it instead of collapsing to a generic code.
     row = {"id": "a" * 64, "identity": "id", "sources": ["b" * 64],
            "task": {"criterion": "research/1:texts>texts:compare",
                     "criterion_original": "条件と結論の一致点を列挙する",
@@ -127,4 +129,5 @@ def test_generated_draft_names_matching_failure(tmp_path):
     reason = generated_draft(row, [(policy, tmp_path)],
                              tmp_path / "evaluation-exposure.json",
                              tmp_path / "drafts")
-    assert reason == "matching_reference_unavailable"
+    assert reason != "matching_reference_unavailable"
+    assert reason.startswith("generated_domain_unavailable:")
