@@ -1,4 +1,5 @@
-# Status of the resident evaluation supply: scheduled task, lock, log tail.
+# Status of the resident evaluation supply and automatic reviewer:
+# scheduled tasks, holders, log tails.
 # With -Check, also runs the static deployment check (daily_supply_check.py,
 # including reference-drift display).
 [CmdletBinding()]
@@ -8,6 +9,7 @@ param(
     [string]$Repo = '',
     [string]$Python = '',
     [string]$TaskName = 'EVA-Evaluation-Supply',
+    [string]$ReviewerTaskName = 'EVA-Evaluation-Reviewer',
     [switch]$Check
 )
 
@@ -28,24 +30,26 @@ if (Test-Path -LiteralPath $requestFile -PathType Leaf) {
     $failures += "evaluation-requests.json missing: $requestFile (wrong -Profile?)"
     Write-Output "FAIL: evaluation-requests.json missing: $requestFile (wrong -Profile?)"
 }
-$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($task) {
-    $info = Get-ScheduledTaskInfo -TaskName $TaskName
-    [pscustomobject]@{
-        TaskName       = $TaskName
-        State          = $task.State
-        LastRunTime    = $info.LastRunTime
-        LastTaskResult = $info.LastTaskResult
-        NextRunTime    = $info.NextRunTime
-    } | Format-List
-    if ($info.LastTaskResult -eq 267009) {
-        Write-Output 'LastTaskResult 267009 means: task is currently running.'
-    } elseif ($info.LastTaskResult -ne 0) {
-        Write-Output "LastTaskResult $($info.LastTaskResult) means: last run ended with that code (0 = success)."
+foreach ($name in @($TaskName, $ReviewerTaskName)) {
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if ($task) {
+        $info = Get-ScheduledTaskInfo -TaskName $name
+        [pscustomobject]@{
+            TaskName       = $name
+            State          = $task.State
+            LastRunTime    = $info.LastRunTime
+            LastTaskResult = $info.LastTaskResult
+            NextRunTime    = $info.NextRunTime
+        } | Format-List
+        if ($info.LastTaskResult -eq 267009) {
+            Write-Output 'LastTaskResult 267009 means: task is currently running.'
+        } elseif ($info.LastTaskResult -ne 0) {
+            Write-Output "LastTaskResult $($info.LastTaskResult) means: last run ended with that code (0 = success)."
+        }
+    } else {
+        $failures += "scheduled task $name not registered"
+        Write-Output "FAIL: Scheduled task $name is not registered (Register-Supply.ps1)."
     }
-} else {
-    $failures += "scheduled task not registered"
-    Write-Output "FAIL: Scheduled task $TaskName is not registered (Register-Supply.ps1)."
 }
 $holderFile = Join-Path $Root 'issuer\ledger.holder.json'
 if (Test-Path -LiteralPath $holderFile -PathType Leaf) {
@@ -69,6 +73,31 @@ if (Test-Path -LiteralPath $log -PathType Leaf) {
     Get-Content -LiteralPath $log -Tail 10 -Encoding UTF8
 } else {
     Write-Output "No supply log yet: $log"
+}
+$reviewerHolderFile = Join-Path $Root 'reviewer\review.holder.json'
+if (Test-Path -LiteralPath $reviewerHolderFile -PathType Leaf) {
+    try {
+        $reviewerHolder = Get-Content -LiteralPath $reviewerHolderFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $reviewerProc = Get-Process -Id $reviewerHolder.pid -ErrorAction SilentlyContinue
+        Write-Output "Auto reviewer holder pid: $($reviewerHolder.pid) started_at: $($reviewerHolder.started_at) alive: $([bool]$reviewerProc)"
+        $reviewerScript = Join-Path $Repo 'work\operator\daily_supply_auto_review.py'
+        if ($reviewerProc -and (Test-Path -LiteralPath $reviewerScript -PathType Leaf) -and
+                $reviewerProc.StartTime -lt (Get-Item -LiteralPath $reviewerScript).LastWriteTime) {
+            $failures += 'auto reviewer is running stale code'
+            Write-Output 'FAIL: auto reviewer started before the current reviewer code; it is running stale code. Re-run Register-Supply.ps1 -Start to replace it.'
+        }
+    } catch {
+        Write-Output "Auto reviewer holder file unreadable: $reviewerHolderFile"
+    }
+} else {
+    Write-Output "Auto reviewer holder absent: $reviewerHolderFile"
+}
+$reviewerLog = Join-Path $Root 'reviewer\reviewer.log'
+if (Test-Path -LiteralPath $reviewerLog -PathType Leaf) {
+    Write-Output '--- reviewer.log (tail) ---'
+    Get-Content -LiteralPath $reviewerLog -Tail 10 -Encoding UTF8
+} else {
+    Write-Output "No auto reviewer log yet: $reviewerLog"
 }
 $checkCode = 0
 if ($Check) {

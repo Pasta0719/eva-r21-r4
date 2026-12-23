@@ -27,6 +27,8 @@ from daily_evaluation_supply import (
     spec_drift, reference_drift, supply_reason,
     validate_standing_policy)
 from daily_material_author import REFERENCES
+from daily_supply_auto_review import reviewer_stamp
+from daily_supply_review import AUTO_REVIEW_FORMAT, AUTO_REVIEW_SCOPE
 
 
 def check_supply(root, profile=None, *, strict_references=False):
@@ -192,10 +194,12 @@ def check_supply(root, profile=None, *, strict_references=False):
             report(False, "review queue parses")
     # A signed review that does not bind the current draft candidate
     # (stale candidate after reissue) is not a signed draft.
+    unsigned_drafts = []
     for draft_path in sorted((root / "reviewer/drafts").glob("*.draft.json")):
         request = draft_path.name.removesuffix(".draft.json")
         reviewed_path = root / "reviewer/reviewed" / (request + ".review.json")
         if not reviewed_path.exists():
+            unsigned_drafts.append(request)
             continue
         try:
             candidate = json.loads(
@@ -211,8 +215,51 @@ def check_supply(root, profile=None, *, strict_references=False):
             continue
         if approval.get("candidate_sha256") != candidate \
                 or reviewed_candidate != candidate:
+            unsigned_drafts.append(request)
             report(False, "signed review binds current draft",
                    request[:8] + " candidate mismatch (re-sign needed)")
+    # Automatic reviewer: an unsigned draft with no live, current
+    # auto reviewer (or no standing grant) is a stall, not a wait.
+    reviewer_holder = read_holder(
+        holder_path(root / "reviewer/review.lock"))
+    reviewer_current = reviewer_stamp()
+    if reviewer_holder:
+        info("auto reviewer holder",
+             f"pid={reviewer_holder.get('pid')} "
+             f"stamp={reviewer_holder.get('stamp')} "
+             f"started_at={reviewer_holder.get('started_at')} "
+             f"current_stamp={reviewer_current}")
+    else:
+        info("auto reviewer holder",
+             f"absent current_stamp={reviewer_current}")
+    grant_ok = False
+    grant_path = root / "reviewer/auto-review-standing.json"
+    if grant_path.exists():
+        try:
+            grant = json.loads(grant_path.read_text(encoding="utf8"))
+            grant_ok = (
+                isinstance(grant, dict)
+                and grant.get("format") == AUTO_REVIEW_FORMAT
+                and grant.get("scope") == AUTO_REVIEW_SCOPE
+                and grant.get("reviewer_public_key") == pubs.get("reviewer")
+                and pubs.get("reviewer") != pubs.get("issuer"))
+        except (OSError, ValueError, AttributeError):
+            grant_ok = False
+    info("auto review standing grant", "authorized" if grant_ok else "absent")
+    if unsigned_drafts:
+        if not grant_ok:
+            report(False, "auto review standing grant",
+                   f"{len(unsigned_drafts)} unsigned draft(s); run "
+                   "daily_supply_provision.py --authorize-all")
+        elif not reviewer_holder:
+            report(False, "auto reviewer holder",
+                   f"absent with {len(unsigned_drafts)} unsigned "
+                   "draft(s); start the auto reviewer resident")
+        elif reviewer_holder.get("stamp") != reviewer_current:
+            report(False, "auto reviewer code stamp",
+                   f"holder pid={reviewer_holder.get('pid')} "
+                   f"stamp={reviewer_holder.get('stamp')} "
+                   f"current_stamp={reviewer_current}")
     for label, pattern in (("drafts", "reviewer/drafts/*.draft.json"),
                            ("signed reviews", "reviewer/reviewed/*.review.json"),
                            ("inbox evidence", "inbox/*.evidence.json"),

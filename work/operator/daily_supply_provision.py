@@ -32,6 +32,7 @@ from daily_evaluation_supply import (
     general_drift, paraphrase_drift, research_drift, spec_drift,
     paths_overlap, reference_drift, validate_standing_policy)
 from daily_material_author import REFERENCES
+from daily_supply_review import AUTO_REVIEW_FORMAT, AUTO_REVIEW_SCOPE
 
 SPLITS = ("training", "holdout", "replay")
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -140,6 +141,7 @@ def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
 def provision(root, *, references=None, sync_references=False,
               authorize_paraphrase=False, authorize_spec=False,
               authorize_research=False, authorize_general=False,
+              authorize_auto_review=False,
               profile=None, repo_root=None):
     """Create/fill the evaluator layout under ``root``; returns a report dict
     containing public keys and counts only, never secret values."""
@@ -213,6 +215,43 @@ def provision(root, *, references=None, sync_references=False,
         write_new(policy_path, canonical(policy).encode())
         policy_created = True
 
+    # Automatic reviewer signing is an explicit operator grant, like
+    # every other scope widening: provision writes the standing grant
+    # only when asked, naming the exact reviewer key it covers.  The
+    # auto reviewer refuses to sign without it; manual phrase signing
+    # remains available either way.
+    auto_review_path = root / "reviewer" / "auto-review-standing.json"
+    auto_review_authorized = False
+    if authorize_auto_review:
+        grant = {"format": AUTO_REVIEW_FORMAT, "scope": AUTO_REVIEW_SCOPE,
+                 "reviewer_public_key": reviewer_pub,
+                 "basis": "operator standing grant: mechanical independent "
+                          "review may sign generated drafts that pass the "
+                          "full re-check (binding, policy, exposure, "
+                          "dual-oracle answers, diversity); issuer and "
+                          "reviewer keys remain separate"}
+        if auto_review_path.exists():
+            try:
+                existing = json.loads(
+                    auto_review_path.read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                existing = None
+            if existing != grant:
+                write_atomic(auto_review_path, canonical(grant).encode())
+        else:
+            write_new(auto_review_path, canonical(grant).encode())
+        auto_review_authorized = True
+    elif auto_review_path.exists():
+        try:
+            existing = json.loads(auto_review_path.read_text(encoding="utf8"))
+            auto_review_authorized = (
+                isinstance(existing, dict)
+                and existing.get("format") == AUTO_REVIEW_FORMAT
+                and existing.get("scope") == AUTO_REVIEW_SCOPE
+                and existing.get("reviewer_public_key") == reviewer_pub)
+        except (OSError, ValueError):
+            auto_review_authorized = False
+
     return {
         "root": str(root),
         "issuer_public_key": issuer_pub,
@@ -234,6 +273,7 @@ def provision(root, *, references=None, sync_references=False,
         "policy_created": policy_created,
         "policy_synced": policy_synced,
         "policy_backup": str(backup) if backup else None,
+        "auto_review_authorized": auto_review_authorized,
     }
 
 
@@ -270,11 +310,18 @@ def main(argv=None):
                              "(unseen prose worlds; explicit scope "
                              "widening, banks unchanged, previous "
                              "policy backed up)")
+    parser.add_argument("--authorize-auto-review", action="store_true",
+                        help="authorize the separate auto-reviewer resident "
+                             "to sign generated drafts that pass the full "
+                             "mechanical re-check, without a human phrase "
+                             "each time (explicit standing grant naming "
+                             "the reviewer key; criteria unchanged)")
     parser.add_argument("--authorize-all", action="store_true",
                         help="authorize every implemented evaluation kind "
                              "(references, composition, paraphrase, spec, "
-                             "research and general) in one explicit action, "
-                             "so no grant is silently left behind")
+                             "research and general) and automatic reviewer "
+                             "signing in one explicit action, so no grant "
+                             "is silently left behind")
     parser.add_argument("--sync-references", action="store_true",
                         help="expand an existing policy's references to all "
                              "implemented kinds (banks unchanged, previous "
@@ -288,6 +335,7 @@ def main(argv=None):
                        authorize_spec=args.authorize_spec or args.authorize_all,
                        authorize_research=args.authorize_research or args.authorize_all,
                        authorize_general=args.authorize_general or args.authorize_all,
+                       authorize_auto_review=args.authorize_auto_review or args.authorize_all,
                        profile=args.profile)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

@@ -6,9 +6,10 @@ check time, and at supply time cannot drift apart.  The criteria themselves
 are unchanged: exact (criterion, input_type, output_type) triple against a
 pre-approved semantic kind, dual-implementation oracle, exposure screening,
 single use via the ledger, and a separate reviewer signature for generated
-drafts.  Nothing here auto-signs a review or widens an approval scope; the
-only scope change is an explicit operator-run reference sync in
-daily_supply_provision.py.
+drafts.  This process never signs a review (it holds only the issuer key)
+and never widens an approval scope; signing is the separate auto-reviewer
+resident under its standing grant, or manual phrase signing.  The only
+scope change is an explicit operator-run provision grant.
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -134,7 +135,7 @@ def research_drift(policy):
 # selection, decision, translation, contradiction/missing detection, and
 # the cited-claims decomposition fallback for anything else).  Widening
 # is the operator's explicit provision --authorize-general; reviewer
-# signing on the generated draft remains required either way.
+# signing on the generated draft remains required either way (auto reviewer or manual).
 FULL_GENERAL = {"grammar": "general/1", "version": 1}
 
 
