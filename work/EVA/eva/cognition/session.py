@@ -57,6 +57,10 @@ BATCH_ARGUMENT = object_schema(id=STR(8),first={"type":"integer","minimum":1,"ma
 ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
     input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(220))
+# Collection is the independent side's job and is filled in by the
+# executor when empty; requiring it in the schema turned an omission
+# into a whole-response form failure.
+LEARNING_BRIEF["required"]=[f for f in LEARNING_BRIEF["required"] if f!="collection"]
 
 
 def matches_learning(task,group):
@@ -2158,6 +2162,7 @@ async def infer(app,row,stage,packet,instructions,schema,protected=(),audit=None
                     # a refused request helps no one, and the journal keeps
                     # the full record for the next turn.
                     "parked","approval_options","social_state","approved_public_topic",
+                    "search_error_feedback","citation_feedback",
                     "evaluation_access","pending_search_review",
                     "specialists","training_catalogue","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
                     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
@@ -2269,7 +2274,18 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                 and len(result[3])==previous+1 and _unsent_context_fit(result[3][-1]))
 
     prior=[]
-    if not (preview and (row.get("preview_split_v4_pending") or session_prompt.prefer_split_after_length(row))):
+    # Trying the full contract first and recording its refusal every
+    # turn inflates PromptBudgetExceeded even on recovered turns.
+    # When the raw byte estimate already exceeds the complete-phase
+    # input ceiling (8192 - 1600 floor), go straight to split; this
+    # is an audit note, not an error.
+    full_estimate=(estimate(instructions)+estimate(compact(packet))
+                   +estimate(compact(schema))+256)
+    skip_full=preview and full_estimate>8192-1600
+    if skip_full:
+        audit["budget_strategy"]="split_full_fit_skipped_estimate"
+        audit["full_fit_estimate"]=full_estimate
+    if not skip_full and not (preview and (row.get("preview_split_v4_pending") or session_prompt.prefer_split_after_length(row))):
         first=await infer(app,row,"reason",packet,
                           instructions+(DESIGN_HINT if "design_finding" in schema["properties"] else ""),
                           schema,protected=protected,audit=audit,
@@ -2315,6 +2331,11 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         select_instructions.append(session_prompt.PC_OPERATION_GUIDE)
     if "prepare_learning" in menu:
         select_instructions.append(session_prompt.SUPPLY_GUIDE)
+        if "learn" not in menu:
+            select_instructions.append(
+                "実行可能な教材は提示されていない。学習へ進む経路はprepare_learning"
+                "（不足を引用して学習課題を提案）であり、deferは不足を保存して離れるだけである。"
+                "選ぶかどうかは根拠と不足による。")
     public_research=(packet.get("current_eva") or {}).get("public_research")
     if public_research:
         select_instructions.append(session_prompt.input_channels_guide(
@@ -2759,9 +2780,14 @@ async def _reason(app,row):
         not row.get("independent_request")
         or (row.get("learning_task_acceptance") or {}).get("status")
             =="criterion_triple_outside_approved_references")
-    if not review and (not prep or prep_needs_revision
+    citable=bool(packet.get("sources") or packet.get("memories"))
+    if citable and not review and (not prep or prep_needs_revision
                        or (bool(refs) and _preview_budget_route(store))):
-        menu.append("prepare_learning")
+        # Offered only when the grounded-gap gate can actually pass;
+        # an offer with nothing citable is an empty promise. Placed
+        # right after recall/calculate so it is not buried behind
+        # low-cost exits (defer/wait/finish/switch).
+        menu.insert(1 if "calculate" not in menu else 2, "prepare_learning")
     if feedback and not autonomous:
         packet["evaluation_access"]["guidance"]=("別の教材や根拠を使う必要性を検討。初回計測は採用の根拠ではない。"
             "人に聞く場合は判定条件の確認か、未使用の隔離評価セットの登録に限る。非公開の評価入力や正解を求めない。")
@@ -2915,7 +2941,12 @@ async def _reason(app,row):
                                 if e["kind"]=="interpretation"),None)
     latest_method_failure=next((e for e in reversed(row["journal"])
                                 if e["kind"]=="method_failure" and e.get("search_error")),None)
-    if latest_method_failure and row["journal"] and row["journal"][-1] is latest_method_failure:
+    if latest_method_failure and not any(
+            e["kind"]=="retrieval" and e.get("retrieved")
+            for e in row["journal"][row["journal"].index(latest_method_failure)+1:]):
+        # Keep the cause-specific repair guide until a search actually
+        # succeeds; a one-turn lifetime lost it whenever the next turn
+        # chose another action or failed on form.
         packet["search_error_feedback"]=latest_method_failure["search_error"]
     if latest_interpretation and latest_interpretation.get("status")=="unbound_proposal":
         # The journal entry carrying the citation code is not resent;
@@ -3199,7 +3230,7 @@ async def _reason(app,row):
     if plan.get("evaluation_plan"):
         candidate["evaluation_plan"]=plan["evaluation_plan"]
     # Record meaningful but unbound language as a proposal, never as knowledge.
-    row=record(store,row,"interpretation",status=grounded_status,
+    row=record(store,row,"interpretation",status=grounded_status,action=plan.get("action"),
                model=model,provenance=support,citation=citation,citation_previous=citation_previous,
                submitted_citation={"source":plan["source"],"quote":plan.get("quote")},
                **({"selected_spans":list(selected_spans),
