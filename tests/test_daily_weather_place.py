@@ -18,11 +18,12 @@ AREAS = {
     "class10s":REGIONS,
     "class15s":{code[:-1]+"1":{"parent":code} for code in REGIONS},
     "class20s":{
-        "1312000":{"name":"練馬区","parent":"130011"},
-        "1320600":{"name":"府中市","parent":"130011"},
-        "1120300":{"name":"川口市","parent":"110011"},
-        "3420800":{"name":"府中市","parent":"340011"},
-        "2940200":{"name":"明日香村","parent":"290011"},
+        "1312000":{"name":"練馬区","kana":"ねりまく","parent":"130011"},
+        "1311900":{"name":"板橋区","kana":"いたばしく","parent":"130011"},
+        "1320600":{"name":"府中市","kana":"ふちゅうし","parent":"130011"},
+        "1120300":{"name":"川口市","kana":"かわぐちし","parent":"110011"},
+        "3420800":{"name":"府中市","kana":"ふちゅうし","parent":"340011"},
+        "2940200":{"name":"明日香村","kana":"あすかむら","parent":"290011"},
     },
     "offices":{},
 }
@@ -83,7 +84,7 @@ def test_forecast_place_from_voice_through_normal_replies(tmp_path, monkeypatch)
         async def clarify(text, turn):
             before = len(outbound)
             answer,sources = await say(text,turn)
-            assert "どこ" in answer or "どの地域" in answer
+            assert "どこ" in answer or "どの地域" in answer or "分かりませんでした" in answer
             assert not sources
             assert not any("/data/forecast/" in url for url in outbound[before:])
 
@@ -106,6 +107,44 @@ def test_forecast_place_from_voice_through_normal_replies(tmp_path, monkeypatch)
             await clarify("東京都練馬区の明日の天気を教えて埼玉県川口市で検索","both-sides")
             await check("東京都練馬区の明日の天気を教えて練馬区で検索","same","130000","東京都","練馬区")
             await check("奈良県明日香村の明日の天気を教えて","relative-in-name","290000","奈良県","明日香村")
+            # Voice recognition returned 練馬区 as ネリーマック on the real
+            # machine and EVA kept asking for the region. The kana reading
+            # must absorb the long-vowel mark and doubled consonant.
+            clear_focus()
+            await clarify("明日の天気を教えてほしい","ask-again")
+            await check("東京都ネリーマックです","misheard-nerima","130000","東京都","練馬区")
+            clear_focus()
+            await clarify("明日の天気は？","ask-kana")
+            await check("ねりまくです","hiragana-answer","130000","東京都","練馬区")
+            # A prefecture heard in an unresolved reply narrows the next
+            # one: フチュウシ alone is ambiguous, after 広島県 it is not.
+            clear_focus()
+            await clarify("明日の天気は？","ask-prefecture")
+            await clarify("広島県ノックです","unresolved-prefecture")
+            await check("フチュウシです","prefecture-carried","340000","広島県","府中市")
+            await clarify("フチュウシの明日の天気は？","kana-ambiguous")
+            # Text continuations keep the region and the obtained forecast:
+            # a rain question with no place, referring back to the forecast,
+            # an unrelated turn in between, then the same region another
+            # day, and finally naming only a new region.
+            clear_focus()
+            answer = await app.chat("東京都練馬区の明日の天気は？",turn_id="text-ask")
+            assert "練馬区" in answer and "予報です" in answer
+            answer = await app.chat("明日は雨が降りますか？",turn_id="text-rain")
+            assert "練馬区" in answer and "予報です" in answer
+            before = len(outbound)
+            answer = await app.chat("さっきの予報はどうだった？",turn_id="text-recall")
+            assert "さっき確認した予報" in answer and "練馬区" in answer
+            assert len(outbound) == before
+            async def local_reply(*args,**kwargs):
+                return "そうですね。", "local-fixture"
+            monkeypatch.setattr(app,"_response",local_reply)
+            assert await app.chat("こんにちは。",turn_id="text-unrelated") == "そうですね。"
+            monkeypatch.setattr(app,"_response",should_not_infer)
+            answer = await app.chat("その地域の明後日は？",turn_id="text-context")
+            assert "練馬区" in answer and "予報です" in answer
+            answer = await app.chat("板橋区は？",turn_id="text-place-only")
+            assert "板橋区" in answer and "予報です" in answer
             assert outbound.count(AREAS_URL)==1
         finally:
             await app.close()

@@ -20,6 +20,71 @@ PREFECTURES = tuple("""
 鳥取県 島根県 岡山県 広島県 山口県 徳島県 香川県 愛媛県 高知県
 福岡県 佐賀県 長崎県 熊本県 大分県 宮崎県 鹿児島県 沖縄県
 """.split())
+PREFECTURE_KANA = tuple("""
+ほっかいどう あおもりけん いわてけん みやぎけん あきたけん やまがたけん ふくしまけん
+いばらきけん とちぎけん ぐんまけん さいたまけん ちばけん とうきょうと かながわけん
+にいがたけん とやまけん いしかわけん ふくいけん やまなしけん ながのけん ぎふけん しずおかけん あいちけん みえけん
+しがけん きょうとふ おおさかふ ひょうごけん ならけん わかやまけん
+とっとりけん しまねけん おかやまけん ひろしまけん やまぐちけん とくしまけん かがわけん えひめけん こうちけん
+ふくおかけん さがけん ながさきけん くまもとけん おおいたけん みやざきけん かごしまけん おきなわけん
+""".split())
+
+# Voice recognition often returns a place name as kana with a long-vowel
+# mark, a doubled consonant, or a voicing error (練馬区 -> ネリーマック).
+# Normalising both the heard text and the JMA kana reading the same way
+# absorbs those differences before any fuzzy comparison.
+_KANA_FOLD = str.maketrans({
+    **{chr(code): chr(code - 0x60) for code in range(0x30A1, 0x30F7)},
+    "ぁ": "あ", "ぃ": "い", "ぅ": "う", "ぇ": "え", "ぉ": "お",
+    "ゃ": "や", "ゅ": "ゆ", "ょ": "よ", "ゎ": "わ",
+    "が": "か", "ぎ": "き", "ぐ": "く", "げ": "け", "ご": "こ",
+    "ざ": "さ", "じ": "し", "ず": "す", "ぜ": "せ", "ぞ": "そ",
+    "だ": "た", "ぢ": "ち", "づ": "つ", "で": "て", "ど": "と",
+    "ば": "は", "び": "ひ", "ぶ": "ふ", "べ": "へ", "ぼ": "ほ",
+    "ぱ": "は", "ぴ": "ひ", "ぷ": "ふ", "ぺ": "へ", "ぽ": "ほ",
+    "を": "お", "ゐ": "い", "ゑ": "え",
+})
+
+
+def normalize_kana(text):
+    folded = text.translate(_KANA_FOLD)
+    return re.sub(r"[ーっ・\s、,]+", "", folded)
+
+
+def split_prefecture(name):
+    """Return (prefecture, rest) when a name starts with a prefecture."""
+    text = re.sub(r"[\s、,]+", "", name)
+    for prefecture in PREFECTURES:
+        for prefix in (prefecture, prefecture[:-1] if prefecture != "北海道" else prefecture):
+            if text.startswith(prefix) and len(text) > len(prefix):
+                return prefecture, text[len(prefix):].lstrip("の")
+    folded = normalize_kana(text)
+    best = None
+    for prefecture, kana in zip(PREFECTURES, PREFECTURE_KANA):
+        short = re.sub(r"(けん|ふ|と)$", "", kana) if kana != "ほっかいどう" else kana
+        for prefix in (kana, short):
+            folded_prefix = normalize_kana(prefix)
+            if folded.startswith(folded_prefix) and len(folded) > len(folded_prefix):
+                if best is None or len(folded_prefix) > len(best[1]):
+                    best = (prefecture, folded_prefix)
+    if best:
+        return best[0], folded[len(best[1]):].lstrip("の")
+    return None, text
+
+
+def _distance(left, right, limit):
+    if abs(len(left) - len(right)) > limit:
+        return limit + 1
+    previous = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        current = [i]
+        for j, b in enumerate(right, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1,
+                               previous[j - 1] + (a != b)))
+        if min(current) > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
 
 
 @dataclass(frozen=True)
@@ -33,6 +98,7 @@ class Place:
 class ForecastReader:
     def __init__(self):
         self._areas = None
+        self._kana = ()
 
     async def _json(self, url, permitted):
         reader = Reader(permitted)
@@ -44,8 +110,11 @@ class ForecastReader:
 
     async def place(self, name, permitted):
         if self._areas is None:
-            self._areas = area_index(await self._json(AREAS_URL, permitted))
-        return self._areas.get(re.sub(r"[\s、,]+", "", name))
+            self._areas, self._kana = _area_tables(await self._json(AREAS_URL, permitted))
+        exact = self._areas.get(re.sub(r"[\s、,]+", "", name))
+        if exact is not None:
+            return exact
+        return _place_by_kana(self._kana, name)
 
     async def forecast(self, place, day, instant, permitted):
         if not re.fullmatch(r"[0-9]{6}", place.office):
@@ -55,8 +124,39 @@ class ForecastReader:
         return forecast_on(data, place, day, instant), url
 
 
+def _place_by_kana(candidates, name):
+    """Match a kana hearing of a place name, tolerating recognition errors.
+
+    Only a single closest municipality wins: a tie (the same reading in
+    two prefectures, say) stays unresolved unless a prefecture was heard.
+    """
+    prefecture, rest = split_prefecture(name)
+    heard = normalize_kana(rest)
+    if not heard or not re.fullmatch(r"[ぁ-ん]+", heard):
+        return None
+    limit = 0 if len(heard) <= 3 else 1 if len(heard) <= 6 else 2
+    best = {}
+    for label, place in candidates:
+        if prefecture and place.prefecture != prefecture:
+            continue
+        distance = _distance(heard, label, limit)
+        if distance <= limit and distance < best.get(place, limit + 1):
+            best[place] = distance
+    if not best:
+        return None
+    ranked = sorted(best.items(), key=lambda item: item[1])
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return None
+    return ranked[0][0]
+
+
 def area_index(data):
+    return _area_tables(data)[0]
+
+
+def _area_tables(data):
     choices = {}
+    kana_candidates = []
     regions = data["class10s"]
     for district, row in regions.items():
         place = Place(row["name"], row["parent"], district)
@@ -71,6 +171,14 @@ def area_index(data):
         number = int(code[:2]) if re.fullmatch(r"\d{7}", code) else 0
         prefecture = PREFECTURES[number-1] if 0 < number <= len(PREFECTURES) else None
         place = Place(name, region["parent"], district, prefecture)
+        kana = town.get("kana")
+        if isinstance(kana, str) and kana:
+            readings = {kana, re.sub(r"(まち|むら|ちょう|そん|く|し)$", "", kana)}
+            for reading in readings:
+                folded = normalize_kana(reading)
+                if folded:
+                    kana_candidates.append((folded, place))
+                    choices.setdefault(reading, set()).add(place)
         for label in {name, name[:-1] if name[-1] in "市町村区" else name}:
             if label:
                 choices.setdefault(label, set()).add(place)
@@ -89,7 +197,7 @@ def area_index(data):
     if "130010" in regions:
         region = Place(regions["130010"]["name"], "130000", "130010")
         index.update({"東京": region, "東京都": region})
-    return index
+    return index, tuple(kana_candidates)
 
 
 def forecast_on(data, place, day: date, instant: datetime):
