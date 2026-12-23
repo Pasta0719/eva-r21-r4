@@ -3512,11 +3512,26 @@ async def _reason(app,row):
             task["operation"]=str(task.get("criterion") or "").strip()
         if not str(task.get("dataset") or "").strip():
             task["dataset"]=str(task.get("criterion") or "").strip()
+        if not str(task.get("criterion") or "").strip():
+            task["criterion"]=str(task.get("operation") or "").strip()
+        # Declared types are form; the evaluation family fixes the
+        # evaluated form, so a missing type is not a refusal.
+        if not str(task.get("input_type") or "").strip():
+            task["input_type"]="texts"
+        if not str(task.get("output_type") or "").strip():
+            task["output_type"]="texts"
         detail=[]
         signal_seed=signal_adapter.is_signal_seed(row.get("seed"))
         if "prepare_learning" not in menu: detail.append("not_offered")
-        if not support and not signal_seed: detail.append("support_unbound:"+str(citation))
-        if not plan["missing"].strip(): detail.append("missing_empty")
+        # Provenance may already be bound to the session (origin sources
+        # from earlier grounded reading); requiring this turn's citation
+        # span to re-bind makes a form failure seal the proposal.
+        if (not support and not signal_seed
+                and not row["seed"].get("origin_source_ids")):
+            detail.append("support_unbound:"+str(citation))
+        if not plan["missing"].strip():
+            plan={**plan,"missing":str(task.get("criterion") or "").strip()
+                  or "独立評価側の供給を待つ"}
         for field in ("dataset","operation","criterion","input_type","output_type"):
             if not str(task.get(field) or "").strip():
                 detail.append("task_field_empty:"+field)
@@ -3535,8 +3550,11 @@ async def _reason(app,row):
                 f"{task.get('input_type')}>{task.get('output_type')}")
         acceptance=session_prompt.criterion_acceptance(task)
         with store.transaction():
-            provenance=support or {"signal_candidate_id":row["seed"].get("signal_candidate_id"),
-                                   "cluster_key":row["seed"].get("cluster_key")}
+            provenance=support or (
+                {"origin_source_ids":row["seed"].get("origin_source_ids")}
+                if row["seed"].get("origin_source_ids") else
+                {"signal_candidate_id":row["seed"].get("signal_candidate_id"),
+                 "cluster_key":row["seed"].get("cluster_key")})
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
                        missing=plan["missing"],provenance=provenance,model=model)
             # Record why independent supply will or will not accept this

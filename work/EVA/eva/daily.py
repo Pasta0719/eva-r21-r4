@@ -377,11 +377,14 @@ class Daily:
             await asyncio.sleep(2)
 
     async def material_inbox(self, app):
-        from .cognition.independent_material import REQUEST, hold_expired, refresh, visible_examples
+        from .cognition.independent_material import REQUEST, hold_expired, refresh, rejudge_held, visible_examples
         while not app.closed:
             # Waiting past the limit becomes held, never an unbounded wait;
             # the request stays pending so late supply can still revive it.
             try:
+                # Acceptance widens over time; held requests are
+                # re-judged each cycle, not only on identical re-proposal.
+                rejudge_held(app.store)
                 hold_expired(app)
             except Exception as exc:
                 app.store.put("operational", "daily-evaluation-ingress",
@@ -409,6 +412,13 @@ class Daily:
                         exposure = self.wire.typed_snapshot(requests, visible_examples(app.store))
                     except (ValueError, sqlite3.Error):
                         pass
+                if exposure is None and requests:
+                    # Draft generation needs a complete exposure snapshot;
+                    # record why it is unavailable instead of stalling
+                    # silently with requests held for no visible reason.
+                    app.store.put("operational", "daily-evaluation-ingress",
+                                  {"at": now(), "status": "unavailable",
+                                   "reason": "evaluation_exposure_incomplete"})
                 publish(self.directory / "evaluation-exposure.json", exposure or {"status": "incomplete"})
             if requests:
                 publish(self.directory / "evaluation-requests.json", {"format": "eva-evaluation-requests/1",
