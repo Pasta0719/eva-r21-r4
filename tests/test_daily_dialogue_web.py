@@ -20,6 +20,12 @@ def test_search_packet_and_grounding_reject_prose_and_unverified_claims():
     assert lookup.search_terms("秘密の認証情報を調べて") is None
     assert lookup.search_terms("NASAのニュースは？ 私の電話番号は123456789") is None
     assert lookup.search_terms("今日はお話ししたいです。") is None
+    # A factual question is investigated even when it matches none of the
+    # narrow public shapes; opinions and the calendar are not searched.
+    assert lookup.search_terms("富士山の高さは？") == "富士山 高さ"
+    assert lookup.search_terms("日本の首都はどこ？") == "日本 首都"
+    assert lookup.search_terms("おすすめの映画は？") is None
+    assert lookup.search_terms("今日は何日？") is None
     page = {1:{"url":"https://www.nasa.gov/voyager/","title":"NASA Voyager","text":QUOTE}}
     draft = {"answer":"収録されているのは500曲です。","evidence":[{"source":1,"quote":QUOTE}]}
     assert lookup._support(draft,page,"中身は？")[2]=="unsupported_number"
@@ -68,7 +74,7 @@ def test_text_and_voice_web_through_chat_with_private_and_failure_paths(tmp_path
             if req.request_id.endswith(":public-rephrase"):
                 assert packet == {"話題":"ASCII table","引用":[QUOTE]}
                 return "地球の音と画像が収められています。","local-fixture"
-            assert set(packet) == {"query","jst_date","pages"}
+            assert set(packet) == {"query","jst_date","jst_tomorrow","pages"}
             assert "単独の秘密" not in req.messages[-1]["content"]
             assert "file:///C:/" in packet["pages"][0]["text"]
             model_requests.append(packet["query"])

@@ -14,7 +14,21 @@ from ..kernel import now
 from ..research import browser_web
 from ..research.jma_dialogue import JST, normalize_kana, split_prefecture
 
-WEATHER = re.compile(r"天気|天候|予報|降水|気温|雨(?:は|が)?降")
+WEATHER = re.compile(r"天気|天候|予報|降水|気温|降雪|積雪|(?:雨|雪|晴れ|くもり|曇り)(?:は|が)?降")
+# Voice recognition returns the weather phrase itself in kana as often as
+# the place name ("明日の天気" heard as アジスタンテンキ).  Intent is
+# therefore also matched on the kana-normalised hearing, the same folding
+# already used for place names, instead of only on the kanji spelling.
+_WEATHER_KANA = re.compile(r"てんき|てんこう|よほう|こうすい|きおん|"
+                           r"(?:あめ|ゆき)(?:か|は)ふ")
+_WEATHER_SPLIT = re.compile(
+    WEATHER.pattern + r"|テンキ|テンコウ|ヨホウ|コウスイ|キオン|"
+    r"てんき|てんこう|よほう|こうすい|きおん")
+
+
+def _weather_intent(text):
+    return bool(WEATHER.search(text)
+                or _WEATHER_KANA.search(normalize_kana(text)))
 WHEN = re.compile(r"(?P<month>\d{1,2})月(?P<day>\d{1,2})日|"
                   r"(?P<relative>明後日|あさって|明日|あした|今日|きょう)"
                   r"(?=$|[\s、。!?！？のはもをでにって]|天気|天候|予報|降水|気温|雨)")
@@ -29,12 +43,13 @@ PLACE_FOLLOW = re.compile(
 # りますか) are not place names; dropping them lets the stored region apply.
 _JUNK_PLACE = re.compile(
     r"^(?:る|り|れ|ます|ました|ません|でしょう|かな|かも|どう|何|いつ|どこ|"
-    r"さっき|先ほど|その.*|同じ.*|ここ|そこ|あそこ|雨|晴れ|曇り|くもり|雪)$"
+    r"さっき|先ほど|その.*|同じ.*|ここ|そこ|あそこ|雨|晴れ|曇り|くもり|雪|"
+    r"あるいは|.*あるい.*|または|それとも|闇|やみ|.*らない.*|.*降る.*)$"
     r"|^(?:り|る)(?:ます|ました|ません)")
 PLACE = re.compile(r"[一-龯々ぁ-んァ-ヶー]{1,32}")
 PLACE_SHAPE = re.compile(r"[一-龯々]|[ァ-ヶー]{2,}|[ぁ-ん]{2,}")
 PLACE_CONTEXT = re.compile(r"([一-龯々ァ-ヶー]+)(?:にいます|にいる|に住ん|へ行|に行|に泊|に着)")
-ASK_WEATHER = re.compile(r"[?？]|わか|分か|教え|調べ|検索|どう|ですか|かな|(?:天気|予報|気温)(?:は|も)?[。！!]?$")
+ASK_WEATHER = re.compile(r"[?？]|わか|分か|教え|調べ|検索|どう|ですか|かな|か[。！!]?$|(?:天気|予報|気温|テンキ|てんき)(?:は|も|を)?[。！!]?$")
 LOCATION_LINK = re.compile(r"(?:それとも|または|じゃなくて|ではなくて?|と(?=[\s、]*[一-龯ァ-ヶ]))")
 LOCATION_POLITE = (
     r"で(?:検索|調べ)(?:して|て)?(?:ください|お願いします)?"
@@ -78,6 +93,50 @@ WEB_SCHEMA = {"type":"object","additionalProperties":False,"required":["answer",
                                               "quote":{"type":"string","minLength":12,"maxLength":260}}}}}}
 
 
+# A factual question is investigated, not answered from whatever happens
+# to be at hand and not abandoned behind a confirmation question.  The
+# narrow PUBLIC shapes above are only the first extraction; any other
+# information-seeking question contributes its content words as search
+# terms.  Opinions, advice, creative requests and conversation about the
+# conversation itself stay with the dialogue model, and the PRIVATE guard
+# applies to every route: only content words leave, never the turn.
+_QUESTION = re.compile(
+    r"[?？]|(?:ですか|ますか|でしょうか|かな|か)[。！!]?$"
+    r"|教えて|知りたい|調べ|検索|いつ|どこ|誰|だれ|何|なに|なぜ|どうして|いくら|どれ|どちら")
+_NOT_INVESTIGATION = re.compile(
+    r"おすすめ|どう思|どうすれば|どうしたら|アドバイス|相談|好き|嫌い|べき|"
+    r"作って|書いて|考えて|歌って|話して|翻訳|要約|言い換え|"
+    r"ありがとう|こんにちは|こんばんは|おはよう|さようなら|お疲れ|何日|何曜日|今何時")
+_CONTENT_WORD = re.compile(r"[A-Za-z][\w.-]*|[一-龯々]+[ぁ-ん]*|[ァ-ヶー]{2,}|[ぁ-ん]{3,}")
+_QUESTION_WORDS = {
+    "いつ", "どこ", "誰", "だれ", "何", "なに", "なぜ", "どうして", "どう",
+    "いくら", "どれ", "どちら", "教えて", "知りたい", "調べ", "検索",
+    "今日", "明日", "明後日", "昨日", "きょう", "あした", "あさって",
+    "これ", "それ", "あれ", "ここ", "そこ", "あそこ", "こと", "もの",
+    "ですか", "ますか", "でしょうか", "あります", "います", "ください",
+}
+
+
+def _content_words(text):
+    words = []
+    for chunk in _CONTENT_WORD.findall(text):
+        for piece in re.split(r"[はがをにへでとも]", chunk):
+            word = re.sub(r"(?:の|って)$", "", piece) if len(piece) > 2 else piece
+            if len(word) >= 2 and word not in _QUESTION_WORDS and word not in words:
+                words.append(word)
+    return words
+
+
+def _general_terms(text):
+    if _NOT_INVESTIGATION.search(text) or not _QUESTION.search(text):
+        return None
+    words = _content_words(text)
+    if not words:
+        return None
+    terms = " ".join(words)[:64].strip()
+    return terms if TERMS.fullmatch(terms) else None
+
+
 def search_terms(question):
     text = unicodedata.normalize("NFKC", question).strip()
     if len(text) > 150 or PRIVATE.search(text):
@@ -87,16 +146,16 @@ def search_terms(question):
         topic = (version["first"] or version["second"]).strip()
         return topic + " latest version" if TERMS.fullmatch(topic) else None
     match = PUBLIC.fullmatch(text)
-    if not match:
-        return None
-    topic = match["topic"].strip()
-    request = match["request"]
-    if not TERMS.fullmatch(topic):
-        return None
-    # Send a short topic, optionally with a public attribute, never the turn.
-    if request in {"営業時間","開館時間","開催日","発売日","公開日","入場料","時刻表","運行状況","ニュース"}:
-        return topic + " " + request
-    return topic
+    if match:
+        topic = match["topic"].strip()
+        request = match["request"]
+        if TERMS.fullmatch(topic):
+            # Send a short topic, optionally with a public attribute,
+            # never the turn.
+            if request in {"営業時間","開館時間","開催日","発売日","公開日","入場料","時刻表","運行状況","ニュース"}:
+                return topic + " " + request
+            return topic
+    return _general_terms(text)
 
 
 def permitted(app):
@@ -127,13 +186,18 @@ def _place_text(text):
     places = []
     # Keep both sides of the weather phrase. Only conversational syntax is
     # removed here; prefecture and municipality are matched together below.
-    for part in WEATHER.split(WHEN.sub(" ", LEAD.sub("", text))):
+    for part in _WEATHER_SPLIT.split(WHEN.sub(" ", LEAD.sub("", text))):
         part = LOCATION_HEAD.sub("", part)
         part = LOCATION_TAIL.sub("", part)
-        for item in LOCATION_LINK.split(part):
-            label = re.sub(r"[\s、,]+", "", LOCATION_TAIL.sub("", LOCATION_HEAD.sub("", item)))
-            if label and label not in places:
-                places.append(label)
+        # Particles separate the place from the rest of the sentence
+        # ("明日の東京は闇が降るか" leaves 東京 and a misheard fragment);
+        # の stays, so 東京都練馬区 remains one candidate.
+        for item in re.split(r"[はがをにもへで]", part):
+            for piece in LOCATION_LINK.split(item):
+                label = re.sub(r"[\s、,]+", "",
+                               LOCATION_TAIL.sub("", LOCATION_HEAD.sub("", piece)))
+                if label and label not in places:
+                    places.append(label)
     return tuple(places)
 
 
@@ -167,14 +231,18 @@ def _live_state(app, instant):
 def weather_request(app, text, turn, today, instant=None):
     state = _live_state(app, instant)
     text = unicodedata.normalize("NFKC", text).strip()
-    is_weather = WEATHER.search(text) and ASK_WEATHER.search(text)
+    has_context = bool(state.get("place") or state.get("forecast"))
+    # A precipitation follow-up about the region/day already under
+    # discussion ("明日は降る？") is a new question to investigate, even
+    # without the word 天気; the stored forecast is not its answer.
+    is_weather = bool((_weather_intent(text)
+                       or (has_context and re.search(r"降る|降ります|晴れる|曇る", text)))
+                      and ASK_WEATHER.search(text))
     is_follow = bool(state and WHEN.search(text) and FOLLOW_DAY.fullmatch(
         WHEN.sub("", text).strip(" 、。?!")))
-    has_context = bool(state.get("place") or state.get("forecast"))
     places = _place_text(text) if is_weather or state.get("need_place") or has_context else ()
     places = tuple(name for name in places
-                   if not _JUNK_PLACE.match(name)
-                   and not (len(name) == 1 and re.fullmatch(r"[ぁ-ん]", name)))
+                   if not _JUNK_PLACE.match(name) and len(name) > 1)
     # A greeting after the region question is conversation, not a place
     # name, even though a hiragana place reading is now accepted.
     greeting = normalize_kana(text.strip(" 、。?!！？")) in _NON_PLACE_REPLIES
@@ -202,8 +270,14 @@ def weather_request(app, text, turn, today, instant=None):
         stored_day = date.fromisoformat(state["day"]) if state.get("day") else None
         if stored_day is not None and stored_day < today:
             stored_day = None
+        # With no date named, the day already under discussion is the
+        # subject ("テンキを教えて" after tomorrow's forecast), not a
+        # silent reset to today.  Relative dates resolve against the
+        # actual JST today passed in, so 明日 and its calendar date are
+        # the same day by construction.
         day = _when(text, today) or (
-            stored_day if location_reply or recall or context_follow or place_follow else None
+            stored_day if location_reply or recall or context_follow
+            or place_follow or is_weather else None
         ) or today
     except ValueError:
         return (), None, False
@@ -220,7 +294,14 @@ def weather_request(app, text, turn, today, instant=None):
     return places, day, recall
 
 
-def _stored_forecast_answer(state, day, provenance):
+def _day_label(day, today):
+    """Name a forecast date relative to today, so 明日 and 12月25日
+    are never presented as two different days."""
+    name = {-1: "昨日", 0: "今日", 1: "明日", 2: "明後日"}.get((day - today).days)
+    return f"{name}（{day.month}月{day.day}日）" if name else f"{day.month}月{day.day}日"
+
+
+def _stored_forecast_answer(state, day, provenance, today=None):
     stored = state.get("forecast") or {}
     if stored.get("day") != day.isoformat() or not stored.get("weather"):
         return None
@@ -232,7 +313,7 @@ def _stored_forecast_answer(state, day, provenance):
         "retrieved_at": stored.get("retrieved_at", ""), "forecast_date": stored["day"],
         "issued_at": stored.get("issued", ""), "excerpt": stored["weather"],
         "location": stored.get("place_name"), "prefecture": stored.get("prefecture")}]
-    return (f"さっき確認した予報では、{day.month}月{day.day}日、{label}は"
+    return (f"さっき確認した予報では、{_day_label(day, today or day)}、{label}は"
             f"{stored['weather']}の予報です。", "public_lookup_jma")
 
 
@@ -247,29 +328,68 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     if day is None:
         return "何日の天気を知りたいですか？", "public_lookup_clarification"
     if recall:
-        stored = _stored_forecast_answer(state, day, provenance)
+        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date())
         if stored is not None:
             trace.stage("retrieval", "public_lookup_read", provider="jma",
                         date=day.isoformat(), source_count=1, stored=True)
             return stored
+    if not names and not WHEN.search(text):
+        # The region may live only in the obtained information in the
+        # conversation (state expired, profile resumed): investigate
+        # for that region instead of asking where again.
+        from .dialogue_recall import recent
+        for row in reversed(recent(app.store, turn)):
+            if row["role"] == "source":
+                found = re.search(r"対象は([^。]+)。", row["text"])
+                if found and PLACE.fullmatch(found[1]):
+                    names = (found[1],)
+                    break
     pending_place = {"day": day.isoformat(), "place": state.get("place", ""),
                      "need_place": True, "at": instant.isoformat(),
                      "prefecture": state.get("prefecture", ""),
                      "forecast": state.get("forecast")}
     if not names or not all(PLACE.fullmatch(name) for name in names):
+        if not allowed() and not re.search(r"調べ|検索", text):
+            return None
         app.store.put("operational", "dialogue-weather", pending_place)
         return "どこの天気ですか？", "public_lookup_clarification"
     if not allowed():
-        stored = _stored_forecast_answer(state, day, provenance)
+        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date())
         if stored is not None and names[0] == state.get("place"):
             return stored
-        return "いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable"
+        # Investigation is off: an explicit request is told so, but an
+        # ordinary question continues the conversation with the
+        # information already obtained instead of ending there.
+        if re.search(r"調べ|検索", text):
+            return "いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable"
+        return None
     reader = app.daily.dialogue_forecast
+
+    async def resolve(name):
+        # A reader with an instance-level place() (tests, adapters) keeps
+        # that contract; the real reader also reports ambiguity.
+        if "place" in vars(reader) or not hasattr(reader, "place_match"):
+            return await reader.place(name, allowed), False
+        return await reader.place_match(name, allowed)
+
     try:
         async with asyncio.timeout(10):
-            matches = [await reader.place(name, allowed) for name in names]
-            place = matches[0]
-            if place is None or any(other != place for other in matches):
+            matches = [(name, *await resolve(name)) for name in names]
+            resolved = {place for _name, place, _amb in matches if place is not None}
+            ambiguous = [name for name, place, amb in matches if place is None and amb]
+            place = next(iter(resolved)) if len(resolved) == 1 else None
+            if place is not None and ambiguous:
+                place = None
+            if place is None and not ambiguous and not resolved and state.get("place") \
+                    and all(re.fullmatch(r"[ぁ-んァ-ヶー]+", name) for name in names):
+                # Every candidate is a kana fragment matching nothing:
+                # misheard words around the question, not a new region.
+                # Investigate for the region already under discussion
+                # instead of asking the owner to repeat themselves.
+                stored_place, _amb = await resolve(state["place"])
+                if stored_place is not None:
+                    place, names = stored_place, (state["place"],)
+            if place is None:
                 heard_prefecture = next((split_prefecture(name)[0] for name in names
                                          if split_prefecture(name)[0]), "")
                 app.store.put("operational", "dialogue-weather",
@@ -279,16 +399,21 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
                 return (f"「{heard}」では地域が分かりませんでした。"
                         "都道府県と市区町村をもう一度教えてもらえますか？",
                         "public_lookup_clarification")
+            # Fragments that matched nothing do not veto the one region
+            # that did resolve; the forecast is fetched fresh for this
+            # question even when a stored forecast for the day exists.
+            names = tuple(name for name, matched, _amb in matches
+                          if matched == place) or names
             forecast, url = await reader.forecast(place, day, instant, allowed)
             browser_web.check(allowed)
     except (httpx.HTTPError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
         trace.stage("retrieval", "public_lookup_unavailable", provider="jma", error_type=type(error).__name__)
-        stored = _stored_forecast_answer(state, day, provenance) \
+        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date()) \
             if names[0] == state.get("place") else None
         return stored or ("気象庁の予報を確認できませんでした。", "public_lookup_unavailable")
     if forecast is None:
         trace.stage("retrieval", "no_matching_forecast", provider="jma", date=day.isoformat())
-        stored = _stored_forecast_answer(state, day, provenance) \
+        stored = _stored_forecast_answer(state, day, provenance, instant.astimezone(JST).date()) \
             if names[0] == state.get("place") else None
         return stored or ("その日の気象庁の予報を確認できませんでした。", "public_lookup_unavailable")
     region = forecast["region"]
@@ -311,7 +436,8 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     # Naming the municipality lets the owner hear how a misrecognised
     # place name was understood, instead of only the forecast district.
     label = region if place.name == region else f"{place.name}（{region}）"
-    return f"{day.month}月{day.day}日、{label}は{forecast['weather']}の予報です。", "public_lookup_jma"
+    return (f"{_day_label(day, instant.astimezone(JST).date())}、{label}は"
+            f"{forecast['weather']}の予報です。", "public_lookup_jma")
 
 
 def _passage(body, terms):
@@ -386,21 +512,27 @@ async def _rephrase(app, terms, sources, turn, allowed):
     return answer, model
 
 
-async def _web(app, question, terms, turn, trace, allowed, provenance):
+async def _web(app, question, terms, turn, trace, allowed, provenance, explicit=True):
+    # An explicit 調べて that cannot be served is reported as such.  An
+    # investigation EVA chose itself, when it finds nothing usable,
+    # falls back to the conversation instead of abandoning the question
+    # behind a failure notice.
+    unavailable = (FAIL, "public_lookup_unavailable") if explicit else None
     if not allowed():
-        return "いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable"
+        return ("いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable") \
+            if explicit else None
     try:
         async with asyncio.timeout(18):
             pages = await browser_web.discover(app.daily.web_frontend, terms, allowed)
             browser_web.check(allowed)
     except (httpx.HTTPError, TimeoutError, OSError, ValueError) as error:
         trace.stage("retrieval", "public_lookup_unavailable", provider="web", error_type=type(error).__name__)
-        return FAIL, "public_lookup_unavailable"
+        return unavailable
     excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
                 for i,(url,title,body) in enumerate(pages[:2],1)}
     if not excerpts:
         trace.stage("retrieval", "no_public_page", provider="web")
-        return FAIL, "public_lookup_unavailable"
+        return unavailable
     trace.stage("retrieval", "public_lookup_read", provider="web", source_count=len(excerpts))
     request = InferenceRequest("chat", [
         {"role":"system","content":(
@@ -409,7 +541,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance):
             "answerの根拠になる短い原文を一つ、そのままevidenceに入れます。翻訳・省略をしません。"
             "質問が数値を求めていなければ数値は省きます。数値が必要なら、引用にあるとおりに書きます。"
             "最新情報は資料の日付から確認します。根拠がなければanswerとevidenceは空です。")},
-        {"role":"user","content":json.dumps({"query":question,"jst_date":datetime.now(JST).date().isoformat(),"pages":[
+        {"role":"user","content":json.dumps({"query":question,"jst_date":datetime.now(JST).date().isoformat(),"jst_tomorrow":(datetime.now(JST).date()+timedelta(days=1)).isoformat(),"pages":[
             {"source":i,"title":row["title"],"text":row["text"]} for i,row in excerpts.items()]},ensure_ascii=False)}
     ], response_schema=WEB_SCHEMA, request_id=turn, priority=0, local_only=True,
        token_budget=540, timeout=76, diagnostics=[], retry_length=False, retry_schema=False)
@@ -420,7 +552,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance):
     except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
         trace.stage("reasoning", "public_page_synthesis_failed", attempts=request.diagnostics,
                     public_reply_error=type(error).__name__)
-        return FAIL, "public_lookup_unavailable"
+        return unavailable
     trace.stage("reasoning", "public_page_synthesis", attempts=request.diagnostics)
     answer, sources, disposition = _support(result, excerpts, question)
     if disposition == "unsupported_number":
@@ -429,9 +561,65 @@ async def _web(app, question, terms, turn, trace, allowed, provenance):
             disposition, model = "supported_rephrase", retried_model
     trace.stage("retrieval", "public_lookup_read", answer_support=disposition)
     if not answer or not sources:
-        return FAIL, "public_lookup_unavailable"
+        return unavailable
     provenance["dialogue_web_sources"] = sources
     return answer, model
+
+
+
+_AFFIRMATION = re.compile(
+    r"^(?:うん|ん|はい|ええ|そう|そうです|そうだよ|お願い|頼む)[。！!]*$")
+_CONFIRMATION_ASK = re.compile(r"意味|確認|でしょうか")
+
+
+def _clarified_question(app, turn, text):
+    """The original question behind a confirmation the owner affirmed.
+
+    When EVA asked "…という意味でしょうか" and the owner answers "ん",
+    that affirmation adopts the interpretation; the original question is
+    investigated instead of asking again.  Only the owner's own earlier
+    turn is re-routed, and only through the same public-lookup guards.
+    """
+    if not _AFFIRMATION.fullmatch(unicodedata.normalize("NFKC", text).strip()):
+        return None
+    from .dialogue_recall import recent
+    history = recent(app.store, turn)
+    for index in range(len(history) - 1, 0, -1):
+        row, prior = history[index], history[index - 1]
+        if row["role"] == "assistant" and _CONFIRMATION_ASK.search(row["text"]) \
+                and prior["role"] == "user" \
+                and not _AFFIRMATION.fullmatch(prior["text"].strip()):
+            return prior["text"]
+    return None
+
+
+def _source_followup_terms(app, turn, text):
+    """Re-investigate a referential follow-up from its public source.
+
+    "それはいつ打ち上げられた？" names its topic only through the
+    conversation.  The private conversation text must not become search
+    terms, but the title of the public source already obtained is public
+    information: searching it again with the new attribute is how the
+    follow-up gets investigated instead of answered from the excerpt at
+    hand or abandoned behind a confirmation.
+    """
+    if PRIVATE.search(text) or _NOT_INVESTIGATION.search(text) \
+            or not _QUESTION.search(text):
+        return None
+    from .dialogue_recall import recent
+    title = ""
+    for row in reversed(recent(app.store, turn)):
+        if row["role"] != "source":
+            continue
+        match = re.match(r"取得済み情報（(.+?)）", row["text"])
+        if match and "気象庁" not in match[1]:
+            title = match[1].strip()
+            break
+    if not title or PRIVATE.search(title):
+        return None
+    words = [word for word in _content_words(text) if word not in title]
+    terms = " ".join([title, *words])[:64].strip()
+    return terms if TERMS.fullmatch(terms) else None
 
 
 async def respond(app, bundle, turn, trace):
@@ -442,19 +630,33 @@ async def respond(app, bundle, turn, trace):
         return None
     if bundle.scopes or bundle.issues or bundle.public_research_status or _RECENT_RESEARCH_QUESTION.search(bundle.query):
         return None
+    if any(row.get("provider") in {"code","behavior","document","self","runtime",
+                                    "activity","scope","experience","research"}
+           for row in bundle.rows):
+        # Scoped evidence was already acquired for this turn; the
+        # evidence route answers it.  Public investigation is for
+        # questions nothing else has taken up.
+        return None
     allowed = lambda: permitted(app)
-    weather = await _weather(app, bundle.query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
+    # An affirmed confirmation re-routes the original question through
+    # investigation; it never starts another round of confirmation.
+    query = _clarified_question(app, turn, bundle.query) or bundle.query
+    weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
     if weather is not None:
         return weather
-    if terms := search_terms(bundle.query):
-        # A referential follow-up ("その店の営業時間は？") names its topic
-        # only through the conversation. Searching the demonstrative itself
-        # cannot work, and private conversation text must not become search
-        # terms, so continue the conversation with its retained history and
-        # obtained information instead.
-        if re.search(r"それ|その|あれ|あの|そこ|あそこ|さっき|先ほど|同じ", bundle.query):
-            from .dialogue_recall import recent
-            if recent(app.store, turn):
-                return None
-        return await _web(app, bundle.query, terms, turn, trace, allowed, bundle.provenance)
+    terms = search_terms(query)
+    referential = bool(re.search(r"それ|その|あれ|あの|そこ|あそこ|同じ", query))
+    if referential:
+        # Searching the demonstrative itself cannot work.  Re-investigate
+        # from the public source already obtained; without one, continue
+        # the conversation with its retained history instead.
+        terms = _source_followup_terms(app, turn, query)
+        if terms is None:
+            return None
+    if terms is None:
+        terms = _source_followup_terms(app, turn, query)
+    if terms:
+        explicit = bool(re.search(r"調べ|検索", query))
+        return await _web(app, query, terms, turn, trace, allowed,
+                          bundle.provenance, explicit=explicit)
     return None
