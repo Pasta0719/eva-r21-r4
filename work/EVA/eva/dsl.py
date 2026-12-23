@@ -25,6 +25,18 @@ SIGNATURES = {
     "norm": (("nums",), "num"), "dot": (("nums", "nums"), "num"),
     "pearson": (("nums", "nums"), "num"),
     "neighbors": (("graph", "text"), "texts"),
+    # Mechanism ops for authored task kinds (criterion_spec): parity /
+    # divisibility, equality, text transforms and list filtering need
+    # these primitives on both the learner side and the oracle side.
+    "mod": (("num", "num"), "num"), "eq": (("num", "num"), "bool"),
+    "text_lt": (("text", "text"), "bool"),
+    "upper": (("text",), "text"), "reverse_text": (("text",), "text"),
+    "first_char": (("text",), "text"), "last_char": (("text",), "text"),
+    "reverse_texts": (("texts",), "texts"),
+    "sort_texts": (("texts",), "texts"),
+    "first_text": (("texts",), "text"), "last_text": (("texts",), "text"),
+    "append_num": (("nums", "num"), "nums"),
+    "append_text": (("texts", "text"), "texts"),
 }
 MAX_ITEMS = 128
 MAX_TEXT = 4096
@@ -140,6 +152,13 @@ OPERATIONS = {
     "sort": sorted, "norm": lambda v: math.hypot(*v), "dot": math.sumprod,
     "pearson": statistics.correlation,
     "neighbors": lambda graph, source: graph.get(source, []),
+    "mod": operator.mod, "eq": operator.eq, "text_lt": operator.lt,
+    "upper": str.upper, "reverse_text": lambda v: v[::-1],
+    "first_char": lambda v: v[:1], "last_char": lambda v: v[-1:],
+    "reverse_texts": lambda v: v[::-1], "sort_texts": sorted,
+    "first_text": lambda v: v[0], "last_text": lambda v: v[-1],
+    "append_num": lambda v, item: [*v, item],
+    "append_text": lambda v, item: [*v, item],
 }
 
 

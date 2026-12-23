@@ -117,11 +117,14 @@ def test_learner_feedback_reports_canonical_form():
          "input_type": "num", "output_type": "num"})
     assert result["canonical_criterion"] == "絶対値"
     assert result["mapped_from"] == "operation"
+    # A genuinely new meaning is no longer outside: it is extracted
+    # into an authored spec (see test_spec_authoring.py).
     result = session_prompt.criterion_acceptance(
         {"criterion": "偶数かどうか", "operation": "偶数判定",
          "input_type": "num", "output_type": "bool"})
-    assert result["status"] == OUTSIDE_TRIPLE
-    assert result["paraphrase_mapping"] == "unmapped"
+    assert result["status"] == "criterion_triple_authorized"
+    assert result["canonical_criterion"] == "spec/1:num>bool:eq(mod(x,2),0)"
+    assert result["spec_mapping"] == "extracted"
     assert "言い換え" in session_prompt.PREPARE_LEARNING_GUIDE
 
 

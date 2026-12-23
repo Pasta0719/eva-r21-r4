@@ -282,11 +282,18 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
             raise ValueError("evaluation_split_invalid")
         spec, _, rows = check
         from .criterion_paraphrase import criteria_equivalent
+        from .criterion_spec import spec_from_wording
         from .session_prompt import AUTHORIZED_CRITERION_TRIPLES
+        authored = any(
+            spec_from_wording(wants["task"].get(field),
+                              spec["input_type"], spec["output_type"])[0]
+            == spec["criterion"]
+            for field in ("criterion", "operation"))
         if (any(spec[k] != wants["task"][k] for k in ("dataset", "input_type", "output_type"))
-                or not criteria_equivalent(spec["criterion"], wants["task"]["criterion"],
+                or not (authored or criteria_equivalent(
+                    spec["criterion"], wants["task"]["criterion"],
                     spec["input_type"], spec["output_type"],
-                    AUTHORIZED_CRITERION_TRIPLES)
+                    AUTHORIZED_CRITERION_TRIPLES))
                 or (material and digest(spec) != material["training"]["spec"])):
             raise ValueError("evaluation_task_unbound")
         row_keys = [digest(input_signature(row[0])) for row in rows]

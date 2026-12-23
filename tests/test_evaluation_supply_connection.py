@@ -220,7 +220,8 @@ def test_emit_generated_draft_needs_separate_reviewer_then_supplies(tmp_path):
 
 
 def test_emit_outside_triple_records_signed_notice(tmp_path):
-    row = row_for(criterion="偶数かどうか", operation="偶数判定", output_type="bool")
+    row = row_for(criterion="論述の質", operation="良い文章を書く",
+                  input_type="text", output_type="text")
     requests, pool, inbox, ledger = emit_setup(tmp_path, row)
     issuer = Ed25519PrivateKey.generate()
     queue = tmp_path / "review-queue.json"
@@ -360,7 +361,8 @@ def test_guide_explains_supply_and_held_meaning():
         "prepare_learning", {}, comparing=False, attachment=False)
     assert guide in text
     result = session_prompt.criterion_acceptance(
-        {"criterion": "偶数かどうか", "input_type": "num", "output_type": "bool"})
+        {"criterion": "論述の質", "operation": "良い文章を書く",
+         "input_type": "text", "output_type": "text"})
     assert "保持" in result["reason"] and "再開" in result["reason"]
 
 

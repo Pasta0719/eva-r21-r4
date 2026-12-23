@@ -203,11 +203,14 @@ def composition_reference_id(steps):
 
 
 def reference_triple(reference_id):
-    """(criterion, source, target) for a base or composite reference id."""
+    """(criterion, source, target) for a base, composite or authored spec."""
     if not isinstance(reference_id, str):
         return None
     if reference_id in REFERENCES:
         return REFERENCES[reference_id]
+    from eva.cognition.criterion_spec import is_spec, spec_triple
+    if is_spec(reference_id):
+        return spec_triple(reference_id)
     if not reference_id.startswith(COMPOSE_PREFIX):
         return None
     steps = reference_id[len(COMPOSE_PREFIX):].split("+")
@@ -479,6 +482,34 @@ def exact(root, spec):
 
 
 def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
+    from eva.cognition.criterion_spec import is_spec
+    if is_spec(reference_id):
+        # Authored kind: the expression defines the task; answers are
+        # computed here by two independent implementations (the DSL
+        # interpreter and the spec interpreter) and must agree.  No
+        # learner-supplied answer or example participates.
+        from eva.cognition.criterion_spec import (
+            spec_answer, spec_dsl_program, spec_nondegenerate)
+        from eva.dsl import execute, typecheck
+        program = spec_dsl_program(reference_id)
+        if program is None or not spec_nondegenerate(reference_id):
+            raise ValueError("unsupported_reference")
+        if not typecheck(value, program["input_type"]):
+            raise ValueError("method_input_type")
+        if not _internal:
+            from eva.cognition.daily_wire_exposure import typed_atoms
+            if program["input_type"] == "text" and (
+                    len(value) > 96 or not RECORD.fullmatch(value)):
+                raise ValueError("out_of_reference_scope")
+            if program["input_type"] in ("nums", "texts") and not value:
+                raise ValueError("out_of_reference_scope")
+            typed_atoms(value)
+        answer, _ = execute(program, value)
+        expected = spec_answer(reference_id, value)
+        if not typecheck(answer, program["output_type"]) \
+                or canonical(answer) != canonical(expected):
+            raise ValueError("inconsistent_reference_calculation")
+        return expected
     if isinstance(reference_id, str) and reference_id.startswith(COMPOSE_PREFIX):
         steps = reference_id[len(COMPOSE_PREFIX):].split("+")
         if not _chain_ok(steps):
@@ -547,8 +578,20 @@ def _criterion_matches(policy, request):
     """
     from eva.cognition.criterion_paraphrase import (
         canonicalize_criterion, criteria_equivalent)
+    from eva.cognition.criterion_spec import is_spec, spec_from_wording
     triples = tuple(REFERENCES.values())
     task = request["task"]
+    if is_spec(policy["criterion"]):
+        # Re-derive the authored spec from the original wording (or the
+        # operation wording); a spec the extraction does not reproduce
+        # does not match.
+        for wording in (task.get("criterion_original"),
+                        task.get("criterion"), task.get("operation")):
+            canonical, _status = spec_from_wording(
+                wording, task["input_type"], task["output_type"])
+            if canonical == policy["criterion"]:
+                return True
+        return False
     if criteria_equivalent(policy["criterion"], task["criterion"],
                            task["input_type"], task["output_type"], triples):
         return True
