@@ -40,7 +40,7 @@ def expected(ref, value):
             "符号反転": -v, "二倍": 2 * v, "正数判定": v > 0,
             "非負判定": v >= 0,
             "0-1制限": min(1.0, max(0.0, float(v))),
-            "絶対値平方根": math.sqrt(abs(v)),
+            "絶対値平方根": math.sqrt(abs(v)), "逆数": 1 / v,
         }[criterion]
     if source == "nums":
         return {
@@ -65,6 +65,11 @@ def expected(ref, value):
             "絶対値昇順": sorted(abs(a) for a in v),
             "負数含有判定": any(a < 0 for a in v),
             "全非負判定": all(a >= 0 for a in v),
+            "正数個数": sum(a > 0 for a in v),
+            "負数合計": sum(a for a in v if a < 0),
+            "絶対値最小": min(abs(a) for a in v),
+            "最大値と最小値の和": max(v) + min(v),
+            "各要素の符号": [(a > 0) - (a < 0) for a in v],
         }[criterion]
     if source == "text":
         return {"同じ文字列の連結": v + v,
@@ -79,6 +84,7 @@ def expected(ref, value):
             "要素小文字化": [a.lower() for a in v],
             "文字数昇順": sorted(lengths),
             "要素数が3より大きい判定": len(v) > 3,
+            "文字列リストの連結": "".join(v),
         }[criterion]
     neighbours = v["root"]
     return {
@@ -89,11 +95,11 @@ def expected(ref, value):
 
 
 def test_expanded_families_are_diverse_and_within_policy_limit():
-    assert len(REFERENCES) == 57
-    assert len(set(REFERENCES.values())) == 57
+    assert len(REFERENCES) == 64
+    assert len(set(REFERENCES.values())) == 64
     assert set(session_prompt.AUTHORIZED_CRITERION_TRIPLES) == set(REFERENCES.values())
     # A standing-domain policy may name at most 64 meaning kinds.
-    assert len(domain_references({"references": list(REFERENCES)})) == 57
+    assert len(domain_references({"references": list(REFERENCES)})) == 64
     by_pair = Counter((source, target)
                       for _criterion, source, target in REFERENCES.values())
     # Every input family and several output families are represented,

@@ -43,6 +43,29 @@ def bounded_json(path, limit):
 
 STANDING_SCOPE = "standing-domain/1"
 LEGACY_SCOPE = "typed-total-function/1"
+# Full composition authorization: chains of up to 4 type-matching base
+# kinds plus parameterized numeric steps (see daily_material_author).
+# A policy without this field authorizes enumerated kinds only; widening
+# to composition is the operator's explicit provision --sync-references.
+FULL_COMPOSITION = {"max_steps": 4, "parameterized": True}
+
+
+def policy_composition(policy):
+    """(max_steps, parameterized) a policy authorizes, or None."""
+    composition = policy.get("composition") if isinstance(policy, dict) else None
+    if not isinstance(composition, dict):
+        return None
+    max_steps = composition.get("max_steps")
+    if type(max_steps) is not int or not 2 <= max_steps <= 4:
+        return None
+    if type(composition.get("parameterized")) is not bool:
+        return None
+    return max_steps, composition["parameterized"]
+
+
+def composition_drift(policy):
+    """True when implemented composition breadth is not yet authorized."""
+    return policy_composition(policy) != (4, True)
 
 
 def domain_references(policy):
@@ -97,6 +120,10 @@ def validate_standing_policy(policy, records_root=None, *, allow_legacy=False):
             problems.append("policy_references_duplicate")
         if any(ref not in REFERENCES for ref in refs):
             problems.append("policy_references_unknown")
+    if scope == STANDING_SCOPE and "composition" in policy and (
+            policy_composition(policy) is None
+            or set(policy["composition"]) != {"max_steps", "parameterized"}):
+        problems.append("policy_composition")
     if scope == LEGACY_SCOPE:
         operations = policy.get("operations")
         if (not isinstance(operations, list) or not operations
@@ -180,7 +207,7 @@ def matching_reference(policy, row):
     requires the operation wording and source IDs to have been enumerated in
     advance.
     """
-    from daily_material_author import REFERENCES, HEX
+    from daily_material_author import REFERENCES, HEX, parse_triple
     try:
         task = row["task"]
         sources = row["sources"]
@@ -192,11 +219,6 @@ def matching_reference(policy, row):
                 or bool(sources) == bool(anchor)
                 or (anchor and not HEX.fullmatch(str(anchor)))):
             return None
-        triple = (task["criterion"], task["input_type"], task["output_type"])
-        matches = [ref for ref in domain_references(policy)
-                   if REFERENCES.get(ref) == triple]
-        if len(matches) != 1:
-            return None
         if anchor and policy.get("scope") != STANDING_SCOPE:
             return None
         if policy.get("scope") == LEGACY_SCOPE:
@@ -205,21 +227,56 @@ def matching_reference(policy, row):
                 return None
         elif policy.get("scope") != STANDING_SCOPE:
             return None
-        return matches[0]
+        triple = (task["criterion"], task["input_type"], task["output_type"])
+        matches = [ref for ref in domain_references(policy)
+                   if REFERENCES.get(ref) == triple]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            return None
+        # Composition: the criterion itself must parse under the grammar
+        # (type-chained base kinds / parameterized steps, non-degenerate),
+        # every base step must be an authorized reference, and the policy
+        # must explicitly authorize composition to this depth.
+        ref = parse_triple(*triple)
+        if ref is None or ref in REFERENCES:
+            return None
+        return ref if _composition_authorized(policy, ref) else None
     except (KeyError, TypeError, AttributeError):
         return None
 
 
+def _composition_authorized(policy, ref):
+    from daily_material_author import COMPOSE_PREFIX, REFERENCES
+    if policy.get("scope") != STANDING_SCOPE:
+        return False
+    composition = policy_composition(policy)
+    if composition is None or not ref.startswith(COMPOSE_PREFIX):
+        return False
+    max_steps, parameterized = composition
+    steps = ref[len(COMPOSE_PREFIX):].split("+")
+    if len(steps) > max_steps:
+        return False
+    authorized = set(domain_references(policy))
+    for step in steps:
+        if step in REFERENCES:
+            if step not in authorized:
+                return False
+        elif not parameterized:
+            return False
+    return True
+
+
 def generate_domain(policy,row,root,tmp):
     """A standing domain is a signed scope for semantics, never an individual dataset."""
-    from daily_material_author import REFERENCES,HEX,exact
+    from daily_material_author import HEX,exact,reference_triple
     from eva.cognition.daily_wire_exposure import typed_atoms
     import hmac
     task=row["task"]
     ref=matching_reference(policy,row)
     if ref is None:
         return None
-    criterion,source,target=REFERENCES[ref]
+    criterion,source,target=reference_triple(ref)
     if validate_standing_policy(policy, allow_legacy=True):
         raise PermissionError("unsupported_method_authority")
     # Three separately enrolled entropy sources. No learner answer, program, model
@@ -360,10 +417,13 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     (compatible material, or exposure not yet complete) still takes
     precedence, because that path does not depend on the policy.
     """
-    from daily_material_author import REFERENCES
+    from daily_material_author import REFERENCES, parse_triple
     task = row.get("task") or {}
     triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
     implemented = [ref for ref, value in REFERENCES.items() if value == triple]
+    composite = parse_triple(*triple)
+    if composite is not None and composite not in REFERENCES:
+        implemented.append(composite)
     if not implemented:
         return OUTSIDE_TRIPLE
     if unavailable_exposure:
@@ -372,6 +432,7 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
         return "approved_material_consumed"
     if policies and not any(
             ref in domain_references(policy)
+            or _composition_authorized(policy, ref)
             for policy in policies for ref in implemented):
         return OUTSIDE_TRIPLE
     return "no_approved_match"

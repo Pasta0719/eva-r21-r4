@@ -60,7 +60,7 @@ def test_wire_guide_states_basename_rule():
 
 def test_supply_guide_discloses_acceptance_scope_and_gap_kinds():
     guide = session_prompt.SUPPLY_GUIDE
-    assert "51種" in guide
+    assert "64種" in guide and "合成" in guide
     assert "知識" in guide and "操作" in guide and "defer" in guide
 
 

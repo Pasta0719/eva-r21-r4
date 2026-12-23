@@ -110,7 +110,7 @@ def test_signal_request_supply_acceptance_is_standing_only():
 
 
 def test_new_meaning_kinds_oracle_agrees():
-    assert len(REFERENCES) == 57
+    assert len(REFERENCES) == 64
     assert reference(21000, "double/1") == 42000
     assert reference([30000, 10000, 40000], "first/1") == 30000
     assert reference([30000, 10000, 40000], "last/1") == 40000
