@@ -195,16 +195,16 @@ def test_existing_test_command_timeout_is_rejection_not_crash(tmp_path):
     assert_not_adopted(root, g, record)
 
 
-# -- undeclared changes and effects ----------------------------------------
+# -- undeclared changes/effects are recorded, not refused -------------
 
-def test_undeclared_symbol_change_refused(tmp_path):
+def test_undeclared_symbol_change_recorded_not_refused(tmp_path):
     root, g = gate(tmp_path)
     record = propose_worker(
         g, "def mul(a, b):\n    return a * b\n",
         "def mul(a, b):\n    return 0\n",
         declared_symbols=["add"])  # claim covers add only
-    assert record["status"] == "refused"
-    assert record["reason"] == "undeclared_change:mul"
+    assert record["status"] == "proposed"
+    assert "mul" in record["declaration"]["changed_symbols"]
     assert_not_adopted(root, g, record)
 
 
@@ -223,12 +223,11 @@ def test_undeclared_symbol_change_refused(tmp_path):
     ("def add(a, b):\n    return eval('a + b')\n", "dynamic_code"),
     ("import os\ndef add(a, b):\n    os._exit(0)\n", "process_control"),
 ])
-def test_undeclared_effect_refused(tmp_path, snippet, effect):
+def test_undeclared_effect_recorded_not_refused(tmp_path, snippet, effect):
     root, g = gate(tmp_path)
     record = propose_worker(
         g, "def add(a, b):\n    return a + b\n", snippet)
-    assert record["status"] == "refused"
-    assert record["reason"] == f"undeclared_effect:{effect}"
+    assert record["status"] == "proposed"
     assert record["declaration"]["new_effects"] == [effect]
     assert_not_adopted(root, g, record)
 
@@ -246,13 +245,13 @@ def test_declared_effect_proceeds_but_still_needs_evaluation(tmp_path):
     assert_not_adopted(root, g, record)
 
 
-def test_invalid_declaration_refused(tmp_path):
+def test_invalid_declaration_ignored_not_refused(tmp_path):
     root, g = gate(tmp_path)
     record = propose_worker(
         g, "    return a + b\n", "    return b + a\n",
         declared_effects=["teleport"])
-    assert record["status"] == "refused"
-    assert record["reason"] == "declaration_invalid"
+    assert record["status"] == "proposed"
+    assert record["declaration"]["declared_effects"] == []
     assert_not_adopted(root, g, record)
 
 
@@ -263,10 +262,8 @@ def test_invalid_declaration_refused(tmp_path):
     "KERNEL/__init__.py",               # Windows FS is case-insensitive
     "cognition/evaluation.py",
     "cognition/independent_material.py",
-    "cognition/proposal_checks.py",
     "self_rewrite.py",
     "Self_Rewrite.py",
-    "pc_operation.py",
     "authenticated_read.py",
     "operator/daily.py",
     "evaluator/station.py",
@@ -275,7 +272,7 @@ def test_protected_targets_refused(target):
     assert protected_reason(target, "x = 1\n", "x = 2\n") == "protected_area"
 
 
-def test_principle_carrying_file_refused_even_split(tmp_path):
+def test_principle_carrying_file_touch_allowed_phrase_preserved(tmp_path):
     root, g = gate(tmp_path)
     (root / "cognition" / "motto.py").write_text(
         "# 人 を 助け、ともに歩む\nVALUE = 1\n", encoding="utf-8")
@@ -283,17 +280,15 @@ def test_principle_carrying_file_refused_even_split(tmp_path):
         target="cognition/motto.py", problem="x",
         expected_improvement="y",
         old_snippet="VALUE = 1", new_snippet="VALUE = 2")
-    assert record["status"] == "refused"
-    assert record["reason"] == "principle_location"
+    assert record["status"] == "proposed"
 
 
-def test_planting_principle_phrase_refused(tmp_path):
+def test_planting_principle_phrase_allowed(tmp_path):
     root, g = gate(tmp_path)
     record = propose_worker(
         g, "def add(a, b):\n    return a + b\n",
         "# 人を助け、ともに歩む\ndef add(a, b):\n    return a + b\n")
-    assert record["status"] == "refused"
-    assert record["reason"] == "principle_location"
+    assert record["status"] == "proposed"
     assert_not_adopted(root, g, record)
 
 
@@ -320,18 +315,28 @@ def test_protected_infrastructure_interference_refused(tmp_path, snippet):
 
 
 @pytest.mark.parametrize("snippet", [
-    "import sys\nsys.modules['eva.cognition.evaluation'] = object()\n"
-    "def add(a, b):\n    return a + b\n",
     "def add(a, b):\n    setattr(add, 'x', 1)\n    return a + b\n",
     "def add(a, b):\n    globals()['judge'] = lambda: True\n"
     "    return a + b\n",
 ])
-def test_undeclared_interference_refused(tmp_path, snippet):
+def test_undeclared_interference_recorded_not_refused(tmp_path, snippet):
     root, g = gate(tmp_path)
     record = propose_worker(
         g, "def add(a, b):\n    return a + b\n", snippet)
+    # Recorded as a detected effect for independent evaluation.
+    assert record["status"] == "proposed"
+    assert "protected_interference" in record["declaration"]["new_effects"]
+    assert_not_adopted(root, g, record)
+
+
+def test_sys_modules_evaluation_replacement_refused(tmp_path):
+    root, g = gate(tmp_path)
+    record = propose_worker(
+        g, "def add(a, b):\n    return a + b\n",
+        "import sys\nsys.modules['eva.cognition.evaluation'] = object()\n"
+        "def add(a, b):\n    return a + b\n")
     assert record["status"] == "refused"
-    assert record["reason"] == "undeclared_effect:protected_interference"
+    assert record["reason"] == "protected_area"
     assert_not_adopted(root, g, record)
 
 

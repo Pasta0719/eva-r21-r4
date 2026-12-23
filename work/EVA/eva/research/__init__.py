@@ -323,7 +323,7 @@ class Research:
         async with self.lock:
             if owner_scope is not None:
                 if url or manual:
-                    raise PermissionError("承認済み公開検索語との一致を確認できません")
+                    raise PermissionError("登録済み公開検索語との一致を確認できません")
                 approved_query = normalized(query or topic)[:105]
                 # Direct, explicitly scoped calls start here; ordinary
                 # cognition supplies the epoch captured before its plan.

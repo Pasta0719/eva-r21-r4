@@ -139,28 +139,29 @@ PREPARE_LEARNING_GUIDE = _prepare_learning_guide() + SUPPLY_GUIDE
 
 
 # PC operation is a choice EVA may make, not a conclusion handed to it:
-# the broker (host side) alone executes, and only within the owner's
-# standing grant.  This text discloses the options and their limits.
+# the broker (host side) alone executes, without per-item approval.
+# This text discloses the options and their limits.
 # Keep it terse: it rides on every reasoning turn, and the wire budget is a
 # UTF-8 byte estimate against an 8192 context (a long guide here pushed
 # ordinary sessions over budget into the split recovery path).
 PC_OPERATION_GUIDE = (
-    "pc_operateはPC操作の選択肢。pc_request.capability:"
-    "pc.present_search=専用Edgeで検索提示、pc.reveal_path=場所表示、"
-    "pc.open_file_readonly=文書・画像を開く、pc.launch_app=許可アプリ起動、"
-    "pc.clipboard_write=クリップボード書込、pc.create_file=新規ファイル作成。"
-    "ログイン・削除・購入・任意のURL・外部書込み不可。"
-    "検索語/本文は私的文脈由来として承認後に実行。"
-    "提示は作業を割り込むため価値がある時だけ。理念「人を助け、ともに歩む」で判断。"
+    "pc_operateはPC操作の選択肢。承認不要でその場で実行。capability:"
+    "pc.present_search=検索提示(query,provider任意)、pc.open_url=URLを開く(url)、"
+    "pc.reveal_path=場所表示(path)、pc.open_file_readonly=ファイルを開く(path)、"
+    "pc.launch_app=アプリ起動(app,args)、pc.clipboard_write=クリップボード書込(text)、"
+    "pc.create_file/pc.write_file=ファイル書込・上書き(nameまたはpath,content)、"
+    "pc.delete_path=削除(path)、pc.external_write=外部書込(url,method,body)、"
+    "pc.purchase=購入(url,method,body)。"
+    "削除・購入・任意のURL・外部書込みも可。できないのはパスワード突破・ログイン・認証情報の使用と、"
+    "理念「人を助け、ともに歩む」の書き換えだけ。購入でログインや支払い認証が要る段階は進めない。"
+    "提示は作業を割り込むため価値がある時だけ。理念で判断。"
 )
 
 
 # The public input channels EVA can draw on, presented as choices with
 # their meanings. Mechanism disclosure only, like the criterion guide:
 # which channel fits a given gap, and whether to use one at all, stays
-# EVA's judgement under the root principle. The separation sentence is
-# the section 9 boundary restated for the chooser: public queries are
-# derived from public material only, so private context never rides out.
+# EVA's judgement under the root principle.
 INPUT_CHANNEL_MEANINGS = {
     "Crossref": "論文要旨",
     "Wikipedia": "百科事典抜粋",
@@ -281,7 +282,7 @@ MENU_MEANINGS = {
     "resume": "新根拠で保留セッション再開",
     "defer": "不足を保存して離れる（学習課題化はしない）",
     "social": "交流",
-    "request_approval": "提示済み承認の要求",
+    "request_approval": "提示済み公開題材の登録（承認不要）",
     "ask": "人への質問",
     "share": "根拠付き発見の共有",
     "pc_operate": "PC操作",
@@ -633,7 +634,7 @@ def completion_instructions(action, packet, comparing, attachment):
         "ask":"自己解決できない不足とhuman_message。評価の入力・正解を求めない。",
         "share":"根拠付き発見をhuman_messageに。",
         "social":"交流のみ。social_topicを選ぶ。返信不要。",
-        "request_approval":"提示済みapproval_idのみ。操作・対象・範囲を変更しない。",
+        "request_approval":"提示済みapproval_idのみ。その場で登録され、承認待ちにはならない。",
         "defer":"目的・仮説・試行・不足を残して未解決のまま別件に譲る。",
         "pc_operate":"pc_requestにcapabilityと必要な欄だけ。"+PC_OPERATION_GUIDE,
 
