@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from daily_evaluation_supply import (
     composition_drift, domain_references, paraphrase_drift,
-    research_drift, spec_drift,
+    general_drift, research_drift, spec_drift,
     reference_drift,
     validate_standing_policy)
 from daily_material_author import REFERENCES
@@ -106,6 +106,13 @@ def check_supply(root, profile=None, *, strict_references=False):
                 " --authorize-research if intended)")
             if strict_references:
                 failures.append("research authoring drift")
+        if general_drift(policy):
+            lines.append(
+                "DRIFT general_authoring_not_authorized"
+                "  (expand with daily_supply_provision.py"
+                " --authorize-general if intended)")
+            if strict_references:
+                failures.append("general authoring drift")
         unknown = sorted(set(refs) - set(REFERENCES))
         if unknown:
             report(False, "policy references implemented",

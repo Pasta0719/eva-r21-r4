@@ -69,12 +69,38 @@ def research_atoms(value):
     return None
 
 
+# General evaluation worlds are free-text prose with planted token values.
+# The exposure atoms are those tokens; shared Japanese vocabulary is not
+# holdout content.  Only prose carrying the general-world sentence forms
+# qualifies, so other text inputs keep their existing scope checks.
+GENERAL_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9-]{5,59}")
+GENERAL_MARKER = ("である。", "と報告されている。", "となっている。")
+
+
+def general_atoms(value):
+    """Planted-token atoms for a general prose input, or None."""
+    docs = value if type(value) is list else [value]
+    if not (1 <= len(docs) <= 8 and all(type(doc) is str for doc in docs)):
+        return None
+    if not all(any(marker in doc for marker in GENERAL_MARKER)
+               for doc in docs):
+        return None
+    atoms = {literal(hit) for doc in docs
+             for hit in GENERAL_TOKEN.findall(doc)}
+    atoms.update(literal(hit) for doc in docs
+                 for hit in re.findall(r"(?<!\d)\d{5}(?!\d)", doc))
+    return atoms or None
+
+
 def typed_atoms(value):
     if type(value) is int and 10000<=abs(value)<=99999:
         return {literal(str(abs(value)))}
     if type(value) is str and re.fullmatch(r" *[A-Za-z0-9-]{1,60} *",value):
         return {literal(value)}
     atoms = research_atoms(value)
+    if atoms is not None:
+        return atoms
+    atoms = general_atoms(value)
     if atoms is not None:
         return atoms
     if type(value) is dict and set(value)=={"root"}:

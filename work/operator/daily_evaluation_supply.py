@@ -128,6 +128,27 @@ def research_drift(policy):
     return not policy_research(policy)
 
 
+# General evaluation authorization: every task not decided by
+# sensibility/preference is evaluable on an unseen prose world (summary,
+# inference, explanation, verification, planning, procedure, prediction,
+# selection, decision, translation, contradiction/missing detection, and
+# the cited-claims decomposition fallback for anything else).  Widening
+# is the operator's explicit provision --authorize-general; reviewer
+# signing on the generated draft remains required either way.
+FULL_GENERAL = {"grammar": "general/1", "version": 1}
+
+
+def policy_general(policy):
+    """True when the policy authorizes general non-taste evaluation."""
+    value = policy.get("general_authoring") if isinstance(policy, dict) else None
+    return value == FULL_GENERAL
+
+
+def general_drift(policy):
+    """True when general evaluation is implemented but not authorized."""
+    return not policy_general(policy)
+
+
 def row_canonical_criterion(row):
     """Canonical criterion for a request row, re-derived operator-side.
 
@@ -162,6 +183,11 @@ def row_canonical_criterion(row):
             original, task.get("operation"), source, target)
         if research is not None and research == task.get("criterion"):
             return research, True
+        from eva.cognition.criterion_general import general_from_wording
+        general, _general_status = general_from_wording(
+            original, task.get("operation"), source, target)
+        if general is not None and general == task.get("criterion"):
+            return general, True
         return None, True
     canonical, status = canonicalize_criterion(
         task.get("criterion"), source, target, triples)
@@ -176,12 +202,24 @@ def row_canonical_criterion(row):
             spec, _spec_status = spec_from_wording(candidate, source, target)
             if spec is not None:
                 return spec, True
-        # Research extraction/comparison stated in the wording (legacy
-        # held requests included; acceptance widening re-judges them).
+        # Research extraction/comparison and general non-taste tasks
+        # stated in the wording (legacy held requests included;
+        # acceptance widening re-judges them).  A specific general act
+        # wins over broader research cues; taste-only wording does not
+        # map and stays held.
         research, _research_status = research_from_wording(
             task.get("criterion"), task.get("operation"), source, target)
+        from eva.cognition.criterion_general import general_from_wording
+        general, general_status = general_from_wording(
+            task.get("criterion"), task.get("operation"), source, target)
+        if general is not None and (research is None
+                                    or general_status not in ("summarize",
+                                                              "claims")):
+            return general, True
         if research is not None:
             return research, True
+        if general is not None:
+            return general, True
         return None, False
     return canonical, status == "mapped"
 
@@ -251,6 +289,9 @@ def validate_standing_policy(policy, records_root=None, *, allow_legacy=False):
     if scope == STANDING_SCOPE and "research_authoring" in policy and \
             not policy_research(policy):
         problems.append("policy_research_authoring")
+    if scope == STANDING_SCOPE and "general_authoring" in policy and \
+            not policy_general(policy):
+        problems.append("policy_general_authoring")
     if scope == LEGACY_SCOPE:
         operations = policy.get("operations")
         if (not isinstance(operations, list) or not operations
@@ -363,6 +404,12 @@ def matching_reference(policy, row):
                     or not policy_research(policy):
                 return None
             return canonical
+        from eva.cognition.criterion_general import is_general
+        if is_general(canonical):
+            if policy.get("scope") != STANDING_SCOPE \
+                    or not policy_general(policy):
+                return None
+            return canonical
         from eva.cognition.criterion_spec import is_spec, spec_nondegenerate
         if is_spec(canonical):
             # Authored kind: explicit policy authorization plus the
@@ -470,7 +517,152 @@ def generate_domain(policy,row,root,tmp):
                     parts.append(f"{label}={value}")
                 docs.append(" ".join(parts))
             return docs if source == "texts" else " | ".join(docs)
+        def make_general(i):
+            # Unseen prose world with planted structure.  Values come
+            # from this split's bank stream only; outcomes vary across
+            # rows so a constant answer cannot pass the unseen split.
+            family = ref.rsplit(":", 1)[1]
+            labels = ["温度", "圧力", "所属", "状態", "種類", "期間",
+                      "所在地", "評価尺度"]
+            start = next(numbers) % len(labels)
+            attrs = [labels[(start + j) % len(labels)] for j in range(4)]
+
+            def sentence(entity, attr, value, variant):
+                if variant % 3 == 0:
+                    return f"{entity}の{attr}は{value}である。"
+                if variant % 3 == 1:
+                    return f"{attr}について、{entity}では{value}と報告されている。"
+                return f"記録では{entity}の{attr}が{value}となっている。"
+
+            def fact_docs(entities, fields, conflict=False):
+                docs = []
+                for d in range(2):
+                    parts = []
+                    for e_index, entity in enumerate(entities):
+                        for a_index, attr in enumerate(fields):
+                            if conflict and d and e_index == 0 and a_index == 0:
+                                value = token(40 + d)
+                            else:
+                                value = fields[attr][entity]
+                            parts.append(sentence(
+                                entity, attr, value, i + d + e_index + a_index))
+                    parts.append(f"{entities[0]}については別の記録もある。")
+                    docs.append("".join(parts))
+                return docs
+
+            if family in ("claims", "summarize", "contradict"):
+                entities = [token(j) for j in range(3)]
+                fields = {attr: {entity: token(10 + j)
+                                 for j, entity in enumerate(entities)}
+                          for attr in attrs[:2]}
+                return fact_docs(entities, fields,
+                                 conflict=(family == "contradict"
+                                           and i % 2 == 0))
+            if family == "missing":
+                entities = [token(j) for j in range(3)]
+                required = attrs[:3]
+                fields = {}
+                for a_index, attr in enumerate(required):
+                    fields[attr] = {
+                        entity: token(10 + j)
+                        for j, entity in enumerate(entities)
+                        if not (i % 2 == 0 and j == a_index % 3)}
+                docs = [f"必要な項目は{'、'.join(required)}である。"]
+                parts = []
+                for attr in required:
+                    for entity, value in fields[attr].items():
+                        parts.append(sentence(entity, attr, value, i))
+                docs.append("".join(parts))
+                return docs
+            if family == "select":
+                entities = [token(j) for j in range(4)]
+                wanted = token(20)
+                parts = [f"条件は{attrs[0]}が{wanted}であること。"
+                         f"並び順は{attrs[1]}の小さい順。"]
+                for j, entity in enumerate(entities):
+                    parts.append(sentence(
+                        entity, attrs[0],
+                        wanted if j % 2 == 0 else token(21 + j), i + j))
+                    parts.append(sentence(
+                        entity, attrs[1], str(30 + (j * 7 + i) % 50),
+                        i + j + 1))
+                return ["".join(parts)]
+            if family == "infer":
+                nodes = [token(j) for j in range(5)]
+                parts = [f"{nodes[0]}である。", f"{nodes[3]}である。"]
+                parts += [f"{nodes[j]}ならば{nodes[j + 1]}である。"
+                          for j in range(3)]
+                parts.append(f"{nodes[3]}ならば{nodes[4]}である。")
+                return ["".join(parts)]
+            if family == "explain":
+                nodes = [token(j) for j in range(5)]
+                parts = [f"{nodes[j]}が起きると{nodes[j + 1]}が起きる。"
+                         for j in range(3)]
+                parts.append(f"{nodes[4]}が起きると{nodes[2]}が起きる。")
+                parts.append(f"質問は{nodes[3]}の原因である。")
+                return "".join(parts)
+            if family == "verify":
+                entity, other = token(0), token(1)
+                value, rival = token(2), token(3)
+                claim_value = (value if i % 3 == 0 else
+                               rival if i % 3 == 1 else token(4))
+                claim_entity = entity if i % 3 != 2 else token(5)
+                return (sentence(entity, attrs[0], value, i)
+                        + sentence(other, attrs[0], rival, i + 1)
+                        + f"主張は{claim_entity}の{attrs[0]}が"
+                          f"{claim_value}であること。")
+            if family == "plan":
+                states = [token(j) for j in range(5)]
+                actions = [token(10 + j) for j in range(4)]
+                parts = [f"現在は{states[0]}である。",
+                         f"目標は{states[3]}である。"]
+                for j in range(3):
+                    parts.append(f"行動{actions[j]}は{states[j]}のときに"
+                                 f"{states[j + 1]}にする。")
+                parts.append(f"行動{actions[3]}は{states[0]}のときに"
+                             f"{states[4]}にする。")
+                if i % 4 == 3:
+                    parts[1] = f"目標は{token(30)}である。"
+                return "".join(parts)
+            if family == "procedure":
+                steps = [token(j) for j in range(4)]
+                order = steps[::] if i % 2 else steps[::-1]
+                parts = [f"手順は{'、'.join(order)}である。"]
+                parts += [f"{steps[j]}は{steps[j + 1]}より前に行う。"
+                          for j in range(3)]
+                return "".join(parts)
+            if family == "predict":
+                base = 10000 + next(numbers) % 9000
+                if i % 2:
+                    factor = 2
+                    history = [base, base * factor, base * factor * factor]
+                    rule = f"規則は前の値を{factor}倍することである。"
+                else:
+                    step = 1111 + next(numbers) % 8000
+                    history = [base, base + step, base + 2 * step]
+                    rule = f"規則は前の値に{step}を加えることである。"
+                return (rule + "履歴は"
+                        + "、".join(str(v) for v in history) + "である。")
+            if family == "choose":
+                limit = 40 + next(numbers) % 30
+                parts = []
+                for j in range(4):
+                    cost = 10 + next(numbers) % 70
+                    effect = 10 + next(numbers) % 90
+                    parts.append(f"案{token(j)}の費用は{cost}、"
+                                 f"効果は{effect}である。")
+                parts.append(f"制約は費用が{limit}以下であること。")
+                return "".join(parts)
+            if family == "translate":
+                words = [token(j) for j in range(3)]
+                mapped = [token(10 + j) for j in range(3)]
+                pairs = "、".join(f"{a}が{b}" for a, b in zip(words, mapped))
+                return (f"用語対応は{pairs}である。"
+                        f"文は{' '.join(words[::-1])}である。")
+            raise ValueError("unsupported_generated_input")
         def make(i):
+            if isinstance(ref, str) and ref.startswith("general/1:"):
+                return make_general(i)
             if isinstance(ref, str) and ref.startswith("research/1:"):
                 return make_research(i)
             n=2+i%6
@@ -493,7 +685,7 @@ def generate_domain(policy,row,root,tmp):
                     values.append(v)
                     break
             else:raise ValueError("input_generation_exhausted")
-        if isinstance(ref,str) and ref.startswith("spec/1:"):
+        if isinstance(ref,str) and ref.startswith(("spec/1:", "general/1:")):
             # Authored kind: each split must actually exercise the task
             # (both outcomes for a boolean, at least three distinct
             # answers otherwise), or a constant guess could pass the
@@ -640,11 +832,13 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     composite = parse_triple(*triple)
     if composite is not None and composite not in REFERENCES:
         implemented.append(composite)
+    from eva.cognition.criterion_general import is_general
     from eva.cognition.criterion_research import is_research
     from eva.cognition.criterion_spec import is_spec
     authored = canonical is not None and is_spec(canonical)
     research = canonical is not None and is_research(canonical)
-    if authored or research:
+    general = canonical is not None and is_general(canonical)
+    if authored or research or general:
         implemented.append(canonical)
     if not implemented:
         return OUTSIDE_TRIPLE
@@ -656,8 +850,9 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
             (ref in domain_references(policy)
              or _composition_authorized(policy, ref)
              or (authored and ref == canonical and policy_spec(policy))
-             or (research and ref == canonical and policy_research(policy)))
-            and (authored or research or not paraphrased
+             or (research and ref == canonical and policy_research(policy))
+             or (general and ref == canonical and policy_general(policy)))
+            and (authored or research or general or not paraphrased
                  or policy_paraphrase(policy))
             for policy in policies for ref in implemented):
         return OUTSIDE_TRIPLE
@@ -708,7 +903,7 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                     "canonical_criterion": canonical_criterion,
                     "mapper": FULL_PARAPHRASE["mapper"]}}
                    if paraphrased and not str(canonical_criterion).startswith(
-                       ("spec/1:", "research/1:"))
+                       ("spec/1:", "research/1:", "general/1:"))
                    else {}),
                 **({"research": {
                     "original_criterion": row["task"].get(
@@ -717,6 +912,14 @@ def generated_draft(row, domains, exposure_path, draft_dir):
                     "canonical_criterion": canonical_criterion,
                     "grammar": FULL_RESEARCH["grammar"]}}
                    if str(canonical_criterion).startswith("research/1:")
+                   else {}),
+                **({"general": {
+                    "original_criterion": row["task"].get(
+                        "criterion_original", row["task"].get("criterion")),
+                    "operation": row["task"].get("operation"),
+                    "canonical_criterion": canonical_criterion,
+                    "grammar": FULL_GENERAL["grammar"]}}
+                   if str(canonical_criterion).startswith("general/1:")
                    else {}),
                 **({"spec": {
                     "original_criterion": row["task"].get(

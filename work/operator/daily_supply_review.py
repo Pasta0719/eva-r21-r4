@@ -107,6 +107,24 @@ def check_draft(envelope, request):
             problems.append("research_mapping")
     elif isinstance(ref, str) and ref.startswith("research/1:"):
         problems.append("research_mapping")
+    general = envelope.get("general")
+    if general is not None:
+        # The reviewer sees the original wording and re-derives the
+        # general family; a family the wording does not reproduce is
+        # not signable.  Answers are recomputed below.
+        from eva.cognition.criterion_general import general_from_wording
+        triple = reference_triple(ref)
+        derived = None
+        if isinstance(general, dict) and triple is not None:
+            derived, _status = general_from_wording(
+                general.get("original_criterion"),
+                general.get("operation"), triple[1], triple[2])
+        if (not isinstance(general, dict) or derived != ref
+                or general.get("canonical_criterion") != ref
+                or general.get("grammar") != "general/1"):
+            problems.append("general_mapping")
+    elif isinstance(ref, str) and ref.startswith("general/1:"):
+        problems.append("general_mapping")
     draft = envelope.get("draft") or {}
     if not isinstance(draft, dict):
         return problems + ["draft_not_object"]

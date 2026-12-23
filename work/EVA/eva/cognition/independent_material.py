@@ -99,6 +99,13 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
                 "criterion_original": task["criterion"],
                 "paraphrase_mapped_from": _result.get("mapped_from"),
                 "paraphrase_mapper": _result.get("mapper")}
+        # A general family's evaluated form fixes its input/output
+        # types; the proposal's declared types do not gate acceptance,
+        # so the request carries the family's types from here on.
+        from .criterion_general import general_triple, is_general
+        if is_general(task["criterion"]):
+            _criterion, _source, _target = general_triple(task["criterion"])
+            task = {**task, "input_type": _source, "output_type": _target}
     if not cited and not anchor:
         return None
     if any(not source(store, item) for item in cited):
@@ -289,8 +296,21 @@ def register_bundle(store, raw, signer, *, at=None, wire=None):
                               spec["input_type"], spec["output_type"])[0]
             == spec["criterion"]
             for field in ("criterion", "operation"))
-        if (any(spec[k] != wants["task"][k] for k in ("dataset", "input_type", "output_type"))
-                or not (authored or criteria_equivalent(
+        # General/research kinds are requested under their reference id
+        # while material carries the canonical criterion wording; bind
+        # by the family's exact triple instead of wording equivalence.
+        from .criterion_general import general_triple, is_general
+        from .criterion_research import is_research, research_triple
+        _ref = wants["task"].get("criterion")
+        _triple = (general_triple(_ref) if is_general(_ref) else
+                   research_triple(_ref) if is_research(_ref) else None)
+        family_bound = _triple is not None and _triple == (
+            spec["criterion"], spec["input_type"], spec["output_type"])
+        if (spec["dataset"] != wants["task"]["dataset"]
+                or (not family_bound and any(
+                    spec[k] != wants["task"][k]
+                    for k in ("input_type", "output_type")))
+                or not (authored or family_bound or criteria_equivalent(
                     spec["criterion"], wants["task"]["criterion"],
                     spec["input_type"], spec["output_type"],
                     AUTHORIZED_CRITERION_TRIPLES))

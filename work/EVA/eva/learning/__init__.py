@@ -142,6 +142,13 @@ def _native_features(task, skills, strategy, recipes=()):
         item = node("item", "text")
         yield node("map", "texts", arg, node("lower", "text", node("strip", "text", item)))
         yield node("sum", "num", node("map", "nums", arg, node("text_len", "num", item)))
+    # Mechanism ops (research/general evaluation families) are single
+    # candidates; try them before generic compositions so a growing
+    # catalogue cannot starve them out of the attempt budget.
+    for op, (params, output_type) in SIGNATURES.items():
+        if params == (task.input_type,) and output_type == task.output_type \
+                and op.startswith(("research_", "general_")):
+            yield node(op, output_type, arg)
     for op, (params, output_type) in SIGNATURES.items():
         if params == (task.input_type,):
             first = node(op, output_type, arg)

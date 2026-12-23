@@ -214,6 +214,9 @@ def reference_triple(reference_id):
     from eva.cognition.criterion_research import is_research, research_triple
     if is_research(reference_id):
         return research_triple(reference_id)
+    from eva.cognition.criterion_general import general_triple, is_general
+    if is_general(reference_id):
+        return general_triple(reference_id)
     if not reference_id.startswith(COMPOSE_PREFIX):
         return None
     steps = reference_id[len(COMPOSE_PREFIX):].split("+")
@@ -517,7 +520,238 @@ def _research_expected(value, kind, target):
     return " ".join(rows) if target == "text" else rows
 
 
+def _general_facts(value):
+    """Oracle-side fact extraction: table-driven, independent of the
+    learner-side prose parser in eva/general_world.py."""
+    docs = value if isinstance(value, list) else [value]
+    patterns = [
+        (re.compile(r"([^\s、。]+)の([^\s、。]+)は([^\s、。]+)である。"),
+         (0, 1, 2)),
+        (re.compile(r"([^\s、。]+)について、([^\s、。]+)では"
+                    r"([^\s、。]+)と報告されている。"), (1, 0, 2)),
+        (re.compile(r"記録では([^\s、。]+)の([^\s、。]+)が"
+                    r"([^\s、。]+)となっている。"), (0, 1, 2)),
+    ]
+    rows = []
+    for index, doc in enumerate(docs):
+        for pattern, order in patterns:
+            for hit in pattern.finditer(str(doc)):
+                groups = hit.groups()
+                rows.append((index, groups[order[0]], groups[order[1]],
+                             groups[order[2]]))
+    return rows
+
+
+def _general_expected(value, family):
+    """Second implementation of every general family, computed here from
+    the rendered prose by different code than the learner mechanism."""
+    text = value if isinstance(value, str) else " ".join(
+        str(doc) for doc in value)
+    facts = _general_facts(value)
+    if family == "claims":
+        return sorted({f"{e}の{a}は{v}（資料{i + 1}）"
+                       for i, e, a, v in facts})
+    if family == "summarize":
+        return sorted({f"{e}の{a}は{v}" for _i, e, a, v in facts})
+    if family == "contradict":
+        table = {}
+        for _i, e, a, v in facts:
+            table.setdefault((e, a), set()).add(v)
+        rows = [f"{e}の{a}: {'≠'.join(sorted(vs))}"
+                for (e, a), vs in sorted(table.items()) if len(vs) > 1]
+        return rows or ["矛盾なし"]
+    if family == "missing":
+        match = re.search(r"必要な項目は([^。]+)である。", text)
+        required = [x.strip() for x in match.group(1).split("、")] \
+            if match else []
+        present = {}
+        for _i, e, a, _v in facts:
+            present.setdefault(e, set()).add(a)
+        rows = [f"{e}に{a}が無い" for e in sorted(present)
+                for a in required if a not in present[e]]
+        return rows or ["不足なし"]
+    if family == "select":
+        match = re.search(r"条件は([^\s、。]+)が([^\s、。]+)であること。"
+                          r"並び順は([^\s、。]+)の小さい順。", text)
+        if not match:
+            return ["条件が無い"]
+        attr, wanted, order_attr = match.groups()
+        fields = {}
+        for _i, e, a, v in facts:
+            fields.setdefault(e, {})[a] = v
+        rows = [e for e, f in fields.items() if f.get(attr) == wanted]
+        rows.sort(key=lambda e: (
+            float(fields[e][order_attr])
+            if re.fullmatch(r"-?\d+(\.\d+)?",
+                            fields[e].get(order_attr, ""))
+            else float("inf"), e))
+        return rows or ["該当なし"]
+    if family == "infer":
+        known = {m.group(1) for m in re.finditer(
+            r"(?:(?<=。)|^)([^\s、。]+)である。", text)
+            if "の" not in m.group(1) and "ならば" not in m.group(1)}
+        rules = re.findall(r"([^\s、。]+)ならば([^\s、。]+)である。", text)
+        known = {k for k in known
+                 if not any(k == premise + "ならば" + concl
+                            for premise, concl in rules)}
+        derived = {}
+        frontier = True
+        while frontier:
+            frontier = False
+            for premise, concl in rules:
+                if premise in known and concl not in known:
+                    known.add(concl)
+                    derived[concl] = premise
+                    frontier = True
+        rows = [f"{fact}（{derived[fact]}から）" for fact in sorted(derived)]
+        return rows or ["導ける事実なし"]
+    if family == "explain":
+        causes = {}
+        for cause, effect in re.findall(
+                r"([^\s、。]+)が起きると([^\s、。]+)が起きる。", text):
+            causes.setdefault(effect, []).append(cause)
+        match = re.search(r"質問は([^\s、。]+)の原因である。", text)
+        if not match:
+            return ["質問が無い"]
+        paths, seen = [[match.group(1)]], {match.group(1)}
+        while paths:
+            path = paths.pop(0)
+            ups = sorted(causes.get(path[0], []))
+            if not ups:
+                return ["→".join(path)] if len(path) > 1 else ["原因が無い"]
+            for up in ups:
+                if up not in seen:
+                    seen.add(up)
+                    paths.append([up, *path])
+        return ["原因が無い"]
+    if family == "verify":
+        match = re.search(
+            r"主張は([^\s、。]+)の([^\s、。]+)が([^\s、。]+)であること。", text)
+        if not match:
+            return ["主張が無い"]
+        entity, attr, val = match.groups()
+        found = [v for _i, e, a, v in facts if e == entity and a == attr]
+        if val in found:
+            return ["支持される", f"{entity}の{attr}は{val}"]
+        if found:
+            return ["反する", f"{entity}の{attr}は{found[0]}"]
+        return ["根拠が無い", "根拠なし"]
+    if family == "plan":
+        start = re.search(r"現在は([^\s、。]+)である。", text)
+        goal = re.search(r"目標は([^\s、。]+)である。", text)
+        if not start or not goal:
+            return ["現在か目標が無い"]
+        moves = {}
+        for name, pre, eff in re.findall(
+                r"行動([^\s、。]+)は([^\s、。]+)のときに([^\s、。]+)にする。",
+                text):
+            moves.setdefault(pre, []).append((name, eff))
+        for pre in moves:
+            moves[pre].sort()
+        queue, seen = [(start.group(1), [])], {start.group(1)}
+        while queue:
+            state, path = queue.pop(0)
+            if state == goal.group(1):
+                return path or ["既に目標"]
+            for name, eff in moves.get(state, []):
+                if eff not in seen:
+                    seen.add(eff)
+                    queue.append((eff, [*path, name]))
+        return ["到達できない"]
+    if family == "procedure":
+        match = re.search(r"手順は([^。]+)である。", text)
+        if not match:
+            return ["手順が無い"]
+        steps = [x.strip() for x in match.group(1).split("、") if x.strip()]
+        needs = {step: set() for step in steps}
+        for first, second in re.findall(
+                r"([^\s、。]+)は([^\s、。]+)より前に行う。", text):
+            if first in needs and second in needs:
+                needs[second].add(first)
+        out, done = [], set()
+        while len(out) < len(steps):
+            ready = sorted(s for s in steps
+                           if s not in done and needs[s] <= done)
+            if not ready:
+                return ["順序を決められない"]
+            out.append(ready[0])
+            done.add(ready[0])
+        return out
+    if family == "predict":
+        history = re.search(r"履歴は([^。]+)である。", text)
+        if not history:
+            return ["履歴が無い"]
+        values = [float(x) for x in
+                  re.findall(r"-?\d+(?:\.\d+)?", history.group(1))]
+        add = re.search(r"規則は前の値に(-?\d+(?:\.\d+)?)を加えることである。",
+                        text)
+        mul = re.search(r"規則は前の値を(-?\d+(?:\.\d+)?)倍することである。",
+                        text)
+        if add:
+            nxt = values[-1] + float(add.group(1))
+        elif mul:
+            nxt = values[-1] * float(mul.group(1))
+        else:
+            return ["規則が無い"]
+        return [str(int(nxt)) if nxt == int(nxt) else str(nxt)]
+    if family == "choose":
+        limit = re.search(r"制約は費用が(\d+(?:\.\d+)?)以下であること。", text)
+        if not limit:
+            return ["制約が無い"]
+        options = [(name, float(cost), float(effect))
+                   for name, cost, effect in re.findall(
+                       r"案([^\s、。]+)の費用は(\d+(?:\.\d+)?)、"
+                       r"効果は(\d+(?:\.\d+)?)である。", text)
+                   if float(cost) <= float(limit.group(1))]
+        if not options:
+            return ["条件を満たす案が無い"]
+        name, cost, effect = sorted(
+            options, key=lambda o: (-o[2], o[1], o[0]))[0]
+        fmt = lambda n: str(int(n)) if n == int(n) else str(n)
+        return [f"案{name}", f"費用{fmt(cost)}、効果{fmt(effect)}"]
+    if family == "translate":
+        glossary = {}
+        match = re.search(r"用語対応は([^。]+)である。", text)
+        if match:
+            for pair in match.group(1).split("、"):
+                hit = re.fullmatch(r"([^\s、。]+)が([^\s、。]+)", pair.strip())
+                if hit:
+                    glossary[hit.group(1)] = hit.group(2)
+        sentence = re.search(r"文は([^。]+)である。", text)
+        if not sentence:
+            return "文が無い"
+        return " ".join(glossary.get(token, token)
+                        for token in sentence.group(1).split())
+    raise ValueError("unsupported_reference")
+
+
 def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
+    from eva.cognition.criterion_general import general_family, is_general
+    if is_general(reference_id):
+        # General non-taste task on an unseen prose world.  Answers are
+        # computed by two independent implementations (the learner-side
+        # mechanism op and the oracle above) and must agree.
+        from eva.dsl import execute, node, typecheck
+        family = general_family(reference_id)
+        triple = reference_triple(reference_id)
+        if family is None or triple is None:
+            raise ValueError("unsupported_reference")
+        _criterion, source, target = triple
+        if not typecheck(value, source):
+            raise ValueError("method_input_type")
+        if not _internal:
+            from eva.cognition.daily_wire_exposure import general_atoms
+            if general_atoms(value) is None:
+                raise ValueError("out_of_reference_scope")
+        answer, _ = execute(
+            {"input_type": source, "output_type": target,
+             "ast": node(f"general_{family}", target,
+                         node("input", source))}, value)
+        expected = _general_expected(value, family)
+        if not typecheck(answer, target) \
+                or canonical(answer) != canonical(expected):
+            raise ValueError("inconsistent_reference_calculation")
+        return expected
     from eva.cognition.criterion_research import is_research, research_triple
     if is_research(reference_id):
         # Research extraction/comparison on unseen synthetic documents.
@@ -657,6 +891,20 @@ def _criterion_matches(policy, request):
                 (task.get("criterion_original"), task.get("operation")),
                 (task.get("criterion"), task.get("operation"))):
             derived, _status = research_from_wording(
+                criterion, operation,
+                task["input_type"], task["output_type"])
+            if derived == policy["reference"]:
+                return True
+        return False
+    from eva.cognition.criterion_general import (
+        general_from_wording, is_general)
+    if is_general(policy.get("reference")):
+        # Re-derive the general family from the original wording; a
+        # family the wording does not reproduce does not match.
+        for criterion, operation in (
+                (task.get("criterion_original"), task.get("operation")),
+                (task.get("criterion"), task.get("operation"))):
+            derived, _status = general_from_wording(
                 criterion, operation,
                 task["input_type"], task["output_type"])
             if derived == policy["reference"]:
