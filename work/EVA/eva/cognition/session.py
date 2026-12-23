@@ -201,6 +201,16 @@ def _preview_budget_route(store):
             and backend.get("reasoning_effort")=="low")
 
 
+def _daily_compact(app):
+    # Daily runs against an 8192 context with a UTF-8 byte estimate. The
+    # full single-call contract (all choice guides + full schema + packet)
+    # routinely exceeds that estimate before HTTP, so Daily reason turns
+    # use the compact projection from the first turn and split in the same
+    # turn on an unsent refusal, instead of recording a budget failure and
+    # waiting for the next turn to discover the split path.
+    return getattr(app,"daily",None) is not None
+
+
 def _daily_fit_retry(app,row):
     # Reuse the existing split protocol only after a real, pre-HTTP budget
     # refusal. Do not opt Daily into any preview permissions or resumptions.
@@ -2017,7 +2027,7 @@ def brief(entry):
     return fields if estimate(compact(fields))<420 else {
         "kind":entry["kind"],"at":entry["at"],"status":entry.get("status"),
         "summary":entry.get("reason") or entry.get("output_summary"),"full_record_saved":True,
-        **{k:fields[k] for k in ("tested_rows","input_count","paired_research") if k in fields}}
+        **{k:fields[k] for k in ("tested_rows","input_count","paired_research","search_error") if k in fields}}
 
 
 def _latest_reply(store,row,attachments):
@@ -2143,11 +2153,19 @@ async def infer(app,row,stage,packet,instructions,schema,protected=(),audit=None
                     # pc_operation duplicates the guide/schema enums, so it
                     # is droppable under budget pressure before evidence.
                     "pc_operation",
+                    # Navigation/ancillary sections leave before evidence:
+                    # a refused request helps no one, and the journal keeps
+                    # the full record for the next turn.
+                    "parked","approval_options","social_state","approved_public_topic",
+                    "evaluation_access","pending_search_review",
                     "specialists","training_catalogue","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
                     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
                     if not (preview and stage=="reason" and budget_phase is None and k=="prior_interpretation")),
                     frozenset(protected),(("variables","sources","ref"),("batch_inputs","sources","source")),
-                    completion_floor=(1600 if preview or not row["failures"] else 896) if stage=="reason" else 512,
+                    # The split select call returns one enum value; reserving
+                    # the full reasoning floor there starves its input.
+                    completion_floor=(256 if budget_phase=="select" else
+                        (1600 if preview or not row["failures"] else 896)) if stage=="reason" else 512,
                     reserve_native_schema=preview and stage=="reason"),
                 budget_feedback=sent,diagnostics=diag,
                 **({"request_id":citation_request_id} if citation_request_id else {}),
@@ -2890,7 +2908,7 @@ async def _reason(app,row):
            "memories":packet["memories"][:1] if not review else [],"acquisition_methods":[],"completed_actions":[],"recent_search_conditions":[]}
     h_refs=[x["id"] for x in packet["sources"] if x["id"].startswith("H")]
     daily_retry=_daily_fit_retry(app,row)
-    preview_compact=_preview_budget_route(store) or daily_retry
+    preview_compact=_preview_budget_route(store) or daily_retry or _daily_compact(app)
     instructions=(
         "理解・目的・残る不足を記録し、次の行動を一つ選ぶ。sourceは提示ID、quoteは短い原文。"
         "current_evaの根源目的を判断基準とし、活動目標と区別。"
@@ -2955,7 +2973,8 @@ async def _reason(app,row):
         state_pin=store.identity()
 
         def revalidate():
-            if (not (_daily_fit_retry(app,row) if daily_retry else _preview_budget_route(store))
+            if (not (_daily_compact(app) or _daily_fit_retry(app,row)
+                     if daily_retry or _daily_compact(app) else _preview_budget_route(store))
                     or store.rows("permissions",128)!=permissions
                     or store.identity()!=state_pin or store.get("operational",row["id"])!=row
                     or evaluation_session(store,row) or session_document_fence(store,row)):

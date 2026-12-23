@@ -155,7 +155,21 @@ def plan_for(plan, catalogue=None):
     if files and scope != "documents":
         reject("invalid_local_search_conditions", "file_selector_requires_documents_scope")
     if any("/" in f or "\\" in f or ":" in f or f in {".", ".."} for f in files):
-        reject("invalid_local_search_conditions", "filename_must_be_basename")
+        # A path naming exactly one catalogued document is the same
+        # selector as its basename; refusing it is a form-only drop.
+        # Ambiguous or uncatalogued paths still refuse: the basename
+        # alone would not identify which snapshot was meant.
+        resolved=[]
+        for f in files:
+            base=re.split(r"[/\\:]",f)[-1]
+            matching=[entry for entry in (catalogue or {}).values()
+                      if normalized(entry["file"])==base]
+            if len(matching)!=1:
+                reject("invalid_local_search_conditions", "filename_must_be_basename")
+            resolved.append(base)
+            if bound is None and len(files)==1:
+                bound=matching[0]
+        files=sorted(set(resolved))
     if declared_mode is None and lines is not None and terms:
         reject("invalid_comparison_conditions", "terms_and_range_require_single_mode")
     if (len(files) == 1 and scope == "documents" and not terms
