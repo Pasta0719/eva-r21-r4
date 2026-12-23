@@ -103,6 +103,7 @@ def aggregate_db(path, since=None):
         "learning_task_acceptance_status": _counter(),
         "paraphrase_mapping": _counter(),
         "spec_mapping": _counter(),
+        "research_mapping": _counter(),
         "learning_preparation_status": _counter(),
         "method_failure_status": _counter(),
         # Funnel: offered is in session_input_history (not aggregated
@@ -217,6 +218,8 @@ def aggregate_db(path, since=None):
                         else "unmapped"))] += 1
                 out["spec_mapping"][_key(
                     acceptance.get("spec_mapping") or "none")] += 1
+                out["research_mapping"][_key(
+                    acceptance.get("research_mapping") or "none")] += 1
             elif kind == "learning_preparation":
                 out["learning_preparation_status"][_key(status)] += 1
             elif kind == "method_failure":

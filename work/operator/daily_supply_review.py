@@ -89,6 +89,24 @@ def check_draft(envelope, request):
             problems.append("spec_mapping")
     elif isinstance(ref, str) and ref.startswith("spec/1:"):
         problems.append("spec_mapping")
+    research = envelope.get("research")
+    if research is not None:
+        # The reviewer sees the original research wording and re-derives
+        # the extraction/comparison kind; a kind the wording does not
+        # reproduce is not signable.  Answers are recomputed below.
+        from eva.cognition.criterion_research import research_from_wording
+        triple = reference_triple(ref)
+        derived = None
+        if isinstance(research, dict) and triple is not None:
+            derived, _status = research_from_wording(
+                research.get("original_criterion"),
+                research.get("operation"), triple[1], triple[2])
+        if (not isinstance(research, dict) or derived != ref
+                or research.get("canonical_criterion") != ref
+                or research.get("grammar") != "research/1"):
+            problems.append("research_mapping")
+    elif isinstance(ref, str) and ref.startswith("research/1:"):
+        problems.append("research_mapping")
     draft = envelope.get("draft") or {}
     if not isinstance(draft, dict):
         return problems + ["draft_not_object"]

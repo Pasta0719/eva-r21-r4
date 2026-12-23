@@ -27,8 +27,9 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from eva.kernel import canonical, digest
 from daily_evaluation_supply import (
-    FULL_COMPOSITION, FULL_PARAPHRASE, FULL_SPEC, composition_drift,
-    paraphrase_drift, spec_drift,
+    FULL_COMPOSITION, FULL_PARAPHRASE, FULL_RESEARCH, FULL_SPEC,
+    composition_drift,
+    paraphrase_drift, research_drift, spec_drift,
     paths_overlap, reference_drift, validate_standing_policy)
 from daily_material_author import REFERENCES
 
@@ -82,6 +83,7 @@ def _create_policy(root, references):
         "composition": dict(FULL_COMPOSITION),
         "paraphrase": dict(FULL_PARAPHRASE),
         "spec_authoring": dict(FULL_SPEC),
+        "research_authoring": dict(FULL_RESEARCH),
         "context": "typed evidence",
         "metric": "existing-protected-lab/1",
         "generation": "bounded-disjoint/1",
@@ -95,14 +97,16 @@ def _create_policy(root, references):
 
 
 def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
-                     authorize_spec=False):
+                     authorize_spec=False,
+                     authorize_research=False):
     """Expand references to all implemented kinds and authorize the full
     composition grammar; banks stay untouched."""
     target = sorted(REFERENCES)
     if (sorted(policy.get("references") or []) == target
             and not composition_drift(policy)
             and not (authorize_paraphrase and paraphrase_drift(policy))
-            and not (authorize_spec and spec_drift(policy))):
+            and not (authorize_spec and spec_drift(policy))
+            and not (authorize_research and research_drift(policy))):
         return policy, False, None
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     backup = policy_path.with_name(
@@ -119,6 +123,8 @@ def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
         synced["paraphrase"] = dict(FULL_PARAPHRASE)
     if authorize_spec:
         synced["spec_authoring"] = dict(FULL_SPEC)
+    if authorize_research:
+        synced["research_authoring"] = dict(FULL_RESEARCH)
     problems = validate_standing_policy(synced, root / "issuer" / "records")
     if problems:
         raise SystemExit(
@@ -129,6 +135,7 @@ def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
 
 def provision(root, *, references=None, sync_references=False,
               authorize_paraphrase=False, authorize_spec=False,
+              authorize_research=False,
               profile=None, repo_root=None):
     """Create/fill the evaluator layout under ``root``; returns a report dict
     containing public keys and counts only, never secret values."""
@@ -183,11 +190,13 @@ def provision(root, *, references=None, sync_references=False,
             raise SystemExit(
                 "existing policy invalid (" + ", ".join(problems) +
                 f"); left unchanged: {policy_path}")
-        if sync_references or authorize_paraphrase or authorize_spec:
+        if (sync_references or authorize_paraphrase or authorize_spec
+                or authorize_research):
             policy, policy_synced, backup = _sync_references(
                 root, policy_path, policy,
                 authorize_paraphrase=authorize_paraphrase,
-                authorize_spec=authorize_spec)
+                authorize_spec=authorize_spec,
+                authorize_research=authorize_research)
     else:
         policy = _create_policy(
             root, list(references) if references else sorted(REFERENCES))
@@ -213,6 +222,8 @@ def provision(root, *, references=None, sync_references=False,
         "paraphrase_drift": paraphrase_drift(policy),
         "spec_authoring": policy.get("spec_authoring"),
         "spec_drift": spec_drift(policy),
+        "research_authoring": policy.get("research_authoring"),
+        "research_drift": research_drift(policy),
         "policy_created": policy_created,
         "policy_synced": policy_synced,
         "policy_backup": str(backup) if backup else None,
@@ -240,6 +251,12 @@ def main(argv=None):
                              "typed expression or extracted from plain "
                              "wording; explicit scope widening, banks "
                              "unchanged, previous policy backed up)")
+    parser.add_argument("--authorize-research", action="store_true",
+                        help="authorize research extraction/comparison "
+                             "kinds (document tasks evaluated on unseen "
+                             "synthetic documents with planted fields; "
+                             "explicit scope widening, banks unchanged, "
+                             "previous policy backed up)")
     parser.add_argument("--sync-references", action="store_true",
                         help="expand an existing policy's references to all "
                              "implemented kinds (banks unchanged, previous "
@@ -251,6 +268,7 @@ def main(argv=None):
                        sync_references=args.sync_references,
                        authorize_paraphrase=args.authorize_paraphrase,
                        authorize_spec=args.authorize_spec,
+                       authorize_research=args.authorize_research,
                        profile=args.profile)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

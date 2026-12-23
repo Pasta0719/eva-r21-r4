@@ -211,6 +211,9 @@ def reference_triple(reference_id):
     from eva.cognition.criterion_spec import is_spec, spec_triple
     if is_spec(reference_id):
         return spec_triple(reference_id)
+    from eva.cognition.criterion_research import is_research, research_triple
+    if is_research(reference_id):
+        return research_triple(reference_id)
     if not reference_id.startswith(COMPOSE_PREFIX):
         return None
     steps = reference_id[len(COMPOSE_PREFIX):].split("+")
@@ -481,7 +484,71 @@ def exact(root, spec):
     return data, actual
 
 
+def _research_expected(value, kind, target):
+    """Second implementation of extraction/comparison, regex-based and
+    independent of the DSL interpreter the learner's program runs on."""
+    docs = value if isinstance(value, list) else str(value).split(" | ")
+    parsed = []
+    for doc in docs:
+        fields = {}
+        order = []
+        for label, val in re.findall(r"([^\s=|]{1,30})=([A-Za-z0-9-]{1,60})",
+                                     str(doc)):
+            if label not in fields:
+                order.append(label)
+            fields[label] = val
+        parsed.append((order, fields))
+    if kind == "extract":
+        rows = [f"{index + 1}:{label}={fields[label]}"
+                for index, (order, fields) in enumerate(parsed)
+                for label in order]
+    else:
+        labels = []
+        for order, _fields in parsed:
+            for label in order:
+                if label not in labels:
+                    labels.append(label)
+        rows = []
+        for label in labels:
+            values = [fields.get(label) for _order, fields in parsed]
+            agree = len(parsed) >= 2 and all(v is not None for v in values) \
+                and len(set(values)) == 1
+            rows.append(f"{label}={'一致' if agree else '分岐'}")
+    return " ".join(rows) if target == "text" else rows
+
+
 def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
+    from eva.cognition.criterion_research import is_research, research_triple
+    if is_research(reference_id):
+        # Research extraction/comparison on unseen synthetic documents.
+        # Answers are computed here by two independent implementations
+        # (the DSL op and the regex oracle above) and must agree; no
+        # learner-supplied answer, example, or original-paper content
+        # participates.
+        from eva.dsl import execute, node, typecheck
+        triple = research_triple(reference_id)
+        if triple is None:
+            raise ValueError("unsupported_reference")
+        _criterion, source, target = triple
+        kind = reference_id.rsplit(":", 1)[1]
+        if not typecheck(value, source):
+            raise ValueError("method_input_type")
+        if not _internal:
+            from eva.cognition.daily_wire_exposure import research_atoms
+            if research_atoms(value) is None:
+                raise ValueError("out_of_reference_scope")
+        op = {"compare": "research_compare", "extract": "research_extract"}[kind]
+        if source == "text":
+            op += "_text"
+        elif target == "text":
+            op += "_join"
+        answer, _ = execute(
+            {"input_type": source, "output_type": target,
+             "ast": node(op, target, node("input", source))}, value)
+        expected = _research_expected(value, kind, target)
+        if not typecheck(answer, target) or canonical(answer) != canonical(expected):
+            raise ValueError("inconsistent_reference_calculation")
+        return expected
     from eva.cognition.criterion_spec import is_spec
     if is_spec(reference_id):
         # Authored kind: the expression defines the task; answers are
@@ -581,6 +648,20 @@ def _criterion_matches(policy, request):
     from eva.cognition.criterion_spec import is_spec, spec_from_wording
     triples = tuple(REFERENCES.values())
     task = request["task"]
+    from eva.cognition.criterion_research import (
+        is_research, research_from_wording)
+    if is_research(policy.get("reference")):
+        # Re-derive the research kind from the original wording; a kind
+        # the extraction does not reproduce does not match.
+        for criterion, operation in (
+                (task.get("criterion_original"), task.get("operation")),
+                (task.get("criterion"), task.get("operation"))):
+            derived, _status = research_from_wording(
+                criterion, operation,
+                task["input_type"], task["output_type"])
+            if derived == policy["reference"]:
+                return True
+        return False
     if is_spec(policy["criterion"]):
         # Re-derive the authored spec from the original wording (or the
         # operation wording); a spec the extraction does not reproduce
