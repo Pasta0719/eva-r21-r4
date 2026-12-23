@@ -9,6 +9,8 @@ from .criterion_spec import GRAMMAR_ID as SPEC_GRAMMAR_ID
 from .criterion_spec import spec_from_wording
 from .criterion_research import GRAMMAR_ID as RESEARCH_GRAMMAR_ID
 from .criterion_research import research_from_wording
+from .criterion_general import GRAMMAR_ID as GENERAL_GRAMMAR_ID
+from .criterion_general import general_from_wording
 
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -99,13 +101,11 @@ AUTHORIZED_CRITERION_TRIPLES = (
 
 # Supply/held mechanism, also shown alone at action-selection time.
 SUPPLY_GUIDE = (
-    "要求で独立評価側が訓練・未見評価・再利用資料を供給する。自作不要。"
-    "供給受理は小操作64種と合成（→最大4段）。言い換えも一意なら受理。"
-    "一覧に無い操作は、偶数判定のような平易な言い方か、operationに仕様:式（例:spec/1:eq(mod(x,2),0)）で"
-    "定義できれば受理。範囲外は理由付き保持、適合資料で再開可。"
-    "資料の抽出・照合も受理。感性・好みのみ対象外。"
-    "事実の知識不足はrecall/public、操作として切り出せる不足はprepare_learning、"
-    "保存して離れるだけならdefer。選ぶかどうかは根拠と不足による。"
+    "要求で独立評価側が訓練・未見評価・再利用資料を供給。自作不要。"
+    "小操作64種と合成（→最大4段）、言い換え、仕様:式（例:spec/1:eq(mod(x,2),0)）も受理。"
+    "抽出・照合・要約・推論・説明・計画・予測・選択など感性・好みで決まるもの以外はすべて受理"
+    "（plan/1:plan等で評価方法の宣言も可）。感性のみ理由付き保持、適合資料で再開可。"
+    "知識不足はrecall/public、操作の不足はprepare_learning、保存のみならdefer。"
 )
 
 # Compact on purpose: this rides on reasoning turns against an 8192-context
@@ -442,12 +442,28 @@ def criterion_acceptance(task):
                 "paraphrase_mapping": mapping,
                 "spec_mapping": spec_status, "mapped_from": spec_from,
                 "mapper": SPEC_GRAMMAR_ID}
-    # Research extraction/comparison: not a calculation, but evaluable.
-    # The independent side generates unseen documents with planted fields
-    # and computes the extraction/agreement answer itself; only
-    # sensibility/preference wording stays outside.
+    # Research extraction/comparison and general evaluation: neither is
+    # a calculation, both are evaluable.  A specific general act
+    # (infer, contradict, plan, ...) wins over the broader research
+    # cues; extraction/comparison wording keeps its research kind.
+    # Only taste-only wording stays outside, held with the reason.
     research, research_status = research_from_wording(
         triple[0], task.get("operation"), triple[1], triple[2])
+    general, general_status = general_from_wording(
+        triple[0], task.get("operation"), triple[1], triple[2])
+    if general is not None and (research is None
+                                or general_status not in ("summarize",
+                                                          "claims")):
+        return {"status": "criterion_triple_authorized",
+                "criterion": triple[0], "input_type": triple[1],
+                "output_type": triple[2],
+                "canonical_criterion": general,
+                "paraphrase_mapping": mapping,
+                "spec_mapping": spec_status,
+                "research_mapping": research_status,
+                "general_mapping": general_status,
+                "mapped_from": "criterion",
+                "mapper": GENERAL_GRAMMAR_ID}
     if research is not None:
         return {"status": "criterion_triple_authorized",
                 "criterion": triple[0], "input_type": triple[1],
@@ -456,6 +472,7 @@ def criterion_acceptance(task):
                 "paraphrase_mapping": mapping,
                 "spec_mapping": spec_status,
                 "research_mapping": research_status,
+                "general_mapping": general_status,
                 "mapped_from": "criterion",
                 "mapper": RESEARCH_GRAMMAR_ID}
     return {"status": "criterion_triple_outside_approved_references",
@@ -464,11 +481,10 @@ def criterion_acceptance(task):
             "paraphrase_mapping": mapping,
             "spec_mapping": spec_status,
             "research_mapping": research_status,
-            "reason": "独立評価資料の供給は、正規の三つ組、一意に写像できる言い換え、"
-                      "仕様として定義できる新しい操作、または資料の抽出・照合を受理する。"
-                      "感性・好みで決まる課題だけが対象外。"
-                      "この課題は待機ではなく保持され、不受理理由が記録される。"
-                      "仕様の形で定義し直すか、適合する独立資料が後から届けば再開できる。"}
+            "general_mapping": general_status,
+            "reason": "独立評価資料の供給は、感性・好みで決まる課題以外すべてを受理する。"
+                      "この課題は感性・好みで決まるため対象外で、保持され理由が記録される。"
+                      "確かめられる部分に分けて提案し直せば再開できる。"}
 
 
 def preview_budget_packet(packet, *, phase=None, action=None):

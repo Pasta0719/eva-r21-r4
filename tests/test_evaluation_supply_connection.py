@@ -367,7 +367,8 @@ def test_guide_explains_supply_and_held_meaning():
 
 
 def test_prepare_learning_outside_triple_holds_session(tmp_path):
-    """Ordinary cognition: an unaccepted triple holds instead of waiting."""
+    """Ordinary cognition: a non-taste task outside the catalogue is
+    accepted for general evaluation instead of being held."""
     from eva.app import EVA
     from eva.daily import Daily, LAMQ, MODEL
     from eva.research import public_lane
@@ -437,14 +438,11 @@ def test_prepare_learning_outside_triple_holds_session(tmp_path):
                     break
             assert requests, "ordinary cognition did not prepare a dataset"
             wants = requests[0]
-            assert wants["supply_state"] == "held"
-            assert wants["held_reason"] == \
-                "criterion_triple_outside_approved_references"
+            assert wants["task"]["criterion"] == "general/1:claims"
+            assert wants.get("supply_state") != "held"
             session = app.store.get("operational", wants["session"])
             assert session["state"] == "waiting"
-            assert session["reason"] == HELD_REASON
-            assert any(entry["kind"] == "independent_material_held"
-                       for entry in session["journal"])
+            assert session["reason"] == "pending_independent_material"
             assert not app.store.genome()["inherited_skill_ids"]
         finally:
             await app.close()

@@ -47,6 +47,21 @@ SIGNATURES = {
     "research_extract_text": (("text",), "texts"),
     "research_compare_join": (("texts",), "text"),
     "research_extract_join": (("texts",), "text"),
+    # General evaluation mechanism ops (criterion_general): unseen prose
+    # worlds; the checkable answer is computed from the input.
+    "general_claims": (("texts",), "texts"),
+    "general_summarize": (("texts",), "texts"),
+    "general_infer": (("texts",), "texts"),
+    "general_explain": (("text",), "texts"),
+    "general_verify": (("text",), "texts"),
+    "general_contradict": (("texts",), "texts"),
+    "general_missing": (("texts",), "texts"),
+    "general_plan": (("text",), "texts"),
+    "general_procedure": (("text",), "texts"),
+    "general_predict": (("text",), "texts"),
+    "general_select": (("texts",), "texts"),
+    "general_choose": (("text",), "texts"),
+    "general_translate": (("text",), "text"),
 }
 MAX_ITEMS = 128
 MAX_TEXT = 4096
@@ -211,6 +226,10 @@ OPERATIONS = {
     "research_compare_join": lambda v: " ".join(_research_compare(v)),
     "research_extract_join": lambda v: " ".join(_research_extract(v)),
 }
+
+from .general_world import OPERATIONS as _GENERAL_OPERATIONS
+OPERATIONS.update({f"general_{name}": fn
+                   for name, fn in _GENERAL_OPERATIONS.items()})
 
 
 def execute(program: dict, value, skills=None, *, checked=False, calls=None):
