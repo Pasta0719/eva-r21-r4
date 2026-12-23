@@ -260,19 +260,24 @@ def strategy_inputs(task, has_skills, stagnant):
             float(task.output_type in {"num","bool"}),float(task.input_type==task.output_type)]
 
 
+def select_method(store, task: Task, has_skills, stagnant=False):
+    """Choose among built-in and EVA-proposed methods on recorded evidence.
+
+    Returns (method_id, spec, receipt). EVA-proposed methods are first-class
+    candidates: they are compared on the same evidence as the built-ins and
+    can win, be tried, and earn adoption across shapes.
+    """
+    from .method_evidence import select_method as _select
+    return _select(store, task, has_skills, stagnant)
+
+
 def select_strategy(store, task: Task, has_skills, stagnant=False):
     if task.key not in BOOLEAN_POLICIES:
         choice, receipt = policy_sample(store, "policy:method_search", strategy_inputs(task,has_skills,stagnant), 0.)
         if receipt["status"]=="evaluated":
             return "novelty" if choice==1. else "compose"
-    methods = [row for _, row in store.rows("improvement_methods", 100, features=task.features)]
-    if stagnant:
-        return "novelty"
-    if has_skills:
-        reuse = [row for row in methods if row["strategy"] == "reuse"]
-        if not reuse or reuse[0]["historical_success_rate"] >= .45:
-            return "reuse"
-    return "compose"
+    method_id, spec, _receipt = select_method(store, task, has_skills, stagnant)
+    return spec["stages"][0]
 
 
 def _recipe_list(task, metrics, history):
@@ -305,6 +310,8 @@ def record_method(store, task, strategy, succeeded, attempts, metrics, *, admit_
         "historical_cost": fmean(row["attempts"] for row in previous), "evaluation_results": previous,
         "recipes": recipes,
     })
+    from .method_evidence import refresh_method_status
+    refresh_method_status(store, strategy)
     return key
 
 

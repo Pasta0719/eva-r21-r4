@@ -632,6 +632,16 @@ def aggregate_dsl(path, since=None):
         experiment_errors[_classify_experiment_error(row.get("error"))] += 1
         experiment_passed[bool(row.get("passed"))] += 1
 
+    # Learning-method evidence: which methods (built-in or EVA-proposed)
+    # were used, proposed, and adopted.
+    method_used = _counter()
+    for row in episodes:
+        method_used[_key(row.get("method") or None)] += 1
+    method_proposed = _counter()
+    for row in rows_of("operational"):
+        if row.get("kind") == "proposed_learning_method":
+            method_proposed[_key(row.get("status") or None)] += 1
+
     operational = rows_of("operational")
     operational_kind = _counter()
     operational_status = _counter()
@@ -668,6 +678,8 @@ def aggregate_dsl(path, since=None):
         "episodes": {
             "total": len(episodes),
             "outcome": _counter_dict(episode_outcome),
+            "method_used": _counter_dict(method_used),
+            "method_proposed_status": _counter_dict(method_proposed),
             "detail": _counter_dict(episode_detail),
             "attempts_at_or_over_budget_40": attempts_at_budget,
             "classifiable": classifiable,

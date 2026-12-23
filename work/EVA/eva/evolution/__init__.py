@@ -15,7 +15,7 @@ from ..kernel import PRINCIPLE, CognitiveEvent, canonical, digest, now, uid
 from ..laboratory import EvaluationAdmissionChanged, Laboratory, evaluate_worker, score, worker_authority
 from ..laboratory.guarded_input import bound_source
 from ..perception.file_access import ReadDenied
-from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, select_strategy, strategy_inputs, synthesize
+from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, select_method, select_strategy, strategy_inputs, synthesize
 
 
 def initial_tasks():
@@ -277,7 +277,11 @@ class Evolution:
                      strategy_inputs(task,any(s["input_type"]==task.input_type for s in available.values()),explore),0.)[1]
                      if task.key not in BOOLEAN_POLICIES else {"status":"protected_method_evaluation"})
         reusable = any(skill["input_type"] == task.input_type for skill in available.values())
-        chosen = select_strategy(self.store, task, reusable, explore)
+        # Method choice compares built-in and EVA-proposed methods on the
+        # same recorded evidence; the receipt says why this one won.
+        chosen_method, method_spec, method_receipt = select_method(
+            self.store, task, reusable, explore)
+        chosen = method_spec["stages"][0]
         revision = self.approved_learning_revision
         # Protected teachers, explicit research variants, and non-Daily callers
         # continue to select methods through their own existing authority.
@@ -287,12 +291,14 @@ class Evolution:
             revision_id, choose_revision = revision
             prior = chosen
             chosen = choose_revision(prior, reusable)
+            if chosen != prior:
+                chosen_method = chosen
             with self.store.local_experience():
                 self.store.put("operational", "daily-learning-source:" + task.key,
                     {"kind":"daily_learning_source_use", "task":task.key, "revision":revision_id,
                      "baseline_strategy":prior,"strategy":chosen, "changed":prior!=chosen,
                      "parent":parent,"at":now()})
-        stages = [chosen, "compose"] if chosen == "reuse" else [chosen]
+        stages = list(method_spec["stages"]) if chosen == method_spec["stages"][0] else [chosen]
         fit_record=None
         fit_choice=None
         fit_seal=None
@@ -776,7 +782,7 @@ class Evolution:
             with guarded_commit():
                 check_attempt_source()
                 method = (None if (automatic_teacher is not None or source_check is not None) and accepted else
-                          record_method(self.store, task, strategy, accepted is not None, attempts, outcome,
+                          record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
                                         admit_recipe=False))
                 learning = {"task": task.key,
                             "method": ("typed_proposal" if accepted_typed is not None else strategy),
@@ -812,7 +818,7 @@ class Evolution:
                             learning["typed_method_use"] = trace_key
                         else:
                             if automatic_teacher is not None or source_check is not None:
-                                method=record_method(self.store,task,strategy,True,attempts,outcome,admit_recipe=False)
+                                method=record_method(self.store,task,chosen_method,True,attempts,outcome,admit_recipe=False)
                             generation = self._adopt(genome, task, candidate, method)
                         from ..learning.recipe_origin import registered_adoption
                         registered_adoption(self.store,task,outcome.get("recipe"),candidate,recipes)
