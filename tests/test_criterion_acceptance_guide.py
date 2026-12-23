@@ -12,7 +12,7 @@ def test_guide_triples_match_independent_references():
 
     assert set(session_prompt.AUTHORIZED_CRITERION_TRIPLES) == set(
         daily_material_author.REFERENCES.values())
-    assert len(session_prompt.AUTHORIZED_CRITERION_TRIPLES) == 23
+    assert len(session_prompt.AUTHORIZED_CRITERION_TRIPLES) == 51
 
 
 def test_guide_names_every_criterion():
