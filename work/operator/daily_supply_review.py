@@ -11,8 +11,10 @@ answer-diversity checks -- passes.  Listing drafts is read-only.
 """
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -604,11 +606,69 @@ def auto_sign_draft(root, request, profile):
     return ("signed" if newly else "already_signed"), []
 
 
+# Refusals that are about configuration or timing, not draft content:
+# fixing the configuration must let the same draft sign, so these are
+# never quarantined.  Everything else is a content refusal.
+AUTO_REVIEW_CONFIG_PROBLEMS = frozenset({
+    "auto_review_not_authorized", "auto_review_profile_required",
+    "draft_not_found", "draft_changed_during_review",
+    "request_id_invalid"})
+
+
+def _quarantine_refused(root, request, problems):
+    """Move a content-refused draft aside and record why.
+
+    Without this, supply keeps the same draft awaiting review and the
+    reviewer refuses it every poll forever -- a silent stall.  The
+    quarantined draft and the refusal ledger under reviewer/refused/
+    let supply author a fresh, seed-varied candidate; after
+    MAX_AUTO_REVIEW_REFUSALS, supply stops and names the reason.
+    Returns True when the draft was quarantined.
+    """
+    if any(problem in AUTO_REVIEW_CONFIG_PROBLEMS
+           or problem.startswith(("reviewer_key", "draft_unreadable",
+                                  "auto_review_error"))
+           for problem in problems):
+        return False
+    from daily_evaluation_supply import (
+        AUTO_REVIEW_REFUSAL_FORMAT, auto_review_refusal)
+    drafts = root / "reviewer" / "drafts"
+    draft_path = drafts / (request + ".draft.json")
+    try:
+        payload = draft_path.read_bytes()
+        envelope = json.loads(payload)
+    except (OSError, ValueError):
+        return False
+    candidate = envelope.get("candidate_sha256") \
+        if isinstance(envelope, dict) else None
+    if not isinstance(candidate, str) or not HEX.fullmatch(candidate):
+        candidate = hashlib.sha256(payload).hexdigest()
+    refused_dir = root / "reviewer" / "refused"
+    refused_dir.mkdir(parents=True, exist_ok=True)
+    ledger = auto_review_refusal(drafts, request) or {}
+    count = ledger.get("count", 0) + 1
+    record = {"format": AUTO_REVIEW_REFUSAL_FORMAT, "request": request,
+              "count": count, "last_candidate": candidate,
+              "last_problems": list(problems),
+              "at": datetime.now(timezone.utc).isoformat()}
+    # Ledger first, then move the draft: if the move fails, supply
+    # still sees the refusal and replaces the refused candidate.
+    tmp = refused_dir / (request + ".json.tmp")
+    tmp.write_text(canonical(record), encoding="utf8")
+    os.replace(tmp, refused_dir / (request + ".json"))
+    os.replace(draft_path,
+               refused_dir / (request + "." + candidate[:16]
+                              + ".draft.json"))
+    return True
+
+
 def auto_review_once(root, profile):
     """One auto-review pass over every draft; summary dict.
 
     Per-draft isolation: one refused or unreadable draft never stops
-    the others, and every refusal carries its reason codes.
+    the others, and every refusal carries its reason codes.  A
+    content-refused draft is quarantined so supply authors a fresh
+    candidate instead of the same draft being refused forever.
     """
     root = Path(root).resolve()
     signed = already = 0
@@ -628,6 +688,10 @@ def auto_review_once(root, profile):
             already += 1
         else:
             refused[request] = problems
+            try:
+                _quarantine_refused(root, request, problems)
+            except OSError:
+                pass  # refusal still named; next poll retries
     return {"auto_review_signed": signed,
             "auto_review_already_signed": already,
             "auto_review_refused": refused}

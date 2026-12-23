@@ -222,3 +222,83 @@ def test_auto_reviewer_entry_point_once(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["auto_review_signed"] == 1
     assert harness.emit()["new_issuance"] == 1
     harness.close()
+
+
+def test_refused_draft_quarantined_and_regenerated(tmp_path):
+    # A content-refused draft must not wait forever: it is quarantined
+    # with its reasons, supply authors a fresh seed-varied candidate,
+    # and that candidate signs and issues with no human step.
+    row = make_row(*SIX[0], dataset="a")
+    harness = Harness(tmp_path, [row])
+    grant(harness)
+    harness.emit()
+    envelope = json.loads(harness.draft_path(row).read_text())
+    refused_candidate = envelope["candidate_sha256"]
+    envelope["draft"]["material"]["holdout"]["rows"][0][1] = ["tampered"]
+    harness.draft_path(row).write_text(
+        canonical(envelope), encoding="utf8")
+    result = auto_review_once(harness.root, harness.profile)
+    assert result["auto_review_signed"] == 0
+    assert result["auto_review_refused"][row["id"]]
+    assert not harness.draft_path(row).exists()
+    refused_dir = harness.root / "reviewer/refused"
+    ledger = json.loads((refused_dir / (row["id"] + ".json")).read_text())
+    assert ledger["count"] == 1
+    assert ledger["last_candidate"] == refused_candidate
+    assert ledger["last_problems"]
+    assert list(refused_dir.glob("*.draft.json"))
+    # Supply regenerates a different candidate; it signs and issues.
+    harness.emit()
+    assert harness.draft_path(row).exists()
+    fresh = json.loads(harness.draft_path(row).read_text())
+    assert fresh["candidate_sha256"] != refused_candidate
+    result = auto_review_once(harness.root, harness.profile)
+    assert result["auto_review_signed"] == 1, result
+    assert harness.emit()["new_issuance"] == 1
+    harness.close()
+
+
+def test_config_refusal_does_not_quarantine(tmp_path):
+    # No standing grant is configuration, not draft content: granting
+    # afterwards must let the same draft sign.
+    row = make_row(*SIX[0], dataset="a")
+    harness = Harness(tmp_path, [row])
+    harness.emit()
+    result = auto_review_once(harness.root, harness.profile)
+    assert "auto_review_not_authorized" in \
+        result["auto_review_refused"][row["id"]]
+    assert harness.draft_path(row).exists()
+    assert not (harness.root / "reviewer/refused").exists()
+    grant(harness)
+    result = auto_review_once(harness.root, harness.profile)
+    assert result["auto_review_signed"] == 1, result
+    harness.close()
+
+
+def test_repeated_refusals_stop_with_named_reason(tmp_path):
+    # After the refusal cap, supply stops regenerating and the queue
+    # (and check) name the reason instead of stalling silently.
+    from daily_evaluation_supply import (
+        AUTO_REVIEW_REFUSAL_FORMAT, MAX_AUTO_REVIEW_REFUSALS)
+    row = make_row(*SIX[0], dataset="a")
+    harness = Harness(tmp_path, [row])
+    grant(harness)
+    harness.emit()
+    refused_dir = harness.root / "reviewer/refused"
+    refused_dir.mkdir(parents=True, exist_ok=True)
+    (refused_dir / (row["id"] + ".json")).write_text(canonical({
+        "format": AUTO_REVIEW_REFUSAL_FORMAT, "request": row["id"],
+        "count": MAX_AUTO_REVIEW_REFUSALS,
+        "last_candidate": "0" * 64,
+        "last_problems": ["exposure_not_clear"],
+        "at": datetime.now(timezone.utc).isoformat()}), encoding="utf8")
+    harness.draft_path(row).unlink()
+    harness.emit()
+    assert not harness.draft_path(row).exists()
+    reasons = [entry["reason"] for entry in harness.queue()]
+    assert "auto_review_refused:exposure_not_clear" in reasons, reasons
+    ok, lines = check_supply(harness.root, harness.profile)
+    assert not ok
+    assert any("auto_review_refused:exposure_not_clear" in line
+               for line in lines)
+    harness.close()

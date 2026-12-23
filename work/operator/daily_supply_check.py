@@ -184,6 +184,7 @@ def check_supply(root, profile=None, *, strict_references=False):
                 reason = str(row.get("reason") or "")
                 if reason.startswith(("reviewed_invalid:", "supply_error:",
                                       "pool_unavailable:",
+                                      "auto_review_refused:",
                                       "supply_authorization_missing_")) \
                         or reason in ("issued_bundle_replaced",
                                       "evidence_unreadable",
