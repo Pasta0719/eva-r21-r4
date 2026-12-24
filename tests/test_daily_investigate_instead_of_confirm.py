@@ -131,9 +131,11 @@ def test_general_question_is_investigated_and_falls_back(tmp_path, monkeypatch):
             # explicit 調べて reports the failure.
             answer = await app.chat("火星の重力は？", turn_id="mars")
             assert answer == "会話で答えます。"
-            # Explicit failure carries its reason, never a bare sentence.
+            # Explicit failure carries its reason and the search
+            # terms, never a bare sentence.
             assert await app.chat("火星を調べて", turn_id="mars-explicit") == (
-                "公開情報を確認できませんでした（候補のサイトに接続できませんでした）。")
+                "公開情報を確認できませんでした（候補のサイトに接続できませんでした）。"
+                "検索語は「火星」でした。")
         finally:
             await app.close()
     asyncio.run(run())

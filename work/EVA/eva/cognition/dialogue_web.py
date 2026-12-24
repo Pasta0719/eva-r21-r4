@@ -259,15 +259,27 @@ def _failure_reason_texts(failures):
     return reasons
 
 
-def _fetch_failure_message(failures):
-    """Plain-language reason for an empty web lookup, from candidate codes."""
+def _fetch_failure_message(failures, terms=""):
+    """Plain-language reason for an empty web lookup, from candidate codes.
+
+    The search terms travel with the failure: "質問に関係する資料が
+    見つかりませんでした" alone does not say what was searched, so a
+    mishearing (リノック for 練馬区) is invisible to the owner and
+    cannot be corrected.  Naming the terms -- and, through the note
+    the caller prepends, the interpretation -- makes the failure
+    checkable.
+    """
     reasons = _failure_reason_texts(failures)
     if not reasons:
         # Never a bare failure sentence: an empty lookup with no
         # recorded candidate failure means the search itself came
         # back with nothing to read.
         reasons = [_FETCH_FAILURE_REASONS["web_search_no_results"]]
-    return "公開情報を確認できませんでした（" + "、".join(reasons[:3]) + "）。"
+    message = "公開情報を確認できませんでした（" + "、".join(reasons[:3]) + "）。"
+    terms = " ".join(str(terms or "").split())[:80]
+    if terms:
+        message += f"検索語は「{terms}」でした。"
+    return message
 _NON_PLACE_REPLIES = {normalize_kana(word) for word in (
     "こんにちは", "こんばんは", "おはよう", "おはようございます", "ありがとう",
     "ありがとうございます", "はい", "いいえ", "うん", "そうですね", "わかりました",
@@ -2078,7 +2090,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     # investigation EVA chose itself, when it finds nothing usable,
     # falls back to the conversation instead of abandoning the question
     # behind a failure notice.
-    unavailable = (_fetch_failure_message([]),
+    unavailable = (_fetch_failure_message([], terms),
                    "public_lookup_unavailable") if explicit else None
     if not allowed():
         return ("いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable") \
@@ -2173,7 +2185,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         if explicit:
             code = browser_web.failure_reason(last_error or error)
             return (_fetch_failure_message(
-                        candidate_failures or [(None, code)]),
+                        candidate_failures or [(None, code)], terms),
                     "public_lookup_unavailable")
         return unavailable
     excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
@@ -2188,7 +2200,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         trace.stage("retrieval", "no_public_page", provider="web",
                     candidate_failures=candidate_failures[:12])
         if explicit:
-            return (_fetch_failure_message(candidate_failures),
+            return (_fetch_failure_message(candidate_failures, terms),
                     "public_lookup_unavailable")
         return unavailable
     if candidate_failures:
@@ -2419,6 +2431,54 @@ def _local_facility(query, terms):
     return facility if not others else None
 
 
+def _misheard_facility_modifier(query, terms):
+    """(facility, heard token) for a kana modifier on a local facility.
+
+    "リノックの図書館、開館時間について調べて" (2026-12-24, real
+    machine) is 練馬区 heard wrong, but no suspicion signal fired:
+    the katakana run is four characters (under the long-run
+    threshold), recognition confidence was not low, and clean search
+    terms ("リノック 図書館 開館時間") could be built -- so the
+    model reinterpretation never ran before the search, and the
+    search-empty retry depended on the model guessing right.  The
+    kana token also counted as a distinctive word in
+    _local_facility, so the conversation's region never travelled
+    into the terms and the official 練馬区立図書館 page was never
+    a candidate.
+
+    The shape itself is the signal: a lone kana modifier on a bare
+    facility kind with a local attribute （開館時間 / 営業時間 /
+    どこ) is where a misheard region name sits.  The caller only
+    acts on it when the conversation already has a region, and
+    names the interpretation in the reply, so a genuinely kana-named
+    place asked about in another region's conversation is visible
+    and correctable rather than silent.  With no region in context
+    the hearing is searched as asked.
+    """
+    if not terms or not _LOCAL_ATTRIBUTE.search(query):
+        return None
+    tokens = terms.split()
+    facility = next((token for token in tokens
+                     if token in _LOCAL_FACILITIES), None)
+    if facility is None or _REGION_NAME.search(query) \
+            or any(_place_like(token) for token in tokens):
+        return None
+    shape = {"近く", "最寄り", "場所", "住所", "何時から", "何時まで",
+             "開いてる", "どこ", "ある", "教えて", "場所教えて"}
+    others = [token for token in tokens
+              if token != facility and token not in _GENERIC_TERMS
+              and token not in shape
+              and not _LOCAL_ATTRIBUTE.fullmatch(token)
+              and token not in _QUESTION_WORDS]
+    if len(others) != 1:
+        return None
+    heard = others[0]
+    if heard in _COMMON_KATAKANA or not re.fullmatch(
+            r"[ァ-ヶー]{2,8}|[ぁ-ん]{2,8}", heard):
+        return None
+    return facility, heard
+
+
 def _region_from_text(text):
     """The last municipality/prefecture named in a text, or ''."""
     found = ""
@@ -2616,6 +2676,24 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         terms = _truncate_terms(f"{region} {terms}")
         if not note:
             note = f"{region}の{facility}のこととして調べました。"
+    elif misheard := _misheard_facility_modifier(query, terms):
+        # A kana modifier on a local facility, with a region already
+        # in context, is that region heard wrong （リノック for
+        # 練馬区): search under the context region from the start,
+        # because a same-turn retry after the failed search cannot
+        # query Bing again inside the Edge gate's interval and would
+        # fall to the Wikipedia fallback that never reaches the
+        # official page.  The interpretation is named in the reply.
+        facility, heard = misheard
+        region = _context_region(app, turn)
+        if region:
+            terms = _truncate_terms(" ".join(
+                region if token == heard else token
+                for token in terms.split()))
+            if not note:
+                note = f"{region}の{facility}のこととして調べました。"
+            trace.stage("reasoning", "facility_modifier_context_region",
+                        heard=heard, region=region, facility=facility)
     if terms:
         # A current-information request is an explicit investigation:
         # when the lookup fails, the reason is reported instead of
@@ -2726,7 +2804,7 @@ async def respond(app, bundle, turn, trace):
     # searched again under the guessed reading.  Text input and
     # meaningful questions are never reinterpreted.
     voice, confidence = _voice_hearing(app, turn, bundle.query)
-    hearing_attempted = False
+    hearing_changed = False
     question_like = bool(_QUESTION_SHAPE.search(query)
                          or current_info_request(query)
                          or _PUBLIC_ATTRIBUTE.search(query))
@@ -2736,11 +2814,11 @@ async def respond(app, bundle, turn, trace):
     if voice and investigable and 4 <= len(query) <= 200:
         reasons = hearing_suspicion(query, confidence, search_terms(query))
         if reasons:
-            hearing_attempted = True
             guessed = await _reinterpret_hearing(
                 app, query, turn, trace,
                 confidence=confidence, reasons=reasons)
             if guessed is not None:
+                hearing_changed = True
                 bundle.provenance["hearing_reinterpretation"] = {
                     "heard": query, "interpreted": guessed[0],
                     "label": guessed[1], "reasons": list(reasons)}
@@ -2784,14 +2862,17 @@ async def respond(app, bundle, turn, trace):
         return None
     result = await _investigate(app, query, turn, trace, allowed,
                                 bundle.provenance, note, has_saved_public)
-    if (voice and investigable and not hearing_attempted
+    if (voice and investigable and not hearing_changed
             and 4 <= len(query) <= 200 and permitted(app)
             and (result is None
                  or result[1] == "public_lookup_unavailable")):
         # The search itself is the evidence the hearing was wrong:
         # unrelated or missing pages for a spoken question are
         # reinterpreted once and searched again, instead of presenting
-        # the failure (or the wrong topic) as the answer.
+        # the failure (or the wrong topic) as the answer.  A pre-search
+        # reinterpretation that kept the original hearing does not
+        # block this: the empty search is new evidence the model did
+        # not have when it first said the hearing made sense.
         reasons = (*hearing_suspicion(query, confidence, search_terms(query)),
                    "search_empty")
         guessed = await _reinterpret_hearing(
