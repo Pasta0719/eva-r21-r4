@@ -686,6 +686,57 @@ async def _discover_frontend(frontend, query, permitted, reader,
         return results[:4]
 
 
+# Attribute/generic words name what is asked about a topic, not the
+# topic itself: a page mentioning only 開館時間 (or its English
+# equivalent, which does not even contain the word) is not about
+# 練馬区 図書館.  They never make a page relevant on their own when
+# the query also names a distinctive term.
+_GENERIC_QUERY_WORDS = {
+    "開館時間", "営業時間", "公式", "最新", "ニュース", "見出し",
+    "情報", "料金", "入場料", "場所", "住所", "時刻表", "運行状況",
+    "開催日", "発売日", "公開日", "バージョン", "latest", "version",
+    "高さ", "重さ", "大きさ", "人口", "面積", "標高", "値段", "価格",
+    "意味", "読み方", "作り方", "使い方", "違い", "理由", "方法",
+    "手順", "条件", "期間", "日程",
+}
+
+
+def _mentions_query(results, query):
+    """Readable pages that mention a distinctive query term.
+
+    A coarse gate for the search chain, not the caller's relevance
+    judgement: it only decides whether a step's pages are about the
+    query at all.  On 2026-12-24 the library self-check's candidate
+    failures were English quote sites (brainyquote, quoterism) and
+    ``web_no_relevant_page``: a step had returned readable pages
+    that never mention 練馬区 or 図書館, the chain stopped there
+    because the pages were readable, and the Japanese Wikipedia
+    step behind it never ran for that variant.  Obtained is not
+    relevant, in the chain as much as in the caller.
+    """
+    distinctive = []
+    for word in str(query).split():
+        if re.fullmatch(r"\d+年\d+月\d+日", word):
+            continue
+        for part in word.split("の"):
+            if len(part) >= 2 and part not in _GENERIC_QUERY_WORDS \
+                    and part not in distinctive:
+                distinctive.append(part)
+    if not distinctive:
+        # A broad headline/attribute-only query passes by
+        # construction, as in the caller's relevance judgement.
+        return results
+    kept = []
+    for url, title, body in results:
+        haystack = re.sub(
+            r"[\s\-・_]+", "",
+            f"{title} {body} {url}".casefold())
+        if any(re.sub(r"[\s\-・_]+", "", word.casefold()) in haystack
+               for word in distinctive):
+            kept.append((url, title, body))
+    return kept
+
+
 async def discover(frontend, query, permitted, *, reader_factory=Reader,
                    browser_factory=Browser, on_failure=None,
                    edge_profile_dir=None, edge_searcher=None):
@@ -714,7 +765,7 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
     reader = reader_factory(permitted)
     last_error = None
     try:
-        for step in chain:
+        for index, step in enumerate(chain):
             check(permitted)
             try:
                 if step == "edge-bing":
@@ -744,6 +795,23 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                 continue
             check(permitted)
             if results:
+                relevant = _mentions_query(results, query)
+                if relevant:
+                    return relevant
+                if index + 1 < len(chain):
+                    # Readable but about something else (English
+                    # quote sites for a Japanese facility question):
+                    # this step found nothing for the query, so the
+                    # next step still gets its turn instead of the
+                    # chain ending on irrelevant pages.  The last
+                    # step keeps the old contract and returns what
+                    # it read; the caller judges relevance there.
+                    if on_failure is not None:
+                        host = {"wikipedia-ja": "ja.wikipedia.org",
+                                "edge-bing": "www.bing.com"}.get(
+                                    step, urlsplit(step).hostname)
+                        on_failure(host, "web_no_relevant_page")
+                    continue
                 return results
         if last_error is not None and len(chain) == 1:
             # A single configured frontend keeps its old contract:
