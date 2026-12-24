@@ -20,9 +20,12 @@ sites, facilities, product pages).  What is *not* relaxed:
 
 - the query is the already-guarded public search terms; private
   context never enters it (that guard lives in dialogue_web);
-- only public HTTPS pages are opened as candidates, subresource
-  requests to non-public hosts are aborted, and downloads and
-  permissions stay off;
+- only public HTTP(S) pages are opened as candidates (many
+  municipal and library sites still serve their official pages
+  over plain HTTP, and a person searching reaches them; the
+  guarded chain keeps its HTTPS-only rule), subresource requests
+  to non-public hosts are aborted, and downloads and permissions
+  stay off;
 - a login screen, a human-check page, or a 429 stops this route
   with a reason code and the caller falls back to the guarded
   chain (Japanese Wikipedia API, then Wiby) instead of pushing on;
@@ -45,7 +48,7 @@ import os
 import re
 import threading
 import time
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 from .browser_web import WebStopped, check, failure_reason, public_url
 
@@ -75,6 +78,42 @@ def bing_search_url(query):
         {"q": query, "setlang": "ja", "cc": "JP"})
 
 
+def candidate_url(value):
+    """A public HTTP(S) candidate URL, or None.
+
+    Same host shape rules as ``public_url`` (no credentials, no
+    port, no private/local suffixes), but plain HTTP is allowed:
+    official municipal/library pages are often HTTP-only, and
+    refusing them silently removed exactly the pages a person
+    searching would open first.
+    """
+    if not isinstance(value, str) or not 1 <= len(value) <= 2048 \
+            or not value.isascii() \
+            or any(ord(c) <= 32 or ord(c) == 127 for c in value) \
+            or "\\" in value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in {"https", "http"} \
+                or parsed.netloc.lower() != host or not host \
+                or len(host) > 253:
+            return None
+    except ValueError:
+        return None
+    labels = host.split(".")
+    if len(labels) < 2 or not labels[-1].isalpha() or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+                             label) for label in labels):
+        return None
+    if host.endswith((".localhost", ".local", ".internal", ".test",
+                      ".onion", ".arpa", ".invalid", ".example",
+                      ".alt", ".lan", ".home")):
+        return None
+    return urlunsplit((parsed.scheme, host, parsed.path or "/",
+                       parsed.query, ""))
+
+
 def _unwrap_bing_href(href):
     """The public target of a Bing result href, or None.
 
@@ -98,9 +137,9 @@ def _unwrap_bing_href(href):
                         "utf-8", "replace")
                 except ValueError:
                     return None
-                return public_url(target)
+                return candidate_url(target)
         return None  # Bing-internal link (related searches etc.)
-    return public_url(absolute)
+    return candidate_url(absolute)
 
 
 class _BingResults(HTMLParser):
@@ -319,10 +358,100 @@ async def _launch_context(playwright, profile_dir):
     raise ValueError("web_edge_start_failed") from last_error
 
 
-async def _read_candidate(page, url, fallback_title, permitted, on_failure):
+def candidate_failure(error):
+    """A specific reason code for a candidate page that would not read.
+
+    Playwright errors are untyped, so the old code reported every
+    navigation/render failure as one generic "could not display the
+    page".  The owner then could not tell a slow site from a DNS
+    failure from a download.  Classify by the error's own words;
+    anything unrecognised keeps the generic code.
+    """
+    if isinstance(error, ValueError):
+        return failure_reason(error)
+    name = type(error).__name__.lower()
+    text = str(error).lower()
+    if "timeout" in name or "timeout" in text or "timed out" in text \
+            or "err_timed_out" in text:
+        return "web_candidate_timeout"
+    if "err_name_not_resolved" in text or "name_not_resolved" in text:
+        return "web_candidate_dns_failed"
+    if "err_cert" in text or "ssl" in text or "certificate" in text:
+        return "web_candidate_tls_failed"
+    if "err_connection" in text or "connection refused" in text \
+            or "connection reset" in text or "err_network" in text:
+        return "web_candidate_connection_failed"
+    if "download" in text or "err_aborted" in text:
+        return "web_media_refused"
+    if "execution context was destroyed" in text \
+            or "navigation" in text or "target closed" in text \
+            or "page closed" in text or "browser has been closed" in text:
+        return "web_candidate_navigation_failed"
+    return "web_browser_render_failed"
+
+
+_EXTRACT_SCRIPT = """() => {
+    const roots = [...document.querySelectorAll(
+        'main, article, [role=main]')];
+    if (document.body) roots.push(document.body);
+    let best = '';
+    for (const root of roots) {
+        const clone = root.cloneNode(true);
+        for (const el of clone.querySelectorAll(
+            'script,style,template,iframe,noscript,nav,form,svg,object,embed,[hidden],[aria-hidden=true]'
+        )) el.remove();
+        // A detached clone has no layout, so innerText may come
+        // back empty in Chromium; textContent always carries the
+        // words.  Take whichever actually has text, and keep the
+        // richest root: a tiny <main> must not hide a full body,
+        // and opening hours often live outside <main> on
+        // municipal pages.
+        const text = (clone.innerText || clone.textContent || '')
+            .slice(0, 9200);
+        if (text.length > best.length) best = text;
+    }
+    return [document.title.slice(0, 250), best.slice(0, 9200)];
+}"""
+
+
+async def _extract_text(page):
+    title, excerpt = await page.evaluate(_EXTRACT_SCRIPT)
+    excerpt = " ".join(str(excerpt or "").split())[:4600]
+    if len(excerpt) < 80:
+        # Municipal pages often render the body inside a frame, or
+        # finish rendering after domcontentloaded.  Read the frames
+        # too before calling the page unreadable.
+        for frame in getattr(page, "frames", None) or []:
+            if frame is getattr(page, "main_frame", None):
+                continue
+            try:
+                frame_text = await frame.evaluate(
+                    "() => document.body ? "
+                    "(document.body.innerText || "
+                    "document.body.textContent || '') : ''")
+            except Exception:
+                continue
+            frame_text = " ".join(str(frame_text or "").split())
+            if len(frame_text) > len(excerpt):
+                excerpt = frame_text[:4600]
+            if len(excerpt) >= 80:
+                break
+    return title, excerpt
+
+
+async def _read_candidate(page, url, fallback_title, permitted,
+                          on_failure, *, deadline=None):
     check(permitted)
+    remaining = None if deadline is None \
+        else max(0.0, deadline - time.monotonic())
+    if remaining is not None and remaining < 1.0:
+        if on_failure is not None:
+            on_failure(urlsplit(url).hostname, "web_candidate_timeout")
+        return None
+    goto_timeout = 10000 if remaining is None \
+        else int(min(10.0, remaining) * 1000)
     response = await page.goto(url, wait_until="domcontentloaded",
-                               timeout=10000)
+                               timeout=goto_timeout)
     check(permitted)
     status = response.status if response is not None else 0
     host = urlsplit(url).hostname
@@ -332,43 +461,87 @@ async def _read_candidate(page, url, fallback_title, permitted, on_failure):
         if on_failure is not None:
             on_failure(host, "web_access_restricted")
         return None
-    final = public_url(page.url)
+    if status in (404, 410):
+        if on_failure is not None:
+            on_failure(host, "web_page_not_found")
+        return None
+    if status >= 500:
+        if on_failure is not None:
+            on_failure(host, "web_site_error")
+        return None
+    if status >= 400:
+        if on_failure is not None:
+            on_failure(host, "web_access_restricted")
+        return None
+    headers = getattr(response, "headers", None) or {}
+    content_type = str(headers.get("content-type") or "") \
+        .partition(";")[0].strip().lower()
+    if content_type and content_type not in {
+            "text/html", "application/xhtml+xml", "text/plain"}:
+        if on_failure is not None:
+            on_failure(host, "web_media_refused")
+        return None
+    final = candidate_url(page.url)
     if final is None:
         if on_failure is not None:
             on_failure(host, "web_url_refused")
         return None
+    remaining = None if deadline is None \
+        else max(0.0, deadline - time.monotonic())
     try:
-        await page.wait_for_load_state("networkidle", timeout=2500)
+        await page.wait_for_load_state(
+            "networkidle",
+            timeout=2500 if remaining is None
+            else int(min(2.5, remaining) * 1000))
     except Exception:
         pass  # a page that keeps a connection open is still readable
     check(permitted)
-    markup = await page.content()
-    reason = stop_reason(page.url, markup, has_results=True)
+    try:
+        markup = await page.content()
+    except Exception:
+        # The markup snapshot is only for the stop check; a page
+        # that is mid-navigation can still be read by extraction.
+        markup = ""
+    reason = stop_reason(page.url, markup, has_results=True) \
+        if markup else None
     if reason is not None:
         if on_failure is not None:
             on_failure(urlsplit(final).hostname, reason)
         if reason == "web_search_challenge":
             raise WebStopped(reason)
         return None
-    title, excerpt = await page.evaluate("""() => {
-        const root = document.querySelector('main, article, [role=main]')
-            || document.body;
-        const clone = root.cloneNode(true);
-        for (const el of clone.querySelectorAll(
-            'script,style,template,iframe,noscript,nav,footer,form,aside,svg,object,embed,[hidden],[aria-hidden=true]'
-        )) el.remove();
-        return [document.title.slice(0, 250),
-                (clone.innerText || '').slice(0, 9200)];
-    }""")
+    try:
+        title, excerpt = await _extract_text(page)
+    except Exception:
+        # A meta-refresh or script redirect can destroy the
+        # execution context between load and extraction; settle
+        # once and read again instead of losing the candidate.
+        try:
+            await page.wait_for_load_state("domcontentloaded",
+                                           timeout=3000)
+        except Exception:
+            pass
+        final = candidate_url(page.url) or final
+        title, excerpt = await _extract_text(page)
     check(permitted)
+    if len(excerpt) < 80:
+        # Late-rendering pages: one short settle, then judge.
+        try:
+            await page.wait_for_load_state("networkidle", timeout=1500)
+        except Exception:
+            pass
+        try:
+            title2, excerpt2 = await _extract_text(page)
+            if len(excerpt2) > len(excerpt):
+                title, excerpt = title2, excerpt2
+        except Exception:
+            pass
     title = " ".join(str(title or "").split())[:250] or fallback_title
-    excerpt = " ".join(str(excerpt or "").split())[:4600]
     if title and len(excerpt) >= 80:
         return (final, title, excerpt)
     if on_failure is not None:
         on_failure(urlsplit(final).hostname, "web_page_too_short")
     return None
-
 
 async def search(query, permitted, *, profile_dir, on_failure=None,
                  gate=None, context_factory=None, budget_seconds=20.0):
@@ -428,8 +601,10 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         page = context.pages[0] if getattr(context, "pages", None) \
             else await context.new_page()
         check(permitted)
-        response = await page.goto(url, wait_until="domcontentloaded",
-                                   timeout=15000)
+        response = await page.goto(
+            url, wait_until="domcontentloaded",
+            timeout=int(min(15.0, max(
+                1.0, deadline - time.monotonic())) * 1000))
         check(permitted)
         status = response.status if response is not None else 0
         if status == 429:
@@ -450,36 +625,72 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
             if on_failure is not None:
                 on_failure(BING_HOST, "web_edge_no_results")
             return []
-        # Distinct hosts in search order, read one at a time like a
-        # person opening tabs; a failed host does not consume a slot.
-        candidates = []
+        # First result per host first, then same-host extras, in
+        # search order: a person opens the official site's other
+        # page when the first one will not read, so a failed first
+        # page must not discard the rest of that host.  Read one
+        # at a time like a person opening tabs; a failed candidate
+        # does not consume a result slot.
+        first_per_host = []
+        extras = []
         seen_hosts = {BING_HOST}
         for target, title in links:
             host = urlsplit(target).hostname
             if host in seen_hosts:
-                continue
-            seen_hosts.add(host)
-            candidates.append((target, title))
+                extras.append((target, title))
+            else:
+                seen_hosts.add(host)
+                first_per_host.append((target, title))
+        candidates = first_per_host + extras
         results = []
-        for target, title in candidates[:MAX_CANDIDATES_TRIED]:
-            if len(results) >= MAX_RESULTS \
-                    or time.monotonic() > deadline:
+        for index, (target, title) in enumerate(
+                candidates[:MAX_CANDIDATES_TRIED]):
+            if len(results) >= MAX_RESULTS:
+                break
+            if index >= len(first_per_host) and len(results) >= 3:
+                break  # enough distinct pages; extras are recovery
+            if time.monotonic() > deadline:
+                if on_failure is not None:
+                    on_failure(urlsplit(target).hostname,
+                               "web_candidate_timeout")
                 break
             check(permitted)
+            # A fresh tab per candidate: a crashed renderer, a
+            # beforeunload prompt, or a redirect loop on one page
+            # must not poison the next candidate or the results
+            # page.
+            candidate_page = page
+            try:
+                candidate_page = await context.new_page()
+            except Exception:
+                candidate_page = page
             try:
                 row = await _read_candidate(
-                    page, target, title, permitted, on_failure)
+                    candidate_page, target, title, permitted,
+                    on_failure, deadline=deadline)
             except PermissionError:
                 raise
-            except WebStopped:
+            except WebStopped as error:
+                # A stop on one candidate (human check, 429) ends
+                # further knocking, but pages already read stay
+                # read: discarding them turned a partial success
+                # into a bare failure.  With nothing read, the stop
+                # itself is the result, as before.
+                stop = str(error)
+                if results:
+                    break
                 raise
             except Exception as error:  # navigation/render failure
                 if on_failure is not None:
                     on_failure(urlsplit(target).hostname,
-                               failure_reason(error)
-                               if isinstance(error, ValueError)
-                               else "web_browser_render_failed")
+                               candidate_failure(error))
                 continue
+            finally:
+                if candidate_page is not page:
+                    try:
+                        await candidate_page.close()
+                    except Exception:
+                        pass
             if row:
                 results.append(row)
         return results

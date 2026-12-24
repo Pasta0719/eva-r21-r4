@@ -175,6 +175,13 @@ _FETCH_FAILURE_REASONS = {
     "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
     "web_browser_start_failed": "ページを読むためのブラウザを起動できませんでした",
     "web_browser_render_failed": "候補のページを表示して読めませんでした",
+    "web_candidate_timeout": "候補のページの表示が時間切れになりました",
+    "web_candidate_dns_failed": "候補のサイトの接続先が見つかりませんでした",
+    "web_candidate_tls_failed": "候補のサイトとの安全な接続を作れませんでした",
+    "web_candidate_connection_failed": "候補のサイトに接続できませんでした",
+    "web_candidate_navigation_failed": "候補のページの移動が終わらず読めませんでした",
+    "web_page_not_found": "候補のページが見つかりませんでした",
+    "web_site_error": "候補のサイト側でエラーが起きていました",
     "web_encoding_refused": "候補のページの圧縮形式を読めませんでした",
     "DecodingError": "候補のページの圧縮形式を読めませんでした",
     "web_charset_unsupported": "候補のページの文字コードを読めませんでした",
@@ -1616,6 +1623,13 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures):
     that were actually retrieved are named, without asserting
     anything the material does not say, and the recorded fetch
     failures travel with the reply.
+
+    Read and unread stay separate: only pages whose body was read
+    are named and cited.  Candidates that would not read are
+    reported as unread, with their reason, and never appear as
+    sources -- the old wording listed read titles and then a
+    parenthetical "could not display the candidate page", which
+    read as if the cited pages themselves were unread.
     """
     chosen = list(excerpts.values())[:3]
     if not chosen:
@@ -1627,15 +1641,16 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures):
         parts.append(f"「{title}」")
         sources.append({"url": row["url"], "title": row["title"],
                         "source_name": urlsplit(row["url"]).hostname or "",
-                        "retrieved_at": now(), "excerpt": title})
+                        "retrieved_at": now(),
+                        "excerpt": str(row.get("text") or title)[:4600]})
     provenance["dialogue_web_sources"] = sources
     answer = (f"調べましたが、{reason}。"
-              "取得できた資料は" + "、".join(parts) + "です。")
+              "本文まで読めた資料は" + "、".join(parts) + "です。")
     reasons = _failure_reason_texts(candidate_failures)
     if reasons:
-        answer += "（" + "、".join(reasons[:3]) + "）"
+        answer += ("ほかの候補は読めませんでした（"
+                   + "、".join(reasons[:3]) + "）。")
     return answer, "public_lookup_sources"
-
 
 async def _web(app, question, terms, turn, trace, allowed, provenance,
                explicit=True, current=False):

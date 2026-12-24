@@ -449,3 +449,199 @@ def test_edge_no_results_names_the_edge_route():
         candidate_pages(search_markup="<html><title>検索</title></html>"))
     assert results == []
     assert ("www.bing.com", "web_edge_no_results") in failures
+
+
+def _pages_with(extra_links, extra_pages):
+    markup = BING_RESULTS.replace(
+        "</ol>", extra_links + "</ol>")
+    pages = candidate_pages(search_markup=markup)
+    pages.update(extra_pages)
+    return pages
+
+
+def test_http_official_candidate_is_read():
+    # Municipal/library official pages are often HTTP-only; the
+    # HTTPS-only rule silently removed them from the candidates.
+    pages = _pages_with(
+        '<li class="b_algo"><h2>'
+        '<a href="http://www.city-lib.example.jp/guide">市立図書館</a>'
+        "</h2></li>",
+        {"http://www.city-lib.example.jp/guide": (
+            200, "http://www.city-lib.example.jp/guide",
+            "<html><title>市立図書館</title></html>",
+            "市立図書館 開館時間", BODY)})
+    results, _failures, _page, _context, _profiles = run_search(pages)
+    assert "http://www.city-lib.example.jp/guide" in [
+        row[0] for row in results]
+    assert edge.candidate_url("http://127.0.0.1/admin") is None
+    assert edge.candidate_url("https://user@example.jp/") is None
+
+
+def test_candidate_timeout_is_named_and_next_candidate_reads():
+    pages = candidate_pages()
+
+    class FlakyPage(FakePage):
+        async def goto(self, url, **kwargs):
+            if "lib.example.jp" in url:
+                raise TimeoutError("page.goto: Timeout 10000ms exceeded")
+            return await super().goto(url, **kwargs)
+
+    page = FlakyPage(pages)
+    context = FakeContext(page)
+
+    async def factory(profile_dir):
+        return context
+
+    failures = []
+    results = asyncio.run(edge.search(
+        "練馬区 図書館 開館時間", lambda: True,
+        profile_dir="/scratch/eva-edge-profile",
+        on_failure=lambda host, code: failures.append((host, code)),
+        gate=edge.EdgeSearchGate(min_interval=0),
+        context_factory=factory))
+    assert ("www.lib.example.jp", "web_candidate_timeout") in failures
+    assert results  # one slow candidate does not end the search
+
+
+@pytest.mark.parametrize("status,code", [
+    (404, "web_page_not_found"),
+    (503, "web_site_error"),
+    (403, "web_access_restricted"),
+])
+def test_candidate_http_status_is_named(status, code):
+    pages = candidate_pages()
+    url = "https://www.lib.example.jp/hours"
+    _s, final, markup, title, excerpt = pages[url]
+    pages[url] = (status, final, markup, title, excerpt)
+    results, failures, _page, _context, _profiles = run_search(pages)
+    assert ("www.lib.example.jp", code) in failures
+    assert url not in [row[0] for row in results]
+    assert results
+
+
+def test_candidate_challenge_keeps_pages_already_read():
+    pages = candidate_pages()
+    url = "https://museum.example.org/visit"
+    _s, final, _m, title, excerpt = pages[url]
+    pages[url] = (200, final,
+                  "<html><title>人間確認</title>captcha</html>",
+                  title, excerpt)
+    results, failures, _page, _context, _profiles = run_search(pages)
+    # The library page read before the challenge stays read; the
+    # search stops knocking instead of discarding it.
+    assert [row[0] for row in results] == [
+        "https://www.lib.example.jp/hours"]
+    assert ("museum.example.org", "web_search_challenge") in failures
+
+
+def test_same_host_extra_page_is_tried_when_first_fails():
+    pages = candidate_pages()
+    url = "https://www.lib.example.jp/hours"
+    _s, final, markup, title, excerpt = pages[url]
+    pages[url] = (404, final, markup, title, excerpt)
+    pages["https://www.lib.example.jp/other"] = (
+        200, "https://www.lib.example.jp/other",
+        "<html><title>別ページ</title></html>",
+        "練馬区立図書館 別ページ", BODY)
+    results, _failures, _page, _context, _profiles = run_search(pages)
+    assert "https://www.lib.example.jp/other" in [
+        row[0] for row in results]
+
+
+def test_candidate_reads_even_when_markup_snapshot_fails():
+    pages = candidate_pages()
+
+    class NoContentPage(FakePage):
+        async def content(self):
+            if "bing.com" in self.url:
+                return await super().content()
+            raise RuntimeError("page is navigating")
+
+    page = NoContentPage(pages)
+    context = FakeContext(page)
+
+    async def factory(profile_dir):
+        return context
+
+    results = asyncio.run(edge.search(
+        "練馬区 図書館 開館時間", lambda: True,
+        profile_dir="/scratch/eva-edge-profile",
+        gate=edge.EdgeSearchGate(min_interval=0),
+        context_factory=factory))
+    assert results
+
+
+def test_frame_text_is_read_when_main_body_is_short():
+    pages = candidate_pages()
+    for url in list(pages):
+        if "bing.com" in url:
+            continue
+        status, final, markup, title, _excerpt = pages[url]
+        pages[url] = (status, final, markup, title, "短い")
+
+    class Frame:
+        async def evaluate(self, _script):
+            return BODY
+
+    class FramedPage(FakePage):
+        @property
+        def frames(self):
+            return [self.main_frame, Frame()]
+
+        main_frame = object()
+
+    page = FramedPage(pages)
+    context = FakeContext(page)
+
+    async def factory(profile_dir):
+        return context
+
+    results = asyncio.run(edge.search(
+        "練馬区 図書館 開館時間", lambda: True,
+        profile_dir="/scratch/eva-edge-profile",
+        gate=edge.EdgeSearchGate(min_interval=0),
+        context_factory=factory))
+    assert results and "午前9時" in results[0][2]
+
+
+@pytest.mark.parametrize("error,code", [
+    (TimeoutError("Timeout 10000ms exceeded"), "web_candidate_timeout"),
+    (RuntimeError("net::ERR_NAME_NOT_RESOLVED"), "web_candidate_dns_failed"),
+    (RuntimeError("net::ERR_CERT_AUTHORITY_INVALID"),
+     "web_candidate_tls_failed"),
+    (RuntimeError("net::ERR_CONNECTION_REFUSED"),
+     "web_candidate_connection_failed"),
+    (RuntimeError("Download is starting"), "web_media_refused"),
+    (RuntimeError("Execution context was destroyed"),
+     "web_candidate_navigation_failed"),
+    (RuntimeError("something else"), "web_browser_render_failed"),
+])
+def test_candidate_failure_classification(error, code):
+    assert edge.candidate_failure(error) == code
+    message = lookup._fetch_failure_message([("example.jp", code)])
+    assert "候補のページを取得できませんでした" not in message
+
+
+def test_source_fallback_separates_read_from_unread():
+    excerpts = {1: {"title": "広島市立図書館", "text": BODY,
+                    "url": "https://www.library.example.jp/"}}
+    provenance = {}
+    answer, route = lookup._source_fallback(
+        excerpts, provenance, "資料に答えの根拠が見つかりませんでした",
+        [("www.town.example.jp", "web_candidate_timeout")])
+    assert route == "public_lookup_sources"
+    assert "本文まで読めた資料は「広島市立図書館」です" in answer
+    assert "ほかの候補は読めませんでした" in answer
+    assert "時間切れ" in answer
+    # Only the read page is cited; the unread candidate is not.
+    sources = provenance["dialogue_web_sources"]
+    assert [row["url"] for row in sources] == [
+        "https://www.library.example.jp/"]
+    assert sources[0]["excerpt"] == BODY
+
+
+def test_extraction_script_uses_textcontent_and_richest_root():
+    # A detached clone may have no innerText; a tiny <main> must
+    # not hide the body.  The script is the contract here.
+    assert "textContent" in edge._EXTRACT_SCRIPT
+    assert "document.body" in edge._EXTRACT_SCRIPT
