@@ -732,3 +732,84 @@ def test_source_fallback_quotes_the_passage_touching_the_terms():
         "練馬区 図書館 開館時間")
     assert "該当箇所は「練馬区立図書館の開館時間は" in answer
     assert "美術の森緑地" not in answer.split("該当箇所は")[1]
+
+
+def test_source_fallback_quote_reaches_terms_after_long_guidance():
+    # 480 chars of guidance before the hours: the 220-char quote
+    # must contain the search/attribute words, not guidance only.
+    guidance = "ご利用にあたってのご案内と注意事項です。" * 24
+    assert len(guidance) >= 480
+    text = guidance + "練馬区立図書館の開館時間は午前9時から午後8時までです。"
+    excerpts = {1: {"title": "利用案内", "text": text,
+                    "url": "https://www.lib.example.jp/hours"}}
+    answer, _route = lookup._source_fallback(
+        excerpts, {}, "資料に答えの根拠が見つかりませんでした", [],
+        "練馬区 図書館 開館時間")
+    quoted = answer.split("該当箇所は「")[1].split("」")[0]
+    assert "開館時間" in quoted and "午前9時" in quoted
+    assert "注意事項" not in quoted
+
+
+def test_relevance_single_term_and_no_term_are_not_unconditional():
+    museum = ("https://ja.wikipedia.org/wiki/nerima-museum",
+              "練馬区立美術館",
+              "練馬区立美術館は美術館である。近くの図書館と連携する。"
+              "開館時間は午前10時から。")
+    library = ("https://www.lib.example.jp/hours", "利用案内",
+               "練馬区の図書館です。練馬区立図書館の開館時間は"
+               "午前9時から午後8時までです。図書館の休館日は月曜日です。")
+    # One distinctive term, mentioned once in passing: dropped.
+    # The official-looking body （練馬区2回・図書館3回・開館時間）: kept.
+    kept = lookup._relevant_pages([museum, library],
+                                  "練馬区 図書館 開館時間")
+    assert [title for _u, title, _b in kept] == ["利用案内"]
+    kept = lookup._relevant_pages([museum, library], "図書館 開館時間")
+    assert [title for _u, title, _b in kept] == ["利用案内"]
+    # No distinctive term: not an unconditional pass.  The asked
+    # attribute must be on the page; a broad headline request
+    # still keeps its pages by construction.
+    unrelated = ("https://example.org/x", "関係ない頁",
+                 "まったく関係のない本文です。" * 3)
+    assert lookup._relevant_pages([unrelated], "開館時間") == []
+    assert lookup._relevant_pages([library], "開館時間") == [library]
+    assert lookup._relevant_pages([unrelated], "") == []
+    assert lookup._relevant_pages(
+        [unrelated], "ニュース 見出し 2026年12月24日") == [unrelated]
+
+
+def test_candidate_wall_pages_stop_instead_of_becoming_sources():
+    # Cloudflare-style check screen as a candidate page.
+    assert edge.stop_reason(
+        "https://www.lib.example.jp/hours",
+        "<title>Just a moment...</title>"
+        "Please complete the security check. captcha",
+        has_results=True, candidate=True) == "web_search_challenge"
+    # Member page with a password field as a candidate page.
+    assert edge.stop_reason(
+        "https://www.lib.example.jp/member",
+        "<title>会員ページ</title><input type='password'>",
+        has_results=True, candidate=True) == "web_login_required"
+    # A candidate page *about* CAPTCHAs stays readable, and a
+    # public page with a header sign-in form is not a wall.
+    assert edge.stop_reason(
+        "https://example.jp/guide",
+        "<title>captcha とは</title>captcha の仕組みを説明します。",
+        has_results=True, candidate=True) is None
+    assert edge.stop_reason(
+        "https://shop.example.jp/item",
+        "<title>商品ページ</title><input type='password'>",
+        has_results=True, candidate=True) is None
+
+
+def test_http_source_is_shown_in_gui_not_dropped():
+    paragraph, link = edge.source_paragraph_html({
+        "url": "http://www.lib.example.jp/hours",
+        "title": "利用案内", "source_name": "www.lib.example.jp"})
+    assert link == "http://www.lib.example.jp/hours"
+    assert 'href="http://www.lib.example.jp/hours"' in paragraph
+    assert "出典" in paragraph
+    # A URL that cannot be linked still shows title and host.
+    paragraph, link = edge.source_paragraph_html({
+        "url": "http://127.0.0.1/private", "title": "利用案内"})
+    assert link is None
+    assert "利用案内" in paragraph and "127.0.0.1" in paragraph

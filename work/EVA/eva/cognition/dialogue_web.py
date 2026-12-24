@@ -1841,11 +1841,15 @@ _GENERIC_TERMS = {
 def _relevant_pages(pages, terms):
     """Pages that actually mention the distinctive search terms.
 
-    With no distinctive term (a broad headline request) every page
-    is relevant by construction.  Otherwise a page must name a
-    distinctive term in its title, or at least two of them (one when
-    there is only one) in its body.  Kana folding applies, so a
-    reading variant still counts as a mention.
+    No distinctive term is not an unconditional pass: a broad
+    headline request (ニュース 見出し) keeps its feed pages by
+    construction, but any other attribute-only query (開館時間,
+    株価) still requires the asked attribute on the page, and an
+    empty query keeps nothing.  One distinctive term must be named
+    in the title or return across the body -- a single passing
+    mention (the museum body naming a nearby 図書館 once) is not
+    aboutness.  Kana folding applies, so a reading variant still
+    counts as a mention.
     """
     distinctive = []
     attributes = []
@@ -1861,11 +1865,13 @@ def _relevant_pages(pages, terms):
         # bodies that merely contain the phrase stayed (2026-12-24
         # 13:13, real machine).
         for part in word.split("の"):
-            if len(part) >= 2 and part not in distinctive \
-                    and part not in _GENERIC_TERMS:
+            if len(part) < 2:
+                continue
+            if part in _GENERIC_TERMS:
+                if part not in attributes:
+                    attributes.append(part)
+            elif part not in distinctive:
                 distinctive.append(part)
-    if not distinctive:
-        return pages
 
     def fold(text):
         # Full/half width, case, kana reading and spacing/hyphen
@@ -1875,6 +1881,22 @@ def _relevant_pages(pages, terms):
         folded = normalize_kana(
             unicodedata.normalize("NFKC", str(text)).casefold())
         return re.sub(r"[\s\-・_]+", "", folded)
+
+    if not distinctive:
+        # Only a broad headline request passes by construction:
+        # its pages are the headlines themselves and need not
+        # contain the word ニュース.  Any other attribute-only
+        # query must still find its attribute on the page, and a
+        # query with no usable term at all keeps nothing --
+        # otherwise every fetched page became a "source".
+        if attributes and set(attributes) <= {
+                "ニュース", "見出し", "最新", "情報"}:
+            return pages
+        if not attributes:
+            return []
+        return [(url, title, body) for url, title, body in pages
+                if any(fold(word) in fold(title) + fold(body)
+                       for word in attributes)]
 
     kept = []
     for url, title, body in pages:
@@ -1892,7 +1914,11 @@ def _relevant_pages(pages, terms):
                       if in_title(word) or fold(word) in folded_url]
         body_hits = [word for word in distinctive if in_body(word)]
         if len(distinctive) == 1:
-            if title_hits or body_hits:
+            # One distinctive term: the title naming it, or the
+            # body returning to it, is aboutness.  A single passing
+            # mention kept 練馬区立美術館 for 図書館 開館時間.
+            if title_hits or folded_body.count(
+                    fold(distinctive[0])) >= 2:
                 kept.append((url, title, body))
             continue
         # Several core terms: the page must be about the first of
@@ -1900,8 +1926,6 @@ def _relevant_pages(pages, terms):
         # (東京都立図書館 / 杉並区立図書館 bodies do).  Naming it in
         # the title or host, or returning to it across the body
         # together with the asked attribute, is aboutness.
-        first = distinctive[0]
-        first_count = folded_body.count(fold(first))
         attribute_hit = any(
             fold(word) in folded_title + folded_body
             for word in attributes)
@@ -1911,12 +1935,23 @@ def _relevant_pages(pages, terms):
         # quoted as the relevant passage (2026-12-24 16:39).  The
         # title must name every distinctive term, or the body must
         # be about all of them with the asked attribute present.
+        # The body path must not demand three mentions of every
+        # term from a page whose title names none of them: an
+        # official 利用案内 page whose body names 練馬区 twice and
+        # 図書館 three times, with the asked attribute present, is
+        # the page being asked for, and requiring >=3 of each
+        # dropped it.  A title naming only some terms is a
+        # different specific page （東京都立図書館, 練馬区立美術館)
+        # whose body mentions the rest in passing, so that shape
+        # keeps the stricter >=3.  With no attribute asked, the
+        # same repeated-mention body is enough on its own.
+        threshold = 2 if not title_hits else 3
         if set(title_hits) == set(distinctive) \
                 or (len(title_hits) >= 2
                     and len(body_hits) == len(distinctive)) \
                 or (len(body_hits) == len(distinctive)
-                    and first_count >= 3 and attribute_hit
-                    and all(folded_body.count(fold(word)) >= 3
+                    and (attribute_hit or not attributes)
+                    and all(folded_body.count(fold(word)) >= threshold
                             for word in distinctive)):
             kept.append((url, title, body))
     return kept
@@ -1949,8 +1984,14 @@ def _passage(body, terms):
     with the sentence starts on the same relevance score.
     """
     folded_terms = unicodedata.normalize("NFKC", terms).casefold()
-    tokens = set(re.findall(
-        r"[a-z0-9]{2,}|[一-龯々ぁ-んァ-ヶー]{2,}", folded_terms))
+    # A の-compound never appears verbatim on the official page
+    # (練馬区の図書館 vs 練馬区立図書館): judge its parts, as
+    # _relevant_pages does, or no window is anchored on the topic.
+    tokens = set()
+    for token in re.findall(
+            r"[a-z0-9]{2,}|[一-龯々ぁ-んァ-ヶー]{2,}", folded_terms):
+        tokens.update(part for part in token.split("の")
+                      if len(part) >= 2)
     folded_body = unicodedata.normalize("NFKC", body).casefold()
     starts = {0}
     starts.update(match.end()
@@ -2172,7 +2213,12 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures,
     # source's opening was quoted even when it was a museum
     # description with nothing about opening hours.  With no term
     # match anywhere, quote nothing rather than unrelated text.
-    words = [word for word in terms.split() if len(word) >= 2]
+    words = []
+    for word in terms.split():
+        # の-compounds are judged by their parts, as in relevance.
+        for part in word.split("の"):
+            if len(part) >= 2 and part not in words:
+                words.append(part)
 
     def term_score(row):
         text = str(row.get("text") or "")
@@ -2182,8 +2228,42 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures,
                 sum(word in title for word in words))
 
     best = max(chosen, key=term_score) if words else chosen[0]
-    snippet = " ".join(str(best.get("text") or "").split())[:220] \
-        if not words or term_score(best)[0] else ""
+    text = " ".join(str(best.get("text") or "").split())
+    if not words:
+        snippet = text[:220]
+    elif not term_score(best)[0]:
+        snippet = ""
+    else:
+        # Quote a window that contains the asked terms, not the
+        # page opening: 480 chars of guidance before the opening
+        # hours made the 220-char quote guidance only, with none
+        # of the search or attribute words in it.  Windows anchored
+        # on each occurrence compete; containing an attribute word
+        # (開館時間) and more distinct terms wins.
+        attributes = [word for word in words if word in _GENERIC_TERMS]
+        starts = {0}
+        for word in words:
+            at = text.find(word)
+            while at >= 0 and len(starts) <= 400:
+                # Start at the sentence containing the term when
+                # it is near, so the quote is that sentence rather
+                # than the tail of the preceding guidance.
+                sentence = text.rfind("。", 0, at) + 1
+                starts.add(sentence if at - sentence <= 80
+                           else max(0, at - 40))
+                at = text.find(word, at + 1)
+
+        def window_score(start):
+            window = text[start:start + 220]
+            return (any(word in window for word in attributes),
+                    sum(word in window for word in words),
+                    sum(window.count(word) for word in words),
+                    -start)
+
+        snippet = text[max(starts, key=window_score):][:220] \
+            if starts else ""
+        if words and not any(word in snippet for word in words):
+            snippet = ""
     if len(snippet) >= 25:
         answer += f"該当箇所は「{snippet}」です。"
     reasons = _failure_reason_texts(candidate_failures)
