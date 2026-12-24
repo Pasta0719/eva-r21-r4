@@ -290,3 +290,105 @@ def test_respond_answers_misheard_fx_turns_end_to_end(monkeypatch):
             assert route == "public_lookup_fx_rate"
 
     asyncio.run(run())
+
+
+def test_investigate_instruction_is_not_a_goals_question():
+    # 2026-12-24 14:44 real machine: 「現時点のドル円相場を調べて
+    # 教えて」 was classified as a question about EVA's goals
+    # （調べて + 現在）, the self scope vetoed the investigation route,
+    # and the dialogue model refused from its own records.
+    from eva.cognition.self_model import requested
+    for query in ("現時点のドル円相場を調べて教えて。",
+                  "今日のニュースを調べて教えて",
+                  "練馬区の図書館の開館時間を調べて教えて"):
+        assert "goals" not in requested(query)[0], query
+    # Questions actually about EVA keep the goals facet.
+    for query in ("あなたの目的を教えて", "今何を調べているの？",
+                  "何を調べてるの", "あなたの関心を教えて"):
+        assert "goals" in requested(query)[0], query
+
+
+def test_respond_clear_fx_request_outranks_inferred_self_scope(monkeypatch):
+    """The clear request, through respond(), with a self scope present.
+
+    The daily reference rate is from an earlier day and the owner
+    asked for the value now, so EVA also checks a public page itself
+    instead of telling the owner to check a finance site.
+    """
+    async def run():
+        async def fake_rate(base, quote, permitted, **_kwargs):
+            return {"base": base, "quote": quote, "rate": 161.76,
+                    "date": date(2020, 1, 1),
+                    "source_name": "Frankfurter（ECBの基準レート）",
+                    "url": "https://api.frankfurter.dev/", "daily": True}
+
+        checked = {}
+
+        async def fake_web(app, question, terms, turn, trace, allowed,
+                           provenance, explicit=True, current=False):
+            checked["terms"] = terms
+            provenance["dialogue_web_sources"] = [{
+                "url": "https://example.org/fx", "title": "ドル円 現在値",
+                "source_name": "example.org",
+                "published_at": "2026-12-24", "excerpt": "161.90円"}]
+            return "14時40分時点で1ドル161.90円です。", "model"
+
+        monkeypatch.setattr(lookup.fx_rate, "rate", fake_rate)
+        monkeypatch.setattr(lookup, "_web", fake_web)
+
+        class Store:
+            def get(self, *args, **kwargs):
+                if args[:2] == ("permissions", "web"):
+                    return {"enabled": True}
+                return {}
+
+            def put(self, *args, **kwargs):
+                pass
+
+            def rows(self, *args, **kwargs):
+                return []
+
+        class Daily:
+            web_frontend = "https://html.duckduckgo.com/html/"
+            protected_training = None
+
+        class App:
+            daily = Daily()
+            closed = False
+            store = Store()
+
+        class Trace:
+            def stage(self, *args, **kwargs):
+                pass
+
+        class Bundle:
+            scopes = {"self"}
+            issues = []
+            public_research_status = None
+            query = "現時点のドル円相場を調べて教えて。"
+            rows = [{"provider": "self", "text": "目的の記録"}]
+            provenance = {}
+
+        bundle = Bundle()
+        answer, route = await lookup.respond(App(), bundle, "turn", Trace())
+        assert route == "public_lookup_fx_rate"
+        assert "1ドルは161.76円" in answer
+        assert "2020年1月1日公表" in answer
+        assert "公開ページでも現在値を確認しました" in answer
+        assert "161.90円" in answer
+        assert "確認してください" not in answer
+        assert checked["terms"] == "ドル円 為替 リアルタイム"
+        urls = [row["url"] for row in
+                bundle.provenance["dialogue_web_sources"]]
+        assert "https://api.frankfurter.dev/" in urls
+        assert "https://example.org/fx" in urls
+
+        # A question about EVA itself stays with the evidence route.
+        class SelfBundle(Bundle):
+            query = "あなたの目的を調べて教えて"
+            provenance = {}
+
+        assert await lookup.respond(
+            App(), SelfBundle(), "turn", Trace()) is None
+
+    asyncio.run(run())

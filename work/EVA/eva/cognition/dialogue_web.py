@@ -2079,12 +2079,57 @@ async def _fx_answer(app, question, turn, trace, allowed, provenance):
     return answer, "public_lookup_fx_rate"
 
 
+async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
+                            provenance):
+    """Check a public finance page for the current rate, EVA-side.
+
+    The reference rate is daily; when the owner asks for the value
+    now （現時点 / 現在値 / リアルタイム) and the published rate is
+    from an earlier day, EVA goes and looks at a public page itself
+    instead of telling the owner to check a finance site.  The page
+    body is read and grounded like any other lookup (never a search
+    snippet alone, never a login page), and its source and stated
+    time travel with the answer through provenance.  A failed check
+    is reported with its reason, not handed back to the owner.
+    """
+    if not re.search(r"現時点|現在値|リアルタイム|今この瞬間|いまこの瞬間",
+                     query):
+        return fx_answer
+    published = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日公表", fx_answer)
+    if published:
+        from datetime import date as _date
+        day = _date(int(published[1]), int(published[2]),
+                    int(published[3]))
+        if day >= datetime.now(JST).date():
+            return fx_answer
+    pair = fx_rate.currency_pair(query)
+    label = pair[2] if pair else "ドル円相場"
+    name = label.removesuffix("相場")
+    scratch_provenance = {}
+    checked = await _web(
+        app, f"{label}の現在値と、ページに書かれた時刻を教えて",
+        f"{name} 為替 リアルタイム", turn, trace, allowed,
+        scratch_provenance, explicit=True, current=False)
+    if checked is not None and checked[1] != "public_lookup_unavailable":
+        sources = scratch_provenance.get("dialogue_web_sources") or []
+        if sources:
+            provenance["dialogue_web_sources"] = [
+                *(provenance.get("dialogue_web_sources") or []), *sources]
+        return (fx_answer + "公開ページでも現在値を確認しました。"
+                + checked[0])
+    reason = checked[0] if checked else "確認できませんでした。"
+    return (fx_answer + "公開ページの現在値も確認に行きましたが、"
+            "今回は根拠のある値を取れませんでした。" + reason)
+
+
 async def _investigate(app, query, turn, trace, allowed, provenance,
                        note, has_saved_public):
     """FX, then search terms, then the Web lookup, for one reading."""
     fx = await _fx_answer(app, query, turn, trace, allowed, provenance)
     if fx is not None:
-        return note + fx[0], fx[1]
+        answer = await _fx_current_value(
+            app, query, fx[0], turn, trace, allowed, provenance)
+        return note + answer, fx[1]
     terms = search_terms(query)
     referential = bool(re.search(r"それ|その|あれ|あの|そこ|あそこ|同じ", query))
     if referential:
@@ -2139,11 +2184,38 @@ async def respond(app, bundle, turn, trace):
     from .respond import _RECENT_RESEARCH_QUESTION
     if app.daily is None or app.daily.web_frontend is None:
         return None
-    if bundle.scopes or bundle.issues or bundle.public_research_status or _RECENT_RESEARCH_QUESTION.search(bundle.query):
+    # An affirmed confirmation re-routes the original question through
+    # investigation; it never starts another round of confirmation.
+    query = _clarified_question(app, turn, bundle.query) or bundle.query
+    # An explicit request to investigate an external topic outranks an
+    # inferred self facet.  「現時点のドル円相場を調べて教えて」 was
+    # classified as a question about EVA's goals （調べて + 現在）, the
+    # self scope vetoed this route, and the dialogue model refused
+    # from its own records instead of fetching the rate (2026-12-24).
+    # A question actually about EVA (its goals, what it is looking
+    # into, its recent research) keeps the evidence route.
+    external_request = bool(
+        current_info_request(query)
+        or (re.search(r"調べて|検索して|調べてください|検索してください",
+                      query)
+            and search_terms(query)))
+    about_self = bool(
+        _RECENT_RESEARCH_QUESTION.search(query)
+        or re.search(r"(?:あなた|EVA|エヴァ|自分|君)(?:は|の|が|、).{0,20}"
+                     r"(?:目的|目標|関心|調べ(?:て(?:い|お)る|てる)|取り組)",
+                     query, re.I)
+        or re.search(r"(?:何|どんなこと)を調べ(?:て(?:い|お)る|てる)",
+                     query))
+    self_only = set(bundle.scopes) <= {"self"} and not bundle.issues
+    if (bundle.scopes or bundle.issues or bundle.public_research_status
+            or _RECENT_RESEARCH_QUESTION.search(bundle.query)) \
+            and not (external_request and self_only and not about_self
+                     and not bundle.public_research_status):
         return None
     if any(row.get("provider") in {"code","behavior","document","self","runtime",
                                     "activity","scope","experience"}
-           for row in bundle.rows):
+           for row in bundle.rows) \
+            and not (external_request and self_only and not about_self):
         # Scoped evidence was already acquired for this turn; the
         # evidence route answers it.  Saved public material ("research")
         # is different: it has a retrieval date and goes stale, so it
@@ -2154,9 +2226,6 @@ async def respond(app, bundle, turn, trace):
     has_saved_public = any(row.get("provider") == "research"
                            for row in bundle.rows)
     allowed = lambda: permitted(app)
-    # An affirmed confirmation re-routes the original question through
-    # investigation; it never starts another round of confirmation.
-    query = _clarified_question(app, turn, bundle.query) or bundle.query
     # A misheard current-information phrase is read as the phrase it
     # sounds like and investigated under that reading, named in the
     # reply; it is never handed back as a confirmation question.  The
