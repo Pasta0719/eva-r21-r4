@@ -18,31 +18,30 @@ param(
     [string]$LlamaServer = "",
     [int]$Context = 32768,
     [int]$Port = 18082,
-    [switch]$Background
+    [switch]$Background,
+    [switch]$NoInstall
 )
+. (Join-Path $PSScriptRoot "LlamaServer.ps1")
 $ErrorActionPreference = "Stop"
 $model = Join-Path $ModelDir "Muse-Glimmer-1.5-30B-IQ3_S.gguf"
 if (-not (Test-Path -LiteralPath $model)) {
     throw "Model file missing: $model. Run .\Setup-Glimmer.ps1 first."
 }
 if (-not $LlamaServer) {
-    $found = Get-Command llama-server.exe -ErrorAction SilentlyContinue
-    if ($found) { $LlamaServer = $found.Source }
+    $LlamaServer = Find-LlamaServer -ModelDir $ModelDir -RepoRoot $PSScriptRoot
 }
-if (-not $LlamaServer) {
-    foreach ($candidate in @("C:\llama.cpp\llama-server.exe",
-            (Join-Path $PSScriptRoot "llama.cpp\llama-server.exe"),
-            (Join-Path $ModelDir "llama-server.exe"))) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            $LlamaServer = $candidate
-            break
-        }
-    }
+if (-not $LlamaServer -and -not $NoInstall) {
+    # First run on a machine without llama.cpp: fetch the official
+    # Windows CUDA build instead of stopping with instructions.
+    $LlamaServer = Install-LlamaServer -ModelDir $ModelDir -RepoRoot $PSScriptRoot
 }
 if (-not $LlamaServer -or -not (Test-Path -LiteralPath $LlamaServer)) {
-    throw ("llama-server.exe not found. Get a recent CUDA build from " +
-        "https://github.com/ggml-org/llama.cpp/releases (needs Muse Glimmer 1.5 " +
-        "support, Dec 2026 or later), unzip it, and pass -LlamaServer <path>.")
+    throw ("llama-server.exeが見つかりません。自動入手を止めている場合は" +
+        "-NoInstallを外して再実行するか、" +
+        "https://github.com/ggml-org/llama.cpp/releases からWindows x64 " +
+        "(CUDA 12) とCUDA 12.4 DLLsを入手して展開し、" +
+        "-LlamaServer <path> で場所を指定してください" +
+        "（Muse Glimmer 1.5対応はb10353以降）。")
 }
 try {
     $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/models" -TimeoutSec 3

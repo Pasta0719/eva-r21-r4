@@ -243,3 +243,24 @@ def test_glimmer_scripts_and_docs():
     assert example["mode"] == "B"
     assert example["endpoints"]["glimmer"].endswith(":18082/v1")
     assert example["contexts"] == [8192, 32768]
+
+def test_llama_server_auto_install():
+    helper = (ROOT / "LlamaServer.ps1").read_text(encoding="utf-8")
+    # Official release assets, verified 2026-12-24 (b13679), with the
+    # Glimmer support floor from Meta's docs (b10353).
+    assert "ggml-org/llama.cpp/releases" in helper
+    assert "bin-win-cuda-12.4-x64.zip" in helper
+    assert "cudart-llama-bin-win-cuda-12.4-x64.zip" in helper
+    assert "10353" in helper and "b13679" in helper
+    assert "Expand-Archive" in helper
+    # An existing server is preferred; installation is only a fallback.
+    assert "Find-LlamaServer" in helper and "Install-LlamaServer" in helper
+    setup = (ROOT / "Setup-Glimmer.ps1").read_text(encoding="utf-8")
+    assert "Install-LlamaServer" in setup and "SkipServerDownload" in setup
+    start = (ROOT / "Start-Glimmer.ps1").read_text(encoding="utf-8")
+    assert "Install-LlamaServer" in start and "NoInstall" in start
+    # Waiting displays name Glimmer, not a generic model server.
+    daily = (ROOT / "work/EVA/Start-Daily.ps1").read_text(encoding="utf-8")
+    assert "Glimmer（llama-server）" in daily
+    start_eva = (ROOT / "Start-EVA.ps1").read_text(encoding="utf-8")
+    assert "Glimmer（llama-server、127.0.0.1:18082）の起動を待っています" in start_eva

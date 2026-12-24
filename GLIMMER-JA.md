@@ -35,11 +35,14 @@ Qwenという分担（mode C）は、両サーバーを立てると部分オフ�
   `http://127.0.0.1:8000/v1`、Glimmerは
   `http://127.0.0.1:18082/v1`、文脈長はQwen 8192 / Glimmer 32768）。
 
-llama-server本体は別途必要です。llama.cppのリリース
-（https://github.com/ggml-org/llama.cpp/releases）からCUDA版を
-入手して `C:\llama.cpp\llama-server.exe` に置くか、PATHへ入れて
-ください。Muse Glimmer 1.5対応は2026年12月以降のビルドが
-必要です（実機未確認）。
+llama-server本体も自動で入手します。既にある場合はそれを使い、
+無い場合は公式llama.cppリリース（ggml-org/llama.cpp）の
+Windows x64 CUDA 12.4版とCUDA DLLの2つを
+`C:\EVA-Models\llama.cpp` へ展開します。Muse Glimmer 1.5対応は
+b10353以降で、それより古い版は入れません。2026-12-24確認時点の
+最新はb13679でした。入手に失敗した場合は理由と手動手順を表示
+します。`Start-EVA.ps1` でも、llama-serverが無ければ同じ入手を
+行ってから起動します。
 
 ## 2. 普段の起動（1コマンド）
 

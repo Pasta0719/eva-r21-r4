@@ -93,18 +93,20 @@ if ($glimmerReady -and $mode -in @("B", "C")) {
                 if ($LlamaServer) { $startArgs.LlamaServer = $LlamaServer }
                 & (Join-Path $repoRoot "Start-Glimmer.ps1") @startArgs
                 $deadline = (Get-Date).AddSeconds(180)
+                Write-Output "Glimmer（llama-server、127.0.0.1:18082）の起動を待っています..."
                 while (-not (Test-ModelServed "http://127.0.0.1:18082/v1/models" "muse-glimmer-1.5-iq3s")) {
                     if ((Get-Date) -gt $deadline) {
-                        Write-Warning ("Glimmer server did not answer within 180s; " +
-                            "starting EVA anyway (Qwen fallback / auto-reconnect). " +
-                            "Check $ModelDir\glimmer-server.err.log.")
+                        Write-Warning ("Glimmer（llama-server）が180秒以内に応答しませんでした。" +
+                            "EVAは起動します（Qwenへの自動フォールバック／再接続）。" +
+                            "$ModelDir\glimmer-server.err.log を確認してください。")
                         break
                     }
                     Start-Sleep -Seconds 3
                 }
             } catch {
-                Write-Warning ("Could not start the Glimmer server ($($_.Exception.Message)); " +
-                    "starting EVA anyway (Qwen fallback / auto-reconnect).")
+                Write-Warning ("Glimmer（llama-server）を起動できませんでした: " +
+                    "$($_.Exception.Message) EVAは起動します" +
+                    "（Qwenへの自動フォールバック／再接続）。")
             }
         }
     }
