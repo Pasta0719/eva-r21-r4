@@ -150,9 +150,9 @@ def test_profile_cold_identity_and_shared_voice_and_public_experience(tmp_path, 
             voiced = Utterance(np.zeros(16000,dtype=np.float32),0,8000)
             monkeypatch.setattr(app.perception, "_microphone_utterance", lambda dev, cancel, on_event=None: voiced)
 
-            async def transcript(audio, *, conversation, segmented, speech_bounds, hint=""):
+            async def transcript(audio, *, conversation, segmented, speech_bounds, hint="", hotwords=""):
                 assert conversation and segmented and speech_bounds == (0.,.5)
-                assert isinstance(hint, str)
+                assert isinstance(hint, str) and isinstance(hotwords, str)
                 assert np.array_equal(audio,voiced.audio)
                 return "[0.1–1.4 秒] 川の濁りが気になります。"
 
