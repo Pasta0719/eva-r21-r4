@@ -185,6 +185,7 @@ class Daily:
         self.backup_failures = 0
         self.backup_error = None
         self.loop_errors = {}
+        self.selfcheck_state = None
         self._forecast_warmed = False
         if protected_training_inbox is not None and evaluation_inbox is not None:
             raise ValueError("評価用データ受領と学習用データ専用受領は併用できません。")
@@ -294,6 +295,7 @@ class Daily:
                 "backup_failures": getattr(self, "backup_failures", 0),
                 "backup_error": getattr(self, "backup_error", None),
                 "loop_errors": dict(getattr(self, "loop_errors", {})),
+                "selfcheck": getattr(self, "selfcheck_state", None),
                 "recovery_notice": (getattr(store, "recovery_notice", None)
                                     or store.get("operational", "recovery-notice")),
                 "voice_last": store.get("operational", "voice-last"),
@@ -491,6 +493,18 @@ class Daily:
         except Exception as exc:
             self._forecast_warmed = False
             self.loop_errors["forecast_warm"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    async def selfcheck(self, app):
+        """Ask the four real-machine questions once per start and
+        record the outcome in selfcheck.json (see eva.selfcheck).
+        A failure here is recorded, never fatal to the daily loop."""
+        from . import selfcheck
+        try:
+            await selfcheck.run_once(app)
+            self.loop_errors.pop("selfcheck", None)
+        except Exception as exc:
+            self.loop_errors["selfcheck"] = \
+                f"{type(exc).__name__}: {exc}"[:300]
 
     async def run(self, app):
         self.epoch = None
