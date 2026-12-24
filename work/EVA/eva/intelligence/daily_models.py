@@ -7,13 +7,19 @@ Two shapes are supported:
   (``--models-max 1``).  This is the original multi-model setup.
 * Separate-endpoint shape (``endpoints`` present): Qwen stays on its
   existing LAMQ server and Glimmer runs on its own llama-server, so
-  neither model has to be re-downloaded in the other format.  VRAM
-  still only holds one of them at a time on a 16 GB card, so the
-  owner swaps servers between sessions (mode A = Qwen session,
-  mode B = Glimmer session); mode C routes research/extract to
-  Glimmer and chat/think to Qwen for machines where both servers
-  can stay up (partial offload), and falls back to Qwen when the
-  Glimmer endpoint is not answering.
+  neither model has to be re-downloaded in the other format.  Both
+  models weigh about 11.7-11.8 GB, so on a 16 GB card they cannot
+  stay resident together (23.5 GB of weights alone); keeping both
+  servers up (mode C) forces partial offload and loses the speed
+  that made Glimmer attractive.  The efficient default is therefore
+  mode B, Glimmer alone for every task: measured on the same
+  RTX 5060 Ti 16 GB it generates faster (44.4 vs 38.9 tok/s), reads
+  long prompts about 4x faster (1815 vs 422 tok/s), and runs a
+  32768 context against Qwen's 8192.  Mode B still falls back to
+  Qwen automatically when the Glimmer endpoint is not answering
+  (e.g. the owner started LAMQ instead), so a swapped-out server
+  never stalls EVA.  Mode A = Qwen session, mode C = split routing
+  for machines where both servers can stay up.
 
 Without daily-models.json nothing changes: the legacy LAMQ Qwen
 route is used exactly as before, so a machine without Glimmer is
@@ -120,9 +126,13 @@ def configure(app, path=None):
             store.put("intelligence_backends", name, {**row, "enabled": False})
     if endpoints:
         # Qwen keeps its LAMQ reasoning effort; Glimmer is a plain
-        # llama-server.  Only the backends the mode routes to are
-        # enabled, so a swapped-out server is not polled or waited on.
-        needed = {"A": ("qwen",), "B": ("glimmer",)}.get(mode, ("qwen", "glimmer"))
+        # llama-server.  Mode A enables Qwen only.  Modes B/C also
+        # enable Qwen as the automatic fallback, so when Glimmer is
+        # swapped out of VRAM (or not installed/started) EVA keeps
+        # working on Qwen instead of waiting on a dead endpoint; the
+        # fallback is only discovered, never routed to while Glimmer
+        # answers.
+        needed = {"A": ("qwen",)}.get(mode, ("qwen", "glimmer"))
         for role, backend_key, limit in zip(("qwen", "glimmer"), backend_keys, limits):
             app.registry.configure(
                 "compatible", endpoints[role], key=backend_key,
@@ -141,9 +151,9 @@ def configure(app, path=None):
             if isinstance(row, dict):
                 store.put("model_registry", key, {**row, "availability": False})
     store.put("operational", "inference", {"auto": False, "routes": routes, "multi": mode,
-        # Mode C research falls back to Qwen when Glimmer is swapped
-        # out, instead of stalling the session on a dead endpoint.
-        "fallback": q if mode == "C" and endpoints else None,
+        # Modes B/C fall back to Qwen when Glimmer is swapped out or
+        # not answering, instead of stalling on a dead endpoint.
+        "fallback": q if mode in ("B", "C") and endpoints else None,
         "previous": old["previous"] if old.get("multi") and isinstance(old.get("previous"), dict) else old,
         "enabled": old["enabled"] if old.get("multi") and isinstance(old.get("enabled"), dict) else enabled,
         "limits": dict(zip(keys, limits)), "context": max(contexts),

@@ -117,6 +117,13 @@ if (Test-Path -LiteralPath $dailyModelsFile -PathType Leaf) {
                     $checks += @{ Url = "$($dailyModels.endpoints.glimmer)/models"; Ids = @($dailyModels.glimmer) }
                 }
                 $modelCheck = @{ Checks = $checks }
+                if ($dailyModels.mode -eq 'B') {
+                    # Mode B falls back to Qwen automatically, so a
+                    # running LAMQ is enough to start without waiting
+                    # for a swapped-out Glimmer.
+                    $modelCheck.Fallback = @{ Url = "$($dailyModels.endpoints.qwen)/models"
+                                              Ids = @($dailyModels.qwen) }
+                }
             } else {
                 $modelCheck = @{ Url = 'http://127.0.0.1:18081/v1/models'
                                  Ids = @($neededIds | Where-Object { $_ }) }
@@ -159,6 +166,18 @@ while (-not $modelReady) {
         Write-Output "Model server reachable: $($servedAll -join ', ')"
     } else {
         $modelProblem = $problems -join '; '
+        if ($modelCheck.Fallback) {
+            try {
+                $fallbackModels = Invoke-RestMethod -Uri $modelCheck.Fallback.Url -TimeoutSec 5
+                $fallbackIds = @($fallbackModels.data | ForEach-Object { $_.id })
+                if (@($modelCheck.Fallback.Ids | Where-Object { $fallbackIds -contains $_ }).Count -gt 0) {
+                    $modelReady = $true
+                    Write-Warning ("Glimmer is not answering ($modelProblem); " +
+                        "starting on the Qwen fallback ($($fallbackIds -join ', ')). " +
+                        "Stop LAMQ and start Glimmer (.\Start-EVA.ps1) for the efficient default.")
+                }
+            } catch { }
+        }
     }
     if (-not $modelReady) {
         $remaining = [int]($modelDeadline - (Get-Date)).TotalSeconds
