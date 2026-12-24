@@ -139,6 +139,108 @@ def test_disabled_configuration_records_skipped(tmp_path, monkeypatch):
     assert saved["overall"] == "skipped" and saved["reason"]
 
 
+def test_partial_success_is_a_pass_with_the_failure_noted():
+    # The reference rate was read and stated; only the optional
+    # current-value page check after it failed.  Counting that as
+    # the FX check failing made the check fail on the normal shape
+    # (a reference rate published the previous working day) whenever
+    # the search gate refused the extra look.
+    ok, reason = selfcheck.judge(
+        "fx",
+        "1ドルは161.76円です（2026年12月23日公表の基準レート）。"
+        "公開ページの現在値も確認に行きましたが、今回は根拠のある値を"
+        "取れませんでした。公開情報を確認できませんでした"
+        "（検索先へ間隔を空けています）。",
+        "public_lookup_fx_rate",
+        [{"title": "ドル円相場 161.76", "url": "https://example.invalid/"}])
+    assert ok and "現在値確認" in reason
+    # No rate stated is still a failure, failure phrase or not.
+    assert not selfcheck.judge(
+        "fx", "ドル円相場のこととして調べました。"
+              "公開情報を確認できませんでした。",
+        "public_lookup_unavailable")[0]
+    # Category headlines need not contain the topic word: 巨人 is
+    # baseball whether or not the headline says 野球.
+    ok, _reason = selfcheck.judge(
+        "news",
+        "いまの見出しです。「菅野智之投手が3年ぶりに巨人復帰へ」（NHK）。",
+        "public_lookup_news_feed",
+        [{"title": "菅野智之投手が3年ぶりに巨人復帰へ",
+          "url": "https://example.invalid/"}])
+    assert ok
+    # The same answer without obtained sources proves nothing.
+    assert not selfcheck.judge(
+        "news", "いまの見出しです。「巨人が勝ちました」。",
+        "public_lookup_news_feed")[0]
+    # A quoted passage carrying the hours is material the owner can
+    # use, like the model-down source listing that already passed;
+    # synthesis failing to summarise it is noted, not a route fail.
+    ok, reason = selfcheck.judge(
+        "library",
+        "練馬区の図書館のこととして調べました。調べましたが、資料に"
+        "答えの根拠が見つかりませんでした。本文まで読めた資料は"
+        "「利用案内」です。該当箇所は「練馬区立図書館の開館時間は"
+        "平日午前9時から午後8時までです」です。",
+        "public_lookup_sources",
+        [{"title": "利用案内", "url": "https://example.invalid/"}])
+    assert ok and "まとめられませんでした" in reason
+
+
+def test_known_region_names_the_weather_and_library_questions(tmp_path):
+    # The settled weather region outlives the twelve-hour
+    # conversation window: asked bare the next morning, weather and
+    # library both answer with a clarification question and the
+    # check fails although every route is healthy.
+    app = fake_app(tmp_path)
+    app.store.get = lambda section, key, default=None: (
+        {"place": "練馬区", "need_place": False,
+         "at": "2026-12-20T09:00:00+09:00"}
+        if (section, key) == ("operational", "dialogue-weather")
+        else {"enabled": True}
+        if (section, key) == ("permissions", "web") else default)
+    asked = []
+
+    async def respond(app_, bundle, turn, trace):
+        asked.append(bundle.query)
+        trace.stage("retrieval", "public_lookup_read",
+                    provider="test", candidate_failures=[(None, "x")])
+        for check in selfcheck.CHECKS:
+            if check["id"] in turn:
+                bundle.provenance["dialogue_web_sources"] = [
+                    {"title": "出典", "url": "https://example.invalid/x",
+                     "source_name": "出典元"}]
+                return GOOD[check["id"]]
+        raise AssertionError(turn)
+
+    async def sleep(seconds):
+        pass
+
+    record = asyncio.run(selfcheck.run_checks(
+        app, respond_fn=respond, pacing_seconds=0, sleep=sleep))
+    assert record["region"] == "練馬区"
+    assert "練馬区の明日の天気はどう？" in asked
+    assert "練馬区の図書館の開館時間を教えて" in asked
+    assert record["overall"] == "pass"
+    # The retrieval trace and the source name reach the record, so
+    # selfcheck.json alone says which provider answered and which
+    # candidates failed.
+    saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))
+    assert saved["checks"][0]["trace"][0]["provider"] == "test"
+    assert "candidate_failures" in saved["checks"][0]["trace"][0]
+    assert saved["checks"][0]["sources"][0]["source_name"] == "出典元"
+
+
+def test_region_from_recent_turn_when_weather_never_asked(tmp_path):
+    app = fake_app(tmp_path)
+    app.store.rows = lambda *args, **kwargs: [
+        ("t1", {"text": "杉並区の図書館の開館時間を教えて"})]
+    assert selfcheck._known_region(app) == "杉並区"
+    # A turn naming two regions settles nothing.
+    app.store.rows = lambda *args, **kwargs: [
+        ("t1", {"text": "練馬区と杉並区の図書館を比べたい"})]
+    assert selfcheck._known_region(app) == ""
+
+
 def test_start_eva_updates_itself_safely():
     script = (ROOT / "Start-EVA.ps1").read_text(encoding="utf-8")
     # Fast-forward only, never a merge that can conflict or destroy.
