@@ -2314,6 +2314,22 @@ def packet_for(app,row,refs,*,include_memories=True):
          "completed_actions":row["completed_intents"][-4:]},cards
 
 
+# Packet sections the budget packer may drop, in dropping order.
+# pc_operation duplicates the guide/schema enums, so it leaves before
+# evidence; navigation/ancillary sections likewise leave before
+# evidence: a refused request helps no one, and the journal keeps the
+# full record for the next turn.  Shared by infer() (the packer) and
+# _infer_reason() (the full-vs-split estimate) so the two cannot drift.
+_DROPPABLE_PACKET_FIELDS=(
+    "acquisition_methods","completed_actions","recent_search_conditions","failed_actions",
+    "pc_operation",
+    "parked","approval_options","social_state","approved_public_topic",
+    "search_error_feedback","citation_feedback",
+    "evaluation_access","pending_search_review",
+    "specialists","training_catalogue","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
+    "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
+
+
 async def infer(app,row,stage,packet,instructions,schema,protected=(),audit=None,*,
                 prior_attempts=(),budget_phase=None,deadline=None,local_source_check=None,
                 citation_trace=None):
@@ -2344,18 +2360,7 @@ async def infer(app,row,stage,packet,instructions,schema,protected=(),audit=None
                 timeout=240 if deadline is None else max(1,deadline-asyncio.get_running_loop().time()),
                 resource_ceiling=ceiling,report_failure=True,lean_contract=True,retry_schema=False,retry_length=preview,adaptive=True,
                 model_preference=session_model(app.store.get("operational","inference",{}),stage,packet),
-                packet_budget=Packet(tuple(k for k in ("acquisition_methods","completed_actions","recent_search_conditions","failed_actions",
-                    # pc_operation duplicates the guide/schema enums, so it
-                    # is droppable under budget pressure before evidence.
-                    "pc_operation",
-                    # Navigation/ancillary sections leave before evidence:
-                    # a refused request helps no one, and the journal keeps
-                    # the full record for the next turn.
-                    "parked","approval_options","social_state","approved_public_topic",
-                    "search_error_feedback","citation_feedback",
-                    "evaluation_access","pending_search_review",
-                    "specialists","training_catalogue","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
-                    "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
+                packet_budget=Packet(tuple(k for k in _DROPPABLE_PACKET_FIELDS
                     if not (preview and stage=="reason" and budget_phase is None and k=="prior_interpretation")),
                     frozenset(protected),(("variables","sources","ref"),("batch_inputs","sources","source")),
                     # The split select call returns one enum value; reserving
@@ -2480,7 +2485,24 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     # to split; this is an audit note, not an error.  (Planning used
     # to count UTF-8 bytes, which split every ordinary Japanese
     # contract; see prompt_budget.token_estimate.)
-    full_estimate=(token_estimate(instructions)+token_estimate(compact(packet))
+    # The estimate must be of the packed request, not the raw packet:
+    # the packer drops optional sections (memories, pc_operation,
+    # catalogues, unprotected sources, ...) before refusing, so a raw
+    # estimate over the ceiling split ordinary turns into select +
+    # complete even though the packed full contract fits in one call.
+    # Only skip when even the fully packed-down contract cannot fit;
+    # an unsent refusal still falls through to split below.
+    packed_packet=dict(packet)
+    for key in _DROPPABLE_PACKET_FIELDS:
+        if key=="prior_interpretation":
+            continue  # infer() keeps it on the full (budget_phase=None) call
+        value=packed_packet.get(key)
+        if isinstance(value,list):
+            packed_packet[key]=[r for r in value if isinstance(r,dict)
+                                and r.get("id") in set(protected)]
+        elif key in packed_packet:
+            packed_packet[key]=None
+    full_estimate=(token_estimate(instructions)+token_estimate(compact(packed_packet))
                    +token_estimate(compact(schema))+256)
     # full_estimate already carries the 256 template guard; the old
     # extra 512 double-counted it and split contracts that fit.
