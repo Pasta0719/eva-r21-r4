@@ -129,6 +129,8 @@ class Registry:
             next_retry = state.get("next_retry_at")
             rows.append({
                 "key": key, "kind": config.get("kind"),
+                "label": ("Glimmer" if key.endswith("-glimmer") else
+                          "Qwen" if key.endswith("-qwen") else None),
                 "url": config.get("url"),
                 "status": config.get("status", "unknown"),
                 "error": state.get("error") or config.get("error"),

@@ -264,3 +264,72 @@ def test_llama_server_auto_install():
     assert "Glimmer (llama-server)" in daily
     start_eva = (ROOT / "Start-EVA.ps1").read_text(encoding="utf-8")
     assert "Waiting for Glimmer (llama-server, 127.0.0.1:18082)" in start_eva
+
+
+def test_mode_b_low_reasoning_and_notice_names_primary(tmp_path, monkeypatch):
+    """2026-12-24 real machine: Glimmer healthy on 18082, library
+    question failed and only the stopped Qwen 8000 was named.
+    Glimmer's template defaults to high reasoning and reasoning
+    tokens count against max_tokens, so small EVA budgets return
+    empty content; the notice must also name the primary."""
+    path = workspace(tmp_path)
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(dm, "CONFIG", cfg)
+    cfg.write_text(json.dumps({**CONFIG, "mode": "B"}))
+    bodies = []
+
+    def glimmer(req):
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [
+                {"id": "muse-glimmer-1.5-iq3s"}]})
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"choices": [
+            {"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    def qwen_down(req):
+        raise httpx.ConnectError("LAMQ stopped", request=req)
+
+    transports = {
+        dm.BACKENDS["qwen"]: httpx.MockTransport(qwen_down),
+        dm.BACKENDS["glimmer"]: httpx.MockTransport(glimmer),
+    }
+
+    async def run():
+        daily = Daily(path)
+        app = EVA(path / "eva.db", path / "experiments", daily=daily,
+                  transports=transports)
+        try:
+            daily.configure(app)
+            for name in dm.BACKENDS.values():
+                row = app.store.get("intelligence_backends", name)
+                assert row["reasoning_effort"] == "low"
+            await app.registry.refresh()
+            req = InferenceRequest(
+                "chat", [{"role": "user", "content": "test"}],
+                local_only=True, token_budget=260)
+            await app.router.generate(req)
+            assert bodies[-1]["reasoning_effort"] == "low"
+            assert bodies[-1]["chat_template_kwargs"] == {
+                "reasoning_strength": "low"}
+            notice = app.model_connection_notice(
+                "推論に失敗しました: muse-glimmer-1.5-iq3s "
+                "(IncompleteGeneration)")
+            assert "Glimmer http://127.0.0.1:18082/v1（接続中）" in notice
+            assert "Qwen http://127.0.0.1:8000/v1（未接続" in notice
+            assert "IncompleteGeneration" in notice
+        finally:
+            await app.close()
+
+    asyncio.run(run())
+
+
+def test_glimmer_server_log_and_low_reasoning_flags():
+    start = (ROOT / "Start-Glimmer.ps1").read_text(encoding="utf-8")
+    # Low reasoning server-wide, and a log that can never be empty:
+    # header line plus llama-server's own --log-file.
+    assert "LLAMA_ARG_CHAT_TEMPLATE_KWARGS" in start
+    assert '"reasoning_strength":"low"' in start
+    assert '"--reasoning-effort", "low"' in start
+    assert '"--log-file", $log' in start
+    assert "Add-Content -LiteralPath $log" in start
+    assert "-RedirectStandardOutput $log" not in start

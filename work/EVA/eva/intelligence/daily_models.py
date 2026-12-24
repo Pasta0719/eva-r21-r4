@@ -125,8 +125,14 @@ def configure(app, path=None):
             enabled[name] = row.get("enabled", False)
             store.put("intelligence_backends", name, {**row, "enabled": False})
     if endpoints:
-        # Qwen keeps its LAMQ reasoning effort; Glimmer is a plain
-        # llama-server.  Mode A enables Qwen only.  Modes B/C also
+        # Both run at low reasoning effort.  Glimmer's template
+        # defaults to high/xhigh and reasoning tokens count against
+        # max_tokens, so EVA's small structured budgets (intent,
+        # hearing, synthesis) can return empty content with
+        # finish_reason=length while the server is perfectly healthy
+        # -- seen on the real machine 2026-12-24, where the turn then
+        # fell through to the stopped Qwen fallback and was reported
+        # as a connection failure.  Mode A enables Qwen only.  Modes B/C also
         # enable Qwen as the automatic fallback, so when Glimmer is
         # swapped out of VRAM (or not installed/started) EVA keeps
         # working on Qwen instead of waiting on a dead endpoint; the
@@ -138,7 +144,7 @@ def configure(app, path=None):
                 "compatible", endpoints[role], key=backend_key,
                 schema_format="prompt", generation_tokens=limit,
                 generation_timeout=240, enabled=role in needed,
-                reasoning_effort="low" if role == "qwen" else "")
+                reasoning_effort="low")
         store.delete("intelligence_backends", KEY)
     else:
         app.registry.configure("compatible", "http://127.0.0.1:18081/v1", key=KEY,

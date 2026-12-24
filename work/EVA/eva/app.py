@@ -320,21 +320,33 @@ class EVA:
             if not self.closed:
                 await self.registry.restart_registered()
 
-    def model_connection_notice(self):
-        rows = [row for row in self.registry.connection_status()
-                if row.get("status") == "offline"]
-        if not rows:
+    def model_connection_notice(self, failure=None):
+        # Name every enabled endpoint and its state, primary first.
+        # Listing only offline rows made a healthy Glimmer invisible
+        # when generation failed on it and the stopped Qwen fallback
+        # was the only offline row, so the owner was told to check
+        # the wrong server (real machine, 2026-12-24).
+        rows = self.registry.connection_status()
+        if not rows or (not failure and not any(
+                row.get("status") == "offline" for row in rows)):
             return ""
+        order = {"Glimmer": 0, "Qwen": 1}
+        rows = sorted(rows, key=lambda row: order.get(row.get("label"), 2))
         parts = []
-        for row in rows[:2]:
-            part = f"{row.get('url') or row.get('kind')}"
-            if row.get("error"):
-                part += f"（{row['error']}）"
-            if row.get("retry_in_seconds") is not None:
+        for row in rows[:3]:
+            label = row.get("label")
+            part = (f"{label} {row.get('url')}" if label
+                    else f"{row.get('url') or row.get('kind')}")
+            status = row.get("status")
+            part += ("（接続中）" if status == "online" else
+                     "（未接続" + (f": {row['error']}" if row.get("error") else "")
+                     + "）" if status == "offline" else f"（{status}）")
+            if row.get("retry_in_seconds") is not None and status == "offline":
                 part += f"、次の再接続まで約{row['retry_in_seconds']:.0f}秒"
             parts.append(part)
-        return ("モデル未接続のため通常の返答ができません。"
-                "接続先: " + " / ".join(parts)
+        head = (f"応答を作れませんでした（{failure}）。"
+                if failure else "モデル未接続のため通常の返答ができません。")
+        return (head + "接続先: " + " / ".join(parts)
                 + "。モデルサーバーを起動すれば自動で繋がり、"
                   "通常の返答に戻ります。")
 
@@ -1671,7 +1683,7 @@ class EVA:
             trace.finish(failure="CancelledError")
             raise
         except InferenceUnavailable as error:
-            notice = self.model_connection_notice() \
+            notice = self.model_connection_notice(str(error)[:240]) \
                 if self.daily is not None else ""
             if not notice:
                 trace.finish(failure=type(error).__name__)
