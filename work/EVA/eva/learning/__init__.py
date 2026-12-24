@@ -275,14 +275,57 @@ def _ast_depth(ast):
     return 1 + max((_ast_depth(child) for child in children), default=0)
 
 
+def _phase_key(phase, index, feature, ops):
+    """One declared step's ordering criterion over a candidate.
+
+    A step naming a way of working (verify, decompose, contrast,
+    analogy, backward, prune, enumerate, iterate, hypothesise,
+    observe, simplify) orders by that criterion; a step naming
+    preferred operations puts those first; a step the interpreter
+    cannot map still orders deterministically from its focus terms,
+    so its content changes the search instead of vanishing.
+    """
+    size = _ast_size(feature)
+    depth = _ast_depth(feature)
+    phase_preferred = phase.get("preferred_ops") or []
+    rank = min((phase_preferred.index(op) for op in ops
+                if op in phase_preferred), default=len(phase_preferred))
+    mode = phase.get("mode")
+    if mode == "verify":
+        # Less overfitted shapes first: no baked-in constants, then
+        # the more structured candidates a counterexample can bite on.
+        criterion = (1 if "const" in ops else 0, -depth, -size)
+    elif mode == "decompose":
+        criterion = (-depth, -size)
+    elif mode in ("simplify", "prune"):
+        criterion = (size, depth)
+    elif mode == "analogy":
+        criterion = (0 if "call" in ops else 1, size)
+    elif mode == "backward":
+        criterion = (-index,)
+    elif mode == "iterate":
+        criterion = (size, digest([phase.get("seed") or "", feature]))
+    elif mode == "enumerate":
+        criterion = (index,)
+    else:
+        # contrast / hypothesise / observe / unmapped focus: a
+        # deterministic order derived from this step's own terms.
+        criterion = (digest([phase.get("seed") or "", feature]),)
+    return (rank, criterion)
+
+
 def _method_ordered(stream, method_spec, budget):
     """Order candidates the way an EVA-written method declared.
 
     Preferred operations come first, excluded operations are skipped,
     and the declared ordering (simple/complex first, skill/primitive
-    first, reverse, diverse) is applied. A declaration with no
-    recognised directive still runs as its own deterministic ordering,
-    so an unheard-of method is tried and measured, never dropped.
+    first, reverse, diverse) is applied. The declaration's phases
+    then apply in sequence, each step's criterion breaking the
+    previous step's ties, and the method's focus terms break what is
+    left. A declaration with no recognised keyword therefore still
+    runs its own steps and focus as a distinct deterministic
+    ordering, never the default plan, so an unheard-of method is
+    tried and measured as itself.
     """
     directives = (method_spec or {}).get("directives") or {}
     preferred = directives.get("preferred_ops") or []
@@ -290,6 +333,7 @@ def _method_ordered(stream, method_spec, budget):
     ordering = directives.get("ordering")
     max_depth = directives.get("max_depth")
     seed = directives.get("seed") or ""
+    phases = directives.get("phases") or []
     collected = []
     for feature in stream:
         if len(collected) >= max(budget * 20, 200):
@@ -318,14 +362,19 @@ def _method_ordered(stream, method_spec, budget):
         elif ordering == "primitive_first":
             order = (1 if "call" in ops else 0, index)
         elif ordering == "diverse":
-            # Only a declared diverse ordering shuffles. By default the
-            # candidate families keep their round-robin order, so a
-            # method's trial measures its declared plan rather than a
-            # wording-derived shuffle.
             order = (digest([seed, feature]),)
+        elif phases or directives.get("focus_terms"):
+            # No explicit ordering keyword: the declared steps and
+            # focus are the ordering, not the stream's default.
+            order = ()
         else:
             order = (index,)
-        return (rank, order)
+        phase_keys = tuple(_phase_key(phase, index, feature, ops)
+                           for phase in phases)
+        focus_key = ((digest([seed, feature]),)
+                     if phases or directives.get("focus_terms")
+                     else (index,))
+        return (rank, order, phase_keys, focus_key)
 
     return [feature for _, feature in sorted(enumerate(collected), key=key)]
 

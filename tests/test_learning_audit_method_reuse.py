@@ -150,18 +150,22 @@ def test_negated_stage_mention_does_not_run_first():
     assert spec["interpretation"]["excluded_stages"] == []
 
 
-def test_identical_execution_plans_are_one_candidate(tmp_path):
+def test_different_methods_are_not_one_candidate(tmp_path):
     store = _store(tmp_path)
     first = register_proposed_method(
         store, "まったく新しいやり方で候補を絞る", "nums>num")
     second = register_proposed_method(
         store, "別の言い回しだが実行計画は同じ", "nums>num")
-    assert first == second
-    row = store.get("operational", "proposed_learning_method:" + first)
-    assert len(row["declarations"]) == 2
-    assert parse_method_spec("何かしらの方法")["id"] == first
-    # A legacy duplicate under a wording-based id is bundled too,
-    # and its recorded evidence folds into the representative.
+    # Different steps/focus run different searches, so they stay
+    # different candidates instead of bundling into the default plan.
+    assert first != second
+    assert parse_method_spec("何かしらの方法")["id"] not in (first, second)
+    # The same declaration again is the same candidate, and its
+    # evidence accumulates in one place.
+    assert register_proposed_method(
+        store, "まったく新しいやり方で候補を絞る", "nums>num") == first
+    # A legacy row written before phases/focus entered the plan keeps
+    # its id and evidence, and is rebuilt from its declaration.
     store.put("operational", "proposed_learning_method:method:legacy", {
         "kind": "proposed_learning_method", "id": "method:legacy",
         "stages": ["compose", "novelty"], "recipes": True, "budget": 40,
@@ -170,8 +174,8 @@ def test_identical_execution_plans_are_one_candidate(tmp_path):
         record_method(store, _task(), "method:legacy", True, 8,
                       {"holdout_score": 1.0})
     _chosen, _spec, receipt = select_method(store, _task(), True)
-    assert "method:legacy" not in receipt["methods"]
-    assert receipt["methods"][first]["raw_trials"] == 3
+    assert receipt["methods"]["method:legacy"]["raw_trials"] == 3
+    assert receipt["methods"][first]["raw_trials"] == 0
 
 
 def _sum_task(key, offset):
