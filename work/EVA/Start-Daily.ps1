@@ -105,8 +105,22 @@ if (Test-Path -LiteralPath $dailyModelsFile -PathType Leaf) {
             if ($neededIds.Count -eq 0) {
                 Write-Warning "daily-models.json mode '$($dailyModels.mode)' is not A/B/C/D/legacy; not waiting for any model. EVA startup will report the exact problem."
             }
-            $modelCheck = @{ Url = 'http://127.0.0.1:18081/v1/models'
-                             Ids = @($neededIds | Where-Object { $_ }) }
+            if ($dailyModels.endpoints) {
+                # Separate-endpoint shape: Qwen on LAMQ, Glimmer on its
+                # own llama-server.  Check each needed server at its
+                # own URL; a swapped-out server is not waited on.
+                $checks = @()
+                if ($dailyModels.mode -in @('A','C','D')) {
+                    $checks += @{ Url = "$($dailyModels.endpoints.qwen)/models"; Ids = @($dailyModels.qwen) }
+                }
+                if ($dailyModels.mode -in @('B','C','D')) {
+                    $checks += @{ Url = "$($dailyModels.endpoints.glimmer)/models"; Ids = @($dailyModels.glimmer) }
+                }
+                $modelCheck = @{ Checks = $checks }
+            } else {
+                $modelCheck = @{ Url = 'http://127.0.0.1:18081/v1/models'
+                                 Ids = @($neededIds | Where-Object { $_ }) }
+            }
         }
     } catch {
         Write-Warning "daily-models.json is unreadable ($($_.Exception.Message)); EVA startup will report the exact problem."
@@ -122,21 +136,29 @@ if (-not $modelCheck) {
 # -- but the owner has had a clear window to start the server first.
 # -ModelWaitSeconds 0 checks once and proceeds immediately.
 $modelDeadline = (Get-Date).AddSeconds([Math]::Max(0, $ModelWaitSeconds))
-$modelReady = $modelCheck.Ids.Count -eq 0
+$modelChecks = if ($modelCheck.Checks) { @($modelCheck.Checks) } else { @($modelCheck) }
+$modelReady = @($modelChecks | Where-Object { $_.Ids.Count -gt 0 }).Count -eq 0
 $modelProblem = ""
 while (-not $modelReady) {
-    try {
-        $models = Invoke-RestMethod -Uri $modelCheck.Url -TimeoutSec 5
-        $servedIds = @($models.data | ForEach-Object { $_.id })
-        $missing = @($modelCheck.Ids | Where-Object { $_ -and $servedIds -notcontains $_ })
-        if ($missing.Count -eq 0) {
-            $modelReady = $true
-            Write-Output "Model server reachable: $($servedIds -join ', ')"
-        } else {
-            $modelProblem = "Configured model(s) $($missing -join ', ') not served at $($modelCheck.Url) (served: $($servedIds -join ', '))"
+    $problems = @(); $servedAll = @()
+    foreach ($check in $modelChecks) {
+        try {
+            $models = Invoke-RestMethod -Uri $check.Url -TimeoutSec 5
+            $servedIds = @($models.data | ForEach-Object { $_.id })
+            $servedAll += $servedIds
+            $missing = @($check.Ids | Where-Object { $_ -and $servedIds -notcontains $_ })
+            if ($missing.Count -gt 0) {
+                $problems += "Configured model(s) $($missing -join ', ') not served at $($check.Url) (served: $($servedIds -join ', '))"
+            }
+        } catch {
+            $problems += "Model server not reachable at $($check.Url) ($($_.Exception.Message))"
         }
-    } catch {
-        $modelProblem = "Model server not reachable at $($modelCheck.Url) ($($_.Exception.Message))"
+    }
+    if ($problems.Count -eq 0) {
+        $modelReady = $true
+        Write-Output "Model server reachable: $($servedAll -join ', ')"
+    } else {
+        $modelProblem = $problems -join '; '
     }
     if (-not $modelReady) {
         $remaining = [int]($modelDeadline - (Get-Date)).TotalSeconds

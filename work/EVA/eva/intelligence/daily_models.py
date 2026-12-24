@@ -1,9 +1,30 @@
-"""Opt-in Daily routes for one dedicated, loopback-only llama.cpp router."""
+"""Opt-in Daily model routes.
+
+Two shapes are supported:
+
+* Legacy router shape (no ``endpoints``): one llama.cpp router on
+  127.0.0.1:18081 serves both GGUF models and swaps them in/out
+  (``--models-max 1``).  This is the original multi-model setup.
+* Separate-endpoint shape (``endpoints`` present): Qwen stays on its
+  existing LAMQ server and Glimmer runs on its own llama-server, so
+  neither model has to be re-downloaded in the other format.  VRAM
+  still only holds one of them at a time on a 16 GB card, so the
+  owner swaps servers between sessions (mode A = Qwen session,
+  mode B = Glimmer session); mode C routes research/extract to
+  Glimmer and chat/think to Qwen for machines where both servers
+  can stay up (partial offload), and falls back to Qwen when the
+  Glimmer endpoint is not answering.
+
+Without daily-models.json nothing changes: the legacy LAMQ Qwen
+route is used exactly as before, so a machine without Glimmer is
+unaffected.
+"""
 import json
 from pathlib import Path
 from ..kernel import digest
 
 KEY = "daily-router"
+BACKENDS = {"qwen": KEY + "-qwen", "glimmer": KEY + "-glimmer"}
 TASKS = ("chat", "think", "extract", "research")
 CONFIG = Path(__file__).resolve().parents[4] / "daily-models.json"
 
@@ -49,7 +70,8 @@ def configure(app, path=None):
                 row = store.get("intelligence_backends", name)
                 if row:
                     store.put("intelligence_backends", name, {**row, "enabled": flag})
-            store.delete("intelligence_backends", KEY)
+            for backend_key in (KEY, *BACKENDS.values()):
+                store.delete("intelligence_backends", backend_key)
         return
     if mode not in ("A", "B", "C", "D"):
         _fail(path, f"mode は A/B/C/D/legacy のいずれかです（現在: {mode!r}）")
@@ -64,32 +86,69 @@ def configure(app, path=None):
     context = data["context"]
     if type(context) != int or not 4096 <= context <= 65536:
         _fail(path, f"context は4096〜65536の整数です（現在: {context!r}）")
+    contexts = data.get("contexts", [context, context])
+    if (not isinstance(contexts, list) or len(contexts) != 2
+            or any(type(n) != int or not 4096 <= n <= 65536 for n in contexts)):
+        _fail(path, f"contexts は [qwen文脈長, glimmer文脈長] の2要素で、各4096〜65536の整数です（現在: {contexts!r}）")
     limits = data["tokens"]
     if (not isinstance(limits, list) or len(limits) != 2
-            or any(type(n) != int or not 1024 <= n <= min(8192, context - 1024)
-                   for n in limits)):
+            or any(type(n) != int or not 1024 <= n <= min(8192, ctx - 1024)
+                   for n, ctx in zip(limits, contexts))):
         _fail(path, f"tokens は [qwen上限, glimmer上限] の2要素で、各1024〜"
-                    f"{min(8192, context - 1024)}の整数です（現在: {limits!r}）")
-    q, g = keys = [digest([KEY, n]) for n in names]
+                    f"文脈長-1024（最大8192）の整数です（現在: {limits!r}）")
+    endpoints = data.get("endpoints")
+    if endpoints is not None:
+        from .backends import parse_endpoint
+        if not isinstance(endpoints, dict) or set(endpoints) != {"qwen", "glimmer"}:
+            _fail(path, "endpoints は {\"qwen\": URL, \"glimmer\": URL} の形です")
+        for role, url in endpoints.items():
+            if not isinstance(url, str) or not parse_endpoint(url):
+                _fail(path, f"endpoints.{role} はループバックのURLである必要があります（現在: {url!r}）")
+    if endpoints:
+        backend_keys = [BACKENDS["qwen"], BACKENDS["glimmer"]]
+    else:
+        backend_keys = [KEY, KEY]
+    q, g = keys = [digest([backend, name]) for backend, name in zip(backend_keys, names)]
     routes = {t: g if mode == "B" or (mode == "C" and t in ("research", "extract")) else q
               for t in TASKS}
     if mode == "D":
         routes = {}
     enabled = {}
     for name, row in store.rows("intelligence_backends"):
-        if name != KEY and isinstance(row, dict):
+        if name not in (KEY, *BACKENDS.values()) and isinstance(row, dict):
             enabled[name] = row.get("enabled", False)
             store.put("intelligence_backends", name, {**row, "enabled": False})
-    app.registry.configure("compatible", "http://127.0.0.1:18081/v1", key=KEY,
-                           schema_format="prompt", generation_tokens=max(limits),
-                           generation_timeout=240)
-    for key, row in store.rows("model_registry", 400, backend_id=KEY):
-        if isinstance(row, dict):
-            store.put("model_registry", key, {**row, "availability": False})
+    if endpoints:
+        # Qwen keeps its LAMQ reasoning effort; Glimmer is a plain
+        # llama-server.  Only the backends the mode routes to are
+        # enabled, so a swapped-out server is not polled or waited on.
+        needed = {"A": ("qwen",), "B": ("glimmer",)}.get(mode, ("qwen", "glimmer"))
+        for role, backend_key, limit in zip(("qwen", "glimmer"), backend_keys, limits):
+            app.registry.configure(
+                "compatible", endpoints[role], key=backend_key,
+                schema_format="prompt", generation_tokens=limit,
+                generation_timeout=240, enabled=role in needed,
+                reasoning_effort="low" if role == "qwen" else "")
+        store.delete("intelligence_backends", KEY)
+    else:
+        app.registry.configure("compatible", "http://127.0.0.1:18081/v1", key=KEY,
+                               schema_format="prompt", generation_tokens=max(limits),
+                               generation_timeout=240)
+        for backend_key in BACKENDS.values():
+            store.delete("intelligence_backends", backend_key)
+    for backend_key in {KEY, *backend_keys}:
+        for key, row in store.rows("model_registry", 400, backend_id=backend_key):
+            if isinstance(row, dict):
+                store.put("model_registry", key, {**row, "availability": False})
     store.put("operational", "inference", {"auto": False, "routes": routes, "multi": mode,
+        # Mode C research falls back to Qwen when Glimmer is swapped
+        # out, instead of stalling the session on a dead endpoint.
+        "fallback": q if mode == "C" and endpoints else None,
         "previous": old["previous"] if old.get("multi") and isinstance(old.get("previous"), dict) else old,
         "enabled": old["enabled"] if old.get("multi") and isinstance(old.get("enabled"), dict) else enabled,
-        "limits": dict(zip(keys, limits)), "context": context})
+        "limits": dict(zip(keys, limits)), "context": max(contexts),
+        "contexts": dict(zip(keys, contexts)),
+        "endpoints": endpoints})
 
 
 def session_model(settings, stage, packet):

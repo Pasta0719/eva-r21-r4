@@ -57,7 +57,12 @@ class Router:
         selected=request.model_preference or routes.get(request.task_type)
         if settings.get("multi") in ("A","B") and request.task_type in ("chat","think","research","extract"):
             selected=routes[request.task_type]
-        fallback=None if request.model_preference else settings.get("fallback") or None
+        # Mode C research prefers Glimmer but must not stall when it
+        # is swapped out of VRAM; its Qwen fallback applies even to
+        # preference requests.  Other preferences stay pinned.
+        fallback=settings.get("fallback") or None
+        if request.model_preference and settings.get("multi") != "C":
+            fallback=None
         # An invalid toggle must not silently enable Auto.
         auto=settings.get("auto",True) is True
         if not auto and not selected and request.task_type in {"chat","think","extract","research"}:
@@ -332,7 +337,8 @@ class Router:
             daily=self.store.get("operational","inference",{})
             if daily.get("multi") and key in daily["limits"]:
                 configured=daily["limits"][key]
-                model={**model,"context_length":min(model.get("context_length") or daily["context"],daily["context"])}
+                own=(daily.get("contexts") or {}).get(key,daily["context"])
+                model={**model,"context_length":min(model.get("context_length") or own,own)}
             budget,pressure,resource_mode,ceiling=self._generation_window(request,configured)
             capacity=ceiling if configured else min(request.token_budget,ceiling)
             adaptive=request.adaptive_budget or configured>2048

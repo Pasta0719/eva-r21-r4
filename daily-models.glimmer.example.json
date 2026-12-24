@@ -1,0 +1,1 @@
+{"mode":"B","qwen":"qwen4-35b-a3b","glimmer":"muse-glimmer-1.5-iq3s","context":8192,"contexts":[8192,32768],"tokens":[6144,6144],"endpoints":{"qwen":"http://127.0.0.1:8000/v1","glimmer":"http://127.0.0.1:18082/v1"}}
