@@ -1,0 +1,190 @@
+"""Glimmer separate-endpoint shape: Qwen stays on LAMQ, Glimmer on
+its own llama-server, swapped by mode.  Without daily-models.json
+the legacy Qwen route must be untouched."""
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from eva.app import EVA
+from eva.daily import Daily
+from eva.intelligence import daily_models as dm
+from eva.intelligence.backends import InferenceRequest
+from test_daily_desktop import workspace
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = {
+    "qwen": "qwen4-35b-a3b",
+    "glimmer": "muse-glimmer-1.5-iq3s",
+    "context": 8192,
+    "contexts": [8192, 32768],
+    "tokens": [6144, 6144],
+    "endpoints": {
+        "qwen": "http://127.0.0.1:8000/v1",
+        "glimmer": "http://127.0.0.1:18082/v1",
+    },
+}
+
+
+def _handler(model_id, posted, port):
+    def handle(req):
+        assert req.url.host == "127.0.0.1" and req.url.port == port
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": model_id}]})
+        if req.url.path == "/v1/chat/completions":
+            body = json.loads(req.content)
+            posted.append(body["model"])
+            return httpx.Response(200, json={"choices": [
+                {"message": {"content": "ok"}, "finish_reason": "stop"}]})
+        return httpx.Response(404)
+    return handle
+
+
+def test_separate_endpoint_modes(tmp_path, monkeypatch):
+    path = workspace(tmp_path)
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(dm, "CONFIG", cfg)
+    posted = []
+    transports = {
+        dm.BACKENDS["qwen"]: httpx.MockTransport(
+            _handler("qwen4-35b-a3b", posted, 8000)),
+        dm.BACKENDS["glimmer"]: httpx.MockTransport(
+            _handler("muse-glimmer-1.5-iq3s", posted, 18082)),
+    }
+
+    async def run():
+        for mode, expected in (
+                ("A", {"chat": "qwen4-35b-a3b", "research": "qwen4-35b-a3b"}),
+                ("B", {"chat": "muse-glimmer-1.5-iq3s",
+                       "research": "muse-glimmer-1.5-iq3s"}),
+                ("C", {"chat": "qwen4-35b-a3b",
+                       "research": "muse-glimmer-1.5-iq3s"})):
+            cfg.write_text(json.dumps({**CONFIG, "mode": mode}))
+            daily = Daily(path)
+            app = EVA(path / "eva.db", path / "experiments", daily=daily,
+                      transports=transports)
+            try:
+                daily.configure(app)
+                settings = app.store.get("operational", "inference")
+                assert settings["multi"] == mode
+                assert settings["endpoints"] == CONFIG["endpoints"]
+                # Per-model context lengths survive into settings.
+                assert sorted(settings["contexts"].values()) == [8192, 32768]
+                # Only the backends the mode routes to are enabled, so
+                # a swapped-out server is never waited on.
+                enabled = {name: app.store.get("intelligence_backends", name)["enabled"]
+                           for name in dm.BACKENDS.values()}
+                assert enabled == {
+                    dm.BACKENDS["qwen"]: mode in ("A", "C"),
+                    dm.BACKENDS["glimmer"]: mode in ("B", "C"),
+                }
+                await app.registry.refresh()
+                for task, model_id in expected.items():
+                    req = InferenceRequest(
+                        task, [{"role": "user", "content": "test"}],
+                        local_only=True)
+                    options = app.router.ranked(req)
+                    assert options[0][1]["model_id"] == model_id
+                    await app.router.generate(req)
+                    assert posted[-1] == model_id
+            finally:
+                await app.close()
+        # legacy restores the Qwen LAMQ route and drops both
+        # separate backends.
+        cfg.write_text(json.dumps({**CONFIG, "mode": "legacy"}))
+        daily = Daily(path)
+        app = EVA(path / "eva.db", path / "experiments", daily=daily,
+                  transports=transports)
+        try:
+            daily.configure(app)
+            settings = app.store.get("operational", "inference")
+            assert not settings.get("multi")
+            assert app.store.get("intelligence_backends", "daily-lamq")["enabled"]
+            for name in dm.BACKENDS.values():
+                assert app.store.get("intelligence_backends", name) is None
+        finally:
+            await app.close()
+
+    asyncio.run(run())
+
+
+def test_mode_c_falls_back_to_qwen_when_glimmer_down(tmp_path, monkeypatch):
+    path = workspace(tmp_path)
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(dm, "CONFIG", cfg)
+    cfg.write_text(json.dumps({**CONFIG, "mode": "C"}))
+    posted = []
+
+    def glimmer_down(req):
+        raise httpx.ConnectError("swapped out", request=req)
+
+    transports = {
+        dm.BACKENDS["qwen"]: httpx.MockTransport(
+            _handler("qwen4-35b-a3b", posted, 8000)),
+        dm.BACKENDS["glimmer"]: httpx.MockTransport(glimmer_down),
+    }
+
+    async def run():
+        daily = Daily(path)
+        app = EVA(path / "eva.db", path / "experiments", daily=daily,
+                  transports=transports)
+        try:
+            daily.configure(app)
+            await app.registry.refresh()
+            settings = app.store.get("operational", "inference")
+            pref = dm.session_model(settings, "learn", {})
+            req = InferenceRequest(
+                "research", [{"role": "user", "content": "test"}],
+                model_preference=pref, local_only=True)
+            options = app.router.ranked(req)
+            assert [row["model_id"] for _, row in options] == ["qwen4-35b-a3b"]
+            await app.router.generate(req)
+            assert posted[-1] == "qwen4-35b-a3b"
+        finally:
+            await app.close()
+
+    asyncio.run(run())
+
+
+def test_invalid_endpoints_and_contexts_rejected(tmp_path, monkeypatch):
+    path = workspace(tmp_path)
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(dm, "CONFIG", cfg)
+    daily = Daily(path)
+    app = EVA(path / "eva.db", path / "experiments", daily=daily)
+    try:
+        daily.configure(app)  # no config file: legacy Qwen untouched
+        assert not app.store.get("operational", "inference", {}).get("multi")
+        for bad in (
+                {**CONFIG, "mode": "B",
+                 "endpoints": {"qwen": "http://127.0.0.1:8000/v1",
+                               "glimmer": "https://example.com/v1"}},
+                {**CONFIG, "mode": "B", "contexts": [8192]},
+                {**CONFIG, "mode": "B", "contexts": [8192, 2048]},
+                {**CONFIG, "mode": "B", "endpoints": {"glimmer": "http://127.0.0.1:18082/v1"}},
+        ):
+            cfg.write_text(json.dumps(bad))
+            with pytest.raises(ValueError, match="daily-models.json"):
+                dm.configure(app)
+    finally:
+        asyncio.run(app.close())
+
+
+def test_glimmer_scripts_and_docs():
+    setup = (ROOT / "Setup-Glimmer.ps1").read_text(encoding="utf-8")
+    assert "AtomicChat/Muse-Glimmer-1.5-30B-GGUF/resolve/main/" in setup
+    assert "Muse-Glimmer-1.5-30B-IQ3_S.gguf" in setup
+    assert "Uncensored-GGUF/resolve" not in setup
+    assert "18082" in setup and "legacy" in setup
+    start = (ROOT / "Start-Glimmer.ps1").read_text(encoding="utf-8")
+    for flag in ("-fa on", "-ctk q8_0", "-ctv q8_0", "--jinja",
+                 "muse-glimmer-1.5-iq3s"):
+        assert flag in start
+    daily = (ROOT / "work/EVA/Start-Daily.ps1").read_text(encoding="utf-8")
+    assert "endpoints.qwen" in daily and "endpoints.glimmer" in daily
+    example = json.loads(
+        (ROOT / "daily-models.glimmer.example.json").read_text(encoding="utf-8"))
+    assert example["endpoints"]["glimmer"].endswith(":18082/v1")
+    assert example["contexts"] == [8192, 32768]
