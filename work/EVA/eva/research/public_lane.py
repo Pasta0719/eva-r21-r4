@@ -473,6 +473,17 @@ async def run(root, parent, born, web_frontend=None):
                     publish(saved, {**state, "status": "waiting_provider",
                                     "error": "TimeoutError",
                                     "next": time.time() + 300})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Unexpected errors used to vanish into gather(
+                # return_exceptions=True), leaving state at
+                # "requesting" with no reason recorded.
+                state = read(saved)
+                if read(root / "permission.json").get("epoch") == epoch:
+                    publish(saved, {**state, "status": "waiting_provider",
+                                    "error": type(exc).__name__,
+                                    "next": time.time() + 300})
         while parent_is_running(parent, born):
             grant = read(root / "permission.json")
             if epoch := grant.get("epoch"):

@@ -87,7 +87,8 @@ SUCCESS_KINDS = {"skill_result", "measured_result", "public_result"}
 # that was merely made (proposed_not_evaluated, self-rewrite
 # proposed/pending) or a page merely shown (pc presented) is neutral,
 # not a success, and must not inflate progress/failure-rate stats.
-SUCCESS_STATUSES = {"records_retrieved", "criterion_witnessed_provisional",
+SUCCESS_STATUSES = {"records_retrieved", "records_retrieved_unassessed",
+                    "criterion_witnessed_provisional",
                     "quote_bound_interpretation_provisional", "reproduced"}
 # A session counts as "resolved" for a family when any of these appear
 # after the failures in the same session.
@@ -215,7 +216,8 @@ def classify_entry(entry: dict) -> str:
         return "success"
     if kind in FAILURE_KINDS or status in FAILURE_STATUSES:
         return "failure"
-    if kind == "retrieval" and status not in (None, "records_retrieved"):
+    if kind == "retrieval" and status not in (
+            None, "records_retrieved", "records_retrieved_unassessed"):
         return "failure"
     if kind == "interpretation":
         # The citation field carries the binding outcome code, not a
