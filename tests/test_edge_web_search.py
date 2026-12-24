@@ -379,6 +379,73 @@ def test_failure_reasons_have_plain_language():
     for code in ("web_login_required", "web_edge_rate_limited",
                  "web_edge_search_pacing", "web_edge_search_busy",
                  "web_edge_search_cooldown", "web_edge_profile_busy",
-                 "web_edge_start_failed"):
+                 "web_edge_start_failed", "web_edge_no_results",
+                 "web_edge_timeout", "web_edge_search_failed"):
         message = lookup._fetch_failure_message([("www.bing.com", code)])
         assert "候補のページを取得できませんでした" not in message, code
+
+
+def test_library_terms_and_relevance_reach_the_official_page():
+    # 2026-12-24 13:13 real machine: the guessed reading was right,
+    # but the answer presented 東京都立図書館 / 練馬区立美術館 /
+    # 杉並区立図書館 from Wikipedia.  The compound 練馬区の図書館
+    # never appears on the official 練馬区立図書館 page, so the
+    # exact-phrase relevance check filtered the official page out
+    # while Wikipedia bodies containing the phrase stayed.
+    terms = lookup.search_terms("練馬区の図書館の開館時間を教えて欲しい。")
+    assert terms == "練馬区 図書館 開館時間"
+    pages = [
+        ("https://www.lib.example.jp/hours", "練馬区立図書館 開館時間",
+         "練馬区立図書館の開館時間は午前9時から午後8時までです。" * 4),
+        ("https://ja.wikipedia.org/wiki/tokyo-lib", "東京都立図書館",
+         "東京都立図書館は都立の図書館である。練馬区の図書館とも連携する。"
+         "開館時間は午前10時からである。" * 2),
+        ("https://ja.wikipedia.org/wiki/nerima-museum", "練馬区立美術館",
+         "練馬区立美術館は練馬区の美術館である。開館時間は午前10時から。" * 2),
+        ("https://ja.wikipedia.org/wiki/suginami-lib", "杉並区立図書館",
+         "杉並区立図書館は杉並区の図書館である。練馬区の図書館と隣接する区にある。"
+         "開館時間は午前9時からである。" * 2),
+    ]
+    kept = lookup._relevant_pages(pages, terms)
+    assert [title for _url, title, _body in kept] == ["練馬区立図書館 開館時間"]
+    # The old compound terms judge the same way.
+    kept = lookup._relevant_pages(pages, "練馬区の図書館 開館時間")
+    assert [title for _url, title, _body in kept] == ["練馬区立図書館 開館時間"]
+
+
+def test_edge_failure_reason_is_not_pushed_out_by_fallback_reasons():
+    failures = [(None, "web_no_relevant_page"),
+                ("ja.wikipedia.org", "web_search_no_results"),
+                ("www.bing.com", "web_edge_search_pacing"),
+                (None, "web_page_too_short")]
+    message = lookup._fetch_failure_message(failures)
+    assert "間隔を空けています" in message
+
+
+def test_edge_timeout_is_named_and_falls_back():
+    class SlowPage(FakePage):
+        async def goto(self, url, **_kwargs):
+            raise TimeoutError("navigation timeout")
+
+    page = SlowPage({})
+    context = FakeContext(page)
+
+    async def factory(profile_dir):
+        return context
+
+    failures = []
+    with pytest.raises(ValueError, match="web_edge_timeout"):
+        asyncio.run(edge.search(
+            "練馬区 図書館 開館時間", lambda: True,
+            profile_dir="/scratch/eva-edge-profile",
+            on_failure=lambda host, code: failures.append((host, code)),
+            gate=edge.EdgeSearchGate(min_interval=0),
+            context_factory=factory))
+    assert context.closed
+
+
+def test_edge_no_results_names_the_edge_route():
+    results, failures, _page, _context, _profiles = run_search(
+        candidate_pages(search_markup="<html><title>検索</title></html>"))
+    assert results == []
+    assert ("www.bing.com", "web_edge_no_results") in failures

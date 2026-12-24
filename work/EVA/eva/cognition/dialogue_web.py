@@ -136,7 +136,7 @@ PUBLIC = re.compile(
     r"公式(?:サイト|ページ|情報)|料金|入場料|いくら|時刻表|運行状況|ニュース|中身|由来|とは|って何|"
     r"(?:ネット|ウェブ|Web)で(?:検索|調べ)|検索して|調べて)"
     r"(?:は|って|が|を|に)?(?:なに|何|いつ|どこ|どう|いくつ|わかる|分かる|"
-    r"教えて|わかりますか|ですか|ありますか|知りたい|くれる|ください|もらえる)?[。?!！？]*$",
+    r"教えて(?:欲しい|ほしい)?|わかりますか|ですか|ありますか|知りたい|くれる|ください|もらえる)?[。?!！？]*$",
     re.I,
 )
 TERMS = re.compile(r"[\w 　・ー\-]{2,64}", re.UNICODE)
@@ -167,6 +167,9 @@ _FETCH_FAILURE_REASONS = {
     "web_edge_search_cooldown": "検索先に止められた直後のため、しばらく検索を見送っています",
     "web_edge_profile_busy": "専用ブラウザのプロファイルが使用中のため検索を見送りました",
     "web_edge_start_failed": "専用ブラウザを起動できませんでした",
+    "web_edge_no_results": "専用ブラウザの検索では該当するページが見つかりませんでした",
+    "web_edge_timeout": "専用ブラウザの検索が時間切れになりました",
+    "web_edge_search_failed": "専用ブラウザの検索結果を読み取れませんでした",
     "web_search_invalid_response": "検索先の応答を読み取れませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
     "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
@@ -184,9 +187,21 @@ _FETCH_FAILURE_REASONS = {
 
 
 def _failure_reason_texts(failures):
-    """Distinct plain-language reasons from candidate failure codes."""
+    """Distinct plain-language reasons from candidate failure codes.
+
+    Search-route stops (Edge pacing, human check, start failure)
+    come first: they are why the broad route did not answer, and a
+    generic "nothing found" from a later fallback must not push
+    them out of the three reasons the reply can carry.
+    """
+    def priority(item):
+        code = item[1]
+        return 0 if code.startswith("web_edge") \
+            or code in {"web_search_challenge", "web_login_required",
+                        "web_browser_dependency_missing"} else 1
+
     reasons = []
-    for _host, code in failures:
+    for _host, code in sorted(failures, key=priority):
         text = _FETCH_FAILURE_REASONS.get(
             code, "候補のページを取得できませんでした")
         if text not in reasons:
@@ -343,6 +358,24 @@ _HEARD_PHRASES = (
 _CURRENT_SHAPE = re.compile(
     r"今|現在|今日|きょう|昨日|明日|どう|教えて|いくら|知りたい|"
     r"あります|ある|調べて|検索|最新|時点")
+# The same phrases heard half in kana and half in kanji:
+# 「今時点でのトルエンの相場」 (2026-12-24 13:09, real machine) is
+# ドル円 in kana plus 相場 in kanji, with a の between.  The kana-only
+# matching above cannot see it, yet the bare 相場 still defaulted the
+# FX route to ドル円, so the rate was answered under an interpretation
+# the reply never named.  (surface, heard kana part, kanji tail)
+_HEARD_MIXED = (
+    ("ドル円相場", "どるえん", "相場"),
+    ("ユーロ円相場", "ゆうろえん", "相場"),
+    ("ポンド円相場", "ぽんどえん", "相場"),
+    ("豪ドル円相場", "ごうどるえん", "相場"),
+    ("為替相場", "かわせ", "相場"),
+    ("日経平均株価", "にっけいへいきん", "株価"),
+    ("試合結果", "しあい", "結果"),
+    ("新製品", "しんせい", "品"),
+)
+_MIXED_HEARD = re.compile(
+    r"([ァ-ヶー]{2,}|[ぁ-ん]{2,})の?(相場|株価|結果|品)")
 _KANA_RUN = re.compile(r"[ァ-ヶー]{2,}|[ぁ-ん]{2,}")
 _CURRENCY_HEARD = re.compile(r"ドル|ユーロ|ポンド|豪ドル|カナダドル|ウォン|円|エン")
 
@@ -390,7 +423,20 @@ def interpret_hearing(text):
     if not _CURRENT_SHAPE.search(text):
         return original, None
     replacements = []
+    for match in _MIXED_HEARD.finditer(text):
+        heard = _fold_hearing(match.group(1))
+        for surface, reading, tail in _HEARD_MIXED:
+            if tail != match.group(2):
+                continue
+            folded = _fold_hearing(reading)
+            limit = 1 if len(folded) <= 7 else 2
+            if _edit_distance(heard, folded, limit) <= limit:
+                replacements.append((match.start(), match.end(), surface))
+                break
     for match in _KANA_RUN.finditer(text):
+        if any(start <= match.start() < end
+               for start, end, _surface in replacements):
+            continue
         heard = _fold_hearing(match.group())
         if len(heard) < 2:
             continue
@@ -413,6 +459,12 @@ def interpret_hearing(text):
             continue
         replacements.append((match.start(), match.end(), surface))
     if not replacements:
+        # A bare 相場 with no pair named is read as ドル円 by the FX
+        # route; name that reading so the reply can say so instead of
+        # answering under a silent default.
+        if "相場" in text and "為替" not in text \
+                and not _CURRENCY_HEARD.search(text):
+            return original, "ドル円相場"
         return original, None
     interpreted = text
     for start, end, surface in reversed(replacements):
@@ -817,7 +869,11 @@ def _search_terms_extracted(question, today=None):
         request = match["request"]
         if topic and TERMS.fullmatch(topic):
             # Send a short topic, optionally with a public attribute,
-            # never the turn.
+            # never the turn.  A の-compound is split the way a person
+            # types it: 練馬区の図書館 as one phrase matches almost
+            # nothing (the official name is 練馬区立図書館), while
+            # 練馬区 図書館 開館時間 reaches the official page.
+            topic = " ".join(topic.replace("の", " ").split())
             if request in {"営業時間","開館時間","開催日","発売日","公開日","入場料","時刻表","運行状況","ニュース"}:
                 return (topic + " " + request)[:64].strip()
             if "最新" in request:
@@ -1328,26 +1384,62 @@ def _relevant_pages(pages, terms):
     reading variant still counts as a mention.
     """
     distinctive = []
+    attributes = []
     for word in terms.split():
-        if re.fullmatch(r"\d+年\d+月\d+日", word) or word in _GENERIC_TERMS:
+        if re.fullmatch(r"\d+年\d+月\d+日", word):
             continue
-        if len(word) >= 2 and word not in distinctive:
-            distinctive.append(word)
+        if word in _GENERIC_TERMS:
+            attributes.append(word)
+            continue
+        # A の-compound is judged by its parts: 練馬区の図書館 never
+        # appears on the official 練馬区立図書館 page, so the exact
+        # phrase filtered the official page out while Wikipedia
+        # bodies that merely contain the phrase stayed (2026-12-24
+        # 13:13, real machine).
+        for part in word.split("の"):
+            if len(part) >= 2 and part not in distinctive \
+                    and part not in _GENERIC_TERMS:
+                distinctive.append(part)
     if not distinctive:
         return pages
     kept = []
     for url, title, body in pages:
         folded_title = normalize_kana(title.casefold())
         folded_body = normalize_kana(body.casefold())
-        title_hits = sum(
-            normalize_kana(word.casefold()) in folded_title
-            or word.casefold() in title.casefold()
-            for word in distinctive)
-        body_hits = sum(
-            normalize_kana(word.casefold()) in folded_body
-            or word.casefold() in body.casefold()
-            for word in distinctive)
-        if title_hits or body_hits >= min(2, len(distinctive)):
+        folded_url = normalize_kana(url.casefold())
+
+        def in_title(word):
+            return normalize_kana(word.casefold()) in folded_title \
+                or word.casefold() in title.casefold()
+
+        def in_body(word):
+            return normalize_kana(word.casefold()) in folded_body \
+                or word.casefold() in body.casefold()
+
+        title_hits = [word for word in distinctive if in_title(word)]
+        body_hits = [word for word in distinctive if in_body(word)]
+        if len(distinctive) == 1:
+            if title_hits or body_hits:
+                kept.append((url, title, body))
+            continue
+        # Several core terms: the page must be about the first of
+        # them (練馬区), not merely mention it once in passing
+        # (東京都立図書館 / 杉並区立図書館 bodies do).  Naming it in
+        # the title or host, or returning to it across the body
+        # together with the asked attribute, is aboutness.
+        first = distinctive[0]
+        first_in_title = in_title(first) \
+            or normalize_kana(first.casefold()) in folded_url
+        first_count = max(
+            folded_body.count(normalize_kana(first.casefold())),
+            body.casefold().count(first.casefold()))
+        attribute_hit = any(
+            normalize_kana(word.casefold()) in folded_title + folded_body
+            or word.casefold() in (title + body).casefold()
+            for word in attributes)
+        if (first_in_title and len(set(title_hits + body_hits)) >= 2) \
+                or (len(body_hits) == len(distinctive)
+                    and first_count >= 3 and attribute_hit):
             kept.append((url, title, body))
     return kept
 
@@ -1953,16 +2045,19 @@ async def respond(app, bundle, turn, trace):
     # An affirmed confirmation re-routes the original question through
     # investigation; it never starts another round of confirmation.
     query = _clarified_question(app, turn, bundle.query) or bundle.query
-    weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
-    if weather is not None:
-        return weather
     # A misheard current-information phrase is read as the phrase it
     # sounds like and investigated under that reading, named in the
-    # reply; it is never handed back as a confirmation question.
+    # reply; it is never handed back as a confirmation question.  The
+    # reading is settled before every direct-answer route (weather,
+    # FX, headlines) so the note cannot fall off one of them.
     interpreted, heard_label = interpret_hearing(query)
     note = (f"{heard_label}のこととして調べました。"
-            if heard_label and interpreted != query else "")
+            if heard_label and (interpreted != query
+                                or heard_label not in query) else "")
     query = interpreted
+    weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
+    if weather is not None:
+        return (note + weather[0], weather[1]) if note else weather
     # Beyond the canonical phrases: a voice turn that looks misheard
     # (shaky recognition, nonsense-shaped kana, no search terms) is
     # reinterpreted by the model before searching, and a voice turn

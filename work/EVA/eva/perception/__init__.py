@@ -105,6 +105,57 @@ def voice_hotwords(context_words):
     words = list(dict.fromkeys([*context_words, *VOICE_STAPLE_WORDS]))
     return " ".join(words[:32])[:240]
 
+# Whisper invents a video-closing line out of silence and noise:
+# 「ご視聴ありがとうございました」 appeared on the real machine
+# (2026-12-24 13:10) with nobody speaking.  These phrases are only
+# dropped when the acoustics do not back them -- a high no-speech
+# probability, a weak log-probability, or a speech span far too short
+# for the words -- so the owner actually saying one, clearly, is
+# still heard.
+_HALLUCINATION_PHRASES = (
+    "ご視聴ありがとうございました",
+    "ご視聴ありがとうございます",
+    "最後までご視聴ありがとうございました",
+    "チャンネル登録お願いします",
+    "チャンネル登録よろしくお願いします",
+    "次の動画でお会いしましょう",
+    "また次の動画でお会いしましょう",
+)
+
+
+def _segment_is_hallucination(segment, speech_bounds=None):
+    """True when a recognised segment has no acoustic support.
+
+    The old rule needed both a high no-speech probability and a weak
+    log-probability; a hallucinated closing line often carries only
+    one of the two, so it was taken in as a user utterance and the
+    turn sat at 回答待ち.  Known hallucination phrases fall on either
+    signal (or on a speech span too short for the words), and any
+    segment the recogniser itself is near-certain is not speech
+    falls regardless of wording.
+    """
+    text = re.sub(r"[\s、。！？!?・:：]", "",
+                  str(getattr(segment, "text", "") or ""))
+    silence = getattr(segment, "no_speech_prob", None)
+    logprob = getattr(segment, "avg_logprob", None)
+    silence = float(silence) if isinstance(silence, (int, float)) else None
+    logprob = float(logprob) if isinstance(logprob, (int, float)) else None
+    if silence is not None and silence >= .85:
+        return True
+    if silence is not None and logprob is not None \
+            and silence >= .60 and logprob <= -.30:
+        return True
+    if any(phrase in text for phrase in _HALLUCINATION_PHRASES):
+        if silence is not None and silence >= .35:
+            return True
+        if logprob is not None and logprob <= -.35:
+            return True
+        if speech_bounds is not None \
+                and speech_bounds[1] - speech_bounds[0] < .45:
+            return True
+    return False
+
+
 def voice_event_message(events):
     """Plain-language notes for capture events, in the order they happened."""
     notes = []
@@ -678,8 +729,8 @@ class Perception:
                 **options)
             pieces, heard = [], []
             for segment in segments:
-                if conversation and (getattr(segment, "no_speech_prob", 0.) >= .55
-                                     and getattr(segment, "avg_logprob", 0.) <= -.60):
+                if conversation and _segment_is_hallucination(
+                        segment, speech_bounds):
                     continue
                 if speech_bounds is not None and (
                         segment.start > speech_bounds[1] + .15 or segment.end < speech_bounds[0] - .15):

@@ -251,13 +251,32 @@ def test_voice_transcript_requires_acoustic_support_not_a_phrase_blacklist(monke
     mod.WhisperModel = Whisper
     monkeypatch.setitem(sys.modules, "faster_whisper", mod)
     worker = SimpleNamespace(whisper_lock=Lock(), whisper_path=None)
-    def recognize():
-        return perception.Perception._transcribe(worker, "fixture", [], "ja", conversation=True, segmented=True)
+    def recognize(speech_bounds=None):
+        return perception.Perception._transcribe(
+            worker, "fixture", [], "ja", conversation=True,
+            segmented=True, speech_bounds=speech_bounds)
     assert recognize() == ""
     queued[:] = [segment("はい", .7, -.21)]
     assert "はい" in recognize()
     queued[:] = [segment(phrase, .02, -.17)]
     assert phrase in recognize()
+    # 2026-12-24 13:10 real machine: the closing line appeared with
+    # nobody speaking and sat at 回答待ち.  Either weak signal alone
+    # is enough for a known hallucination phrase, and a speech span
+    # far too short for the words is too.
+    queued[:] = [segment(phrase, .5, -.2)]
+    assert recognize() == ""
+    queued[:] = [segment(phrase, .1, -.5)]
+    assert recognize() == ""
+    queued[:] = [segment(phrase, .02, -.17)]
+    assert recognize(speech_bounds=(0.0, 0.2)) == ""
+    assert phrase in recognize(speech_bounds=(0.0, 1.8))
+    # Any wording the recogniser is near-certain is not speech falls,
+    # while a short real reply with one weak signal stays.
+    queued[:] = [segment("ありがとうございました", .9, -.1)]
+    assert recognize() == ""
+    queued[:] = [segment("はい", .7, -.21)]
+    assert "はい" in recognize()
 
 
 def test_mascot_keeps_smooth_frame_rate_in_every_visible_phase(monkeypatch):
