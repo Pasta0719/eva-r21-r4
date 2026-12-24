@@ -31,7 +31,8 @@ class FakeStore:
         return []
 
 
-def investigate(monkeypatch, query, *, history=(), weather=None):
+def investigate(monkeypatch, query, *, history=(), weather=None,
+                voice=False):
     monkeypatch.setattr(dialogue_recall, "recent",
                         lambda store, turn: list(history))
     searched = []
@@ -44,7 +45,8 @@ def investigate(monkeypatch, query, *, history=(), weather=None):
     monkeypatch.setattr(lookup, "_web", fake_web)
     app = SimpleNamespace(store=FakeStore(weather))
     result = asyncio.run(lookup._investigate(
-        app, query, "turn", Trace(), lambda: True, {}, "", False))
+        app, query, "turn", Trace(), lambda: True, {}, "", False,
+        voice=voice))
     return result, searched
 
 
@@ -95,7 +97,7 @@ def test_misheard_modifier_with_several_regions_asks(monkeypatch):
     ]
     result, searched = investigate(
         monkeypatch, "リノックの図書館、開館時間について調べて",
-        history=history)
+        history=history, voice=True)
     assert searched == []
     assert result == ("どこの図書館ですか？練馬区と杉並区のどちらですか？",
                       "public_lookup_clarification")
@@ -153,7 +155,8 @@ def test_misheard_kana_modifier_uses_context_region(monkeypatch):
     for query in ("リノックの図書館、開館時間について調べて",
                   "ネリマックの図書館の開館時間について教えて",
                   "ネリマクの図書館の開館時間を教えて欲しい。"):
-        result, searched = investigate(monkeypatch, query, history=history)
+        result, searched = investigate(monkeypatch, query, history=history,
+                                       voice=True)
         assert searched == ["練馬区 図書館 開館時間"], query
         assert result[0].startswith(
             "練馬区の図書館のこととして調べました。"), query
@@ -164,7 +167,7 @@ def test_misheard_kana_modifier_uses_weather_region(monkeypatch):
                "at": "2999-01-01T00:00:00+09:00"}
     result, searched = investigate(
         monkeypatch, "リノックの図書館、開館時間について調べて",
-        weather=weather)
+        weather=weather, voice=True)
     assert searched == ["練馬区 図書館 開館時間"]
     assert result[0].startswith("練馬区の図書館のこととして調べました。")
 
