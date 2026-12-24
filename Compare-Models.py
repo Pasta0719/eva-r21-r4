@@ -75,6 +75,11 @@ def call(base, model, prompt, max_tokens=1024):
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,
+        # Same low setting EVA runs with; Glimmer's template default
+        # (high) spends the whole budget thinking and returns empty
+        # content, which would measure the budget, not the model.
+        "reasoning_effort": "low",
+        "chat_template_kwargs": {"reasoning_strength": "low"},
     }).encode()
     request = urllib.request.Request(
         base + "/chat/completions", data=body,

@@ -499,8 +499,17 @@ class Router:
                         candidate=replace(candidate,extra_prompt_guard=max(384,candidate.extra_prompt_guard))
                         attempt["adjustment"]="retry_context_with_conservative_estimate"
                         continue
-                    policy_retry=(number==0 and candidate.retry_length and model["local"] and remaining-(monotonic()-lap)>=4
-                                  and isinstance(exc,IncompleteGeneration))
+                    # Reasoning-only truncation (empty content, finish
+                    # length) is retried larger even when the caller
+                    # opted out of length retries: the answer never
+                    # started, so a bigger budget is the whole fix and
+                    # falling through to a stopped fallback only
+                    # misreports a healthy primary as disconnected.
+                    reasoning_only=bool(attempt.get("reasoning_chars")
+                                        and not attempt.get("final_chars"))
+                    policy_retry=(number==0 and model["local"] and remaining-(monotonic()-lap)>=4
+                                  and isinstance(exc,IncompleteGeneration)
+                                  and (candidate.retry_length or reasoning_only))
                     if policy_retry and attempt.get("length_cause")=="context_window" and length and (
                             candidate.packet or candidate.optional_context):
                         guard=max(384,attempt["prompt_tokens"]-attempt.get("input_estimate",0)+256)

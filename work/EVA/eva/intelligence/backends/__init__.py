@@ -623,6 +623,12 @@ class InferenceBackend:
         body = {"model": model, "messages": messages, "stream": stream, "max_tokens": req.token_budget}
         if self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
+            if "glimmer" in model.casefold():
+                # llama.cpp's Glimmer template reads reasoning_strength
+                # (default high); reasoning_effort alone may not reach
+                # it.  Send both so the low setting actually applies.
+                body["chat_template_kwargs"] = {
+                    "reasoning_strength": self.reasoning_effort}
         if req.context.get("benchmark"):
             body["temperature"] = 0
         if req.response_schema and structured_capable:
