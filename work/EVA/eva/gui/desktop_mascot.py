@@ -81,12 +81,13 @@ class DesktopMascot(QWidget):
                              int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter), self.caption)
 
     def _frame_interval(self):
-        # 30fps only while actually animating speech/listening; idle
-        # rest does not need it, and hidden needs no frames at all.
+        # Keep ~30fps whenever visible: idle motion (bobbing, blinking,
+        # gaze) still animates at rest, and a slower rate looks choppy.
+        # Hidden needs no frames at all.
         if not self.isVisible():
             self.frames.stop()
             return
-        interval = 33 if self.phase in ("speaking", "listening") else 200
+        interval = 33
         if not self.frames.isActive() or self.frames.interval() != interval:
             self.frames.start(interval)
 

@@ -253,3 +253,32 @@ def test_voice_transcript_requires_acoustic_support_not_a_phrase_blacklist(monke
     assert "はい" in recognize()
     queued[:] = [segment(phrase, .02, -.17)]
     assert phrase in recognize()
+
+
+def test_mascot_keeps_smooth_frame_rate_in_every_visible_phase(monkeypatch):
+    # Idle motion (bobbing, blinking, gaze) animates at rest too, so a
+    # slower idle rate makes the mascot look choppy. Visible means
+    # ~30fps in every phase; hidden stops the timer.
+    from PySide6.QtWidgets import QWidget
+    from eva.gui.desktop_mascot import DesktopMascot
+
+    qt = QApplication.instance() or QApplication([])
+    qt.setQuitOnLastWindowClosed(False)
+    # Frame timing only; painting itself is covered elsewhere.
+    monkeypatch.setattr(DesktopMascot, "paintEvent", lambda self, event: None)
+    owner = QWidget()
+    owner.really_closing = True
+    mascot = DesktopMascot(owner)
+    try:
+        mascot.show()
+        qt.processEvents()
+        for phase in ("rest", "thinking", "listening", "speaking"):
+            mascot.set_phase(phase)
+            assert mascot.frames.isActive()
+            assert mascot.frames.interval() == 33
+        mascot.hide()
+        qt.processEvents()
+        assert not mascot.frames.isActive()
+    finally:
+        mascot.close()
+        owner.close()
