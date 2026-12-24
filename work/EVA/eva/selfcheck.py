@@ -16,6 +16,19 @@ checks, and failure reasons.  Checks run sequentially with a pause
 between them so the dedicated-browser search interval is respected,
 and they wait while a real conversation turn is in flight instead of
 competing with it for the model.
+
+Weather and library questions name the region EVA already knows
+(the settled weather region, else the region of the owner's recent
+turns), however long ago it was settled.  Asked bare at startup,
+both routes quite correctly answer with a clarification question
+once the conversation context has expired (twelve hours), so the
+check failed every morning after a quiet night even though every
+route was healthy -- a failure record that says nothing about the
+route is worse than no record.  Only the region name itself travels
+into the question, the same name the conversation route already
+puts into search terms for a bare facility question.  With no known
+region the bare questions are asked and the clarification is
+recorded as the failure it is.
 """
 from __future__ import annotations
 
@@ -29,7 +42,11 @@ from .research.public_lane import publish
 
 # Order matters for pacing: the direct-data routes (FX, weather,
 # headline feeds) go first and the dedicated-browser search (library)
-# last, so at most one check normally touches the search gate.
+# last.  The FX question asks for the current value, so when the
+# published reference rate is from an earlier day (the normal case:
+# it is published once per working day) that check also touches the
+# search gate; the pauses between checks keep it and the library
+# search outside the gate's minimum interval.
 CHECKS = (
     {"id": "fx", "label": "明確な為替質問",
      "question": "現時点のドル円相場を調べて教えて"},
@@ -58,6 +75,71 @@ _EXPECT = {
     "library": (r"図書館", r"開館|閉館|\d{1,2}[:：]\d{2}|\d{1,2}時"),
 }
 
+# A settled region as the weather route stores it （練馬区,
+# 東京都練馬区, 東京都) or as a recent turn names it.  Anything else
+# (a fragment, a facility, a person's name) is not put into a
+# question EVA asks itself.
+_REGION_SHAPE = re.compile(
+    r"^(?:[一-龯々]{2,4}(?:都|道|府|県))?[一-龯々]{1,6}(?:市|区|町|村)$"
+    r"|^[一-龯々]{2,4}(?:都|道|府|県)$")
+_REGION_IN_TEXT = re.compile(
+    r"(?:[一-龯々]{2,4}?(?:都|道|府|県))?"
+    r"([一-龯々]{1,6}?(?:市|区|町|村))"
+    r"(?=立|の|に|へ|は|が|と|や|も|から|、|。|\s|$)"
+    r"|([一-龯々]{2,4}?(?:都|道|府|県))"
+    r"(?=立|の|に|へ|は|が|と|や|も|から|、|。|\s|$)")
+_REGION_JUNK = {"市立", "区立", "町立", "村立", "県立", "都立", "国立"}
+
+
+def _known_region(app):
+    """The region EVA already answers for, or "" when none is known.
+
+    The settled weather region first (it survives in the store after
+    the conversation window expires), then the newest owner turn
+    that names exactly one region.  A turn naming several regions
+    is ambiguous and settles nothing.
+    """
+    store = getattr(app, "store", None)
+    if store is None:
+        return ""
+    try:
+        state = store.get("operational", "dialogue-weather", {}) or {}
+    except Exception:
+        state = {}
+    place = state.get("place") if isinstance(state, dict) else ""
+    if isinstance(place, str) and _REGION_SHAPE.fullmatch(place.strip()):
+        return place.strip()
+    rows = getattr(store, "rows", None)
+    if rows is None:
+        return ""
+    try:
+        turns = rows("episodes", 12, kind="dialogue")
+    except Exception:
+        return ""
+    for _key, row in turns or []:
+        if not isinstance(row, dict):
+            continue
+        found = []
+        for match in _REGION_IN_TEXT.finditer(str(row.get("text") or "")):
+            name = match[1] or match[2]
+            if name in _REGION_JUNK or len(name) < 2:
+                continue
+            if name not in found:
+                found.append(name)
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            return ""
+    return ""
+
+
+def _question(check, region):
+    if region and check["id"] == "weather":
+        return f"{region}の明日の天気はどう？"
+    if region and check["id"] == "library":
+        return f"{region}の図書館の開館時間を教えて"
+    return check["question"]
+
 
 class _Trace:
     """Collect retrieval stages; a self-check turn has no dialogue
@@ -69,21 +151,71 @@ class _Trace:
     def stage(self, *args, **kwargs):
         self.stages.append((args, kwargs))
 
+    def record(self):
+        """The stages as bounded JSON-safe rows for selfcheck.json.
 
-def judge(check_id, answer, route):
-    """(ok, reason) for one check answer.  Pure and conservative: a
-    failure notice, a clarification question, or an answer missing
-    the thing that was asked about is a failure with that reason,
-    never a pass."""
+        Without them the record shows only the final sentence: which
+        provider answered, which candidates failed and why, and
+        whether synthesis was rejected all sat in a trace nobody
+        could read afterwards.
+        """
+        rows = []
+        for args, kwargs in self.stages[:20]:
+            row = {"stage": " ".join(str(arg) for arg in args)[:120]}
+            for key, value in kwargs.items():
+                row[str(key)[:40]] = str(value)[:300]
+            rows.append(row)
+        return rows
+
+
+def judge(check_id, answer, route, sources=()):
+    """(ok, reason) for one check answer.
+
+    A check passes when the answer the owner would have seen
+    carries the thing that was asked for, obtained from a source.
+    An optional step failing on top of that -- the current-value
+    page check beside a published reference rate, headline listing
+    instead of synthesis, a quoted passage instead of a summarised
+    answer -- is recorded in the reason, not counted as the route
+    failing: the search route's own health is what the library
+    check measures, and a synthesis failure beside obtained
+    material is already visible in the answer and the trace.
+    A clarification question, an unavailable notice, or an answer
+    missing the thing asked about is a failure, never a pass.
+    """
     text = (answer or "").strip()
     if not text:
         return False, "答えが空でした"
     if route in {"public_lookup_unavailable",
                  "public_lookup_clarification"}:
         return False, text[:200]
-    for phrase in _FAIL_PHRASES:
-        if phrase in text:
-            return False, text[:200]
+    failed = [phrase for phrase in _FAIL_PHRASES if phrase in text]
+    if check_id == "fx" and re.search(
+            r"1ドルは\s*\d+(?:[.,]\d+)?\s*円|ドル.{0,12}\d+(?:[.,]\d+)?\s*円",
+            text):
+        # The reference rate was read and stated.  The current-value
+        # confirmation that follows it in the same answer may still
+        # have failed; that is a note, not this check failing.
+        if failed:
+            return True, ("基準レートは取れましたが、公開ページでの"
+                          "現在値確認はできませんでした")
+        return True, ""
+    if check_id == "news" and sources and "「" in text and "」" in text:
+        # Headlines themselves, with their sources: a category
+        # headline about 巨人 need not contain the word 野球, and
+        # requiring it failed the check on exactly the headlines
+        # the category feeds exist to return.
+        if failed:
+            return True, "見出しは取れましたが、答えにまとめられませんでした"
+        return True, ""
+    if check_id == "library" and all(
+            re.search(pattern, text) for pattern in _EXPECT["library"]):
+        if failed:
+            return True, ("開館時間の該当箇所は示せましたが、"
+                          "答えにまとめられませんでした")
+        return True, ""
+    if failed:
+        return False, text[:200]
     missing = [pattern for pattern in _EXPECT.get(check_id, ())
                if not re.search(pattern, text)]
     if missing:
@@ -126,9 +258,10 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
     from .cognition.context import Bundle
 
     daily = app.daily
+    region = _known_region(app)
     record = {"format": "eva-selfcheck/1", "at": now(),
               "instance": daily.instance, "overall": "running",
-              "checks": []}
+              "region": region, "checks": []}
 
     def emit():
         if publish_fn is not None:
@@ -149,7 +282,8 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
             # refusal as a route failure.
             await sleep(pacing_seconds)
         await _wait_for_quiet(app, sleep)
-        bundle = Bundle(query=check["question"])
+        question = _question(check, region)
+        bundle = Bundle(query=question)
         trace = _Trace()
         began = time.monotonic()
         try:
@@ -162,17 +296,18 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
         except Exception as exc:  # the failure is the record
             answer, route = "", f"error:{type(exc).__name__}"
             ok, reason = False, f"{type(exc).__name__}: {exc}"[:300]
-        else:
-            ok, reason = judge(check["id"], answer, route)
         sources = [
-            {"title": row.get("title"), "url": row.get("url")}
+            {"title": row.get("title"), "url": row.get("url"),
+             "source_name": row.get("source_name")}
             for row in bundle.provenance.get("dialogue_web_sources", [])
             if isinstance(row, dict)][:5]
+        if route and not route.startswith("error:"):
+            ok, reason = judge(check["id"], answer, route, sources)
         record["checks"].append({
             "id": check["id"], "label": check["label"],
-            "question": check["question"], "ok": ok, "route": route,
+            "question": question, "ok": ok, "route": route,
             "reason": reason, "answer": (answer or "")[:500],
-            "sources": sources,
+            "sources": sources, "trace": trace.record(),
             "elapsed_ms": int((time.monotonic() - began) * 1000),
         })
         emit()
@@ -195,6 +330,7 @@ async def run_once(app, *, delay_seconds=20.0, sleep=asyncio.sleep):
         record = {"format": "eva-selfcheck/1", "at": now(),
                   "instance": daily.instance, "overall": "skipped",
                   "reason": "公開情報の調査が許可されていないか、"
+                            "バックグラウンド動作がオフか、"
                             "EVA_SELFCHECK=0 で止められています",
                   "checks": []}
         publish(daily.directory / "selfcheck.json", record)
