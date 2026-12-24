@@ -770,7 +770,9 @@ async def _reinterpret_hearing(app, text, turn, trace, *, confidence=None,
     try:
         async with asyncio.timeout(55):
             result, _model = await app.router.generate(request)
-    except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
+    except Exception as error:
+        # Any model failure (not only timeouts / unavailable) leaves
+        # the original hearing in place; it must not kill the turn.
         trace.stage("reasoning", "hearing_reinterpretation_failed",
                     error_type=type(error).__name__, reasons=list(reasons))
         return None
@@ -882,8 +884,71 @@ def _intent_ambiguous(text):
         not _CLEAN_TERM.match(token) for token in tokens)
 
 
-def _valid_intent(original, result):
-    """A model classification safe to route by, or None."""
+def _grounded_in(word, texts):
+    """True when a word (or its region stem) appears in the material
+    the model was shown: the utterance itself or the recent context.
+    練馬区 is grounded by a context that only says 練馬に住んでる."""
+    if not word:
+        return False
+    joined = "\n".join(str(text or "") for text in texts)
+    if word in joined:
+        return True
+    stem = re.sub(r"(?:都|道|府|県|市|区|町|村|郡)$", "", word)
+    return len(stem) >= 2 and stem != word and stem in joined
+
+
+# Katakana words that name a kind of thing, not a specific one: a
+# rewrite may introduce these (ニュース / コンビニ) without having
+# invented a proper noun.  A long katakana run outside this set and
+# outside the utterance/context (スターバックス from あの店) is a
+# fabricated name, however plausible it sounds.
+_GENERIC_KATAKANA = {
+    "ニュース", "コンビニ", "スーパー", "ホテル", "レストラン",
+    "ドル", "ユーロ", "ポンド", "ウォン", "テレビ", "エアコン",
+    "ワクチン", "スポーツ", "サッカー", "オリンピック",
+    "クリスマス", "バレンタイン", "ハロウィン", "インターネット",
+    "スマートフォン", "コンピューター", "コンピュータ",
+}
+_SPECIFIC_SUFFIX = re.compile(
+    r"[一-龯々ァ-ヶー]{1,12}?(?:店|駅|園|校|館|寺|城|空港|病院|学校|神社)"
+    r"(?=$|[のをにはがへでとやも、。？?！!\s])")
+
+
+def _invented_specific_name(original, query, context):
+    """A specific name in the rewrite that nothing shown supports.
+
+    The classifier may rephrase and may name the generic concept
+    （本を借りる所 -> 図書館, 濡れちゃう -> 天気); it may not invent
+    which shop, station or district the owner meant.  A specific
+    name already in the utterance or the recent context is fine.
+    """
+    texts = (original or "", *context)
+    for run in re.findall(r"[ァ-ヶー]{3,}", query):
+        if run in _GENERIC_KATAKANA or run in _COMMON_KATAKANA \
+                or run in _LOCAL_FACILITIES \
+                or _grounded_in(run, texts):
+            continue
+        return run
+    for match in _SPECIFIC_SUFFIX.finditer(query):
+        name = match.group()
+        if name in _LOCAL_FACILITIES or _grounded_in(name, texts):
+            continue
+        # A generic facility with a generic modifier （中央図書館
+        # from 図書館 alone) still picks one specific facility.
+        return name
+    for region in _regions_from_text(query):
+        if not _grounded_in(region, texts):
+            return region
+    return None
+
+
+def _valid_intent(original, result, context=()):
+    """A model classification safe to route by, or None.
+
+    ``context`` is the recent-conversation text the model was shown;
+    region/topic are only kept when that material (or the utterance)
+    supports them, so an invented region cannot steer the search.
+    """
     if not isinstance(result, dict):
         return None
     route = result.get("route")
@@ -914,10 +979,18 @@ def _valid_intent(original, result):
     if not (search_terms(query) or fx_rate.currency_pair(query)
             or _weather_intent(query) or current_info_request(query)):
         return None
-    if topic and (_HARD_PRIVATE.search(topic) or PRIVATE.search(topic)):
+    if _invented_specific_name(original, query, context):
+        return None
+    if topic and (_HARD_PRIVATE.search(topic) or PRIVATE.search(topic)
+                  or _invented_specific_name(original, topic, context)
+                  or not (topic in query
+                          or _grounded_in(topic, (original or "", *context))
+                          or topic in _GENERIC_TERMS
+                          or topic in _LOCAL_FACILITIES)):
         topic = ""
     if region and (_HARD_PRIVATE.search(region) or PRIVATE.search(region)
-                   or not _place_like(region)):
+                   or not _place_like(region)
+                   or not _grounded_in(region, (original or "", *context))):
         region = ""
     return route, query, topic, region
 
@@ -931,7 +1004,8 @@ async def _classify_intent(app, text, turn, trace):
     question itself.  Any failure leaves deterministic routing in
     place.
     """
-    packet = {"発話": text, "直近の会話": _hearing_context(app, turn)}
+    context = _hearing_context(app, turn)
+    packet = {"発話": text, "直近の会話": context}
     request = InferenceRequest("chat", [
         {"role": "system", "content": (
             "発話の意図だけを判定します。答え自体は書かないでください。"
@@ -962,7 +1036,9 @@ async def _classify_intent(app, text, turn, trace):
     try:
         async with asyncio.timeout(30):
             result, _model = await app.router.generate(request)
-    except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
+    except Exception as error:
+        # Any model failure (not only timeouts / unavailable) leaves
+        # deterministic routing in place; it must not kill the turn.
         trace.stage("reasoning", "intent_classification_failed",
                     error_type=type(error).__name__)
         return None
@@ -971,7 +1047,9 @@ async def _classify_intent(app, text, turn, trace):
             result = json.loads(result)
         except ValueError:
             result = None
-    valid = _valid_intent(text, result)
+    valid = _valid_intent(
+        text, result,
+        context=tuple(row.get("text", "") for row in context))
     if valid is None:
         trace.stage("reasoning", "intent_classification_rejected")
         return None
@@ -2456,14 +2534,48 @@ def _local_facility(query, terms):
         rest = token.replace(facility, "", 1) \
             if facility in token else token
         if not rest or rest in _GENERIC_TERMS or rest in shape \
-                or _LOCAL_ATTRIBUTE.fullmatch(rest) \
+                or _attribute_token(rest) \
                 or rest in _QUESTION_WORDS:
             continue
         others.append(rest)
     return facility if not others else None
 
 
-def _misheard_facility_modifier(query, terms):
+# Kana spellings of real place names a person may genuinely ask
+# about （サッポロの図書館): these are the place as asked, never a
+# mishearing to replace with the conversation's region.
+_KANA_PLACE_READINGS = {
+    "サッポロ", "トウキョウ", "オオサカ", "ナゴヤ", "フクオカ",
+    "センダイ", "コウベ", "キョウト", "ヨコハマ", "カワサキ",
+    "サイタマ", "チバ", "ヒロシマ", "キタキュウシュウ", "サカイ",
+    "ニイガタ", "ハママツ", "クマモト", "サガミハラ", "オカヤマ",
+    "シズオカ", "フナバシ", "カゴシマ", "ハチオウジ", "カワグチ",
+    "ヒメジ", "マツヤマ", "ウツノミヤ", "ヒガシオオサカ", "ニシノミヤ",
+    "オオイタ", "カナザワ", "フクヤマ", "アマガサキ", "ヨコスカ",
+    "トヨタ", "マツド", "ナラ", "ナガサキ", "アオモリ", "アキタ",
+    "モリオカ", "ヤマガタ", "フクシマ", "ミト", "ウツノミヤ",
+    "マエバシ", "コウフ", "ナガノ", "ギフ", "ツ", "オオツ",
+    "ワカヤマ", "トットリ", "マツエ", "ヤマグチ", "トクシマ",
+    "タカマツ", "コウチ", "サガ", "オキナワ", "ナハ", "ネリマ",
+    "スギナミ", "セタガヤ", "シンジュク", "シブヤ", "イケブクロ",
+    "ウエノ", "アサクサ", "キチジョウジ", "タチカワ", "マチダ",
+}
+
+
+def _attribute_token(token):
+    """True for an attribute word or a compound of them.
+
+    開館時間と休館日 / 休館日と (the trailing conjunction left on
+    the token by term extraction) are the same attribute shape as
+    開館時間 alone; treating them as distinctive words kept the
+    misheard-modifier reading from firing on compound questions.
+    """
+    parts = [part for part in re.split(r"[とや・、]", token) if part]
+    return bool(parts) and all(
+        _LOCAL_ATTRIBUTE.fullmatch(part) for part in parts)
+
+
+def _misheard_facility_modifier(query, terms, *, voice=True):
     """(facility, heard token) for a kana modifier on a local facility.
 
     "リノックの図書館、開館時間について調べて" (2026-12-24, real
@@ -2486,8 +2598,12 @@ def _misheard_facility_modifier(query, terms):
     place asked about in another region's conversation is visible
     and correctable rather than silent.  With no region in context
     the hearing is searched as asked.
+
+    Voice input only: typed text is what the owner meant to write,
+    and a kana spelling of a real place （サッポロの図書館) is that
+    place as asked, in either input mode.
     """
-    if not terms or not _LOCAL_ATTRIBUTE.search(query):
+    if not voice or not terms or not _LOCAL_ATTRIBUTE.search(query):
         return None
     tokens = terms.split()
     facility = next((token for token in tokens
@@ -2500,12 +2616,13 @@ def _misheard_facility_modifier(query, terms):
     others = [token for token in tokens
               if token != facility and token not in _GENERIC_TERMS
               and token not in shape
-              and not _LOCAL_ATTRIBUTE.fullmatch(token)
+              and not _attribute_token(token)
               and token not in _QUESTION_WORDS]
     if len(others) != 1:
         return None
     heard = others[0]
-    if heard in _COMMON_KATAKANA or not re.fullmatch(
+    if heard in _COMMON_KATAKANA or heard in _KANA_PLACE_READINGS \
+            or not re.fullmatch(
             r"[ァ-ヶー]{2,8}|[ぁ-ん]{2,8}", heard):
         return None
     return facility, heard
@@ -2698,8 +2815,15 @@ async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
 
 
 async def _investigate(app, query, turn, trace, allowed, provenance,
-                       note, has_saved_public):
-    """FX, then search terms, then the Web lookup, for one reading."""
+                       note, has_saved_public, *, voice=False,
+                       intent_region=""):
+    """FX, then search terms, then the Web lookup, for one reading.
+
+    ``voice`` gates the misheard-modifier replacement (typed text is
+    searched as written); ``intent_region`` is the region the intent
+    classifier read from the utterance/context, used when the
+    deterministic context-region lookup finds none.
+    """
     fx = await _fx_answer(app, query, turn, trace, allowed, provenance)
     if fx is not None:
         answer = await _fx_current_value(
@@ -2728,18 +2852,20 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         terms = _source_followup_terms(app, turn, query)
     if facility := _local_facility(query, terms):
         candidates = _context_region_candidates(app, turn)
-        if len(candidates) > 1:
+        if len(candidates) > 1 and intent_region not in candidates:
             return (f"どこの{facility}ですか？"
                     f"{'と'.join(candidates)}のどちらですか？",
                     "public_lookup_clarification")
-        region = candidates[0] if candidates else ""
+        region = intent_region if intent_region in candidates \
+            else candidates[0] if candidates else intent_region
         if not region:
             return (f"どこの{facility}ですか？地域名を教えてください。",
                     "public_lookup_clarification")
         terms = _truncate_terms(f"{region} {terms}")
         if not note:
             note = f"{region}の{facility}のこととして調べました。"
-    elif misheard := _misheard_facility_modifier(query, terms):
+    elif misheard := _misheard_facility_modifier(query, terms,
+                                                 voice=voice):
         # A kana modifier on a local facility, with a region already
         # in context, is that region heard wrong （リノック for
         # 練馬区): search under the context region from the start,
@@ -2749,11 +2875,12 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         # official page.  The interpretation is named in the reply.
         facility, heard = misheard
         candidates = _context_region_candidates(app, turn)
-        if len(candidates) > 1:
+        if len(candidates) > 1 and intent_region not in candidates:
             return (f"どこの{facility}ですか？"
                     f"{'と'.join(candidates)}のどちらですか？",
                     "public_lookup_clarification")
-        region = candidates[0] if candidates else ""
+        region = intent_region if intent_region in candidates \
+            else candidates[0] if candidates else intent_region
         if region:
             terms = _truncate_terms(" ".join(
                 region if token == heard else token
@@ -2906,6 +3033,7 @@ async def respond(app, bundle, turn, trace):
     # it as a plain question, which then travels the same routes.
     # Clear turns never reach here, and a classifier failure leaves
     # the deterministic result in place.
+    intent_region = ""
     if _intent_ambiguous(query) and permitted(app):
         intent = await _classify_intent(app, query, turn, trace)
         if intent is not None:
@@ -2915,6 +3043,29 @@ async def respond(app, bundle, turn, trace):
                 "topic": topic, "region": region}
             if route in {"self", "conversation"}:
                 return None
+            # region/topic were validated against the utterance and
+            # context; they must actually steer the investigation,
+            # not be recorded and dropped.  A region the model read
+            # from context （練馬に住んでる -> 練馬区) travels into
+            # the rewritten question, so a bare facility is searched
+            # there instead of asking which region; a topic the
+            # rewrite omitted travels the same way.
+            intent_region = region
+            if topic and topic not in rewritten:
+                rewritten = f"{topic}の{rewritten}"
+            if region and region not in rewritten:
+                rewritten = f"{region}の{rewritten}"
+            if not note and rewritten != query:
+                # Name the interpretation, as the hearing routes do:
+                # the owner can see (and correct) what was searched.
+                label = topic or re.sub(
+                    r"(?:を|について)?(?:教えて|知りたい|調べて|検索して)"
+                    r"(?:ください|ほしい|欲しい)?[。？?！!]*$", "",
+                    rewritten).strip()
+                if region and region not in label:
+                    label = f"{region}の{label}"
+                if label:
+                    note = f"{label[:40]}のこととして調べました。"
             if route == "weather":
                 found = await _weather(
                     app, rewritten, turn, trace, allowed,
@@ -2929,7 +3080,8 @@ async def respond(app, bundle, turn, trace):
     elif ambiguous:
         return None
     result = await _investigate(app, query, turn, trace, allowed,
-                                bundle.provenance, note, has_saved_public)
+                                bundle.provenance, note, has_saved_public,
+                                voice=voice, intent_region=intent_region)
     if (voice and investigable and not hearing_changed
             and 4 <= len(query) <= 200 and permitted(app)
             and (result is None
@@ -2950,7 +3102,8 @@ async def respond(app, bundle, turn, trace):
             retry_note = f"{guessed[1]}のこととして調べました。"
             retry = await _investigate(
                 app, guessed[0], turn, trace, allowed,
-                bundle.provenance, retry_note, has_saved_public)
+                bundle.provenance, retry_note, has_saved_public,
+                voice=voice, intent_region=intent_region)
             if retry is not None \
                     and retry[1] != "public_lookup_unavailable":
                 bundle.provenance["hearing_reinterpretation"] = {
