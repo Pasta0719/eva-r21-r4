@@ -59,6 +59,62 @@ def test_bare_facility_uses_recent_conversation_region(monkeypatch):
     assert result[0].startswith("練馬区の図書館のこととして調べました。")
 
 
+def test_newest_region_wins_between_turns(monkeypatch):
+    # Several regions in the recent context, in separate turns: the
+    # conversation has moved on, so the newest one is the referent.
+    history = [
+        {"role": "user", "text": "練馬区の図書館の開館時間を教えて"},
+        {"role": "assistant", "text": "調べました。"},
+        {"role": "user", "text": "杉並区の図書館はどうですか"},
+        {"role": "assistant", "text": "調べました。"},
+    ]
+    result, searched = investigate(
+        monkeypatch, "図書館の開館時間を教えて", history=history)
+    assert searched == ["杉並区 図書館 開館時間"]
+    assert result[0].startswith("杉並区の図書館のこととして調べました。")
+
+
+def test_several_regions_in_one_turn_asks_instead_of_guessing(monkeypatch):
+    # One turn naming two regions leaves the referent ambiguous:
+    # EVA asks which one instead of silently taking the last named.
+    history = [
+        {"role": "user", "text": "練馬区と杉並区の図書館を比べたい"},
+        {"role": "assistant", "text": "分かりました。"},
+    ]
+    result, searched = investigate(
+        monkeypatch, "図書館の開館時間を教えて", history=history)
+    assert searched == []
+    assert result == ("どこの図書館ですか？練馬区と杉並区のどちらですか？",
+                      "public_lookup_clarification")
+
+
+def test_misheard_modifier_with_several_regions_asks(monkeypatch):
+    history = [
+        {"role": "user", "text": "練馬区と杉並区の図書館を比べたい"},
+        {"role": "assistant", "text": "分かりました。"},
+    ]
+    result, searched = investigate(
+        monkeypatch, "リノックの図書館、開館時間について調べて",
+        history=history)
+    assert searched == []
+    assert result == ("どこの図書館ですか？練馬区と杉並区のどちらですか？",
+                      "public_lookup_clarification")
+
+
+def test_weather_region_breaks_a_same_turn_tie(monkeypatch):
+    history = [
+        {"role": "user", "text": "練馬区と杉並区の図書館を比べたい"},
+        {"role": "assistant", "text": "分かりました。"},
+    ]
+    weather = {"place": "練馬区", "need_place": False,
+               "at": "2999-01-01T00:00:00+09:00"}
+    result, searched = investigate(
+        monkeypatch, "図書館の開館時間を教えて",
+        history=history, weather=weather)
+    assert searched == ["練馬区 図書館 開館時間"]
+    assert result[0].startswith("練馬区の図書館のこととして調べました。")
+
+
 def test_bare_facility_uses_weather_region(monkeypatch):
     weather = {"place": "練馬区", "need_place": False,
                "at": "2999-01-01T00:00:00+09:00"}
