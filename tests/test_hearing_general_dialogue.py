@@ -56,6 +56,8 @@ def run_respond(monkeypatch, query, *, voice=True, confidence=None,
         packet = json.loads(request.messages[-1]["content"])
         hearing_calls.append(packet)
         guess = guesses.get(packet["聞き取った文"])
+        if isinstance(guess, list):
+            guess = guess.pop(0) if guess else None
         if guess is None:
             return {"changed": False, "text": packet["聞き取った文"],
                     "label": ""}, "fixture"
@@ -146,6 +148,28 @@ def test_search_empty_reinterprets_general_question(monkeypatch):
         heard, "住民票の写しの取り方を教えて"]
     assert answer[0].startswith("住民票の写しの取り方のこととして調べました。")
     assert "search_empty" in hearing[0]["聞き違いを疑う理由"]
+
+
+def test_search_empty_retries_after_model_kept_original(monkeypatch):
+    # A pre-search reinterpretation that kept the hearing used to
+    # block the search-empty retry entirely.  The empty search is
+    # new evidence, so the model is asked again with it.
+    heard = "ウエノドーブツエンのカイカンジカンを教えて"
+    answer, hearing, web, _ = run_respond(
+        monkeypatch, heard,
+        guesses={heard: [None,
+                         {"changed": True,
+                          "text": "上野動物園の開館時間を教えて",
+                          "label": "上野動物園の開館時間"}]},
+        web_results=[("公開情報を確認できませんでした。",
+                      "public_lookup_unavailable"),
+                     ("上野動物園は9時30分に開きます。",
+                      "public_lookup_web")])
+    assert len(hearing) == 2
+    assert "search_empty" in hearing[1]["聞き違いを疑う理由"]
+    assert [call[0] for call in web] == [
+        heard, "上野動物園の開館時間を教えて"]
+    assert answer[0].startswith("上野動物園の開館時間のこととして調べました。")
 
 
 def test_meaningful_questions_are_never_reinterpreted(monkeypatch):
