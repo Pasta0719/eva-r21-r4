@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 import logging
+import math
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -38,6 +41,69 @@ VOICE_EVENT_MESSAGES = {
     "capture_timeout": "マイクから音声が届きませんでした。",
 }
 
+
+# Words the owner asks about by voice again and again.  Biasing the
+# recogniser toward them (and toward the nouns already in the recent
+# conversation) is what stops ドル円相場 coming back as トルエンソーバ
+# in the first place; the dialogue layer still reinterprets whatever
+# slips through.  Local only: neither hint nor hotwords leave the box.
+VOICE_STAPLE_WORDS = (
+    "ドル円相場", "為替相場", "日経平均株価", "株価", "ニュース",
+    "天気予報", "開館時間", "営業時間", "試合結果", "新製品",
+    "料金", "時刻表", "運行状況", "手続き", "発売日", "開催日",
+)
+_NOUN_STOP = {
+    "今日", "明日", "明後日", "昨日", "今朝", "今", "現在", "最近",
+    "ありがとう", "こんにちは", "こんばんは", "おはよう", "すみません",
+    "お願い", "ください", "教えて", "知りたい", "調べて", "検索",
+    "こと", "もの", "とき", "ため", "ところ", "これ", "それ", "あれ",
+    "ここ", "そこ", "あそこ", "何か", "なにか", "どう", "なぜ",
+    "あります", "います", "です", "ます", "でした", "でしょう",
+    "思います", "感じ", "話", "質問", "答え", "場合", "意味",
+}
+_NOUN_CHUNK = re.compile(
+    r"[A-Za-z][A-Za-z0-9.\-]{1,23}|[ァ-ヶー]{2,16}|[一-龯々]{2,12}(?:[ぁ-ん]{1,2})?")
+_NOUN_TAIL = re.compile(
+    r"(?:について|ですか|ますか|ください|お願いします|教えて|知りたい|"
+    r"調べて|検索して|して|する|した|される|れる|たい|ない|ます|です|"
+    r"こと|もの|とき|ため|から|まで|より|って|とは|は|が|を|に|へ|で|と|も|の)+$")
+
+
+def noun_like_words(texts, limit=24):
+    """Noun-shaped words from recent conversation, most topical first.
+
+    No morphological analyser is assumed: quoted terms, katakana runs,
+    kanji runs and latin words are picked out, particles split the
+    text first so verb tails do not stick to the noun, and frequency
+    plus recency decide the order.  This feeds both the Whisper
+    initial prompt and its hotwords.
+    """
+    scores, order = {}, {}
+    for index, text in enumerate(texts):
+        if not text:
+            continue
+        quoted = re.findall(r"[「『]([^「」『』\n]{2,24})[」』]", str(text))
+        pieces = re.split(r"[はがをにへでとも、，。！？!?\s]+", str(text))
+        found = quoted + [chunk for piece in pieces
+                          for chunk in _NOUN_CHUNK.findall(piece)]
+        for raw in found:
+            word = _NOUN_TAIL.sub("", raw.strip(" 、,。・:："))
+            if not 2 <= len(word) <= 16 or word in _NOUN_STOP:
+                continue
+            if re.fullmatch(r"[ぁ-ん]+", word):
+                continue
+            if word not in order:
+                order[word] = len(order)
+            # Later texts are more recent; a repeat is a stronger topic.
+            scores[word] = scores.get(word, 0.0) + 1.0 + index * 0.15
+    ranked = sorted(scores, key=lambda w: (-scores[w], order[w]))
+    return ranked[:limit]
+
+
+def voice_hotwords(context_words):
+    """Context nouns first, then the staple current-information words."""
+    words = list(dict.fromkeys([*context_words, *VOICE_STAPLE_WORDS]))
+    return " ".join(words[:32])[:240]
 
 def voice_event_message(events):
     """Plain-language notes for capture events, in the order they happened."""
@@ -95,6 +161,43 @@ def _jpeg(frame, width=900):
     return payload.tobytes(), grayscale
 
 
+def _voice_confidence(segments):
+    """Utterance confidence from segment log-probabilities, or None.
+
+    Duration-weighted avg_logprob is the recogniser's own certainty;
+    ``score`` is its exponential (roughly a probability) so downstream
+    code can threshold one number.  Segments without the fields (old
+    builds, fixtures) yield None rather than a fabricated certainty.
+    """
+    weighted = total = 0.0
+    worst = None
+    no_speech = None
+    for segment in segments:
+        logprob = getattr(segment, "avg_logprob", None)
+        if not isinstance(logprob, (int, float)):
+            continue
+        try:
+            span = max(float(segment.end) - float(segment.start), 0.1)
+        except (TypeError, ValueError, AttributeError):
+            span = 1.0
+        weighted += float(logprob) * span
+        total += span
+        worst = float(logprob) if worst is None else min(worst, float(logprob))
+        silence = getattr(segment, "no_speech_prob", None)
+        if isinstance(silence, (int, float)):
+            no_speech = float(silence) if no_speech is None \
+                else max(no_speech, float(silence))
+    if not total:
+        return None
+    average = weighted / total
+    return {"avg_logprob": round(average, 4),
+            "min_avg_logprob": round(worst, 4),
+            "no_speech_prob": (round(no_speech, 4)
+                               if no_speech is not None else None),
+            "score": round(math.exp(max(min(average, 0.0), -5.0)), 4),
+            "segments": len(segments)}
+
+
 class Perception:
     def __init__(self, store, router, workspace, resources):
         self.store, self.router, self.workspace, self.resources = store, router, workspace, resources
@@ -115,6 +218,7 @@ class Perception:
         self.last_voice_event = ""
         self.last_voice_events = []
         self.last_voice_truncated = ""
+        self.last_voice_confidence = None
         self.capture_timeout = 45.0
 
     def allowed(self, sensor):
@@ -297,24 +401,38 @@ class Perception:
     def _microphone_utterance(index, stop, on_event=None):
         return live_audio.record(index, stop, on_event=on_event)
 
-    def _voice_hint(self):
-        """Recent conversation words as a Whisper context hint.
+    def _voice_context(self):
+        """(initial prompt, hotwords) from the recent conversation.
 
         Place names and topic words already in the conversation are
-        exactly what recognition gets wrong without context.  Local
-        only: the hint never leaves this machine.
+        exactly what recognition gets wrong without context, so the
+        noun-shaped words are handed to Whisper both as a prompt and
+        as hotwords, ahead of the staple current-information words.
+        Local only: neither ever leaves this machine.
         """
         try:
             rows = self.store.rows("episodes", 6, kind="dialogue")
             rows += self.store.rows("episodes", 4, kind="assistant")
-            texts = [str(row.get("text", ""))[:120] for _, row in rows]
+            texts = [str(row.get("text", ""))[:240] for _, row in rows]
             weather = self.store.get("operational", "dialogue-weather", {})
             if weather.get("place"):
                 texts.append(str(weather["place"]))
         except Exception:
-            return ""
-        hint = " ".join(texts).strip()[:220]
-        return hint
+            texts = []
+        words = noun_like_words(texts)
+        place = ""
+        try:
+            place = str(self.store.get(
+                "operational", "dialogue-weather", {}).get("place") or "")
+        except Exception:
+            pass
+        if place and place not in words:
+            words = [place, *words][:24]
+        hint = ("会話の話題：" + "、".join(words) + "。")[:220] if words else ""
+        return hint, voice_hotwords(words)
+
+    def _voice_hint(self):
+        return self._voice_context()[0]
 
     async def describe(self, frames):
         content = [{"type": "text", "text": "入力を時刻順に観察し、日本語で確認できた内容だけを記述します。"
@@ -329,7 +447,7 @@ class Perception:
     def _local_voice_model(self, config):
         return local_voice_model(config, self.store.path.parent)
 
-    async def transcribe(self, path_or_array, *, conversation=False, segmented=False, speech_bounds=None, hint=""):
+    async def transcribe(self, path_or_array, *, conversation=False, segmented=False, speech_bounds=None, hint="", hotwords=""):
         config = self.store.get("operational", "audio", {})
         path = self._local_voice_model(config)
         if path is None:
@@ -340,7 +458,7 @@ class Perception:
         return await asyncio.wait_for(asyncio.to_thread(
             self._transcribe, str(path), path_or_array, language,
             conversation=conversation, segmented=segmented,
-            speech_bounds=speech_bounds, hint=hint), timeout=90)
+            speech_bounds=speech_bounds, hint=hint, hotwords=hotwords), timeout=90)
 
     def _record_voice_last(self, text, event=None):
         """Publish what was heard plus any capture event for the GUI.
@@ -357,6 +475,7 @@ class Perception:
                    "event": event or self.last_voice_event,
                    "events": events,
                    "truncated": self.last_voice_truncated,
+                   "confidence": self.last_voice_confidence,
                    "message": voice_event_message(events)}
         try:
             self.store.put("operational", "voice-last", payload)
@@ -392,6 +511,7 @@ class Perception:
             self.last_voice_event = ""
             self.last_voice_events = []
             self.last_voice_truncated = ""
+            self.last_voice_confidence = None
             if conversation:
                 self.dialogue_capture = stop
             try:
@@ -451,9 +571,11 @@ class Perception:
                             logging.getLogger(__name__).warning("音声診断を保存できませんでした", exc_info=True)
                     if stop.is_set():
                         return ""
+                    hint, hotwords = self._voice_context()
                     text = await self.transcribe(
                         audio, conversation=True, segmented=True,
-                        speech_bounds=captured.bounds, hint=self._voice_hint())
+                        speech_bounds=captured.bounds, hint=hint,
+                        hotwords=hotwords)
                 else:
                     text = await self.transcribe(audio)
                 if stop.is_set():
@@ -526,20 +648,35 @@ class Perception:
                 self.speech_cancel = None
                 self.active.pop("speech", None)
 
-    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None, hint=""):
+    def _transcribe(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None, hint="", hotwords=""):
         from faster_whisper import WhisperModel
 
         with self.whisper_lock:
             if self.whisper_path != path:
                 self.whisper = WhisperModel(path, device="cpu", compute_type="int8", local_files_only=True, cpu_threads=3)
                 self.whisper_path = path
+            options = {}
+            if conversation and hotwords:
+                # Older faster-whisper builds have no hotwords argument;
+                # biasing recognition must never break recognition.
+                try:
+                    params = inspect.signature(
+                        self.whisper.transcribe).parameters
+                    supported = "hotwords" in params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in params.values())
+                except (TypeError, ValueError):
+                    supported = False
+                if supported:
+                    options["hotwords"] = hotwords
             segments, _ = self.whisper.transcribe(str(audio) if isinstance(audio, Path) else audio,
                 language=language or None, beam_size=5 if conversation else 3,
                 vad_filter=not (conversation and segmented),
                 **({"temperature":0.0} if conversation and segmented else {}),
                 **({"condition_on_previous_text": False} if conversation else {}),
-                **({"initial_prompt": hint} if hint else {}))
-            pieces = []
+                **({"initial_prompt": hint} if hint else {}),
+                **options)
+            pieces, heard = [], []
             for segment in segments:
                 if conversation and (getattr(segment, "no_speech_prob", 0.) >= .55
                                      and getattr(segment, "avg_logprob", 0.) <= -.60):
@@ -548,8 +685,10 @@ class Perception:
                         segment.start > speech_bounds[1] + .15 or segment.end < speech_bounds[0] - .15):
                     continue
                 pieces.append(f"[{segment.start:.1f}–{segment.end:.1f} 秒] {segment.text.strip()}")
+                heard.append(segment)
                 if len(pieces) >= 250:
                     break
+            self.last_voice_confidence = _voice_confidence(heard)
             return "\n".join(pieces)
 
     @staticmethod

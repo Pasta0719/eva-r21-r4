@@ -160,6 +160,13 @@ _FETCH_FAILURE_REASONS = {
     "web_search_no_results": "検索しても該当するページが見つかりませんでした",
     "web_no_relevant_page": "質問に関係する資料が見つかりませんでした",
     "web_search_challenge": "検索先が自動アクセスの確認を求めたため検索を止めました",
+    "web_login_required": "候補のページがログインを求めたため取得を止めました",
+    "web_edge_rate_limited": "検索先に短時間のアクセスを制限されたため検索を止めました",
+    "web_edge_search_pacing": "検索先へ短時間に何度も問い合わせないよう間隔を空けています",
+    "web_edge_search_busy": "別の検索が実行中のため検索を見送りました",
+    "web_edge_search_cooldown": "検索先に止められた直後のため、しばらく検索を見送っています",
+    "web_edge_profile_busy": "専用ブラウザのプロファイルが使用中のため検索を見送りました",
+    "web_edge_start_failed": "専用ブラウザを起動できませんでした",
     "web_search_invalid_response": "検索先の応答を読み取れませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
     "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
@@ -421,6 +428,217 @@ def interpret_hearing(text):
         pair = fx_rate.currency_pair(interpreted)
         label = pair[2] if pair else label
     return interpreted, label
+
+
+# --- General mishearing reinterpretation ---------------------------------
+# interpret_hearing above only knows the canonical current-information
+# phrases.  A misheard proper noun (上野動物園 heard as ウエノドーブツエン),
+# a kanji mis-conversion (開館時間 heard as 快感時間) or a garbled general
+# question (住民票の写し heard as 住民票の牛) needs the model, not a longer
+# phrase list.  The model is only asked when the turn is voice input and
+# something is actually suspicious -- low recognition confidence, a
+# nonsense-shaped kana run, no search terms can be built, or the search
+# came back with nothing relevant -- and it is told to return the
+# original unchanged when the original already makes sense.  A guessed
+# sentence is validated (length, no invented numbers, no private
+# material, search terms can be built through the same guards) before
+# it is investigated, and the reply names the reading that was used
+# instead of ending in a confirmation question.  A meaningful question
+# (トルエンの毒性は？) carries none of the suspicion signals and is never
+# sent to the model at all.
+HEARING_SCHEMA = {"type": "object", "additionalProperties": False,
+                  "required": ["changed", "text", "label"],
+                  "properties": {
+                      "changed": {"type": "boolean"},
+                      "text": {"type": "string", "maxLength": 200},
+                      "label": {"type": "string", "maxLength": 60}}}
+_COMMON_KATAKANA = {
+    "コンピューター", "コンピュータ", "インターネット", "スマートフォン",
+    "テレビジョン", "エアコン", "冷蔵庫", "洗濯機", "電子レンジ",
+    "コロナウイルス", "ワクチン", "レストラン", "ホテル", "ニュース",
+    "スポーツ", "サッカー", "野球", "オリンピック", "クリスマス",
+    "バレンタイン", "ハロウィン", "ゴールデンウィーク", "エヴァンゲリオン",
+}
+_QUESTION_SHAPE = re.compile(
+    r"[?？]|ですか|ますか|でしょうか|教えて|知りたい|調べて|検索|"
+    r"いつ|どこ|誰|だれ|何|なに|なぜ|どうして|いくら|どれ|どちら|どう")
+
+
+def _low_confidence(confidence):
+    if not isinstance(confidence, dict):
+        return False
+    def number(key):
+        value = confidence.get(key)
+        return float(value) if isinstance(value, (int, float)) else None
+    average, worst = number("avg_logprob"), number("min_avg_logprob")
+    score, silence = number("score"), number("no_speech_prob")
+    return bool((average is not None and average <= -0.60)
+                or (worst is not None and worst <= -1.0)
+                or (score is not None and score <= 0.55)
+                or (silence is not None and silence >= 0.40))
+
+
+def hearing_suspicion(text, confidence=None, terms=""):
+    """Why a voice turn might be misheard, as a tuple of reason codes.
+
+    ``terms`` is the search-terms result for the turn (None when none
+    could be built); the default empty string means "not checked".
+    An empty tuple means the turn looks like what it says and must be
+    left alone.
+    """
+    text = unicodedata.normalize("NFKC", text or "").strip()
+    reasons = []
+    if _low_confidence(confidence):
+        reasons.append("low_confidence")
+    if terms is None and _QUESTION_SHAPE.search(text):
+        reasons.append("no_search_terms")
+    for run in re.findall(r"[ァ-ヶー]{6,}", text):
+        if run not in _COMMON_KATAKANA:
+            reasons.append("long_katakana_run")
+            break
+    kana = len(re.findall(r"[ぁ-んァ-ヶー]", text))
+    letters = len(re.findall(r"[ぁ-んァ-ヶー一-龯々A-Za-z]", text))
+    if letters >= 8 and kana / letters >= 0.8 and _QUESTION_SHAPE.search(text):
+        reasons.append("kana_heavy")
+    # Alternating kana scripts many times over is a recognition artefact,
+    # not how a person writes a question.
+    switches = len(re.findall(r"[ぁ-ん][ァ-ヶー]|[ァ-ヶー][ぁ-ん]", text))
+    if switches >= 4:
+        reasons.append("mixed_kana")
+    return tuple(dict.fromkeys(reasons))
+
+
+def _voice_hearing(app, turn, query):
+    """(is voice input, confidence or None) for this turn.
+
+    The episode provenance is authoritative (voice_transcribed, and
+    voice_confidence when recorded); bundle.provenance does not carry
+    either.  The transient voice-last row only fills the confidence in
+    when its text is exactly this turn, and only stands in for the
+    episode when there is no episode at all.
+    """
+    try:
+        episode = app.store.get("episodes", turn, {}) or {}
+    except Exception:
+        episode = {}
+    try:
+        voice_last = app.store.get("operational", "voice-last", {}) or {}
+    except Exception:
+        voice_last = {}
+    if not isinstance(voice_last, dict):
+        voice_last = {}
+    matching = voice_last if voice_last.get("text") == query else {}
+    if episode:
+        provenance = episode.get("provenance") or {}
+        if not provenance.get("voice_transcribed"):
+            return False, None
+        confidence = provenance.get("voice_confidence") \
+            or matching.get("confidence")
+        return True, confidence if isinstance(confidence, dict) else None
+    confidence = matching.get("confidence")
+    return bool(matching), \
+        confidence if isinstance(confidence, dict) else None
+
+
+def _hearing_context(app, turn):
+    """Recent conversation as reinterpretation material (local only)."""
+    try:
+        from .dialogue_recall import recent
+        rows = recent(app.store, turn, max_turns=4)
+    except Exception:
+        return []
+    return [{"role": row.get("role"), "text": str(row.get("text", ""))[:240]}
+            for row in rows if row.get("role") in {"user", "assistant"}][-8:]
+
+
+def _valid_reinterpretation(original, guessed):
+    """A guessed sentence safe to investigate instead of the hearing."""
+    if not isinstance(guessed, str):
+        return None
+    guessed = " ".join(guessed.split()).strip()
+    original = unicodedata.normalize("NFKC", original or "").strip()
+    if not 2 <= len(guessed) <= 200 \
+            or unicodedata.normalize("NFKC", guessed) == original:
+        return None
+    if not 0.45 <= len(guessed) / max(len(original), 1) <= 2.2:
+        return None
+    if _HARD_PRIVATE.search(guessed) or re.search(r"https?://|www\.", guessed, re.I):
+        return None
+    # Numbers are never invented by a reinterpretation.
+    if set(re.findall(r"\d+(?:[.,]\d+)?", guessed)) \
+            - set(re.findall(r"\d+(?:[.,]\d+)?", original)):
+        return None
+    if _RELATION.search(guessed) and _PERSON_NAME.search(guessed):
+        return None
+    # The guess must be investigable through the same guards as any
+    # other turn: search terms, a currency pair, weather or current
+    # information.  Private context from the conversation therefore
+    # cannot ride into the search through the guessed sentence.
+    if not (search_terms(guessed) or fx_rate.currency_pair(guessed)
+            or _weather_intent(guessed) or current_info_request(guessed)):
+        return None
+    return guessed
+
+
+async def _reinterpret_hearing(app, text, turn, trace, *, confidence=None,
+                               reasons=()):
+    """(guessed sentence, label) or None, from the local model.
+
+    The model must return the original unchanged when it already makes
+    sense; only a validated, different sentence is used.  Any failure
+    leaves the original hearing in place.
+    """
+    packet = {"聞き取った文": text,
+              "認識の確信度": confidence,
+              "聞き違いを疑う理由": list(reasons),
+              "直近の会話": _hearing_context(app, turn)}
+    request = InferenceRequest("chat", [
+        {"role": "system", "content": (
+            "音声認識の聞き違いを推測します。聞き取った文が意味の通る"
+            "日本語なら、changedをfalseにして原文をそのまま返します。"
+            "意味が通らない、珍しい語の並びになっている、漢字の誤変換"
+            "らしい、カタカナの塊が固有名詞や一般的な語の聞き違いらしい"
+            "場合だけ、音が近くて本来言いたかったはずの文を推測して"
+            "changedをtrueにします。固有名詞（人名・製品名・店名・施設名）"
+            "や、開館時間・手続きのような一般的な質問の聞き違いも対象です。"
+            "直近の会話は話題の手がかりにだけ使い、原文の音と合わない"
+            "固有名詞や、私的な情報を推測文に持ち込まないでください。"
+            "質問の形と聞きたい点は保ち、確認質問にはしません。"
+            "labelには調べる対象を短く書きます（例：上野動物園の開館時間）。"
+            "推測できない場合はchangedをfalseにします。")},
+        {"role": "user", "content": json.dumps(packet, ensure_ascii=False)},
+    ], response_schema=HEARING_SCHEMA,
+       request_id=turn + ":hearing-reinterpret",
+       priority=0, local_only=True, token_budget=340, timeout=50,
+       diagnostics=[], retry_length=False, retry_schema=False)
+    try:
+        async with asyncio.timeout(55):
+            result, _model = await app.router.generate(request)
+    except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
+        trace.stage("reasoning", "hearing_reinterpretation_failed",
+                    error_type=type(error).__name__, reasons=list(reasons))
+        return None
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            result = None
+    if not isinstance(result, dict) or not result.get("changed"):
+        trace.stage("reasoning", "hearing_reinterpretation_unchanged",
+                    reasons=list(reasons))
+        return None
+    guessed = _valid_reinterpretation(text, result.get("text"))
+    if guessed is None:
+        trace.stage("reasoning", "hearing_reinterpretation_rejected",
+                    reasons=list(reasons))
+        return None
+    label = " ".join(str(result.get("label") or "").split()).strip(" 、,。")[:40]
+    if not label or _HARD_PRIVATE.search(label) or PRIVATE.search(label):
+        terms = search_terms(guessed) or ""
+        label = terms.split()[0] if terms else guessed[:24]
+    trace.stage("reasoning", "hearing_reinterpretation",
+                reasons=list(reasons), label=label)
+    return guessed, label
 
 
 # Current public information -- news and headlines, prices, results, new
@@ -1391,12 +1609,22 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         if pages:
             trace.stage("retrieval", "public_lookup_read",
                         provider="news_feed", source_count=len(pages))
+    # Conversation lookup is the Edge-profile route's only caller:
+    # the dedicated profile (shared with pc.present_search, never the
+    # owner's everyday browser) makes Bing the main search route and
+    # the guarded Wikipedia/Wiby chain the fallback.  Paraphrase
+    # variants still run, but the Edge gate's minimum interval means
+    # only the first variant of an investigation queries Bing; later
+    # variants fall through to the guarded chain.
+    scratch = getattr(app, "scratch", None)
+    edge_profile = (str(scratch) + "/eva-edge-profile") if scratch else None
     try:
         async with asyncio.timeout(30):
             for variant in variants if not pages else ():
                 try:
                     pages = await browser_web.discover(
                         app.daily.web_frontend, variant, allowed,
+                        edge_profile_dir=edge_profile,
                         on_failure=lambda host, code:
                             candidate_failures.append((host, code)))
                 except (httpx.HTTPError, OSError, ValueError) as error:
@@ -1655,42 +1883,10 @@ async def _fx_answer(app, question, turn, trace, allowed, provenance):
     return answer, "public_lookup_fx_rate"
 
 
-async def respond(app, bundle, turn, trace):
-    # Internal research, documents, role approvals and protected evaluation
-    # data keep their existing acquisition/response paths.
-    from .respond import _RECENT_RESEARCH_QUESTION
-    if app.daily is None or app.daily.web_frontend is None:
-        return None
-    if bundle.scopes or bundle.issues or bundle.public_research_status or _RECENT_RESEARCH_QUESTION.search(bundle.query):
-        return None
-    if any(row.get("provider") in {"code","behavior","document","self","runtime",
-                                    "activity","scope","experience"}
-           for row in bundle.rows):
-        # Scoped evidence was already acquired for this turn; the
-        # evidence route answers it.  Saved public material ("research")
-        # is different: it has a retrieval date and goes stale, so it
-        # never blocks a fresh investigation.  If the fresh lookup
-        # finds nothing, returning None still lets the evidence route
-        # answer from the saved material.
-        return None
-    has_saved_public = any(row.get("provider") == "research"
-                           for row in bundle.rows)
-    allowed = lambda: permitted(app)
-    # An affirmed confirmation re-routes the original question through
-    # investigation; it never starts another round of confirmation.
-    query = _clarified_question(app, turn, bundle.query) or bundle.query
-    weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
-    if weather is not None:
-        return weather
-    # A misheard current-information phrase is read as the phrase it
-    # sounds like and investigated under that reading, named in the
-    # reply; it is never handed back as a confirmation question.
-    interpreted, heard_label = interpret_hearing(query)
-    note = (f"{heard_label}のこととして調べました。"
-            if heard_label and interpreted != query else "")
-    query = interpreted
-    fx = await _fx_answer(app, query, turn, trace, allowed,
-                          bundle.provenance)
+async def _investigate(app, query, turn, trace, allowed, provenance,
+                       note, has_saved_public):
+    """FX, then search terms, then the Web lookup, for one reading."""
+    fx = await _fx_answer(app, query, turn, trace, allowed, provenance)
     if fx is not None:
         return note + fx[0], fx[1]
     terms = search_terms(query)
@@ -1725,9 +1921,108 @@ async def respond(app, bundle, turn, trace):
                 and not re.search(r"最新|今|現在|今日", query):
             explicit = False
         result = await _web(app, query, terms, turn, trace, allowed,
-                            bundle.provenance, explicit=explicit,
+                            provenance, explicit=explicit,
                             current=current)
         if result is not None and note:
             return note + result[0], result[1]
         return result
     return None
+
+
+async def respond(app, bundle, turn, trace):
+    # Internal research, documents, role approvals and protected evaluation
+    # data keep their existing acquisition/response paths.
+    from .respond import _RECENT_RESEARCH_QUESTION
+    if app.daily is None or app.daily.web_frontend is None:
+        return None
+    if bundle.scopes or bundle.issues or bundle.public_research_status or _RECENT_RESEARCH_QUESTION.search(bundle.query):
+        return None
+    if any(row.get("provider") in {"code","behavior","document","self","runtime",
+                                    "activity","scope","experience"}
+           for row in bundle.rows):
+        # Scoped evidence was already acquired for this turn; the
+        # evidence route answers it.  Saved public material ("research")
+        # is different: it has a retrieval date and goes stale, so it
+        # never blocks a fresh investigation.  If the fresh lookup
+        # finds nothing, returning None still lets the evidence route
+        # answer from the saved material.
+        return None
+    has_saved_public = any(row.get("provider") == "research"
+                           for row in bundle.rows)
+    allowed = lambda: permitted(app)
+    # An affirmed confirmation re-routes the original question through
+    # investigation; it never starts another round of confirmation.
+    query = _clarified_question(app, turn, bundle.query) or bundle.query
+    weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
+    if weather is not None:
+        return weather
+    # A misheard current-information phrase is read as the phrase it
+    # sounds like and investigated under that reading, named in the
+    # reply; it is never handed back as a confirmation question.
+    interpreted, heard_label = interpret_hearing(query)
+    note = (f"{heard_label}のこととして調べました。"
+            if heard_label and interpreted != query else "")
+    query = interpreted
+    # Beyond the canonical phrases: a voice turn that looks misheard
+    # (shaky recognition, nonsense-shaped kana, no search terms) is
+    # reinterpreted by the model before searching, and a voice turn
+    # whose search found nothing relevant is reinterpreted and
+    # searched again under the guessed reading.  Text input and
+    # meaningful questions are never reinterpreted.
+    voice, confidence = _voice_hearing(app, turn, bundle.query)
+    hearing_attempted = False
+    question_like = bool(_QUESTION_SHAPE.search(query)
+                         or current_info_request(query)
+                         or _PUBLIC_ATTRIBUTE.search(query))
+    investigable = question_like and not (
+        _NOT_INVESTIGATION.search(query)
+        and not re.search(r"調べ|検索", query))
+    if voice and investigable and 4 <= len(query) <= 200:
+        reasons = hearing_suspicion(query, confidence, search_terms(query))
+        if reasons:
+            hearing_attempted = True
+            guessed = await _reinterpret_hearing(
+                app, query, turn, trace,
+                confidence=confidence, reasons=reasons)
+            if guessed is not None:
+                bundle.provenance["hearing_reinterpretation"] = {
+                    "heard": query, "interpreted": guessed[0],
+                    "label": guessed[1], "reasons": list(reasons)}
+                query = guessed[0]
+                note = f"{guessed[1]}のこととして調べました。"
+                if _weather_intent(query):
+                    # A weather question heard as kana gibberish never
+                    # reached the forecast route above; the guessed
+                    # reading goes there first, not to Web search.
+                    found = await _weather(
+                        app, query, turn, trace, allowed,
+                        bundle.provenance, datetime.now(JST))
+                    if found is not None:
+                        return note + found[0], found[1]
+    result = await _investigate(app, query, turn, trace, allowed,
+                                bundle.provenance, note, has_saved_public)
+    if (voice and investigable and not hearing_attempted
+            and 4 <= len(query) <= 200 and permitted(app)
+            and (result is None
+                 or result[1] == "public_lookup_unavailable")):
+        # The search itself is the evidence the hearing was wrong:
+        # unrelated or missing pages for a spoken question are
+        # reinterpreted once and searched again, instead of presenting
+        # the failure (or the wrong topic) as the answer.
+        reasons = (*hearing_suspicion(query, confidence, search_terms(query)),
+                   "search_empty")
+        guessed = await _reinterpret_hearing(
+            app, query, turn, trace,
+            confidence=confidence, reasons=reasons)
+        if guessed is not None and guessed[0] != query:
+            retry_note = f"{guessed[1]}のこととして調べました。"
+            retry = await _investigate(
+                app, guessed[0], turn, trace, allowed,
+                bundle.provenance, retry_note, has_saved_public)
+            if retry is not None \
+                    and retry[1] != "public_lookup_unavailable":
+                bundle.provenance["hearing_reinterpretation"] = {
+                    "heard": query, "interpreted": guessed[0],
+                    "label": guessed[1], "reasons": list(reasons)}
+                return retry
+    return result

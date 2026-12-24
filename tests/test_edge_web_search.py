@@ -1,0 +1,384 @@
+"""Conversation search through the dedicated Edge profile (Bing).
+
+The owner asked for a free search as broad as a person searching in
+a browser: no paid API, no API key, no self-hosted SearXNG for now.
+These tests pin the resulting route with fixtures only -- result
+parsing (including Bing's ck/a wrappers), reading candidate page
+bodies instead of snippets, stopping on human-check / login / 429,
+the in-process frequency cap, and falling back to the guarded
+Wikipedia/Wiby chain.  What Bing actually returns from the owner's
+home line, and whether headless Edge on the dedicated profile is
+challenged there, stays a real-machine check.
+"""
+import asyncio
+import base64
+import json
+
+import pytest
+
+from eva.cognition import dialogue_web as lookup
+from eva.research import browser_web as web, edge_search as edge
+
+
+def _ck(target):
+    token = base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
+    return f"https://www.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1{token}&amp;ntb=1"
+
+
+BING_RESULTS = f"""
+<html><head><title>練馬区 図書館 開館時間 - 検索</title></head><body>
+<ol id="b_results">
+<li class="b_ad"><h2><a href="https://ads.example.com/click">広告</a></h2></li>
+<li class="b_algo"><h2><a href="https://www.lib.example.jp/hours">練馬区立図書館 開館時間</a></h2>
+  <p>検索結果の断片だけでは答えないためのスニペット。</p></li>
+<li class="b_algo"><h2><a href="{_ck('https://museum.example.org/visit')}">博物館 ご案内</a></h2></li>
+<li class="b_algo"><h2><a href="https://www.lib.example.jp/other">同じホストの別ページ</a></h2></li>
+<li class="b_algo"><h2><a href="https://127.0.0.1/private">非公開</a></h2></li>
+<li class="b_algo"><h2><a href="https://www.bing.com/search?q=related">関連検索</a></h2></li>
+<li class="b_algo"><h2><a href="https://members.example.net/login">会員ログイン</a></h2></li>
+<li class="b_algo"><h2><a href="https://city.example.edu/library">市の図書館案内</a></h2></li>
+</ol></body></html>
+"""
+
+BODY = "開館時間は午前9時から午後8時までです。休館日は月曜日です。" * 4
+
+
+class FakeResponse:
+    def __init__(self, status=200):
+        self.status = status
+
+
+class FakePage:
+    """url -> (status, final_url, markup, title, excerpt)"""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.url = "about:blank"
+        self.visited = []
+        self._current = None
+
+    async def goto(self, url, **_kwargs):
+        self.visited.append(url)
+        status, final, markup, title, excerpt = self.pages[url]
+        self.url = final
+        self._current = (markup, title, excerpt)
+        return FakeResponse(status)
+
+    async def wait_for_selector(self, _selector, **_kwargs):
+        if "b_algo" not in self._current[0]:
+            raise TimeoutError("no results")
+
+    async def wait_for_load_state(self, *_args, **_kwargs):
+        pass
+
+    async def content(self):
+        return self._current[0]
+
+    async def evaluate(self, _script):
+        return [self._current[1], self._current[2]]
+
+
+class FakeContext:
+    def __init__(self, page):
+        self.pages = [page]
+        self.route_handler = None
+        self.closed = False
+
+    async def route(self, _pattern, handler):
+        self.route_handler = handler
+
+    async def new_page(self):
+        return self.pages[0]
+
+    async def close(self):
+        self.closed = True
+
+
+def make_search(pages, *, gate=None):
+    page = FakePage(pages)
+    context = FakeContext(page)
+    profiles = []
+
+    async def factory(profile_dir):
+        profiles.append(profile_dir)
+        return context
+
+    failures = []
+    return page, context, profiles, failures, factory, (
+        gate or edge.EdgeSearchGate(min_interval=0))
+
+
+def run_search(pages, query="練馬区 図書館 開館時間", gate=None):
+    page, context, profiles, failures, factory, gate = make_search(
+        pages, gate=gate)
+    results = asyncio.run(edge.search(
+        query, lambda: True, profile_dir="/scratch/eva-edge-profile",
+        on_failure=lambda host, code: failures.append((host, code)),
+        gate=gate, context_factory=factory))
+    return results, failures, page, context, profiles
+
+
+def candidate_pages(search_markup=BING_RESULTS, search_status=200,
+                    search_final=None):
+    search_url = edge.bing_search_url("練馬区 図書館 開館時間")
+    return {
+        search_url: (search_status, search_final or search_url,
+                     search_markup, "検索", ""),
+        "https://www.lib.example.jp/hours": (
+            200, "https://www.lib.example.jp/hours",
+            "<html><title>開館時間</title><main>本文</main></html>",
+            "練馬区立図書館 開館時間", BODY),
+        "https://museum.example.org/visit": (
+            200, "https://museum.example.org/visit",
+            "<html><title>ご案内</title></html>", "博物館 ご案内", BODY),
+        "https://members.example.net/login": (
+            200, "https://members.example.net/login",
+            "<html><title>ログイン</title>"
+            "<input type='password'></html>", "ログイン", BODY),
+        "https://city.example.edu/library": (
+            200, "https://city.example.edu/library",
+            "<html><title>図書館案内</title></html>", "市の図書館案内", BODY),
+    }
+
+
+def test_bing_links_unwrap_ck_and_drop_ads_private_internal():
+    links = edge.bing_result_links(BING_RESULTS)
+    assert [url for url, _title in links] == [
+        "https://www.lib.example.jp/hours",
+        "https://museum.example.org/visit",
+        "https://www.lib.example.jp/other",
+        "https://members.example.net/login",
+        "https://city.example.edu/library",
+    ]
+    assert links[0][1] == "練馬区立図書館 開館時間"
+    assert edge.bing_search_url("富士山 高さ").startswith(
+        "https://www.bing.com/search?q=")
+    assert "setlang=ja" in edge.bing_search_url("富士山 高さ")
+
+
+def test_edge_search_reads_candidate_bodies_distinct_hosts():
+    results, failures, page, context, profiles = run_search(candidate_pages())
+    # Page bodies, not the result snippet; same-host second result
+    # skipped; the login candidate skipped with its reason recorded.
+    assert [row[0] for row in results] == [
+        "https://www.lib.example.jp/hours",
+        "https://museum.example.org/visit",
+        "https://city.example.edu/library",
+    ]
+    assert all("午前9時" in row[2] for row in results)
+    assert all("スニペット" not in row[2] for row in results)
+    assert ("members.example.net", "web_login_required") in failures
+    assert profiles == ["/scratch/eva-edge-profile"]
+    assert context.closed and context.route_handler is not None
+    # One Bing query for the whole investigation.
+    assert sum("bing.com/search" in url for url in page.visited) == 1
+
+
+def test_edge_search_stops_on_challenge_and_cools_down():
+    gate = edge.EdgeSearchGate(min_interval=0)
+    challenge = ("<html><title>最後のステップ</title>"
+                 "Please verify you are human. captcha</html>")
+    with pytest.raises(web.WebStopped, match="web_search_challenge"):
+        run_search(candidate_pages(search_markup=challenge), gate=gate)
+    # Stopped means stopped: the next investigation inside the
+    # cooldown does not knock on Bing again.
+    with pytest.raises(ValueError, match="web_edge_search_cooldown"):
+        run_search(candidate_pages(), gate=gate)
+
+
+def test_edge_search_stops_on_login_and_429():
+    with pytest.raises(web.WebStopped, match="web_login_required"):
+        run_search(candidate_pages(
+            search_final="https://login.example.com/oauth2/authorize"))
+    with pytest.raises(web.WebStopped, match="web_edge_rate_limited"):
+        run_search(candidate_pages(search_status=429))
+    with pytest.raises(web.WebStopped, match="web_access_restricted"):
+        run_search(candidate_pages(search_status=403))
+
+
+def test_stop_reason_ignores_pages_about_captcha_or_with_login_form():
+    # A result list about CAPTCHAs is readable; so is a public page
+    # that merely carries a sign-in form in its header.
+    assert edge.stop_reason(
+        "https://www.bing.com/search?q=captcha",
+        "<title>captcha とは</title>verify you are human",
+        has_results=True) is None
+    assert edge.stop_reason(
+        "https://shop.example.jp/item",
+        "<title>商品ページ</title><input type='password'>",
+        has_results=True) is None
+    assert edge.stop_reason(
+        "https://shop.example.jp/mypage",
+        "<title>ログイン</title><input type='password'>",
+        has_results=True) == "web_login_required"
+
+
+def test_gate_pacing_busy_and_cooldown():
+    now = [1000.0]
+    gate = edge.EdgeSearchGate(min_interval=12, cooldown=300,
+                               clock=lambda: now[0])
+    assert gate.acquire() is None
+    assert gate.acquire() == "web_edge_search_busy"
+    gate.release()
+    now[0] += 5  # a paraphrase variant seconds later
+    assert gate.acquire() == "web_edge_search_pacing"
+    now[0] += 8
+    assert gate.acquire() is None
+    gate.release("web_search_challenge")
+    now[0] += 60
+    assert gate.acquire() == "web_edge_search_cooldown"
+    now[0] += 300
+    assert gate.acquire() is None
+    gate.release()
+
+
+def test_request_guard_blocks_local_and_private():
+    assert edge._request_allowed("https://www.example.jp/app.js")
+    assert edge._request_allowed("data:image/png;base64,xx")
+    for url in ("http://127.0.0.1/admin", "https://192.168.1.1/",
+                "https://localhost/x", "https://printer.local/",
+                "file:///etc/passwd", "https://[::1]/"):
+        assert not edge._request_allowed(url), url
+
+
+WIKI_JSON = json.dumps({"query": {"pages": [
+    {"pageid": 12345, "index": 1, "title": "富士山",
+     "extract": "富士山は静岡県と山梨県にまたがる活火山で、標高は3776メートル、"
+                "日本で最も高い山です。山頂には浅間大社の奥宮があり、"
+                "古くから信仰の対象として親しまれてきました。"}]}},
+    ensure_ascii=False)
+
+
+class FallbackReader:
+    def __init__(self, permitted):
+        self.permitted = permitted
+        self.seen = []
+        self.http = self
+
+    async def aclose(self):
+        pass
+
+    async def document(self, url):
+        self.seen.append(url)
+        return "<main>本文です。</main>" * 10
+
+    async def get(self, url, media, **_kwargs):
+        self.seen.append(url)
+        return WIKI_JSON
+
+
+def run_discover(edge_searcher, frontend=web.DUCKDUCKGO):
+    reader = FallbackReader(lambda: True)
+    failures = []
+    results = asyncio.run(web.discover(
+        frontend, "富士山 高さ", lambda: True,
+        reader_factory=lambda _p: reader,
+        on_failure=lambda host, code: failures.append((host, code)),
+        edge_profile_dir="/scratch/eva-edge-profile",
+        edge_searcher=edge_searcher))
+    return results, failures, reader
+
+
+def test_discover_edge_is_main_route_and_skips_fallback():
+    async def searcher(query, permitted, *, profile_dir, on_failure=None):
+        assert profile_dir == "/scratch/eva-edge-profile"
+        return [("https://www.example.jp/fuji", "富士山", BODY)]
+
+    results, failures, reader = run_discover(searcher)
+    assert [row[0] for row in results] == ["https://www.example.jp/fuji"]
+    assert reader.seen == []  # Wikipedia/Wiby not touched
+
+
+@pytest.mark.parametrize("error,code", [
+    (web.WebStopped("web_search_challenge"), "web_search_challenge"),
+    (web.WebStopped("web_edge_rate_limited"), "web_edge_rate_limited"),
+    (ValueError("web_edge_search_pacing"), "web_edge_search_pacing"),
+    (ValueError("web_edge_profile_busy"), "web_edge_profile_busy"),
+])
+def test_discover_falls_back_to_wikipedia_when_edge_stops(error, code):
+    async def searcher(query, permitted, *, profile_dir, on_failure=None):
+        raise error
+
+    results, failures, reader = run_discover(searcher)
+    assert results and results[0][1] == "富士山"
+    assert ("www.bing.com", code) in failures
+    assert any("ja.wikipedia.org" in url for url in reader.seen)
+    # DuckDuckGo is not in the Edge chain: it bot-checks even from
+    # the owner's home line, so it would only add a failure reason.
+    assert not any("duckduckgo" in url for url in reader.seen)
+
+
+def test_discover_owner_named_frontend_ignores_edge_profile():
+    async def searcher(*_args, **_kwargs):
+        raise AssertionError("edge route must not run")
+
+    reader = FallbackReader(lambda: True)
+
+    class FakeBrowser:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def read(self, markup, *, searching):
+            if searching:
+                return ["https://www.iana.org/help/example-domains"]
+            return ["公開ページ", markup]
+
+    results = asyncio.run(web.discover(
+        web.WIBY, "富士山 高さ", lambda: True,
+        reader_factory=lambda _p: reader, browser_factory=FakeBrowser,
+        edge_profile_dir="/scratch/eva-edge-profile",
+        edge_searcher=searcher))
+    assert results and reader.seen[0].startswith(web.WIBY)
+
+
+def test_dialogue_web_passes_dedicated_profile(monkeypatch, tmp_path):
+    async def run():
+        seen = {}
+
+        async def discover(frontend, terms, allowed, **kwargs):
+            seen.update(kwargs)
+            seen["terms"] = terms
+            return [("https://www.example.jp/fuji", "富士山",
+                     "富士山の高さは3776メートルです。" * 6)]
+
+        monkeypatch.setattr(lookup.browser_web, "discover", discover)
+
+        class Router:
+            async def generate(self, request):
+                return {"answer": "3776メートルです。",
+                        "evidence": [{"source": 1,
+                                      "quote": "富士山の高さは3776メートルです。"}]}, "model"
+
+        class Daily:
+            web_frontend = web.DUCKDUCKGO
+
+        class App:
+            daily = Daily()
+            router = Router()
+            scratch = tmp_path / "experiments"
+
+        class Trace:
+            def stage(self, *_args, **_kwargs):
+                pass
+
+        provenance = {}
+        answer, _route = await lookup._web(
+            App(), "富士山の高さは？", "富士山 高さ", "turn", Trace(),
+            lambda: True, provenance, explicit=True, current=False)
+        assert "3776" in answer
+        assert seen["edge_profile_dir"] == str(
+            tmp_path / "experiments") + "/eva-edge-profile"
+
+    asyncio.run(run())
+
+
+def test_failure_reasons_have_plain_language():
+    for code in ("web_login_required", "web_edge_rate_limited",
+                 "web_edge_search_pacing", "web_edge_search_busy",
+                 "web_edge_search_cooldown", "web_edge_profile_busy",
+                 "web_edge_start_failed"):
+        message = lookup._fetch_failure_message([("www.bing.com", code)])
+        assert "候補のページを取得できませんでした" not in message, code
