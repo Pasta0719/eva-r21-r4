@@ -621,10 +621,17 @@ async def _discover_frontend(frontend, query, permitted, reader,
         candidates = []
         extras = []
         seen_hosts = {urlsplit(url).hostname}
+        seen_targets = set()
         for value in links[:12]:
             target = public_url(value)
-            if not target:
+            if not target or target in seen_targets:
+                # The same page listed twice (a search result and a
+                # sitelink, say) must be fetched once: the second
+                # fetch returns the same text and burns a result
+                # slot that another page could have filled.  A
+                # different page on the same host stays an extra.
                 continue
+            seen_targets.add(target)
             host = urlsplit(target).hostname
             if host in seen_hosts:
                 extras.append(target)
