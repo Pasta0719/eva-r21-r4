@@ -2152,8 +2152,19 @@ class EVA:
             # A backup saved within the last ten minutes (the periodic
             # one runs every five) is fresh enough as a recovery copy;
             # the checkpoint above is what saves the current state.
+            failures_before = getattr(self.daily, "backup_failures", 0)
             sync_step("daily_backup",
                       lambda: self.daily.backup(self, max_age_seconds=600.))
+            if getattr(self.daily, "backup_failures", 0) > failures_before:
+                # Daily.backup records instead of raising (the loop
+                # must not die); at shutdown that record must still
+                # surface as a close error, not vanish.
+                errors.append(
+                    "final_backup_failed:"
+                    f"{getattr(self.daily, 'backup_status', '')}:"
+                    f"{getattr(self.daily, 'backup_error', '')}"[:300])
+                logger.warning("EVA final backup failed: %s",
+                               getattr(self.daily, "backup_error", ""))
             sync_step("daily_monitor", lambda: self.daily.monitor(self))
         elif sync_step("storage_available",
                        self.resources.storage_available):

@@ -31,6 +31,22 @@ from daily_supply_auto_review import reviewer_stamp
 from daily_supply_review import AUTO_REVIEW_FORMAT, AUTO_REVIEW_SCOPE
 
 
+RESIDENT_STALE_SECONDS = 1200
+
+
+def _age_seconds(value, *, now=None):
+    """Age of an ISO timestamp, or None when unreadable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return ((now or datetime.now(timezone.utc)) - at).total_seconds()
+
+
 def check_supply(root, profile=None, *, strict_references=False):
     """(ok, lines) for the deployment under ``root``."""
     root = Path(root).resolve()
@@ -170,6 +186,7 @@ def check_supply(root, profile=None, *, strict_references=False):
         info("supply resident holder",
              f"pid={holder.get('pid')} stamp={holder.get('stamp')} "
              f"started_at={holder.get('started_at')} "
+             f"heartbeat_at={holder.get('heartbeat_at')} "
              f"current_stamp={current_stamp}")
     else:
         info("supply resident holder",
@@ -180,6 +197,17 @@ def check_supply(root, profile=None, *, strict_references=False):
             rows = json.loads(queue.read_text(encoding="utf8")).get("requests", [])
             info("review queue", str([(row.get("request", "")[:8],
                                         row.get("reason")) for row in rows]))
+            if rows:
+                # The resident republishes the queue every cycle; an
+                # old queue file with work in it means the resident
+                # is wedged, not that the work is merely waiting.
+                age = (datetime.now(timezone.utc).timestamp()
+                       - queue.stat().st_mtime)
+                if age > RESIDENT_STALE_SECONDS:
+                    report(False, "review queue fresh",
+                           f"{len(rows)} queued request(s), queue last "
+                           f"updated {int(age)}s ago; supply resident "
+                           "may be wedged")
             for row in rows:
                 reason = str(row.get("reason") or "")
                 if reason.startswith(("reviewed_invalid:", "supply_error:",
@@ -229,6 +257,7 @@ def check_supply(root, profile=None, *, strict_references=False):
              f"pid={reviewer_holder.get('pid')} "
              f"stamp={reviewer_holder.get('stamp')} "
              f"started_at={reviewer_holder.get('started_at')} "
+             f"heartbeat_at={reviewer_holder.get('heartbeat_at')} "
              f"current_stamp={reviewer_current}")
     else:
         info("auto reviewer holder",
@@ -261,6 +290,13 @@ def check_supply(root, profile=None, *, strict_references=False):
                    f"holder pid={reviewer_holder.get('pid')} "
                    f"stamp={reviewer_holder.get('stamp')} "
                    f"current_stamp={reviewer_current}")
+        elif (_age_seconds(reviewer_holder.get("heartbeat_at"))
+              or 0) > RESIDENT_STALE_SECONDS:
+            report(False, "auto reviewer heartbeat fresh",
+                   f"holder pid={reviewer_holder.get('pid')} "
+                   f"heartbeat_at={reviewer_holder.get('heartbeat_at')} "
+                   f"with {len(unsigned_drafts)} unsigned draft(s); "
+                   "reviewer may be wedged")
     for label, pattern in (("drafts", "reviewer/drafts/*.draft.json"),
                            ("signed reviews", "reviewer/reviewed/*.review.json"),
                            ("inbox evidence", "inbox/*.evidence.json"),
@@ -383,6 +419,13 @@ def check_supply(root, profile=None, *, strict_references=False):
                        f"holder pid={holder.get('pid')} "
                        f"stamp={holder.get('stamp')} "
                        f"current_stamp={current_stamp}")
+            elif (_age_seconds(holder.get("heartbeat_at"))
+                  or 0) > RESIDENT_STALE_SECONDS:
+                report(False, "supply resident heartbeat fresh",
+                       f"holder pid={holder.get('pid')} "
+                       f"heartbeat_at={holder.get('heartbeat_at')} "
+                       f"with {pending} pending request(s); "
+                       "resident may be wedged")
         status = profile / "daily-status.json"
         if status.exists():
             try:

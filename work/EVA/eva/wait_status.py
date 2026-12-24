@@ -43,6 +43,21 @@ _VOICE_WAIT_LIMITS = {
 }
 
 
+def running_indicator(background_enabled, loop_errors=None,
+                      snapshot_failures=0):
+    """Owner-facing run state that reflects health, not just a setting.
+
+    "● 稼働中" used to be the background_enabled setting itself, so a
+    wedged loop or a failing status refresh still read as healthy.
+    """
+    if snapshot_failures:
+        return "● 状態取得に失敗（前回の状態を表示中）"
+    if loop_errors:
+        return ("● 稼働中（エラーあり）" if background_enabled
+                else "● 一時停止中（エラーあり）")
+    return "● 稼働中" if background_enabled else "● 一時停止中"
+
+
 def activity_label(section, chat_pending, inference_running, voice=None):
     """What EVA is doing now, in owner-facing words.
 

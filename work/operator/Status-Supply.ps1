@@ -51,6 +51,30 @@ function Test-WrapperRestartWaiting([string]$LogPath) {
     $tail = Get-Content -LiteralPath $LogPath -Tail 5 -Encoding UTF8 -ErrorAction SilentlyContinue
     return [bool]($tail -match 'wrapper: resident exited')
 }
+function Get-LogAgeMinutes([string]$LogPath) {
+    if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return $null }
+    return ((Get-Date) - (Get-Item -LiteralPath $LogPath).LastWriteTime).TotalMinutes
+}
+# A live pid is not proof of life: a wedged resident keeps its holder
+# and passes pid checks while doing nothing.  Supply/reviewer logs
+# get a heartbeat line at least every ~10 minutes (ChangeLogger),
+# self-rewrite logs every cycle (~30s); older than the limit while
+# the holder is alive means wedged, not healthy.
+function Test-LogFresh([string]$Label, [string]$LogPath, [double]$LimitMinutes, [bool]$Alive) {
+    if (-not $Alive) { return }
+    $age = Get-LogAgeMinutes $LogPath
+    if ($null -eq $age) {
+        $script:failures += "$Label log missing while resident is alive"
+        Write-Output "FAIL: $Label log missing while its resident holder is alive: $LogPath"
+    } elseif ($age -gt $LimitMinutes) {
+        $script:failures += "$Label resident may be wedged (log stale)"
+        Write-Output ("FAIL: $Label resident holder is alive but its log has not " +
+            "updated for $([int]$age) minutes (limit $LimitMinutes): $LogPath. " +
+            "The resident may be wedged; restart it with Register-Supply.ps1 -Start.")
+    } else {
+        Write-Output "$Label log updated $([int]$age) minute(s) ago."
+    }
+}
 function Test-HolderAlive([string]$File, [bool]$PlainPid, [string]$RootCheck) {
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { return $false }
     try {
@@ -164,6 +188,7 @@ if (-not (Test-Path -LiteralPath $holderFile -PathType Leaf)) {
         Write-Output "FAIL: Supply holder file unreadable: $holderFile"
     }
 }
+Test-LogFresh 'Supply' $supplyLog 20 $holderAlive[$TaskName]
 if (Test-Path -LiteralPath $supplyLog -PathType Leaf) {
     Write-Output '--- supply.log (tail) ---'
     Get-Content -LiteralPath $supplyLog -Tail 10 -Encoding UTF8
@@ -211,6 +236,7 @@ if (Test-Path -LiteralPath $reviewerHolderFile -PathType Leaf) {
         Write-Output "FAIL: Auto reviewer holder absent: $reviewerHolderFile (resident not running)."
     }
 }
+Test-LogFresh 'Auto reviewer' $reviewerLog 20 $holderAlive[$ReviewerTaskName]
 if (Test-Path -LiteralPath $reviewerLog -PathType Leaf) {
     Write-Output '--- reviewer.log (tail) ---'
     Get-Content -LiteralPath $reviewerLog -Tail 10 -Encoding UTF8
@@ -247,6 +273,7 @@ if ($selfRewriteProvisioned) {
             Write-Output "FAIL: Self-rewrite watch lock unreadable: $selfRewriteLock"
         }
     }
+    Test-LogFresh 'Self-rewrite watch' $selfRewriteLog 5 $holderAlive[$SelfRewriteTaskName]
     if (Test-Path -LiteralPath $selfRewriteLog -PathType Leaf) {
         Write-Output '--- self-rewrite.log (tail) ---'
         Get-Content -LiteralPath $selfRewriteLog -Tail 10 -Encoding UTF8

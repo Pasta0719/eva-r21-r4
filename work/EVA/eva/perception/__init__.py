@@ -390,6 +390,7 @@ class Perception:
         self.last_voice_truncated = ""
         self.last_voice_confidence = None
         self.capture_timeout = 45.0
+        self._speech_notice_active = False
 
     def allowed(self, sensor):
         return sensor in SENSORS and self.store.get("permissions", sensor, {}).get("enabled", False)
@@ -845,6 +846,25 @@ class Perception:
                     self.dialogue_capture = None
                 self.active["microphone"] = "待機" if self.allowed("microphone") else "停止"
 
+    def _record_speech_notice(self, message):
+        """Publish a speech fallback/voice change for the GUI.
+
+        AivisSpeech failing over to the OS voice (or SAPI having no
+        Japanese voice) used to change the voice with no sign why.
+        The notice rides daily status into the problems display;
+        a later clean utterance clears it.
+        """
+        self._speech_notice_active = bool(message)
+        if self.store is None:
+            return
+        from datetime import datetime, timezone
+        try:
+            self.store.put("operational", "speech-notice",
+                           {"at": datetime.now(timezone.utc).isoformat(),
+                            "message": message} if message else {})
+        except Exception:
+            pass
+
     def stop_speech(self):
         # Queued say() calls entered before the stop must not start
         # playing after it: "発話停止" used to stop only the chunk
@@ -880,7 +900,11 @@ class Perception:
                 task = asyncio.to_thread(_sapi, text, stop, on_play)
             worker = asyncio.create_task(task)
             try:
-                await asyncio.shield(worker)
+                notice = await asyncio.shield(worker)
+                if isinstance(notice, str) and notice:
+                    self._record_speech_notice(notice)
+                elif getattr(self, "_speech_notice_active", False):
+                    self._record_speech_notice("")
             except OSError as exc:
                 if stop.is_set() or os.environ.get("EVA_DESKTOP_SPEECH") != "aivis":
                     raise
@@ -890,11 +914,20 @@ class Perception:
                 # only the unheard remainder goes to the OS voice.
                 fallback = getattr(exc, "remaining_text", None) or text
                 if not fallback.strip():
+                    self._record_speech_notice(
+                        f"AivisSpeechで読み上げられませんでした（{exc}）。")
                     return
                 try:
-                    await asyncio.to_thread(_sapi, fallback, stop, on_play)
+                    notice = await asyncio.to_thread(
+                        _sapi, fallback, stop, on_play)
                 except Exception:
                     raise exc from None
+                # The voice changed; say so, with the Aivis reason.
+                message = (f"AivisSpeechで読み上げられなかったため、"
+                           f"OSの音声に切り替えて読み上げました（{exc}）。")
+                if isinstance(notice, str) and notice:
+                    message += notice
+                self._record_speech_notice(message)
             except asyncio.CancelledError:
                 stop.set()
                 await asyncio.gather(worker, return_exceptions=True)
@@ -1191,19 +1224,25 @@ def _sapi(text, stop=None, on_play=None):
             chunks = split_speech_text(text, limit=900)
         except Exception:
             chunks = [text[i:i + 900] for i in range(0, len(text), 900)]
+        notice = None
         for chunk in chunks:
             if stop is not None and stop.is_set():
-                return
+                return notice
             if chunk.strip():
-                _sapi(chunk, stop, on_play)
-        return
+                notice = _sapi(chunk, stop, on_play) or notice
+        return notice
     if os.name != "nt":
         raise OSError("音声合成には Windows SAPI が必要です")
     import pythoncom
 
     pythoncom.CoInitialize()
     try:
-        voice, _ = sapi_voice()
+        voice, japanese = sapi_voice()
+        # No Japanese SAPI voice: the default voice still reads, but
+        # that substitution must not be silent.
+        notice = (None if japanese else
+                  "日本語のSAPI音声が見つからないため、"
+                  "既定の音声で読み上げました。")
         if stop is None:
             voice.Speak(text, 16)  # SVSFIsNotXML
         elif not stop.is_set():
@@ -1222,11 +1261,12 @@ def _sapi(text, stop=None, on_play=None):
                     while not voice.WaitUntilDone(50):
                         if stop.is_set():
                             voice.Speak("", 19)  # async purge
-                            return
+                            return notice
                 finally:
                     output.Close()
                 if not stop.is_set():
                     _play_wave(path, stop, on_play)
+        return notice
     finally:
         pythoncom.CoUninitialize()
 

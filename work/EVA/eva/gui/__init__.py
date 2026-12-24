@@ -37,7 +37,8 @@ from ..cognition.source_inquiry import LABELS as SOURCE_INQUIRY_LABELS
 from ..resources import Budget, MODES
 from .observation import ObservationWindow, runtime_state, _runtime_label
 from .playback_authority import revision_token
-from ..wait_status import activity_label, snapshot_wait_message
+from ..wait_status import (activity_label, running_indicator,
+                           snapshot_wait_message)
 
 log = logging.getLogger("eva.gui")
 UNKNOWN = "未測定"
@@ -273,6 +274,7 @@ class Bridge(QObject):
         self.loop_tick_at = None
         self.loop_activity = "起動中"
         self.close_phase = "終了処理"
+        self.close_errors = []
         self.thread = threading.Thread(target=self._host, name="EVA asyncio", daemon=False)
 
     def _host(self):
@@ -324,6 +326,13 @@ class Bridge(QObject):
                 await asyncio.wait_for(self.app.close(), timeout=45.)
             except Exception as exc:
                 log.warning("EVA close failed: %s", exc)
+                self.close_errors = [
+                    f"close:{type(exc).__name__}:{exc}"[:300]]
+            else:
+                # Final-backup and other close-step failures must
+                # reach the window and the exit code, not only logs.
+                self.close_errors = list(
+                    getattr(self.app, "close_errors", []) or [])
             finally:
                 heartbeat.cancel()
 
@@ -591,6 +600,7 @@ class Window(QMainWindow):
         self._memory_dialogs = {}
         self.really_closing = False
         self.startup_failed = False
+        self.exit_code = 0
         self.bridge_dead = False
         self._bridge_ready = False
         self._startup_started_at = time.monotonic()
@@ -1253,6 +1263,8 @@ class Window(QMainWindow):
             self.statusBar().showMessage(
                 f"画面の一部を更新できませんでした（{type(error).__name__}: {error}）。"
                 "間隔を空けて再試行します。", 8000)
+            self.indicator.setText(running_indicator(
+                True, snapshot_failures=self.snapshot_failures))
             return False
         finally:
             self.refreshing = False
@@ -1458,6 +1470,16 @@ class Window(QMainWindow):
                 30., 1.7 * 2 ** min(self.snapshot_failures, 4))
             self.statusBar().showMessage(
                 f"状態取得に失敗しました（{error}）。間隔を空けて再試行します。", 8000)
+            # Fast repeated failures left the last "稼働中／発話中"
+            # on screen as if current.  Mark the display stale.
+            self.indicator.setText(running_indicator(
+                True, snapshot_failures=self.snapshot_failures))
+            if getattr(self, "mascot_status", None) is not None:
+                self.mascot_status.setText("状態不明（取得失敗）")
+            if getattr(self, "desktop_mascot", None) is not None:
+                self.desktop_mascot.show_error(
+                    f"状態取得に失敗しました（{error}）。"
+                    "画面は前回の状態を表示しています。")
             return
         if name == "daily_speak":
             self._speech_playing = False
@@ -1512,7 +1534,10 @@ class Window(QMainWindow):
         self.identity.setText(f"第 {genome['generation']} 世代\n{identity['id'][:8]} · {data['mode']}")
         running = data["settings"]["background_enabled"]
         self.pause_button.setText("一時停止" if running else "再開")
-        self.indicator.setText("● 稼働中" if running else "● 一時停止中")
+        self.indicator.setText(running_indicator(
+            running,
+            as_mapping(as_mapping(data.get("daily_status")).get(
+                "loop_errors"))))
         active = data["workspace"].get("current")
         thought = dict(record_pairs(data.get("thoughts"))).get(active)
         overview = _runtime_label(data.get("gui_inference_runtime", {}))
@@ -1576,6 +1601,9 @@ class Window(QMainWindow):
             recovery = as_mapping(daily.get("recovery_notice"))
             if recovery.get("message"):
                 problems.append(str(recovery["message"]))
+            speech_notice = as_mapping(daily.get("speech_notice"))
+            if speech_notice.get("message"):
+                problems.append(str(speech_notice["message"]))
             if problems:
                 self.chat_models.setToolTip("\n".join(problems))
                 # Announce once per change: re-showing the same
@@ -2335,7 +2363,20 @@ class Window(QMainWindow):
     def _stopped(self):
         if self.desktop_mascot is not None:
             self.desktop_mascot.set_ready(False)
+            self.desktop_mascot.set_phase("rest")
+        if getattr(self, "mascot_status", None) is not None:
+            self.mascot_status.setText("停止")
+        close_errors = list(getattr(self.bridge, "close_errors", [])
+                            or [])
+        if close_errors:
+            self.exit_code = 1
         if self.really_closing or self.startup_failed:
+            if close_errors and not self.startup_failed:
+                QMessageBox.critical(
+                    self, "EVA 終了時の保存エラー",
+                    "終了処理で失敗がありました。状態の保存や"
+                    "バックアップが完了していない可能性があります。\n\n"
+                    + "\n".join(close_errors))
             self.tray.hide()
             QApplication.instance().quit()
             return
@@ -2426,4 +2467,5 @@ def run_gui(database, scratch, *, daily=None):
     if daily is not None and os.environ.get("EVA_DESKTOP_SPEECH") == "aivis":
         from ..perception.aivis import warm
         warm()
-    return qt.exec()
+    code = qt.exec()
+    return code or getattr(window, "exit_code", 0)
