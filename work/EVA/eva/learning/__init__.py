@@ -237,14 +237,73 @@ def classifiers(feature, predicted, targets):
         yield node("not", "bool", lt)
 
 
+def _ast_skill_ids(ast):
+    found = set()
+    if isinstance(ast, dict):
+        if ast.get("op") == "call" and isinstance(ast.get("skill"), str):
+            found.add(ast["skill"])
+        for child in ast.get("args", []) or []:
+            found |= _ast_skill_ids(child)
+    return found
+
+
+def _is_composed(ast):
+    """An existing skill combined with something else, not a bare call."""
+    return bool(_ast_skill_ids(ast)) and ast.get("op") != "call"
+
+
+def reuse_comparison(candidates):
+    """Training-frontier comparison: with an existing skill vs without.
+
+    Recorded so cumulative growth is measured, not assumed: the best
+    candidate that calls an inherited skill (and the best composed
+    one) is set against the best candidate that does not, on the same
+    training rows.  This never decides adoption by itself; the
+    independent holdout criteria are unchanged.
+    """
+    def best(rows):
+        return max((row["train_score"] for row in rows), default=None)
+
+    with_skill = [row for row in candidates
+                  if _ast_skill_ids(row["program"]["ast"])]
+    composed = [row for row in candidates
+                if _is_composed(row["program"]["ast"])]
+    without = [row for row in candidates
+               if not _ast_skill_ids(row["program"]["ast"])]
+    with_score, without_score = best(with_skill), best(without)
+    if with_score is None or without_score is None:
+        verdict = "unmeasured"
+    elif with_score > without_score:
+        verdict = "reuse_better"
+    elif with_score < without_score:
+        verdict = "reuse_worse"
+    else:
+        verdict = "tie"
+    return {
+        "scope": "training_frontier",
+        "with_skill_best_train_score": with_score,
+        "composed_best_train_score": best(composed),
+        "without_skill_best_train_score": without_score,
+        "skill_ids": sorted({skill for row in with_skill
+                             for skill in _ast_skill_ids(row["program"]["ast"])}),
+        "verdict": verdict,
+    }
+
+
 def _finalists(ranking):
     """Fill the existing frontier with distinct evaluated executables.
 
     A different fitted feature is not a different experiment if its final
     typed program is identical. Keep the original first rank and recipe
     provenance, without semantic simplification or replacing a score.
+
+    The best composed candidate (an inherited skill combined with
+    something else) and the best candidate without any inherited skill
+    each keep a frontier slot when they were evaluated, so neither
+    cumulative reuse nor its comparison arm can be crowded out of the
+    independent evaluation by near-duplicates of the other kind.
     """
-    accepted, seen = [], set()
+    distinct, seen = [], set()
     for quality,cost,candidate,*origin in ranking:
         # Compare the canonical executable itself. Python's set also checks
         # equality when internal hashes collide; no digest establishes identity.
@@ -252,10 +311,24 @@ def _finalists(ranking):
         if executable in seen:
             continue
         seen.add(executable)
-        accepted.append({"train_score":quality,"steps":cost,"program":candidate,
+        distinct.append({"train_score":quality,"steps":cost,"program":candidate,
                          "recipe":origin[0] if origin else None})
-        if len(accepted)==6:
-            break
+    accepted = distinct[:6]
+    reserved = []
+    for predicate in (_is_composed,
+                      lambda ast: not _ast_skill_ids(ast)):
+        best = next((row for row in distinct
+                     if predicate(row["program"]["ast"])), None)
+        if best is None:
+            continue
+        reserved.append(best)
+        if best in accepted:
+            continue
+        for index in range(len(accepted) - 1, 0, -1):
+            if accepted[index] not in reserved:
+                accepted[index] = best
+                break
+    accepted.sort(key=distinct.index)
     return accepted
 
 
@@ -379,6 +452,36 @@ def _method_ordered(stream, method_spec, budget):
     return [feature for _, feature in sorted(enumerate(collected), key=key)]
 
 
+def _composed_possible(task, skills):
+    """Whether a skill-composed candidate can reach the output type.
+
+    Mirrors composed_features' reachability (unary adapters and skill
+    calls, depth at most 3, at least one skill, not a bare call) so the
+    search only waits for a composed candidate when one can exist.
+    """
+    if not skills:
+        return False
+    unary = [(params[0], kind) for params, kind in SIGNATURES.values()
+             if len(params) == 1]
+    agenda = {(task.input_type, False, 0)}
+    seen = set(agenda)
+    while agenda:
+        kind, used, depth = agenda.pop()
+        if depth >= 3:
+            continue
+        edges = [(known["output_type"], True) for known in skills.values()
+                 if known["input_type"] == kind]
+        edges += [(target, used) for source, target in unary if source == kind]
+        for target, now_used in edges:
+            if now_used and depth + 1 >= 2 and target == task.output_type:
+                return True
+            state = (target, now_used, depth + 1)
+            if state not in seen:
+                seen.add(state)
+                agenda.add(state)
+    return False
+
+
 def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=(),
                method_spec=None):
     inputs, targets = map(list, zip(*task.training))
@@ -395,6 +498,12 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
         ranking.append((score([value for value, _ in values], targets), fmean(cost for _, cost in values), candidate))
         attempts += 1
     examined = 0
+    composed_evaluated = 0
+    composed_best = 0.
+    without_evaluated = 0
+    without_best = 0.
+    perfect_since = None
+    composed_possible = _composed_possible(task, skills)
     stream = features(task, skills, strategy, recipes)
     if method_spec is not None:
         stream = _method_ordered(stream, method_spec, budget)
@@ -423,6 +532,12 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
                 evaluated = [execute(candidate, x, skills) for x in inputs]
                 quality = score([value for value, _ in evaluated], targets)
                 ranking.append((quality, fmean(cost for _, cost in evaluated), candidate, feature))
+                if _is_composed(ast):
+                    composed_evaluated += 1
+                    composed_best = max(composed_best, quality)
+                if not _ast_skill_ids(ast):
+                    without_evaluated += 1
+                    without_best = max(without_best, quality)
         except (ValueError, ArithmeticError, LookupError, TypeError):
             # A domain-invalid candidate (sqrt of negative, mean of
             # empty, division by zero) is not a usable trial; it must
@@ -430,7 +545,33 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
             attempts -= 1
             continue
         if ranking and max(row[0] for row in ranking) >= .999999 and strategy != "novelty":
-            break
+            # A training-perfect mechanism/typed candidate used to end
+            # the search before the composed family's first slot, so
+            # research/general tasks never even generated a candidate
+            # reusing an inherited skill and cumulative growth could
+            # not be recorded.  Keep searching a bounded number of
+            # extra attempts until a composed candidate and a
+            # without-skill candidate have both been evaluated (when
+            # a composed candidate can exist at all), so the frontier
+            # and the reuse comparison contain both arms.  Adoption
+            # criteria are unchanged.
+            if not skills:
+                break
+            if perfect_since is None:
+                perfect_since = attempts
+            # A few composed candidates, not just the first: the
+            # composed family's first yield is often a junk wrapper,
+            # and stopping there would record reuse as worse even
+            # when the next composed candidate fits perfectly.  Only
+            # wait when the perfect candidate does not itself reuse
+            # a skill; if reuse already produced the fit, extra
+            # comparison attempts would only inflate the recorded
+            # acquisition cost that matched attribution grades.
+            waiting = (composed_possible and composed_evaluated < 4
+                       and composed_best < .999999
+                       and without_best >= .999999)
+            if not waiting or attempts - perfect_since >= 12:
+                break
     # Equal training quality: a candidate that reuses an existing
     # capability is evaluated before one that does not, so cumulative
     # reuse gets its chance at the frontier instead of losing every
