@@ -1916,6 +1916,95 @@ def _source_followup_terms(app, turn, text):
     return None
 
 
+# A bare facility noun ("図書館の開館時間") names a kind of place, not
+# a place: searched nationwide it returns whichever municipality the
+# index ranks first (Hiroshima's library for a Nerima resident).  Such
+# a question is region-dependent, so the region the conversation is
+# already about -- the place just discussed, or the region weather
+# answers use -- travels into the search terms.  With no region in
+# context at all, EVA asks which one instead of presenting another
+# region's facility as the answer.  A named facility (上野動物園,
+# 中央図書館) is not in this set and is searched as asked.
+_LOCAL_FACILITIES = {
+    "図書館", "役所", "市役所", "区役所", "町役場", "村役場", "病院",
+    "診療所", "薬局", "学校", "小学校", "中学校", "高校", "大学",
+    "保育園", "幼稚園", "公園", "駅", "郵便局", "銀行", "スーパー",
+    "コンビニ", "美術館", "博物館", "体育館", "プール", "交番",
+    "警察署", "消防署", "保健所", "税務署", "児童館", "公民館",
+    "文化会館", "映画館", "温泉", "銭湯", "動物園", "水族館",
+    "植物園", "市場", "商店街", "駐車場", "バス停", "港", "空港",
+}
+_LOCAL_ATTRIBUTE = re.compile(
+    r"開館時間|営業時間|開いて|休館日|定休日|場所|住所|行き方|アクセス|"
+    r"電話|予約|料金|入場料|最寄り|近く|どこ|教えて|調べ|検索")
+_REGION_NAME = re.compile(
+    r"(?:[一-龯々]{2,4}?(?:都|道|府|県))?"
+    r"([一-龯々]{1,6}?(?:市|区|町|村))(?=立|の|に|へ|は|が|、|。|\s|$)"
+    r"|([一-龯々]{2,4}?(?:都|道|府|県))(?=立|の|に|へ|は|が|、|。|\s|$)")
+_REGION_JUNK = {"市立", "区立", "町立", "村立", "県立", "都立", "国立"}
+
+
+def _local_facility(query, terms):
+    """The bare facility noun of a region-dependent question, or None."""
+    if not terms or not _LOCAL_ATTRIBUTE.search(query):
+        return None
+    tokens = terms.split()
+    facility = next((token for token in tokens
+                     if token in _LOCAL_FACILITIES), None)
+    if facility is None:
+        return None
+    # A region already named in the question or the terms settles it.
+    if any(_place_like(token) for token in tokens) \
+            or _REGION_NAME.search(query):
+        return None
+    # Other distinctive words name a specific facility or topic
+    # ("中央図書館" never reaches here, but "図書館 司書 資格" is a
+    # general topic, not the local library).
+    others = [token for token in tokens
+              if token != facility and token not in _GENERIC_TERMS
+              and token not in {"近く", "最寄り", "場所", "住所"}]
+    return facility if not others else None
+
+
+def _region_from_text(text):
+    """The last municipality/prefecture named in a text, or ''."""
+    found = ""
+    for match in _REGION_NAME.finditer(text or ""):
+        name = match[1] or match[2]
+        if name in _REGION_JUNK or len(name) < 2:
+            continue
+        if PRIVATE.search(name) or _RELATION.search(name):
+            continue
+        found = name
+    return found
+
+
+def _context_region(app, turn):
+    """The region this conversation is about, for local questions.
+
+    The owner's own recent turns first (the library they just asked
+    about), then the region weather answers already use, then public
+    source titles already obtained.  Only the region name itself is
+    taken; no other private context reaches the search terms.
+    """
+    from .dialogue_recall import recent
+    history = recent(app.store, turn)
+    for role in ("user",):
+        for row in reversed(history):
+            if row["role"] == role and (region := _region_from_text(row["text"])):
+                return region
+    state = _live_state(app, datetime.now(JST))
+    place = state.get("place") or ""
+    if place and not state.get("need_place") and _place_like(place) \
+            and not PRIVATE.search(place):
+        return place
+    for row in reversed(history):
+        if row["role"] in ("assistant", "source") \
+                and (region := _region_from_text(row["text"])):
+            return region
+    return _previous_place(app, turn)
+
+
 async def _fx_answer(app, question, turn, trace, allowed, provenance):
     """A currency rate from public reference data, or None to search.
 
@@ -2000,6 +2089,14 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
             return None
     if terms is None:
         terms = _source_followup_terms(app, turn, query)
+    if facility := _local_facility(query, terms):
+        region = _context_region(app, turn)
+        if not region:
+            return (f"どこの{facility}ですか？地域名を教えてください。",
+                    "public_lookup_clarification")
+        terms = f"{region} {terms}"[:64].strip()
+        if not note:
+            note = f"{region}の{facility}のこととして調べました。"
     if terms:
         # A current-information request is an explicit investigation:
         # when the lookup fails, the reason is reported instead of
