@@ -22,7 +22,12 @@ from eva.daily import resolve_input_channels
 from eva.research import browser_web as web, public_lane as lane
 
 GOOD = "https://www.iana.org/help/example-domains"
-BODY = "<main>公開ページの本文です。検索結果から開いたページの抜粋がここに入ります。</main>" * 4
+# The candidate body mentions the queried topics, as a page a search
+# engine returns for those queries does; a readable page mentioning
+# none of the query terms no longer ends the chain (2026-12-24
+# library self-check: English quote sites for a Japanese query).
+BODY = ("<main>公開ページの本文です。RTX 5060 Ti VRAM、練馬区の図書館、"
+        "パスポート更新の手続き、富士山について書かれています。</main>") * 4
 DDG_RESULTS = (
     '<a rel="nofollow" class="result__a" '
     'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.iana.org%2Fhelp%2F'
