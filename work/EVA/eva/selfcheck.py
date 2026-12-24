@@ -94,7 +94,8 @@ def judge(check_id, answer, route):
 def enabled(app):
     """Self-check only where it can mean something: a daily profile
     with public lookup permitted.  EVA_SELFCHECK=0 turns it off."""
-    if os.environ.get("EVA_SELFCHECK") == "0":
+    if os.environ.get("EVA_SELFCHECK", "").strip().lower() in {
+            "0", "false", "off", "no"}:
         return False
     daily = getattr(app, "daily", None)
     if daily is None or getattr(daily, "web_frontend", None) is None:
@@ -115,7 +116,8 @@ async def _wait_for_quiet(app, sleep):
 
 
 async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
-                     sleep=asyncio.sleep, publish_fn=None):
+                     sleep=asyncio.sleep, publish_fn=None,
+                     check_timeout_seconds=240.0):
     """Run the four checks once, publishing progress after each.
 
     Returns the final record (also written to ``selfcheck.json``).
@@ -131,11 +133,20 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
               "checks": []}
 
     def emit():
-        if publish_fn is not None:
-            publish_fn(record)
-        else:
-            publish(daily.directory / "selfcheck.json", record)
+        # Recording is best-effort: a selfcheck.json that cannot be
+        # written (read-only profile, full disk) must not abort the
+        # remaining checks or the startup around them.  The failure
+        # rides in the record itself, and the in-memory state the
+        # screen reads is set either way.
         daily.selfcheck_state = record
+        try:
+            if publish_fn is not None:
+                publish_fn(record)
+            else:
+                publish(daily.directory / "selfcheck.json", record)
+        except Exception as exc:
+            record["record_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            daily.selfcheck_state = record
 
     emit()
     for index, check in enumerate(CHECKS):
@@ -153,15 +164,23 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
         trace = _Trace()
         began = time.monotonic()
         try:
-            found = await respond_fn(
-                app, bundle, f"selfcheck:{check['id']}", trace)
+            # Bounded per check: a lookup that never answers must
+            # become a recorded failure, not a self-check stuck on
+            # "running" for the whole session.  The internal routes
+            # time out well inside this; it is the backstop.
+            found = await asyncio.wait_for(
+                respond_fn(app, bundle, f"selfcheck:{check['id']}", trace),
+                timeout=check_timeout_seconds)
             if found is None:
                 answer, route = "", "no_route"
             else:
                 answer, route = found
         except Exception as exc:  # the failure is the record
             answer, route = "", f"error:{type(exc).__name__}"
-            ok, reason = False, f"{type(exc).__name__}: {exc}"[:300]
+            ok = False
+            reason = (f"時間切れです（{check_timeout_seconds:.0f}秒）"
+                      if isinstance(exc, TimeoutError)
+                      else f"{type(exc).__name__}: {exc}"[:300])
         else:
             ok, reason = judge(check["id"], answer, route)
         sources = [
@@ -197,8 +216,11 @@ async def run_once(app, *, delay_seconds=20.0, sleep=asyncio.sleep):
                   "reason": "公開情報の調査が許可されていないか、"
                             "EVA_SELFCHECK=0 で止められています",
                   "checks": []}
-        publish(daily.directory / "selfcheck.json", record)
         daily.selfcheck_state = record
+        try:
+            publish(daily.directory / "selfcheck.json", record)
+        except Exception as exc:
+            record["record_error"] = f"{type(exc).__name__}: {exc}"[:300]
         return record
     await sleep(delay_seconds)
     if app.closed:
