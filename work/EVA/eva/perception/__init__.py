@@ -39,6 +39,7 @@ VOICE_EVENT_MESSAGES = {
     "idle_timeout": "声が聞こえませんでした。",
     "empty_transcript": "発話を認識できませんでした。",
     "capture_timeout": "マイクから音声が届きませんでした。",
+    "context_hallucination": "直近の話題の断片として認識されたため、発言として取り込みませんでした。",
 }
 
 
@@ -170,6 +171,107 @@ def _segment_is_hallucination(segment, speech_bounds=None):
     return False
 
 
+def _voice_text_key(text):
+    return re.sub(r"[\s、。！？!?・:：…「」『』（）()\[\]]", "",
+                  str(text or "")).casefold()
+
+
+def context_overlap(text, reference_texts):
+    """(covered fraction, distinct matched chunks) against recent text.
+
+    The recogniser is biased toward recent proper nouns and topic
+    words, so noise can come back as a string of those very words
+    (2026-12-24 16:48: headline and library-answer fragments were
+    taken in as a user utterance while EVA was not speaking).
+    Coverage counts repeated fragments too, because the hallucinated
+    string repeated the same headline pieces.
+    """
+    key = _voice_text_key(text)
+    if not key:
+        return 0.0, 0
+    chunks = {_voice_text_key(word)
+              for word in noun_like_words(list(reference_texts), limit=64)}
+    chunks = {chunk for chunk in chunks if len(chunk) >= 2}
+    covered = [False] * len(key)
+    matched = 0
+    for chunk in sorted(chunks, key=len, reverse=True):
+        found = False
+        start = key.find(chunk)
+        while start >= 0:
+            found = True
+            for index in range(start, start + len(chunk)):
+                covered[index] = True
+            start = key.find(chunk, start + 1)
+        matched += bool(found)
+    return sum(covered) / len(key), matched
+
+
+def _text_similarity(left, right):
+    """Character-bigram Dice similarity, for comparing two hearings."""
+    def bigrams(text):
+        key = _voice_text_key(text)
+        return {key[index:index + 2] for index in range(len(key) - 1)} \
+            or ({key} if key else set())
+    first, second = bigrams(left), bigrams(right)
+    if not first or not second:
+        return 0.0
+    return 2 * len(first & second) / (len(first) + len(second))
+
+
+_REQUEST_MARKERS = (
+    "教えて", "ください", "お願い", "ですか", "ますか", "でしょうか",
+    "してほしい", "知りたい", "調べて", "検索して", "？", "?",
+)
+
+
+def _looks_fragmentary(text):
+    """Noun fragments strung together, with no request or predicate."""
+    raw = str(text or "")
+    if any(marker in raw for marker in _REQUEST_MARKERS):
+        return False
+    if re.search(r"(です|ます|だ|である|する|した|ない|たい)[。．.]?$",
+                 raw.strip()):
+        return False
+    return len(re.findall(r"\s", raw.strip())) >= 2 \
+        or len(_voice_text_key(raw)) >= 24
+
+
+def context_hallucination_suspect(text, reference_texts,
+                                  confidence=None, speech_bounds=None):
+    """True when a hearing looks like recent-context fragments.
+
+    Overlap alone is not enough: the owner legitimately asks about
+    the topic EVA just mentioned.  The suspect shape is heavy
+    overlap with several distinct recent chunks plus weak acoustics,
+    an impossible speaking rate, or a fragmentary string with no
+    request in it.  Suspects are re-heard without the context bias
+    before being dropped, so a real utterance survives.
+    """
+    key = _voice_text_key(text)
+    if len(key) < 12:
+        return False
+    coverage, matched = context_overlap(text, reference_texts)
+    if coverage < .55 or matched < 3:
+        return False
+    confidence = confidence or {}
+    def number(name):
+        value = confidence.get(name)
+        return float(value) if isinstance(value, (int, float)) else None
+    silence, average, worst = (number("no_speech_prob"),
+                               number("avg_logprob"),
+                               number("min_avg_logprob"))
+    weak = (silence is not None and silence >= .35) or \
+        (average is not None and average <= -.35) or \
+        (worst is not None and worst <= -.65)
+    if weak:
+        return True
+    if speech_bounds is not None:
+        duration = speech_bounds[1] - speech_bounds[0]
+        if duration > 0 and len(key) / duration > 10:
+            return True
+    return _looks_fragmentary(text)
+
+
 def voice_event_message(events):
     """Plain-language notes for capture events, in the order they happened."""
     notes = []
@@ -279,6 +381,7 @@ class Perception:
         self.speech_generation = 0
         self._transcribe_active = threading.Event()
         self.dialogue_capture = None
+        self.recent_spoken_texts = []
         self.speech_quiet_until = 0.
         self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
         self.last_voice_transcript = ""
@@ -473,8 +576,9 @@ class Perception:
 
         Place names and topic words already in the conversation are
         exactly what recognition gets wrong without context, so the
-        noun-shaped words are handed to Whisper both as a prompt and
-        as hotwords, ahead of the staple current-information words.
+        noun-shaped words are handed to Whisper as hotwords (the
+        prompt form is only a fallback for builds without hotwords),
+        ahead of the staple current-information words.
         Local only: neither ever leaves this machine.
         """
         try:
@@ -500,6 +604,16 @@ class Perception:
 
     def _voice_hint(self):
         return self._voice_context()[0]
+
+    def _recent_reference_texts(self):
+        """EVA's recent replies and spoken lines, for echo checks."""
+        texts = list(getattr(self, "recent_spoken_texts", []) or [])
+        try:
+            rows = self.store.rows("episodes", 4, kind="assistant")
+            texts += [str(row.get("text", ""))[:600] for _, row in rows]
+        except Exception:
+            pass
+        return [text for text in texts if text][-8:]
 
     async def describe(self, frames):
         content = [{"type": "text", "text": "入力を時刻順に観察し、日本語で確認できた内容だけを記述します。"
@@ -685,6 +799,33 @@ class Perception:
                 if self.store.get("operational", "audio", {}) != config or self._local_voice_model(config) != model:
                     raise PermissionError("音声認識の設定が変わりました")
                 text = " ".join(line.split("] ", 1)[-1].strip() for line in text.splitlines()).strip()
+                if conversation and text and context_hallucination_suspect(
+                        text, self._recent_reference_texts(),
+                        self.last_voice_confidence, captured.bounds):
+                    # The context bias that stops mishearings can also
+                    # manufacture the recent topic out of noise.  Hear
+                    # the same audio again with no hint and no
+                    # hotwords: a real utterance (including the owner
+                    # repeating EVA's words, or interrupting) still
+                    # comes back recognisably, a manufactured string
+                    # of topic fragments does not.
+                    verified = await self.transcribe(
+                        audio, conversation=True, segmented=True,
+                        speech_bounds=captured.bounds)
+                    if stop.is_set():
+                        return ""
+                    verified = " ".join(
+                        line.split("] ", 1)[-1].strip()
+                        for line in verified.splitlines()).strip()
+                    if not verified or _text_similarity(text, verified) < .45:
+                        self.last_voice_event = "context_hallucination"
+                        self.last_voice_events.append(
+                            "context_hallucination")
+                        self.last_voice_transcript = ""
+                        self._record_voice_last(
+                            "", "context_hallucination")
+                        return ""
+                    text = verified
                 if not text and not stop.is_set():
                     self.last_voice_event = "empty_transcript"
                     self.last_voice_transcript = ""
@@ -718,6 +859,13 @@ class Perception:
                 return
             if self.dialogue_capture is not None:
                 self.dialogue_capture.set()
+            # Remember what EVA itself said, so a later hearing made
+            # of these very fragments can be recognised as such.
+            spoken = getattr(self, "recent_spoken_texts", None)
+            if spoken is None:
+                spoken = self.recent_spoken_texts = []
+            spoken.append(str(text)[:600])
+            del spoken[:-4]
             stop = self.speech_cancel = threading.Event()
             self.active["speech"] = "preparing"
             loop = asyncio.get_running_loop()
@@ -752,7 +900,9 @@ class Perception:
                 await asyncio.gather(worker, return_exceptions=True)
                 raise
             finally:
-                self.speech_quiet_until = loop.time() + .55
+                # Room reverberation of EVA's own voice outlasts
+                # playback a little; listening resumes after it.
+                self.speech_quiet_until = loop.time() + .85
                 self.speech_cancel = None
                 self.active.pop("speech", None)
 
@@ -796,12 +946,18 @@ class Perception:
                     supported = False
                 if supported:
                     options["hotwords"] = hotwords
+            if hint and "hotwords" not in options:
+                # The initial prompt is a fallback bias for builds
+                # without hotwords, not a second bias on top of them:
+                # prompt text is exactly what Whisper continues out
+                # of noise, so doubling the recent-topic bias made
+                # context-fragment hallucinations more likely.
+                options["initial_prompt"] = hint
             segments, _ = self.whisper.transcribe(str(audio) if isinstance(audio, Path) else audio,
                 language=language or None, beam_size=5 if conversation else 3,
                 vad_filter=not (conversation and segmented),
                 **({"temperature":0.0} if conversation and segmented else {}),
                 **({"condition_on_previous_text": False} if conversation else {}),
-                **({"initial_prompt": hint} if hint else {}),
                 **options)
             pieces, heard = [], []
             previous_text = None
