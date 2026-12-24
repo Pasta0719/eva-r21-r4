@@ -116,6 +116,8 @@ def main(argv=None):
                 continue
             last_stamp = stamp_now
             last_run = time.time()
+            if args.watch:
+                lock.heartbeat()
             try:
                 result = auto_review_once(root, profile)
             except Exception as exc:

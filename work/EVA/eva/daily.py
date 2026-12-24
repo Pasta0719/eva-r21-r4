@@ -297,6 +297,8 @@ class Daily:
                 "recovery_notice": (getattr(store, "recovery_notice", None)
                                     or store.get("operational", "recovery-notice")),
                 "voice_last": store.get("operational", "voice-last"),
+                "speech_notice": store.get(
+                    "operational", "speech-notice"),
                 "evaluation": {"inbox_enabled": self.inbox is not None,
                     "ingress": store.get("operational", "daily-evaluation-ingress", {}),
                     "exposure": store.get("operational",

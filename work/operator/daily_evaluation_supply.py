@@ -1643,6 +1643,31 @@ class InstanceLock:
         self.path = Path(path)
         self.stamp = stamp
         self._stream = None
+        self._started_at = None
+
+    def _publish_holder(self):
+        now = datetime.now(timezone.utc).isoformat()
+        if self._started_at is None:
+            self._started_at = now
+        publish(holder_path(self.path), {
+            "pid": os.getpid(), "stamp": self.stamp,
+            "started_at": self._started_at,
+            "heartbeat_at": now})
+
+    def heartbeat(self):
+        """Refresh holder freshness; a wedged resident stops doing so.
+
+        Holder existence alone proved only that the process once
+        started: a hung resident passed every status check while
+        the queue sat still.  Checks compare heartbeat_at (and log
+        freshness) instead.
+        """
+        if self._stream is None:
+            return
+        try:
+            self._publish_holder()
+        except OSError:
+            pass
 
     def acquire(self):
         stream = open(self.path, "a+b")
@@ -1666,9 +1691,7 @@ class InstanceLock:
         # range cannot be read back, so waiters and operator scripts
         # read this file instead of the lock itself.
         try:
-            publish(holder_path(self.path), {
-                "pid": os.getpid(), "stamp": self.stamp,
-                "started_at": datetime.now(timezone.utc).isoformat()})
+            self._publish_holder()
         except OSError:
             pass
         return self
@@ -2125,6 +2148,8 @@ def main(argv=None):
                     continue
                 last_stamp = stamp_now
                 last_run = time.time()
+                if args.watch:
+                    lock.heartbeat()
                 if requests.is_file():
                     try:
                         result = emit(

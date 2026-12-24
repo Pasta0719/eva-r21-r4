@@ -8,6 +8,7 @@ from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QWidget
 
+from ..caption import CaptionState
 from .classic_assets.motion import motion
 from .classic_assets.rig import Rig
 
@@ -34,8 +35,8 @@ class DesktopMascot(QWidget):
         self._idle_notes = 0
         self.phase = "rest"
         self.reply = None
+        self.captions = CaptionState()
         self.caption = ""
-        self.caption_until = 0.
         self.expression = 0.
         self.rig = Rig()
         self.resize(340, 450)
@@ -84,7 +85,9 @@ class DesktopMascot(QWidget):
         if self.voice_diagnostics:
             label += " / 録音診断"
         painter.drawText(8, 22, label)
-        if self.caption and (self.phase == "speaking" or monotonic() < self.caption_until):
+        self.caption = self.captions.current(
+            monotonic(), speaking=self.phase == "speaking")
+        if self.caption:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(15, 32, 32, 230))
             painter.drawRoundedRect(5, body_height + 5, width - 10, 95, 12, 12)
@@ -106,27 +109,28 @@ class DesktopMascot(QWidget):
 
     def set_phase(self, phase):
         if self.phase == "speaking" and phase != "speaking":
-            self.caption_until = max(self.caption_until, monotonic() + 3)
+            self.captions.reply_until = max(
+                self.captions.reply_until, monotonic() + 3)
         self.phase = phase
         self._frame_interval()
         self.update()
 
     def set_caption(self, text):
-        text = str(text)
-        # The caption box holds roughly four wrapped lines; a longer
-        # reply was silently clipped mid-sentence with no sign that
-        # more existed (the full text is in the management window).
-        if len(text) > 150:
-            text = text[:149] + "…"
-        self.caption = text
-        self.caption_until = monotonic() + 8
+        # Notices (errors, wait messages, heard text) overlay the
+        # reply caption while current; the reply returns after.
+        self.captions.set_notice(text, monotonic())
+        self.caption = self.captions.current(
+            monotonic(), speaking=self.phase == "speaking")
         self.update()
 
     def update_reply(self, text):
         if self.reply != text:
             self.reply = text
             if text:
-                self.set_caption(text)
+                self.captions.set_reply(text, monotonic())
+                self.caption = self.captions.current(
+                    monotonic(), speaking=self.phase == "speaking")
+                self.update()
 
     def show_error(self, message):
         self.set_caption(str(message))
