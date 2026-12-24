@@ -92,8 +92,12 @@ def test_every_non_taste_family_maps():
              "input_type": "texts", "output_type": "texts"})
         assert result["status"] == "criterion_triple_authorized", criterion
         assert result["general_mapping"] == family
-    assert "感性・好みで決まるもの以外はすべて受理" in \
+    # The guide is byte-budget compact; it states the same rule in
+    # short form (everything except taste is accepted, taste is held
+    # with a reason).
+    assert "感性・好み以外はすべて受理" in \
         session_prompt.PREPARE_LEARNING_GUIDE
+    assert "感性のみ理由付き保持" in session_prompt.PREPARE_LEARNING_GUIDE
 
 
 def test_only_taste_stays_outside_and_mixed_maps_checkable_part():

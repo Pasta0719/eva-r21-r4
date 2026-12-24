@@ -13,7 +13,7 @@ import re
 from eva.cognition.experience_learning import ExperienceLearning, task_key
 from eva.cognition.parent_result import _uuid
 from eva.kernel import digest
-from eva.learning import Task
+from eva.learning import Task, task_description
 from eva.learning.method_lifecycle import _hex
 from eva.perception.documents import decode_text
 from eva.perception.example_manifest import parse_selected_table
@@ -66,7 +66,7 @@ def reconstruct(descriptor, *, header, leaf):
             or digest(examples["training"]) != leaf.training):
         raise PermissionError("preview_matched_research_observed_scope_changed")
     spec = group["spec"]
-    task = Task(name,"観測された例からの限定操作",spec["input_type"],spec["output_type"],
+    task = Task(name,task_description(spec),spec["input_type"],spec["output_type"],
                 examples["training"],examples["holdout"])
     replay = [x for x, in examples["replay"]]
     ordinary_task_hash(task,replay) # Applies the existing bounded replay and Task contract.

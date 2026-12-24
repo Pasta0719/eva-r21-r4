@@ -3,8 +3,9 @@ import math
 from pathlib import Path
 from time import monotonic
 
-import cv2
 import numpy as np
+
+from .image_ops import cv2, decode_bgra, remap
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QLabel
@@ -31,20 +32,15 @@ class Mascot(QLabel):
         self.phase = "rest"
         self.started = monotonic()
         art = Path(__file__).with_name("assets") / "eva-portrait.webp"
+        self.resolution = 288
         try:
-            pixels = cv2.imdecode(np.frombuffer(art.read_bytes(), dtype=np.uint8),
-                                  cv2.IMREAD_UNCHANGED)
-            if pixels is None or pixels.ndim < 2:
-                raise ValueError("portrait image unreadable")
+            self.src, width = self._load_rgba(art)
         except Exception:
             # A missing/corrupt portrait must not prevent GUI startup.
             self.src = None
             self.setText("EVA")
             return
-        self.resolution = 288
-        self.scale = self.resolution / pixels.shape[1]
-        size = (self.resolution, self.resolution)
-        self.src = cv2.cvtColor(cv2.resize(pixels, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGRA2RGBA)
+        self.scale = self.resolution / width
         self.y, self.x = np.mgrid[:self.resolution, :self.resolution].astype(np.float32)
         self.fields = []
         for cx, cy, rx, ry, px, py in BONES:
@@ -57,6 +53,27 @@ class Mascot(QLabel):
         if self.src is not None:
             self.frames.start(85)
         self._render()
+
+    def _load_rgba(self, art):
+        """(288x288 RGBA array, source width) via cv2 or Qt fallback."""
+        raw = art.read_bytes()
+        if cv2 is not None:
+            pixels = decode_bgra(raw)
+            size = (self.resolution, self.resolution)
+            return (cv2.cvtColor(cv2.resize(pixels, size,
+                                            interpolation=cv2.INTER_AREA),
+                                 cv2.COLOR_BGRA2RGBA), pixels.shape[1])
+        image = QImage.fromData(raw)
+        if image.isNull():
+            raise ValueError("portrait image unreadable")
+        width = image.width()
+        image = image.convertToFormat(QImage.Format.Format_RGBA8888).scaled(
+            self.resolution, self.resolution,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        array = np.frombuffer(image.bits(), dtype=np.uint8).reshape(
+            self.resolution, image.bytesPerLine() // 4, 4)
+        return np.ascontiguousarray(array[:, :self.resolution]), width
 
     def _mask(self, cx, cy, rx, ry):
         return np.maximum(0, 1 - ((self.x / self.scale - cx) / rx) ** 2
@@ -88,7 +105,7 @@ class Mascot(QLabel):
         # linguistic or microphone input and never generates speech.
         if self.phase == "speaking":
             y -= (self.y - 282 * self.scale) * self.mouth * (.5 + math.sin(elapsed * 19) * .24)
-        frame = cv2.remap(self.src, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        frame = remap(self.src, x, y)
         image = QImage(frame.data, self.resolution, self.resolution, frame.strides[0], QImage.Format.Format_RGBA8888).copy()
         self.setPixmap(QPixmap.fromImage(image).scaled(244, 244, Qt.AspectRatioMode.KeepAspectRatio,
                                                        Qt.TransformationMode.SmoothTransformation))

@@ -146,6 +146,8 @@ class EVA:
         if self.settings.get("pc_operation_enabled") is False:
             self.pc_operation.stop()
         self.closed = False
+        self._close_done = False
+        self.close_errors = []
         self.supervisors = set()
         self.workers = {}
         self.sensor_tasks = {}
@@ -281,13 +283,38 @@ class EVA:
             previous=self._local_think_ready()
             await self.registry.refresh()
             if self._local_think_ready()!=previous:
+                # Model appeared (or vanished): wake cognition at once
+                # so waiting work resumes without a restart.
                 self.activity_sleep.set()
             self._observe_backend_capabilities()
+            # While a backend is unreachable, retry on its backoff
+            # schedule (2s growing to 28s) instead of a flat 28s;
+            # transport loss / chat demand wakes this immediately.
             try:
-                await asyncio.wait_for(self.registry.refresh_requested.wait(), 28)
+                await asyncio.wait_for(self.registry.refresh_requested.wait(),
+                                       self.registry.retry_delay())
             except TimeoutError:
                 pass
-            await self.registry.restart_registered()
+            if not self.closed:
+                await self.registry.restart_registered()
+
+    def model_connection_notice(self):
+        rows = [row for row in self.registry.connection_status()
+                if row.get("status") == "offline"]
+        if not rows:
+            return ""
+        parts = []
+        for row in rows[:2]:
+            part = f"{row.get('url') or row.get('kind')}"
+            if row.get("error"):
+                part += f"（{row['error']}）"
+            if row.get("retry_in_seconds") is not None:
+                part += f"、次の再接続まで約{row['retry_in_seconds']:.0f}秒"
+            parts.append(part)
+        return ("モデル未接続のため通常の返答ができません。"
+                "接続先: " + " / ".join(parts)
+                + "。モデルサーバーを起動すれば自動で繋がり、"
+                  "通常の返答に戻ります。")
 
     def _local_think_ready(self):
         return bool(self.router.ranked(InferenceRequest("think",[],local_only=True)))
@@ -1537,6 +1564,15 @@ class EVA:
                         self.store.put("episodes", turn_id,
                                        {**intake, "provenance": provenance})
                 response,key = await synthesize(self,bundle,turn_id,trace)
+                if self.daily is not None and key in {
+                        "observation_status", "unpublished_spoken_reply"}:
+                    # Measured-offline only: an unknown/unchecked backend
+                    # (or a static answer) must not gain a spurious
+                    # model notice.  The router already waited briefly
+                    # for a reconnect before this fallback was reached.
+                    notice = self.model_connection_notice()
+                    if notice and notice not in response:
+                        response = response.rstrip() + "\n" + notice
                 private_turn.update(bundle.provenance)
                 trace.stage("reasoning",self._dialogue_provider(key),
                             static_citations=len(private_turn.get("citations", []))+len(private_turn.get("source_refs", [])),
@@ -1578,7 +1614,10 @@ class EVA:
             if self.daily is not None:
                 from .cognition.respond import detailed_reply
                 if not detailed_reply(text):
-                    response = "すみません、答えを最後までまとめられませんでした。"
+                    reason = ("入力が長くて、答えを書く枠が足りませんでした"
+                              if last.get("length_cause") == "context_window"
+                              else "答えが完成する前に生成の上限に達しました")
+                    response = f"すみません、答えを最後までまとめられませんでした（{reason}）。"
             trace.stage("reasoning","generation_limit",answer_path="generation_limit")
             trace.stage("response","generation_limit",error_type="IncompleteGeneration")
             self.store.episode("assistant",response,{"conversation_event":turn_id,"private":True,**private_turn},
@@ -1588,6 +1627,22 @@ class EVA:
         except asyncio.CancelledError:
             trace.finish(failure="CancelledError")
             raise
+        except InferenceUnavailable as error:
+            notice = self.model_connection_notice() \
+                if self.daily is not None else ""
+            if not notice:
+                trace.finish(failure=type(error).__name__)
+                self.store.episode("assistant", "この質問には回答できませんでした。",
+                    {"conversation_event": turn_id, "private": True,
+                     **private_turn}, spontaneous=False, reply_failed=True)
+                raise
+            trace.stage("reasoning", "model_waiting",
+                        error_type=type(error).__name__)
+            trace.finish()
+            self.store.episode("assistant", notice,
+                {"conversation_event": turn_id, "private": True,
+                 **private_turn}, spontaneous=False, reply_failed=True)
+            return notice
         except Exception as error:
             trace.finish(failure=type(error).__name__)
             self.store.episode("assistant", "この質問には回答できませんでした。",
@@ -1716,7 +1771,9 @@ class EVA:
                     if trace:
                         trace.stage("reasoning", "spoken_final_reason",
                                     reason=publish_reason.get("code", ""))
-                    return "ごめん、うまく答えをまとめられませんでした。", "unpublished_spoken_reply"
+                    return (spoken_final.failure_message(
+                                publish_reason.get("code", "unpublished")),
+                            "unpublished_spoken_reply")
         if trace and access:
             count=feedback.get("context_list_counts",{}).get("memories",0)
             trace.stage("retrieval","ordinary_memory_access",**access,
@@ -1924,6 +1981,7 @@ class EVA:
             "relations": store.rows("relations", 20), "experiments": store.rows("experiments", 20),
             "evolution": store.rows("evolution_candidates", 20), "generations": canonical.get("history", []),
             "skills": store.rows("skills", 25), "learning": store.rows("learning_results", 25),
+            "model_connection": self.registry.connection_status(),
             "models": store.rows("model_registry", 60), "benchmarks": dict(store.rows("model_benchmarks", 60)),
             "backends": store.rows("intelligence_backends", 30),
             "devices": [(key, {name: value for name, value in record.items() if name != "digest"})
@@ -1933,39 +1991,96 @@ class EVA:
             "latest_notice": notice,
         }
 
-    async def close(self):
+    async def close(self, *, task_timeout=10., step_timeout=10.):
+        """Shutdown in dependency order, bounded and failure-isolated.
+
+        Order: stop new work (closed flag, PC broker, owner reads) ->
+        cancel background tasks -> external ingress (hub) -> research
+        and router (they use registry backends) -> registry (closes
+        backends/processes) -> daily (public worker, backup, stopped
+        status) -> resources -> checkpoint/backup/monitor -> store
+        close -> publish stopped status.  Every step is guarded and
+        time-bounded: one stuck or failing component must neither
+        freeze shutdown nor skip the save at the end.  Idempotent.
+        """
+        if getattr(self, "_close_done", False):
+            return
+        self._close_done = True
+        errors = []
+        self.close_errors = errors
+
+        def note(label, exc):
+            errors.append(f"{label}:{type(exc).__name__}:{exc}"[:300])
+            logger.warning("EVA close step %s failed: %s", label, exc)
+
+        async def step(label, awaitable, timeout=step_timeout):
+            try:
+                await asyncio.wait_for(awaitable, timeout)
+            except Exception as exc:  # TimeoutError included
+                note(label, exc)
+
+        def sync_step(label, fn):
+            try:
+                return fn()
+            except Exception as exc:
+                note(label, exc)
+                return None
+
         self.closed = True
         if self._typed_startup_nomination is not None:
             self.evolution._trusted_typed_nomination = None
             self._typed_startup_nomination = None
-        self.stop_authenticated_reads()
-        tasks = {*self.supervisors, *self.workers.values(), *self.sensor_tasks.values()}
+        sync_step("pc_operation_stop", self.pc_operation.stop)
+        sync_step("authenticated_reads", self.stop_authenticated_reads)
+        self.activity_sleep.set()
+        tasks = {*self.supervisors, *self.workers.values(),
+                 *self.sensor_tasks.values()}
         if self.last_repair:
             tasks.add(self.last_repair)
+        tasks = {task for task in tasks if not task.done()}
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await self.hub.close()
-        await self.router.close()
-        await self.registry.close()
-        await self.research.close()
+        if tasks:
+            _done, pending = await asyncio.wait(tasks, timeout=task_timeout)
+            if pending:
+                names = sorted(task.get_name() for task in pending)
+                errors.append("tasks_stuck:" + ",".join(names)[:300])
+                logger.warning("EVA close: tasks did not stop in %ss: %s",
+                               task_timeout, names)
+        await step("hub", self.hub.close())
+        await step("research", self.research.close())
+        await step("router", self.router.close())
+        await step("registry", self.registry.close())
         if self.daily is not None:
-            await self.daily.close(self)
-        self.resources.close()
-        self.store.checkpoint()
+            # Daily stops its public worker and takes its backup while
+            # the store is still open; the final checkpoint below then
+            # captures anything written during component shutdown.
+            await step("daily", self.daily.close(self), timeout=30.)
+        sync_step("resources", self.resources.close)
+        sync_step("checkpoint", self.store.checkpoint)
         if self.daily is not None:
-            self.daily.backup(self)
-            self.daily.monitor(self)
-        elif self.resources.storage_available():
-            try:
-                self.store.backup()
-            except Exception:
-                # A refused backup (e.g. logical damage) preserves the
-                # previous verified copy; shutdown must still finish
-                # and close the store instead of dying mid-close.
-                pass
-        daily_status = self.daily.status(self, "stopped") if self.daily is not None else None
-        self.store.close()
+            sync_step("daily_backup", lambda: self.daily.backup(self))
+            sync_step("daily_monitor", lambda: self.daily.monitor(self))
+        elif sync_step("storage_available",
+                       self.resources.storage_available):
+            # A refused backup (e.g. logical damage) preserves the
+            # previous verified copy; shutdown must still finish.
+            sync_step("backup", self.store.backup)
+        daily_status = None
+        if self.daily is not None:
+            daily_status = sync_step(
+                "daily_status", lambda: self.daily.status(self, "stopped"))
+            if daily_status is not None and errors:
+                daily_status = {**daily_status, "close_errors": list(errors)}
+        if errors:
+            sync_step("close_errors_record", lambda: self.store.put(
+                "operational", "close_errors",
+                {"at": now(), "errors": list(errors)}))
+            sync_step("checkpoint_after_errors", self.store.checkpoint)
+        sync_step("store", self.store.close)
         if daily_status is not None:
-            from .research.public_lane import publish
-            publish(self.daily.directory / "daily-status.json", daily_status)
+            def publish_status():
+                from .research.public_lane import publish
+                publish(self.daily.directory / "daily-status.json",
+                        daily_status)
+            sync_step("daily_status_publish", publish_status)

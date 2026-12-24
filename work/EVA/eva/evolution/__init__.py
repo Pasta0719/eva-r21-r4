@@ -651,8 +651,12 @@ class Evolution:
             work = [(proposal, None) for proposal in islice((p for p in candidates
                     if digest(p["program"]) not in previously_rejected), 0, 6)]
             if trace_ordinary_search:
-                ordinary_search.append({"strategy": strategy, "attempts": attempts,
-                                        "frontier": [digest(item["program"]) for item, _ in work]})
+                # Record per-stage attempts and the same frontier width
+                # the matched replay examines, so a faithful replay
+                # reproduces this trace exactly instead of diverging
+                # on cumulative counts or unexamined finalists.
+                ordinary_search.append({"strategy": strategy, "attempts": stage_attempts,
+                                        "frontier": [digest(item["program"]) for item, _ in work[:4]]})
             if component_program is not None:
                 # The offer is fixed before evaluating any held-out input.
                 # Use one existing frontier slot, not an expanded holdout budget.
@@ -735,6 +739,10 @@ class Evolution:
                             "holdout": digest(task.holdout),
                             "available_in_order": list(available),
                             "available_sha256": digest(available),
+                            "schedule": list(stages),
+                            "budget": int(method_spec.get("budget", 40)),
+                            "directives": (method_spec.get("directives")
+                                           if str(chosen_method).startswith("method:") else None),
                             "stages": list(ordinary_search),
                         }} if trace_ordinary_search else {}),
                         **({"archive_diagnostic": archive_diagnostic} if archive_diagnostic else {}),

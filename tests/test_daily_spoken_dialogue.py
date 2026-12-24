@@ -147,7 +147,8 @@ def test_daily_rejects_repeated_drafts(tmp_path, monkeypatch):
         monkeypatch.setattr(app, "_response", response)
         try:
             reply = await app.chat("こんにちは")
-            assert reply == "ごめん、うまく答えをまとめられませんでした。"
+            assert reply == ("ごめん、うまく答えをまとめられませんでした"
+                             "（考え方のメモが答えに混ざってしまいました）。")
             assert len(seen) == 2
             assert [row["text"] for _, row in app.store.rows("episodes", kind="assistant")] == [reply]
         finally:

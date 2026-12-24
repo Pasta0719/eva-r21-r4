@@ -302,3 +302,26 @@ def test_repeated_refusals_stop_with_named_reason(tmp_path):
     assert any("auto_review_refused:exposure_not_clear" in line
                for line in lines)
     harness.close()
+
+
+def test_saturating_kinds_auto_sign_full_path(tmp_path):
+    # clip01 (and amplification into it) used to draft forever for
+    # manual review: integer magnitudes only ever answer 0.0/1.0, so
+    # the three-distinct-answers diversity check could not pass.
+    # Bounded-fraction inputs inside the exposure atom scope make the
+    # same check pass with the standard unchanged.
+    cases = [
+        ("0-1制限", "0から1の範囲に収める", "num", "num"),
+        ("12倍→0-1制限", "12倍してから0から1に収める", "num", "num"),
+        ("数列の合計→0-1制限", "合計を0から1に収める", "nums", "num"),
+    ]
+    rows = [make_row(*case, dataset=f"saturating-{index}")
+            for index, case in enumerate(cases)]
+    harness = Harness(tmp_path, rows)
+    grant(harness)
+    assert harness.emit()["waiting_for_qualified_material"] == len(rows)
+    result = auto_review_once(harness.root, harness.profile)
+    assert result["auto_review_refused"] == {}, result
+    assert result["auto_review_signed"] == len(rows)
+    assert harness.emit()["new_issuance"] == len(rows)
+    harness.close()

@@ -329,7 +329,7 @@ def test_public_arxiv_and_search_and_web_park(tmp_path):
     public_lane.publish(root / "permission.json",
                         {"epoch": "e1", "providers": ["Web"]})
 
-    async def stopped(frontend, query, permitted):
+    async def stopped(frontend, query, permitted, **_kwargs):
         raise browser_web.WebStopped("web_challenge")
     original_discover = browser_web.discover
     browser_web.discover = stopped

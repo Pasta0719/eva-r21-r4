@@ -138,9 +138,12 @@ def test_normal_daily_ticks_research_followup_and_requests_independent_material(
             e=next(x for x in row["journal"] if x["kind"]=="retrieval_assessment")
             assert e["status"]=="criterion_witnessed_provisional"
             assert e["provenance"]["quote"]==fresh
-            # The triple is outside the approved references, so supply holds
-            # the session (reason recorded) while the request stays pending.
-            assert row["reason"]=="independent_material_held"
+            # Non-taste wording outside the approved references is now
+            # accepted under the general evaluation family, so the
+            # session waits pending (not held) for independent supply.
+            assert row["reason"]=="pending_independent_material"
+            assert requests[0]["task"]["criterion"]=="general/1:claims"
+            assert requests[0]["task"]["criterion_original"]=="未知の測定値の表記"
             assert not app.store.genome()["inherited_skill_ids"]
         finally:
             await app.close()

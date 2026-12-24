@@ -189,8 +189,11 @@ def test_launch_cli_supplies_adopts_and_reopens(tmp_path, research):
                                       check=True, capture_output=True, text=True, timeout=30)
             assert json.loads(awaiting.stdout) == {"new_issuance": 0, "waiting_for_qualified_material": 1}
             review = public_lane.read(review_queue)
+            # The review queue carries the operation wording too: the
+            # independent author re-derives the task from it.
             assert review["requests"] == [{"request": request_id, "identity": initial["identity"],
                 "research_sources": [anchor], "task": {k: task[k] for k in ("dataset", "criterion", "input_type", "output_type")},
+                "operation": task["operation"],
                 "state": "requires_independent_review", "reason": "no_approved_match"}]
             assert not list(inbox.iterdir())
             assert public_lane.read(status_path)["skills"] == 0

@@ -139,7 +139,7 @@ def test_default_selection_reaches_every_provider(tmp_path, monkeypatch):
 
         seen_frontends = []
 
-        async def discover(frontend, query, permitted):
+        async def discover(frontend, query, permitted, **_kwargs):
             seen_frontends.append((frontend, query))
             assert permitted()
             return [("https://www.iana.org/help/example-domains",

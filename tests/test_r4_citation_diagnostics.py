@@ -52,7 +52,13 @@ def test_enabled_disabled_and_unwritable_keep_actual_citation_and_search_identic
             assert row["state"]=="waiting"
             assert interp==[("unbound_proposal","not_provided"),("unbound_proposal","invalid_quote_mismatch"),
                             ("provisional_grounded","exact")]
-            assert searches==["no_source_bound_assessment","no_new_information"]
+            # The empty second search added nothing, but the third turn's
+            # grounded citation of the prior source is recorded as
+            # progress (session_search.assessment semantics); it is not
+            # "no_new_information", which is reserved for an empty search
+            # with no grounded interpretation.
+            assert searches==["no_source_bound_assessment",
+                              "interpretation_on_prior_source_after_empty_search"]
             if mode=="off":
                 assert not logfile.exists()
             elif mode=="on":

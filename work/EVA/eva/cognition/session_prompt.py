@@ -144,7 +144,9 @@ PREPARE_LEARNING_GUIDE = _prepare_learning_guide() + SUPPLY_GUIDE
 # UTF-8 byte estimate against an 8192 context (a long guide here pushed
 # ordinary sessions over budget into the split recovery path).
 PC_OPERATION_GUIDE = (
-    "pc_operateはPC操作。承認不要で実行。pc.present_search(query,provider任意)、"
+    "pc_operateはPC操作。承認不要で実行。公開情報はpc.search_web(query,provider任意)"
+    "で検索結果本文、pc.fetch_url(url,offset,max_chars)でページ本文を直接取得できる"
+    "（画面提示なし、本文はpc_last_resultへ）。pc.present_search(query,provider任意)、"
     "pc.open_url(url)、pc.reveal_path(path)、pc.open_file_readonly(path)、"
     "pc.launch_app(app,args)、pc.clipboard_write(text)、pc.clipboard_read、"
     "pc.read_file(path,offset,max_chars)、pc.list_dir(path)、"
@@ -179,7 +181,8 @@ def input_channels_guide(providers=None):
     channels = "、".join(f"{name}（{INPUT_CHANNEL_MEANINGS[name]}）" for name in names)
     return (
         "入力経路は選択肢。手元資料・記憶はrecall、許可済み公開題材はpublic、"
-        "通常稼働では公開資料が届く"
+        "公開情報の直接取得はpc_operateのpc.search_web/pc.fetch_url、"
+        "通常稼働では公開資料も届く"
         + (f"（{channels}）" if channels else "")
         + "。不足に合う経路を自分で選び、合わなければ待機/別件も可。"
         "公開検索語は公開資料由来のみで、会話や非公開資料は外部へ送られない。"
@@ -764,8 +767,12 @@ def stage_packet(packet, phase, action=None):
                            if isinstance(r, dict) and isinstance(r.get("capability"), str)]
             }
     session = out.get("session", {})
-    out["session"] = {k: v for k, v in session.items()
-                      if k not in {"id", "origin_record_id"}}
+    # The session id is pinned by revalidate and does not help the
+    # model.  origin_record_id stays: it binds the packet (notably an
+    # outcome-research witness) to the record it is about, exactly as
+    # the full contract discloses it; split must not change that
+    # binding semantics.
+    out["session"] = {k: v for k, v in session.items() if k != "id"}
     if isinstance(out.get("evaluation_access"), dict):
         # The capability receipt is authoritative; explanatory boilerplate is
         # kept once in instructions. Never include holdout/replay inputs.

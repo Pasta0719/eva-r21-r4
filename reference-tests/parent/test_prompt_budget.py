@@ -10,7 +10,6 @@ import pytest
 from eva.app import EVA
 from eva.cognition.evaluation import TurnTrace
 from eva.cognition.respond import stage_inputs
-from eva.gui import Bridge
 from eva.intelligence.backends import InferenceRequest, InferenceBackend, PromptBudgetExceeded
 from eva.intelligence.prompt_budget import Packet, wire_estimate
 from eva.resources import Budget
@@ -18,9 +17,42 @@ from eva.resources import Budget
 MODEL="qwen4-35b-a3b"
 
 def attach(app, handler, *, maximum=2048, window=8192):
+    # Split budget protocol: one reasoning turn may arrive as a select
+    # call (action only) followed by a complete call (full assessment).
+    # A scripted handler written as one decision per turn is called once,
+    # at select time; its action answers select and its full assessment
+    # answers complete.  Handlers that already answer select with an
+    # action-only object are split-aware and pass through untouched.
+    pending={}
+    def split_aware(request):
+        try:
+            packet=json.loads(json.loads(request.content)["messages"][-1]["content"])
+        except Exception:
+            packet={}
+        phase=packet.get("budget_phase") if isinstance(packet,dict) else None
+        if phase=="complete" and "assessment" in pending:
+            return pending.pop("assessment")
+        response=handler(request)
+        if phase!="select":
+            return response
+        try:
+            body=response.json()
+            content=body["choices"][0]["message"]["content"]
+            decision=json.loads(content)
+        except Exception:
+            return response
+        if not isinstance(decision,dict) or set(decision)=={"action"}:
+            return response
+        if "action" not in decision:
+            return response
+        pending["assessment"]=httpx.Response(response.status_code,json=body)
+        select_body=json.loads(json.dumps(body))
+        select_body["choices"][0]["message"]["content"]=json.dumps(
+            {"action":decision["action"]},ensure_ascii=False)
+        return httpx.Response(response.status_code,json=select_body)
     backend=InferenceBackend("compatible","http://127.0.0.1:8000/v1",schema_format="prompt",
         generation_tokens=maximum, reasoning_effort="low",generation_timeout=120,
-        transport=httpx.MockTransport(handler))
+        transport=httpx.MockTransport(split_aware))
     app.registry.backends["mock-q"]=backend
     app.store.put("model_registry","q",{"model_id":MODEL,"display_name":MODEL,
         "backend_id":"mock-q","backend_kind":"compatible","local":True,"availability":True,
@@ -35,7 +67,11 @@ def result(text, prompt, generated, reason="stop"):
         "usage":{"prompt_tokens":prompt,"completion_tokens":generated,"total_tokens":prompt+generated}})
 
 
-def test_gui_budget_uses_2048_and_excludes_unrelated_history_and_self_ledger(tmp_path):
+def test_gui_budget_uses_2048_and_excludes_self_ledger(tmp_path):
+    # Imported here so the shared attach/result/MODEL fixtures above stay
+    # usable on headless runners without PySide6.
+    pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
+    from eva.gui import Bridge
     async def run():
         app=EVA(tmp_path/"eva.db",tmp_path/"lab")
         bodies=[]
@@ -59,10 +95,14 @@ def test_gui_budget_uses_2048_and_excludes_unrelated_history_and_self_ledger(tmp
             assert key=="chat:budget" and "応用" in reply
             assert bodies[0]["max_tokens"]==2048
             wire=json.dumps(bodies[0]["messages"],ensure_ascii=False)
-            assert marker not in wire and all(x not in wire for x in ('"skills"', '"learning"', '"activity_records"'))
+            # Bounded recent history is supplied by design (the model
+            # decides relevance; dialogue_recall caps it at 3600 chars).
+            # The byte-era estimate used to drop it as over-budget.
+            # The self ledger stays out either way.
+            assert all(x not in wire for x in ('"skills"', '"learning"', '"activity_records"'))
             attempt=app.store.get("dialogue_traces","budget")["phases"]["reasoning"]["attempts"][-1]
             assert (attempt["configured_tokens"],attempt["resource_tokens"],attempt["effective_completion_tokens"])==(2048,1024,2048)
-            assert 230==attempt["prompt_tokens"]<attempt["input_estimate"]<1800
+            assert 230==attempt["prompt_tokens"]<attempt["input_estimate"]<8192-2048
             assert "context.eva_self" in attempt["input_parts"]
             path=Path(__file__).resolve().parents[1]/"Export-EVA-Dialogue-Trace.py"
             spec=importlib.util.spec_from_file_location("export_budget",path)
@@ -108,7 +148,7 @@ def test_shared_planner_preserves_required_packet_and_validates_schema(tmp_path,
             assert payload["question"]==data["question"] and payload["evidence"][0]==data["evidence"][0]
             assert feedback["evidence_ids"]=={r["id"] for r in payload["evidence"]}
             # Oversized indispensable input: no transmission or truncation.
-            request.messages[-1]["content"]=json.dumps({"question":"長"*4000})
+            request.messages[-1]["content"]=json.dumps({"question":"長"*8000})
             with pytest.raises(PromptBudgetExceeded):
                 await app.router.generate(request)
             assert len(sent)==1
@@ -132,7 +172,7 @@ def test_length_replans_with_measured_window_and_rejects_partial(tmp_path):
         backend=attach(app,serve)
         records=[]
         request=InferenceRequest("think",[{"role":"user","content":"範囲を確かめる"}],
-            context={"memories":["検討資料"*85 for _ in range(4)]},
+            context={"memories":["検討資料"*170 for _ in range(4)]},
             optional_context=("memories",),local_only=True,diagnostics=records)
         try:
             answer,_=await app.router.generate(request)

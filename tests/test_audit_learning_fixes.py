@@ -302,3 +302,154 @@ def test_watch_stamp_notices_request_change(tmp_path):
     before = watch_stamp([target], [tmp_path])
     target.write_text('{"requests": [1]}', encoding="utf8")
     assert watch_stamp([target], [tmp_path]) != before
+
+
+def _generated_inputs(tmp_path, criterion, source, target, composition=False):
+    from daily_evaluation_supply import FULL_COMPOSITION, generate_domain
+    records = tmp_path / "records"
+    records.mkdir(exist_ok=True)
+    banks = {}
+    for split in ("training", "holdout", "replay"):
+        value = dict(split=split, seed=os.urandom(32).hex(),
+                     origin=split + "-independent-bank")
+        (records / (split + ".json")).write_text(canonical(value),
+                                                 encoding="utf8")
+        banks[split] = dict(file=split + ".json", sha256=digest(value))
+    policy = dict(format="eva-generated-domain/1",
+                  references=list(REFERENCES), context="typed evidence",
+                  metric="existing-protected-lab/1",
+                  generation="bounded-disjoint/1",
+                  scope="standing-domain/1",
+                  exposure_inventory="stopped-wire/1",
+                  basis="separate evidence", banks=banks)
+    if composition:
+        policy["composition"] = dict(FULL_COMPOSITION)
+    row = dict(id=digest(["request", criterion]), identity="owner",
+               sources=[digest("unknown source")],
+               task=dict(dataset="unknown-study", criterion=criterion,
+                         operation="初めて見る言い回し",
+                         input_type=source, output_type=target),
+               status="pending_independent_material")
+    out = tmp_path / digest(criterion)[:12]
+    out.mkdir()
+    resolved = generate_domain(policy, row, records, out)
+    inputs = {}
+    for split in ("training", "holdout", "replay"):
+        generated = json.loads(
+            (out / f"generated-{split}.json").read_text(encoding="utf8"))
+        inputs[split] = generated["inputs"]
+    return resolved["reference"], inputs
+
+
+def _assert_diverse(ref, target, inputs):
+    from collections import Counter
+    for split, values in inputs.items():
+        answers = [repr(reference(value, ref)) for value in values]
+        counts = Counter(answers)
+        if target == "bool":
+            assert set(answers) == {"True", "False"}, (ref, split)
+        else:
+            assert len(counts) >= 3 and max(counts.values()) <= 6, \
+                (ref, split, counts)
+
+
+def test_every_accepted_kind_generates_diverse_disjoint_splits(tmp_path):
+    # clip01 was the one enumerated kind that could not reach three
+    # distinct answers from integer magnitudes (only 0.0/1.0), so its
+    # drafts could never auto-sign.  Bounded-fraction repair candidates
+    # inside the exposure atom scope fix that without touching the
+    # diversity standard; every kind now generates diverse splits with
+    # disjoint exposure atoms.
+    from eva.cognition.daily_wire_exposure import typed_atoms
+    for ref, (criterion, source, target) in REFERENCES.items():
+        resolved, inputs = _generated_inputs(
+            tmp_path, criterion, source, target)
+        assert resolved == ref
+        _assert_diverse(ref, target, inputs)
+        atoms = {split: set().union(
+            *(typed_atoms(value) for value in values))
+            for split, values in inputs.items()}
+        assert not atoms["training"] & atoms["holdout"], ref
+        assert not atoms["training"] & atoms["replay"], ref
+        assert not atoms["holdout"] & atoms["replay"], ref
+
+
+def test_saturating_compositions_diverse_impossible_stays_manual(tmp_path):
+    # Amplification before clip01 needs a smaller fraction scale.
+    ref, inputs = _generated_inputs(
+        tmp_path, "12倍→0-1制限", "num", "num", composition=True)
+    _assert_diverse(ref, "num", inputs)
+    ref, inputs = _generated_inputs(
+        tmp_path, "数列の合計→0-1制限", "nums", "num", composition=True)
+    _assert_diverse(ref, "num", inputs)
+    # Sign of the first element is only ever -1 or 1 inside the atom
+    # scope (zero is not an unseen atom), so three distinct answers are
+    # impossible without weakening diversity: generation still drafts
+    # for manual review instead of pretending otherwise.
+    ref, inputs = _generated_inputs(
+        tmp_path, "各要素の符号→先頭の要素", "nums", "num",
+        composition=True)
+    for values in inputs.values():
+        answers = {reference(value, ref) for value in values}
+        assert answers <= {-1, 1}
+
+
+def test_fraction_atoms_covered_by_literal_journal():
+    from eva.cognition.daily_wire_exposure import (
+        literal, numeric_keys, typed_atoms)
+    # Canonical spellings contain the atom token the literal journal has
+    # always captured, so older inventories cover fraction atoms.
+    assert typed_atoms(0.12345) == {literal("12345")} == typed_atoms(12345)
+    assert typed_atoms(-0.012345) == {literal("012345")}
+    assert typed_atoms(0.00012345) == {literal("00012345")}
+    assert typed_atoms([0.12345, -23456]) == {
+        literal("12345"), literal("23456")}
+    # Alternate spellings are captured by the typed numeric journal.
+    for spelling in ("0.12345", ".12345", "1.2345e-1", "-0.123450"):
+        assert literal("12345") in set(numeric_keys({"a": spelling}))
+    assert literal("012345") in set(numeric_keys({"a": "12.345e-3"}))
+    # Huge exponents must not overflow the capture path.
+    assert set(numeric_keys({"a": "1e999999 1e-999999"})) == set()
+
+
+def test_typed_search_deterministic_and_compiled_skill_matches_execute():
+    # Unordered-pair enumeration used object ids, so candidate lists
+    # could differ between runs; bank insertion order is stable now.
+    from eva.dsl import execute, node
+    from eva.learning.typed_search import _CACHE, search_candidates
+    rows = [([-61750, -19494], -81244), ([-21265, 64810], -21265),
+            ([17747, -39260], -39260), ([-85642, 16499, -16105], -101747),
+            ([-23507, -58810], -82317), ([-75066, 51175], -75066),
+            ([57393, -41994], -41994), ([68829, -25475], -25475)]
+    task = Task("t", "課題", "nums", "num", rows, rows[:4])
+    _CACHE.clear()
+    first = search_candidates(task, {})
+    _CACHE.clear()
+    assert search_candidates(task, {}) == first
+    # Compiled inherited-skill evaluation matches the DSL interpreter,
+    # including rejection on values it would reject.
+    x = node("input", "nums")
+    item = node("item", "num")
+    skills = {
+        "abs-sum": {"input_type": "nums", "output_type": "num",
+                    "ast": node("sum", "num", node(
+                        "map", "nums", x, node("abs", "num", item)))},
+        "reciprocal-sum": {"input_type": "nums", "output_type": "num",
+                           "ast": node("div", "num",
+                                       node("const", "num", value=1),
+                                       node("sum", "num", x))},
+    }
+    from eva.learning.typed_search import _compile_program
+    for program in skills.values():
+        compiled = _compile_program(program["ast"], skills)
+        for value in ([1, -2, 3], [], [0, 0], [-5]):
+            try:
+                expected = execute(program, value, skills,
+                                   checked=True)[0]
+            except Exception:
+                expected = None
+            try:
+                got = compiled(value, None, None)
+            except Exception:
+                got = None
+            assert got == expected, (program, value)

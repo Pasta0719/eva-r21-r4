@@ -391,7 +391,7 @@ def test_gui_startup_snapshot_and_hidden_guards():
     assert "snapshot_backoff_until" in gui
     assert "画面更新が止まっています" in gui
     assert "_last_hidden_refresh" in gui
-    assert "モデル未接続（待機中）" in gui
+    assert "モデル未接続（再接続試行中）" in gui
     assert "settings_dirty" in gui
     assert "応答生成に失敗" in gui
     assert "voice_last" in gui

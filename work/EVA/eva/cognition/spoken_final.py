@@ -82,6 +82,28 @@ def final_text(text, reference=""):
     return text.strip()
 
 
+_FAILURE_REASONS = {
+    "empty": "答えの文章が空でした",
+    "too_long": "答えが長すぎてまとめ切れませんでした",
+    "draft_meta": "考え方のメモが答えに混ざってしまいました",
+    "foreign_prose": "日本語でない文章が答えに混ざってしまいました",
+    "unknown_latin_word": "確認できない英単語が答えに混ざってしまいました",
+    "structured_text": "答えが会話文の形になっていませんでした",
+    "unintroduced_address": "確認できない名前の呼びかけが混ざってしまいました",
+    "unpublished": "答えの検証を通りませんでした",
+}
+
+
+def failure_message(code):
+    """User-facing final apology that carries why publication failed.
+
+    Unknown codes still produce a reason instead of a bare canned
+    apology, so the failure is never silent.
+    """
+    reason = _FAILURE_REASONS.get(code, "答えの検証を通りませんでした")
+    return f"ごめん、うまく答えをまとめられませんでした（{reason}）。"
+
+
 _SENTENCE = re.compile(r"[^。！？!?\n]+[。！？!?]?")
 
 def salvage_sentences(text, reference="", user_words=""):

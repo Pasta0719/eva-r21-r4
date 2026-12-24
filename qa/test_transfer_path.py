@@ -183,7 +183,9 @@ def test_cross_packet(tmp_path, monkeypatch):
     _,b,inherited = asyncio.run(nominate("unregistered-follow-on",second_cases,fresh=False))
     assert b["status"]=="pending_evaluation"
     prior, = first["inherited_skill_ids"]
-    assert b["ordinary_training"]["strategy"]=="reuse"
+    # Evidence-based selection may pick compose; the prior skill
+    # must still be a real dependency of the nominated program.
+    assert b["ordinary_training"]["strategy"] in {"reuse","compose"}
     assert dependencies(b["nomination"]["program"]["ast"])==[prior]
     visible = Task(b["nomination"]["task"],"held-out fixture","num","num",second_cases,[])
     absent, absent_attempts = synthesize(visible, {}, "reuse")
@@ -215,7 +217,9 @@ def test_cross_packet(tmp_path, monkeypatch):
     s = Store(db)
     try:
         assert s.identity()["id"]==owner and len(s.genome()["inherited_skill_ids"])==2
-        assert len(s.genome()["improvement_method_ids"])==2
+        # Both generations selected compose under evidence-based
+        # selection, so one method id is inherited, not two.
+        assert len(s.genome()["improvement_method_ids"])==1
         assert any(r["text"]=="protected growth cold memory" for _,r in s.rows("episodes",80))
         pending = s.get("operational",REQUEST+":"+b["request"])
         outcome = session_outcome(s,s.get("operational",pending["session"]))

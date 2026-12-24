@@ -20,6 +20,7 @@ def _seed(label):
 
 
 def test_normal_window_has_research_policy_and_never_delivers_legacy_share(tmp_path, monkeypatch):
+    pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
     from PySide6.QtWidgets import QApplication
     from eva.gui import Window
     from eva.intelligence.registry import Registry

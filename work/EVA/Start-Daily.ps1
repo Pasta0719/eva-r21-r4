@@ -22,7 +22,8 @@ param(
     [string]$ProtectedVerdictInbox = "",
     [string]$ProtectedVerdictSigner = "",
     [string]$EvaluationRoot = "",
-    [string]$SelfRewriteRoot = ""
+    [string]$SelfRewriteRoot = "",
+    [int]$ModelWaitSeconds = 60
 )
 
 $ErrorActionPreference = "Stop"
@@ -74,17 +75,38 @@ if (Test-Path -LiteralPath $dailyModelsFile -PathType Leaf) {
 if (-not $modelCheck) {
     $modelCheck = @{ Url = 'http://127.0.0.1:8000/v1/models'; Ids = @('qwen4-35b-a3b') }
 }
-try {
-    $models = Invoke-RestMethod -Uri $modelCheck.Url -TimeoutSec 5
-    $servedIds = @($models.data | ForEach-Object { $_.id })
-    Write-Output "Model server reachable: $($servedIds -join ', ')"
-    foreach ($wanted in $modelCheck.Ids) {
-        if ($wanted -and $servedIds -notcontains $wanted) {
-            Write-Warning "Configured model '$wanted' is not served at $($modelCheck.Url) (served: $($servedIds -join ', ')). EVA will wait for it; check daily-models.json / the model server."
+# Wait (bounded) for the model server instead of warning once and
+# starting into a stuck-looking EVA: poll until the configured IDs are
+# served or the wait expires.  On expiry EVA still starts -- its GUI
+# shows the endpoint/error/next retry and it reconnects automatically
+# -- but the owner has had a clear window to start the server first.
+# -ModelWaitSeconds 0 checks once and proceeds immediately.
+$modelDeadline = (Get-Date).AddSeconds([Math]::Max(0, $ModelWaitSeconds))
+$modelReady = $false
+$modelProblem = ""
+while (-not $modelReady) {
+    try {
+        $models = Invoke-RestMethod -Uri $modelCheck.Url -TimeoutSec 5
+        $servedIds = @($models.data | ForEach-Object { $_.id })
+        $missing = @($modelCheck.Ids | Where-Object { $_ -and $servedIds -notcontains $_ })
+        if ($missing.Count -eq 0) {
+            $modelReady = $true
+            Write-Output "Model server reachable: $($servedIds -join ', ')"
+        } else {
+            $modelProblem = "Configured model(s) $($missing -join ', ') not served at $($modelCheck.Url) (served: $($servedIds -join ', '))"
         }
+    } catch {
+        $modelProblem = "Model server not reachable at $($modelCheck.Url) ($($_.Exception.Message))"
     }
-} catch {
-    Write-Warning "Model server not reachable at $($modelCheck.Url). Start it first; EVA will wait for the model."
+    if (-not $modelReady) {
+        $remaining = [int]($modelDeadline - (Get-Date)).TotalSeconds
+        if ($remaining -le 0) { break }
+        Write-Output "Waiting for model server (${remaining}s left): $modelProblem"
+        Start-Sleep -Seconds ([Math]::Min(3, $remaining))
+    }
+}
+if (-not $modelReady) {
+    Write-Warning "$modelProblem. Starting EVA anyway: the GUI shows model-waiting state with the endpoint and next retry, and EVA reconnects automatically once the server is up. Check daily-models.json / the model server."
 }
 # Web is enabled by default under -PublicResearch; fail loudly here instead
 # of leaving the provider stuck in waiting_provider at runtime.

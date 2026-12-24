@@ -10,6 +10,32 @@ from ..perception import file_access
 from ..perception.example_manifest import parse_table
 from . import synthesize
 
+STRATEGIES = ("reuse", "compose", "novelty")
+
+
+def schedule_for(trace):
+    """The full stage schedule both arms must be offered.
+
+    Acquisition stops at the first stage that fits, so the recorded
+    stages are only a prefix of the method's schedule.  Replaying
+    just that prefix would deny the without-prior arm stages the
+    factual arm had available (and, for a multi-stage method whose
+    first stage failed, deriving the schedule from the first recorded
+    stage alone would not even reproduce the factual run).  Traces
+    recorded before the schedule was stored fall back to the recorded
+    stages, expanding a lone reuse stage to the reuse method's
+    compose fallthrough.
+    """
+    recorded = [stage.get("strategy") for stage in trace.get("stages", [])]
+    declared = trace.get("schedule")
+    if (isinstance(declared, list) and 1 <= len(declared) <= 4
+            and all(stage in STRATEGIES for stage in declared)
+            and recorded and recorded == declared[:len(recorded)]):
+        return list(declared)
+    if recorded == ["reuse"]:
+        return ["reuse", "compose"]
+    return recorded
+
 
 async def assess(owner, task, receipt, inherited, skill, check):
     store = owner.store
@@ -48,8 +74,8 @@ async def assess(owner, task, receipt, inherited, skill, check):
     if digest(with_a) != trace["available_sha256"]:
         return save(reason="ordinary_parent_inventory_changed")
     without_a = {ident: value for ident, value in with_a.items() if ident != a}
-    schedule = ["reuse", "compose"] if stages[0] == "reuse" else stages
-    if schedule not in (["reuse", "compose"], ["compose"], ["novelty"]):
+    schedule = schedule_for(trace)
+    if not 1 <= len(schedule) <= 4 or any(stage not in STRATEGIES for stage in schedule):
         return save(reason="ordinary_schedule_unrecognized")
     check()
     staging = store.path.parent / "evaluation-material" / (witness["id"] + ".json")
@@ -73,19 +99,57 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
     visible = replace(task, holdout=[])
     guard = {"source_check": check}
 
+    def nodes(program):
+        def count(node):
+            if not isinstance(node, dict):
+                return 0
+            return 1 + sum(count(arg) for arg in node.get("args") or [])
+        return count((program or {}).get("ast") or {})
+
+    # Replay under the exact search conditions acquisition recorded:
+    # the same per-stage budget, recipe seeds, and EVA-written method
+    # directives for both arms.  Running the replay at defaults while
+    # acquisition ran a declared budget/order would make the factual
+    # arm diverge for reasons unrelated to the prior skill.
+    recorded_stages = trace.get("stages") or []
+    recipes = tuple(trace.get("recipes") or ())
+    directives = trace.get("directives")
+    method_spec = {"directives": directives} if directives else None
+
     async def arm(skills):
         history = []
         total = 0
-        for strategy in schedule:
+        for index, strategy in enumerate(schedule):
             check()
-            found, count = await asyncio.to_thread(synthesize, visible, skills, strategy)
+            # The without-prior arm may run past the recorded prefix;
+            # those stages inherit the last recorded stage's shape and
+            # budget so both arms face identical conditions.
+            recorded = recorded_stages[min(index, len(recorded_stages) - 1)] if recorded_stages else {}
+            budget = recorded.get("budget", trace.get("budget", 40))
+            if type(budget) is not int or not 1 <= budget <= 400:
+                raise ValueError("recorded_search_budget_invalid")
+            found, count = await asyncio.to_thread(
+                synthesize, visible, skills, strategy, budget, recipes, method_spec)
             programs = [proposal["program"] for proposal in (found if training_only else found[:4])]
-            history.append({"strategy": strategy, "attempts": count, "frontier": [digest(p) for p in programs]})
+            # Record the stage in exactly the shape acquisition
+            # recorded it, so the factual comparison below stays a
+            # full equality check over every recorded field.
+            entry = {"strategy": strategy, "attempts": count,
+                     "frontier": [digest(p) for p in programs]}
+            if "budget" in recorded:
+                entry["budget"] = budget
+            if "best_train_score" in recorded:
+                entry["best_train_score"] = max(
+                    (proposal["train_score"] for proposal in found), default=None)
+            history.append(entry)
             total += count
             if training_only:
                 # The protected route stops at the first training fit and never chooses by hidden outcomes.
-                if not found or found[0]["train_score"]<.999:continue
-                programs=programs[:1]
+                # Acquisition nominates the best training fit, so the
+                # replay selects the same way rather than by position.
+                best = max(found, key=lambda proposal: proposal["train_score"], default=None)
+                if best is None or best["train_score"]<.999:continue
+                programs=[best["program"]]
             for proposed in programs:
                 held, held_truth = map(list, zip(*task.holdout))
                 first = await evaluate_worker([proposed], held, skills, scratch, **guard)
@@ -94,7 +158,7 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
                 if training_only and first[0].get("error"):
                     raise ValueError("protected_counterfactual_unavailable")
                 if training_only and first[0].get("outputs")!=held_truth:
-                    return history,total,digest(proposed),False,[]
+                    return history,total,digest(proposed),False,[],nodes(proposed)
                 if first[0].get("outputs") == held_truth:
                     inputs, labels = map(list, zip(*blind))
                     once = await evaluate_worker([proposed], inputs, skills, scratch,
@@ -103,8 +167,10 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
                                                   record_calls=True, **guard)
                     if once != again or once[0].get("error"):
                         raise ValueError("counterfactual_replay_unstable")
-                    return history, total, digest(proposed), once[0].get("outputs") == labels, once[0].get("called_skills", [])
-        return history, total, None, None, []
+                    return (history, total, digest(proposed),
+                            once[0].get("outputs") == labels,
+                            once[0].get("called_skills", []), nodes(proposed))
+        return history, total, None, None, [], 0
 
     try:
         factual = await arm(with_a)
@@ -113,10 +179,21 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
         if (factual[0] != trace["stages"] or factual[2] != digest(program) or factual[3] is not True
                 or not any(a in row for row in factual[4])):
             return save(reason="factual_acquisition_not_reproduced")
-        verdict = ("positive" if absent[3] is not True or factual[1] < absent[1] else
-                   "tie" if factual[1] == absent[1] else "negative")
-        return save(status=verdict, reason="exact_independent_cases_then_search_attempts", prior_skill=a,
+        # Attempts alone understate the schedule under analytic
+        # fitting: both arms can solve in one counted attempt while
+        # the factual arm succeeds in an earlier stage and/or with a
+        # strictly smaller program that calls the prior skill.
+        # Exactness on independent cases remains the first criterion.
+        factual_key = (factual[1], len(factual[0]) - 1, factual[5])
+        absent_key = (absent[1], len(absent[0]) - 1, absent[5])
+        verdict = ("positive" if absent[3] is not True or factual_key < absent_key else
+                   "tie" if factual_key == absent_key else "negative")
+        return save(status=verdict, reason="exact_independent_cases_then_attempts_stage_program_size",
+                    prior_skill=a,
                     factual_attempts=factual[1], absent_attempts=absent[1], absent_exact=absent[3],
+                    factual_program_nodes=factual[5], absent_program_nodes=absent[5],
+                    factual_stage=factual[0][-1]["strategy"] if factual[0] else None,
+                    absent_stage=absent[0][-1]["strategy"] if absent[0] else None,
                     cases=len(blind), cases_using_prior=sum(a in row for row in factual[4]),
                     comparison_sha=comparison_sha, schedule=schedule)
     except (OSError, ValueError, RuntimeError, TimeoutError, ArithmeticError):

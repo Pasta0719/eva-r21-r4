@@ -323,8 +323,16 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
             if not query:
                 publish(saved, {**state, "status": "waiting_public_query"})
                 return
-            rows = [row for url, title, body in await browser_web.discover(web_frontend, query, permitted)
+            candidate_failures = []
+            rows = [row for url, title, body in await browser_web.discover(
+                        web_frontend, query, permitted,
+                        on_failure=lambda host, code:
+                            candidate_failures.append(
+                                {"host": host, "reason": code}))
                     if (row := entry("Web", url, title, body))]
+            # Excluded hosts (robots pacing, cross-host redirect, ...)
+            # stay in the provider state instead of vanishing.
+            state["candidate_failures"] = candidate_failures[:12]
         else:
             rows = await catalogue(http, query=query, permitted=permitted, provider=provider)
         if not permitted():

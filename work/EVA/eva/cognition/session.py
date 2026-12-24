@@ -14,7 +14,7 @@ from sqlite3 import Error as SQLiteError
 from ..dsl import SIGNATURES, TYPES
 from ..emotion import read_fractions
 from ..intelligence.backends import IncompleteGeneration, InferenceUnavailable, PromptBudgetExceeded
-from ..intelligence.prompt_budget import Packet, compact, estimate
+from ..intelligence.prompt_budget import Packet, compact, estimate, token_estimate
 from ..kernel import CognitiveEvent, digest, elapsed, now, uid
 from ..laboratory import evaluate_worker
 from ..observation_feed import publish
@@ -69,10 +69,26 @@ LEARNING_BRIEF["required"]=[f for f in LEARNING_BRIEF["required"]
 
 def matches_learning(task,group):
     spec=group["spec"]
-    return (search_contract.normalized(spec["dataset"])==task["dataset"]
-            and all(spec[k]==task[k] for k in ("input_type","output_type"))
-            and (not spec.get("criterion") or not task.get("criterion")
-                 or " ".join(str(spec["criterion"]).split())==" ".join(str(task["criterion"]).split())))
+    if not (search_contract.normalized(spec["dataset"])==task["dataset"]
+            and all(spec[k]==task[k] for k in ("input_type","output_type"))):
+        return False
+    if not spec.get("criterion") or not task.get("criterion"):
+        return True
+    if " ".join(str(spec["criterion"]).split())==" ".join(str(task["criterion"]).split()):
+        return True
+    # The same operation stated as a paraphrase on either side is the
+    # same prepared task: compare canonical forms through the shared
+    # deterministic mapper (the one supply acceptance uses), never a
+    # fuzzy score.  Unmapped wording on either side does not match.
+    from .criterion_paraphrase import canonicalize_criterion
+    def canonical(wording):
+        mapped,_=canonicalize_criterion(
+            wording,task["input_type"],task["output_type"],
+            session_prompt.AUTHORIZED_CRITERION_TRIPLES)
+        return mapped
+    spec_canonical=canonical(spec["criterion"])
+    return bool(spec_canonical) and spec_canonical in {
+        canonical(task.get("criterion")),canonical(task.get("operation"))}
 
 
 def ready_learning(app,row,groups,trace=None):
@@ -96,6 +112,34 @@ def ready_learning(app,row,groups,trace=None):
                 # canonical criterion and family types, which differ from
                 # the proposal text by design.
                 bound=bool(ticket and request and ticket==request)
+            if task and not bound and not matches_learning(task,group):
+                # A proposal whose criterion only mapped to a general or
+                # research family never stated a concrete operation
+                # criterion.  Admitted local material under the same
+                # dataset name and types, whose own spec is
+                # authorized for evaluation, defines that criterion;
+                # refusing it left the session waiting for supply while
+                # usable independent splits sat admitted.  A proposal
+                # with a concrete canonical criterion still must match
+                # it exactly, and split/overlap checks below are
+                # unchanged.
+                acceptance=row.get("learning_task_acceptance") or \
+                    session_prompt.criterion_acceptance(task)
+                canonical=str(acceptance.get("canonical_criterion") or "")
+                spec=group["spec"]
+                if (canonical.startswith(("general/1:","research/1:"))
+                        and search_contract.normalized(spec["dataset"])==task["dataset"]
+                        and all(spec[k]==task[k] for k in ("input_type","output_type"))):
+                    spec_acceptance=session_prompt.criterion_acceptance(
+                        {"criterion":spec.get("criterion"),"operation":"",
+                         "input_type":spec["input_type"],
+                         "output_type":spec["output_type"]})
+                    # The material spec criterion may itself be free
+                    # wording; its admitted rows define the operation
+                    # and are scored as-is.  Taste-only spec wording
+                    # is not authorized and does not bind.
+                    bound=(spec_acceptance.get("status")==
+                           "criterion_triple_authorized")
             if task and not bound and not matches_learning(task,group):
                 excluded("prepared_task_mismatch")
                 spec=group["spec"]
@@ -225,9 +269,9 @@ def _preview_budget_route(store):
 
 
 def _daily_compact(app):
-    # Daily runs against an 8192 context with a UTF-8 byte estimate. The
-    # full single-call contract (all choice guides + full schema + packet)
-    # routinely exceeds that estimate before HTTP, so Daily reason turns
+    # Daily runs against an 8192 context. The full single-call
+    # contract (all choice guides + full schema + packet) can exceed
+    # the planning estimate before HTTP, so Daily reason turns
     # use the compact projection from the first turn and split in the same
     # turn on an unsent refusal, instead of recording a budget failure and
     # waiting for the next turn to discover the split path.
@@ -238,7 +282,7 @@ def _daily_fit_retry(app,row):
     # Reuse the existing split protocol only after a real, pre-HTTP budget
     # refusal. Do not opt Daily into any preview permissions or resumptions.
     # The choice guides (PC operation, self-rewrite, input channels) made
-    # the single-call prompt routinely exceed the 8192 byte-estimate budget
+    # the single-call prompt exceed the 8192 planning budget
     # on every Daily route, not only the exact LAMQ one, so the split
     # recovery must not be gated on one model/route identity: an unsent
     # refusal at this context is the whole precondition, and revalidate()
@@ -704,6 +748,22 @@ def _pc_typed_request(capability,request):
     if capability in {"pc.create_file","pc.write_file"}:
         return pc_operation.CreateFileRequest(
             name=get("name") or get("path"),content=get("content"))
+    if capability=="pc.fetch_url":
+        offset=request.get("offset")
+        max_chars=request.get("max_chars")
+        return pc_operation.FetchUrlRequest(
+            url=get("url"),
+            offset=offset if isinstance(offset,int) and offset>0 else 0,
+            max_chars=max_chars if isinstance(max_chars,int)
+            and max_chars>0 else pc_operation.DEFAULT_READ_CHARS)
+    if capability=="pc.search_web":
+        offset=request.get("offset")
+        max_chars=request.get("max_chars")
+        return pc_operation.SearchWebRequest(
+            query=get("query"),provider=get("provider") or "bing",
+            offset=offset if isinstance(offset,int) and offset>0 else 0,
+            max_chars=max_chars if isinstance(max_chars,int)
+            and max_chars>0 else pc_operation.DEFAULT_READ_CHARS)
     if capability in {"pc.external_write","pc.purchase"}:
         return pc_operation.ExternalWriteRequest(
             url=get("url"),method=get("method") or "POST",
@@ -2361,18 +2421,29 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                                          if k!="design_finding"}})
 
     def unsent(result, previous):
-        return (preview and result[-1]=="prompt_budget_exceeded"
+        # An unsent context-fit refusal is the whole precondition for the
+        # split protocol, on any route: the full contract (all choice
+        # guides + full schema) routinely exceeds an 8192 byte-estimate
+        # budget, and gating recovery on the preview/Daily route left
+        # ordinary sessions paused forever with no model call ever made.
+        # Nothing was sent, so no action receipt can be duplicated.
+        return (result[-1]=="prompt_budget_exceeded"
                 and len(result[3])==previous+1 and _unsent_context_fit(result[3][-1]))
 
     prior=[]
+    design_contract=(packet,instructions,schema)
     # Trying the full contract first and recording its refusal every
     # turn inflates PromptBudgetExceeded even on recovered turns.
-    # When the raw byte estimate already exceeds the complete-phase
-    # input ceiling (8192 - 1600 floor), go straight to split; this
-    # is an audit note, not an error.
-    full_estimate=(estimate(instructions)+estimate(compact(packet))
-                   +estimate(compact(schema))+256)
-    skip_full=preview and full_estimate>8192-1600-512
+    # When the planning token estimate already exceeds the
+    # complete-phase input ceiling (8192 - 1600 floor), go straight
+    # to split; this is an audit note, not an error.  (Planning used
+    # to count UTF-8 bytes, which split every ordinary Japanese
+    # contract; see prompt_budget.token_estimate.)
+    full_estimate=(token_estimate(instructions)+token_estimate(compact(packet))
+                   +token_estimate(compact(schema))+256)
+    # full_estimate already carries the 256 template guard; the old
+    # extra 512 double-counted it and split contracts that fit.
+    skip_full=preview and full_estimate>8192-1600
     if skip_full:
         audit["budget_strategy"]="split_full_fit_skipped_estimate"
         audit["full_fit_estimate"]=full_estimate
@@ -2400,10 +2471,14 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     else:
         audit["budget_strategy"]=("split_v4_recovery" if row.get("preview_split_v4_pending")
                                   else "split_after_confirmed_length")
-    if "design_finding" in schema["properties"]:
-        # Known split recovery keeps the proven action path, not an
-        # optional new research reflection contract.
-        packet,instructions,schema=omit_design()
+    if "design_finding" in design_contract[2]["properties"]:
+        # Split recovery keeps the design reflection contract: the
+        # select packet carries self_structure and the complete schema
+        # keeps design_finding, with the shrink ladder below dropping
+        # them only under real budget pressure.  Omitting them here
+        # made design findings unreachable whenever the full contract
+        # did not fit, which is now the ordinary case.
+        packet,instructions,schema=design_contract
     deadline=asyncio.get_running_loop().time()+240
     menu=schema["properties"]["action"]["enum"]
 
@@ -2450,7 +2525,8 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     selected=await infer(app,row,"reason",session_prompt.stage_packet(packet,"select"),
         "\n".join(select_instructions),
         object_schema(action={"enum":menu}),protected=protected,audit=audit,prior_attempts=prior,
-        budget_phase="select",deadline=deadline,local_source_check=require_same_authority,**trace_options)
+        budget_phase="select",deadline=deadline,
+        local_source_check=(require_same_authority if preview else None),**trace_options)
     if selected[-1]:
         return selected
     # Permission, row identity and source bindings may change across the await.
@@ -2464,7 +2540,11 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         log_session_input(app,row,"reason",packet,{},diag,audit,current_attempt=rejected)
         return None,None,{},diag,issue
     action=selected[0]["action"]
-    fields={"recall":{"search_plan"},"switch":{"search_plan"},"calculate":{"calculation_goal"},
+    # defer may carry the search conditions it is parking with, as
+    # the full contract allows; dropping search_plan from the narrow
+    # schema turned that into an additionalProperties form failure.
+    fields={"recall":{"search_plan"},"switch":{"search_plan"},"defer":{"search_plan"},
+            "calculate":{"calculation_goal"},
             "prepare_learning":{"learning_task"},"resume":{"resume_id"},"share":{"human_message"},
             "ask":{"human_message","human_need"},"social":{"social_topic"},
             "request_approval":{"approval_id"},"pc_operate":{"pc_request"}}
@@ -2488,8 +2568,13 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         pkt=dict(completion)
         props=dict(narrow["properties"])
         if level>=1:
+            # design_finding is the point of an outcome-research turn
+            # (self_structure present); dropping it under mild
+            # pressure made the archive unreachable and any finding
+            # the model still emitted a form failure.
             for name in ("design_finding","evaluation_plan"):
-                if name not in narrow["required"]:
+                if name not in narrow["required"] and not (
+                        name=="design_finding" and packet.get("self_structure")):
                     props.pop(name,None)
         if level>=2 and "self_rewrite_proposal" in props:
             # Keep the choice choosable under pressure; the guide names
@@ -2500,17 +2585,22 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             props.pop("self_rewrite_proposal",None)
             if not packet.get("signal_context"):
                 props.pop("signal_review",None)
-            pkt.pop("self_structure",None)
         if level>=2:
+            # continuation_context / parent_learning_result /
+            # self_structure are small bounded witness fields: the
+            # select stage chose with them visible, and the design
+            # archive requires self_structure+continuation_context in
+            # the complete input.  Dropping them for wait/recall/defer
+            # made the complete stage decide without the outcome it
+            # was continuing from.
             core={"current_eva","session","available_actions","citation_mode","budget_phase",
                   "earlier_understanding","sources","memories",
                   "search_error_feedback","citation_feedback","pending_search_review",
                   "human_reply","dataset_identity","scoped_results",
-                  "self_rewrite_context","pc_last_result","pc_operation"}
+                  "self_rewrite_context","pc_last_result","pc_operation",
+                  "continuation_context","parent_learning_result","self_structure"}
             if action in {"prepare_learning","learn"}:
-                core|={"learning_preparation","parent_learning_result","evaluation_access"}
-            if action in {"resume","learn","prepare_learning"}:
-                core.add("continuation_context")
+                core|={"learning_preparation","evaluation_access"}
             if packet.get("signal_context"):
                 core.add("signal_context")
             if action=="calculate":
@@ -2533,6 +2623,23 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             if isinstance(earlier,dict):
                 pkt["earlier_understanding"]={k:v for k,v in earlier.items()
                                               if k in {"question","missing","goal"}}
+            if action not in {"recall","switch"}:
+                # Deepest pressure: citation is by span/source id, and
+                # selection already saw the catalogue.  Long display
+                # file names repeated in sources and in the pending
+                # review receipt are what pushed a prepare_learning
+                # complete 12 bytes over the context budget.
+                if isinstance(pkt.get("sources"),list):
+                    pkt["sources"]=[{k:v for k,v in r.items()
+                                     if k not in {"file","origin","origin_witness"}}
+                                    if isinstance(r,dict) else r
+                                    for r in pkt["sources"]]
+                pending=pkt.get("pending_search_review")
+                if isinstance(pending,dict) and isinstance(pending.get("retrieved"),list):
+                    pkt["pending_search_review"]={**pending,"retrieved":[
+                        {k:v for k,v in r.items() if k!="file"}
+                        if isinstance(r,dict) else r
+                        for r in pending["retrieved"]]}
         schema={**narrow,"properties":props}
         instructions=session_prompt.completion_instructions(
             action,pkt,comparing,attachment)
@@ -2541,7 +2648,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         return pkt,instructions,schema
     def complete_estimate(level):
         pkt,instructions,schema=shrink(level)
-        return estimate(instructions)+estimate(compact(pkt))+estimate(compact(schema))+256
+        return token_estimate(instructions)+token_estimate(compact(pkt))+token_estimate(compact(schema))+256
     level=0
     while level<3 and complete_estimate(level)>8192-1600:
         level+=1
@@ -2553,7 +2660,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         result=await infer(app,row,"reason",pkt,instructions,schema,
             protected=protected,audit=audit,prior_attempts=prior_attempts,
             budget_phase="complete",deadline=deadline,
-            local_source_check=require_same_authority,**trace_options)
+            local_source_check=(require_same_authority if preview else None),**trace_options)
         unsent_refusal=(result[-1]=="prompt_budget_exceeded" and result[3]
                         and _unsent_context_fit(result[3][-1]))
         if not unsent_refusal or level>=3:
@@ -2837,7 +2944,7 @@ async def _reason(app,row):
                if (states:={k:v for k,v in
                              (_public_provider_states(app) or {}).items()
                              if v.get("status")!="ok"}) else {}),
-            **({"how_material_arrives":"publicは直接選ばず、届いた題材が活動として提示される。"} if daily is not None else {})}
+            **({"how_material_arrives":"公開資料レーンの題材は届いて活動として提示される。自分で公開情報を取りに行く場合はpc_operateのpc.search_web(query)/pc.fetch_url(url)を直接選ぶ（本文がpc_last_resultへ戻る）。"} if daily is not None else {})}
     if row.get("specialist_context"):
         packet["specialists"]=specialists.wire(specialists.summarize(app,row))
     eligibility={}
@@ -3280,14 +3387,16 @@ async def _reason(app,row):
     essential=[send_packet[k][0]["id"] for k in ("document_catalogue","training_catalogue","memories")
                if preview_compact and not choices and send_packet.get(k)]
     row=save(store,row,reason_calls=row["reason_calls"]+1,inference_inflight="reason")
-    if preview_compact:
+    if True:
         source_scope=cited_refs(app,row,refs)
         permissions=store.rows("permissions",128)
         state_pin=store.identity()
+        route_pin=store.get("operational","inference",{})
 
         def revalidate():
-            if (not (_daily_compact(app) or _daily_fit_retry(app,row)
-                     if daily_retry or _daily_compact(app) else _preview_budget_route(store))
+            if ((preview_compact and not (_daily_compact(app) or _daily_fit_retry(app,row)
+                     if daily_retry or _daily_compact(app) else _preview_budget_route(store)))
+                    or store.get("operational","inference",{})!=route_pin
                     or store.rows("permissions",128)!=permissions
                     or store.identity()!=state_pin or store.get("operational",row["id"])!=row
                     or evaluation_session(store,row) or session_document_fence(store,row)):
@@ -3310,13 +3419,11 @@ async def _reason(app,row):
                     and self_structure.read(store,roles=("research","evaluation"),local=True)!=structure_pin):
                 return False
             # Recompute memory authority, not a whole second cognition turn.
-            if send_packet.get("memories"):
+            if preview_compact and send_packet.get("memories"):
                 fresh,_=packet_for(app,row,refs,include_memories=not is_learning_followup)
                 if any(m not in fresh["memories"] for m in send_packet["memories"]):
                     return False
             return True
-    else:
-        revalidate=None
     if "transfer_refs" in schema["properties"]:
         instructions+=" 複数の経験から既存能力の転用を仮説とする場合だけ、transfer_refsに優先する能力獲得記録と関連経験の提示IDを順に挙げ、hypothesisに関係を記す。"
     citation_trace=citation_diagnostics.start(store)
@@ -3384,8 +3491,10 @@ async def _reason(app,row):
         # All optional units are already exhausted on a protected-input
         # refusal. Don't try the same request again or trade away the floor.
         final=err in {"split_input_changed","split_inference_deadline"} or failures>=LIMITS["failures"] or (
-            preview_compact and err=="prompt_budget_exceeded" and diag
-            and diag[-1].get("failure_stage")=="before_http_context_fit")
+            err=="prompt_budget_exceeded" and diag
+            and diag[-1].get("failure_stage")=="before_http_context_fit"
+            and (preview_compact or any(d.get("budget_phase") in {"select","complete"}
+                                       for d in diag)))
         with store.transaction():
             details={k:diag[-1][k] for k in ("schema_rule","schema_depth") if diag and k in diag[-1]}
             row=record(store,row,"format_failure" if err=="structured_response_failure" else "technical_failure",
@@ -3461,7 +3570,6 @@ async def _reason(app,row):
                 support,citation,citation_previous=bind(plan)
             else:
                 ids=citation_spans.selections(plan["source"])
-                selected_spans=ids
                 # Primary span strict, corroborating spans best-effort:
                 # a bad corroborating ID no longer discards a bound
                 # primary, and a failed primary is never silently
@@ -3471,6 +3579,15 @@ async def _reason(app,row):
                         ids,lambda token: bind({"source":token})))
                 if primary is not None:
                     support,citation,citation_previous=primary
+                    # selected_spans records spans that actually bound,
+                    # not merely submitted IDs: a rejected corroborating
+                    # span is in citation_rejections, and a failed
+                    # primary selects nothing (later spans are never
+                    # promoted), so diagnostics cannot count an invalid
+                    # ID as a selection.
+                    rejected={r["position"] for r in citation_rejections}
+                    selected_spans=tuple(token for position,token in enumerate(ids)
+                                         if position not in rejected)
                 else:
                     citation=citation_rejections[0]["code"]
         except CitationError as exc:

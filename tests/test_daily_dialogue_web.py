@@ -87,7 +87,7 @@ def test_text_and_voice_web_through_chat_with_private_and_failure_paths(tmp_path
             return {"answer":"地球の音と画像が収められています。",
                     "evidence":[{"source":1,"quote":QUOTE}]},"local-fixture"
 
-        async def discover(frontend, terms, allowed):
+        async def discover(frontend, terms, allowed, **_kwargs):
             assert frontend == WIBY and allowed()
             queries.append(terms)
             if terms == "NASA":
@@ -157,7 +157,7 @@ def test_pending_public_fetch_can_be_cancelled_and_permission_is_enforced(tmp_pa
         opened = asyncio.Event()
         closed = asyncio.Event()
 
-        async def long_fetch(_, terms, allowed):
+        async def long_fetch(_, terms, allowed, **_kwargs):
             assert terms=="NASA" and allowed()
             opened.set()
             try:

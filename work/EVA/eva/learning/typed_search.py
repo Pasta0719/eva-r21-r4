@@ -13,10 +13,9 @@ instead of nothing.
 """
 from __future__ import annotations
 
-import math
 from copy import deepcopy
 
-from ..dsl import OPERATIONS, SIGNATURES, execute, node
+from ..dsl import OPERATIONS, SIGNATURES, node, typecheck
 
 MAX_SIZE = 16
 NODE_BUDGET = 240000
@@ -29,6 +28,19 @@ _SIZE_CAPS = {"num": 260, "bool": 110, "text": 150, "nums": 170,
 _BASE_CONSTS = (-1, 0, 1, 2, 3, 4, 5, 7, 10)
 _COMMUTATIVE = {"add", "mul", "eq", "and", "or", "dot", "pearson"}
 _MECHANISM_PREFIXES = ("research_", "general_")
+# Precomputed operation tables: (op, param kinds, result kind, function).
+_UNARY_OPS = tuple(
+    (op, params[0], kind, OPERATIONS[op],
+     op.startswith(_MECHANISM_PREFIXES))
+    for op, (params, kind) in SIGNATURES.items() if len(params) == 1)
+# Comparisons and structural ops first: their exact forms are small, and
+# arithmetic pair enumeration must not consume the layer before them.
+_BINARY_OPS = tuple(
+    (op, SIGNATURES[op][0][0], SIGNATURES[op][0][1], SIGNATURES[op][1],
+     OPERATIONS[op])
+    for op in ("eq", "lt", "text_lt", "neighbors", "append_num",
+               "append_text", "concat", "dot", "mod", "add", "sub",
+               "mul", "div", "and", "or", "pearson"))
 
 
 def _sig_value(value):
@@ -43,17 +55,165 @@ def _sig_value(value):
 
 
 def _valid(value, kind):
+    # Bounds checks also exclude inf/nan, matching isfinite+abs<=1e12.
     if kind == "num":
-        return type(value) in (int, float) and math.isfinite(value) \
-            and abs(value) <= 1e12
+        return (type(value) is int or type(value) is float) \
+            and -1e12 <= value <= 1e12
     if kind == "bool":
         return type(value) is bool
     if kind == "text":
         return type(value) is str and len(value) <= 4096
-    if kind in ("nums", "texts"):
+    if kind == "nums":
         return type(value) is list and len(value) <= 128 and all(
-            _valid(item, kind[:-1]) for item in value)
+            (type(item) is int or type(item) is float)
+            and -1e12 <= item <= 1e12 for item in value)
+    if kind == "texts":
+        return type(value) is list and len(value) <= 128 and all(
+            type(item) is str and len(item) <= 4096 for item in value)
     return type(value) is dict
+
+
+def _all_valid(values, kind):
+    """_valid over a whole column, without a call per row."""
+    if kind == "num":
+        for value in values:
+            if (type(value) is not int and type(value) is not float) \
+                    or not -1e12 <= value <= 1e12:
+                return False
+        return True
+    if kind == "bool":
+        return all(type(value) is bool for value in values)
+    if kind == "text":
+        for value in values:
+            if type(value) is not str or len(value) > 4096:
+                return False
+        return True
+    if kind == "nums":
+        for row in values:
+            if type(row) is not list or len(row) > 128:
+                return False
+            for item in row:
+                if (type(item) is not int and type(item) is not float) \
+                        or not -1e12 <= item <= 1e12:
+                    return False
+        return True
+    if kind == "texts":
+        for row in values:
+            if type(row) is not list or len(row) > 128:
+                return False
+            for item in row:
+                if type(item) is not str or len(item) > 4096:
+                    return False
+        return True
+    return all(type(value) is dict for value in values)
+
+
+# --- compiled template evaluation ---------------------------------------
+# Map bodies and fold steps are internal templates over ``item``/``acc``.
+# Compiling them once to nested closures evaluates exactly the same
+# OPERATIONS calls as the DSL interpreter, without per-call dict
+# lookups, validation, or step counting.  Candidate generation order
+# and values are unchanged.
+
+def _compile(ast):
+    """Template AST -> callable(acc, item) with identical semantics."""
+    op = ast["op"]
+    if op == "const":
+        value = ast["value"]
+        if type(value) is list:
+            return lambda acc, item, value=value: list(value)
+        return lambda acc, item, value=value: value
+    if op == "item":
+        return lambda acc, item: item
+    if op == "acc":
+        return lambda acc, item: acc
+    args = ast.get("args", [])
+    if op == "if":
+        cond, then, otherwise = (_compile(arg) for arg in args)
+        return lambda acc, item, cond=cond, then=then, otherwise=otherwise: \
+            then(acc, item) if cond(acc, item) else otherwise(acc, item)
+    fn = OPERATIONS[op]
+    if len(args) == 1:
+        arg = _compile(args[0])
+        return lambda acc, item, fn=fn, arg=arg: fn(arg(acc, item))
+    if len(args) == 2:
+        left, right = _compile(args[0]), _compile(args[1])
+        return lambda acc, item, fn=fn, left=left, right=right: \
+            fn(left(acc, item), right(acc, item))
+    compiled = tuple(_compile(arg) for arg in args)
+    return lambda acc, item, fn=fn, compiled=compiled: \
+        fn(*(arg(acc, item) for arg in compiled))
+
+
+def _compile_program(ast, skills, stack=()):
+    """Inherited-skill AST -> callable(input), execute() semantics.
+
+    Every intermediate result is range/type checked exactly as the DSL
+    interpreter checks it, so a skill that execute() would reject on a
+    value is rejected here on the same value; only the interpreter's
+    per-node dict dispatch and step counting are skipped.  Skill ASTs
+    are size/depth bounded when adopted, and call cycles are refused
+    at compile time instead of recursing.
+    """
+    op = ast["op"]
+    kind = ast["type"]
+    args = ast.get("args", [])
+    if op == "input":
+        fn = lambda original, item, acc: original
+    elif op == "const":
+        value = ast["value"]
+        fn = lambda original, item, acc, value=value: value
+    elif op == "item":
+        fn = lambda original, item, acc: item
+    elif op == "acc":
+        fn = lambda original, item, acc: acc
+    elif op == "if":
+        cond, then, otherwise = (
+            _compile_program(arg, skills, stack) for arg in args)
+        fn = lambda original, item, acc, cond=cond, then=then, \
+            otherwise=otherwise: then(original, item, acc) \
+            if cond(original, item, acc) else otherwise(original, item, acc)
+    elif op == "map":
+        source = _compile_program(args[0], skills, stack)
+        body = _compile_program(args[1], skills, stack)
+        fn = lambda original, item, acc, source=source, body=body: [
+            body(original, element, None)
+            for element in source(original, item, acc)]
+    elif op == "fold":
+        source = _compile_program(args[0], skills, stack)
+        init = _compile_program(args[1], skills, stack)
+        step = _compile_program(args[2], skills, stack)
+
+        def fn(original, item, acc, source=source, init=init, step=step):
+            result = init(original, item, acc)
+            for element in source(original, item, acc):
+                result = step(original, element, result)
+            return result
+    elif op == "call":
+        key = ast["skill"]
+        if key in stack:
+            raise ValueError("skill call cycle")
+        operand = _compile_program(args[0], skills, stack)
+        callee = _compile_program(skills[key]["ast"], skills,
+                                   stack + (key,))
+        fn = lambda original, item, acc, operand=operand, callee=callee: \
+            callee(operand(original, item, acc), None, None)
+    else:
+        operation = OPERATIONS[op]
+        compiled = tuple(_compile_program(arg, skills, stack)
+                         for arg in args)
+        fn = lambda original, item, acc, operation=operation, \
+            compiled=compiled: operation(
+                *(arg(original, item, acc) for arg in compiled))
+
+    def checked(original, item, acc, fn=fn, kind=kind):
+        result = fn(original, item, acc)
+        if not (_valid(result, kind) if kind != "graph"
+                else typecheck(result, kind)):
+            raise ValueError("DSL実行結果の型またはサイズが無効です")
+        return result
+
+    return checked
 
 
 def _size(ast):
@@ -72,14 +232,18 @@ def _const(value, kind="num"):
 
 
 class _Entry:
-    __slots__ = ("size", "ast", "values", "calls", "is_const")
+    __slots__ = ("size", "ast", "values", "calls", "is_const", "const_value", "seq")
 
-    def __init__(self, size, ast, values, calls=frozenset()):
+    def __init__(self, size, ast, values, calls=frozenset(), seq=0):
         self.size = size
         self.ast = ast
         self.values = values
         self.calls = calls
         self.is_const = ast.get("op") == "const"
+        self.const_value = ast.get("value") if self.is_const else None
+        # Bank insertion order: a stable identity for unordered-pair
+        # enumeration, where id() depended on allocation/reuse timing.
+        self.seq = seq
 
 
 class _Found(Exception):
@@ -195,32 +359,26 @@ _PROBES = {
 }
 
 
-def _body_program(body, item_type, output_type):
-    ast = deepcopy(body)
-
-    def swap(expr):
-        if expr.get("op") == "item":
-            return {"op": "input", "type": item_type}
-        return {**expr, "args": [swap(child) for child in expr.get("args", [])]} \
-            if expr.get("args") else expr
-
-    return {"input_type": item_type, "output_type": output_type,
-            "ast": swap(ast)}
-
-
 _BODY_CACHE = {}
 _STEP_CACHE = {}
 
 
 def _dedup_bodies(item_type, extra_probes=()):
+    """Kept bodies grouped by size: {size: [(body, output_type, compiled)]}.
+
+    Group order inside a size is the deduplication order, so iterating
+    sizes descending reproduces the previous sort-by-size-descending
+    generation order exactly, without re-sorting (and re-measuring)
+    every body in every size layer.
+    """
     if item_type in _BODY_CACHE:
         return _BODY_CACHE[item_type]
-    probes = list(_PROBES[item_type])
-    seen, kept = set(), []
+    probes = _PROBES[item_type]
+    seen, grouped = set(), {}
     for body, output_type in _item_bodies(item_type):
-        program = _body_program(body, item_type, output_type)
+        compiled = _compile(body)
         try:
-            signature = tuple(_sig_value(execute(program, probe, checked=True)[0])
+            signature = tuple(_sig_value(compiled(None, probe))
                               for probe in probes)
         except (ValueError, ArithmeticError, LookupError, TypeError):
             continue
@@ -228,9 +386,44 @@ def _dedup_bodies(item_type, extra_probes=()):
         if key in seen:
             continue
         seen.add(key)
-        kept.append((body, output_type, program))
-    _BODY_CACHE[item_type] = kept
-    return kept
+        grouped.setdefault(_size(body), []).append(
+            (body, output_type, compiled))
+    _BODY_CACHE[item_type] = grouped
+    return grouped
+
+
+def _steps_for(item_type, acc_type):
+    """Deduped fold steps grouped by step size.
+
+    {step_size: [(step, init, compiled, init_value)]}; group order is
+    the deduplication order, as in _dedup_bodies.
+    """
+    key = (item_type, acc_type)
+    if key in _STEP_CACHE:
+        return _STEP_CACHE[key]
+    seen, grouped = set(), {}
+    for step, init in _fold_steps(item_type, acc_type):
+        compiled = _compile(step)
+        init_value = init["value"]
+        sample = _PROBES[item_type][:6]
+        try:
+            signature = []
+            for cut in range(len(sample) + 1):
+                acc = list(init_value) if type(init_value) is list \
+                    else init_value
+                for item in sample[:cut]:
+                    acc = compiled(acc, item)
+                signature.append(_sig_value(acc))
+        except (ValueError, ArithmeticError, LookupError, TypeError):
+            continue
+        signature = tuple(signature)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        grouped.setdefault(_size(step), []).append(
+            (step, init, compiled, init_value))
+    _STEP_CACHE[key] = grouped
+    return grouped
 
 
 def _fold_steps(item_type, acc_type):
@@ -354,6 +547,10 @@ class _Search:
         self.skills = skills or {}
         self.inputs = [pair[0] for pair in task.training]
         self.targets = [pair[1] for pair in task.training]
+        self._targets_tuple = tuple(self.targets)
+        self._inputs_valid = all(
+            typecheck(value, task.input_type) for value in self.inputs)
+        self._skill_fns = {}
         self.budget = node_budget
         self.nodes = 0
         self.bank = {kind: [] for kind in _BANK_CAPS}
@@ -363,30 +560,33 @@ class _Search:
         self._body_cache = {}
         self._skill_cache = {}
         self._bodies = {}
-        self._steps = {}
         self._quota = 0
+        self._seq = 0
 
     # -- bank ---------------------------------------------------------
-    def _matches(self, entry, kind):
+    def _matches(self, values, kind):
         """Exact training fit, directly or through the affine/threshold
         head ``synthesize`` applies to a feature."""
         if kind == self.task.output_type:
+            if values == self._targets_tuple:
+                return True
             return all(_close(value, target)
-                       for value, target in zip(entry.values, self.targets))
+                       for value, target in zip(values, self.targets))
         if self.task.output_type == "num" and kind == "num":
-            return _affine_exact(entry.values, self.targets)
+            return _affine_exact(values, self.targets)
         if self.task.output_type == "bool" and kind == "num":
-            return _separable(entry.values, self.targets)
+            return _separable(values, self.targets)
         return False
 
     def add(self, ast, kind, values, size=1, calls=frozenset()):
         if self.exact is not None:
             raise _Found
         values = tuple(values)
-        entry = _Entry(size, ast, values, calls)
         # An exact fit is accepted however full the bank is: caps bound
         # retained partial expressions, never the solution itself.
-        if self._matches(entry, kind):
+        if self._matches(values, kind):
+            self._seq += 1
+            entry = _Entry(size, ast, values, calls, self._seq)
             self.exact = entry
             self.bank[kind].append(entry)
             raise _Found
@@ -395,7 +595,11 @@ class _Search:
         layer = self.by_size[kind].setdefault(size, [])
         if len(layer) >= _SIZE_CAPS[kind]:
             return None
-        if kind in ("nums", "texts", "graph"):
+        if kind in ("nums", "texts"):
+            # -0.0 and 0.0 hash and compare equal, so plain tuples keep
+            # the previous _sig_value deduplication for list columns.
+            signature = (kind, tuple(tuple(row) for row in values))
+        elif kind == "graph":
             signature = (kind, tuple(_sig_value(value) for value in values))
         elif kind == "num":
             signature = (kind, _affine_signature(values))
@@ -409,6 +613,8 @@ class _Search:
         if signature in self.seen:
             return None
         self.seen.add(signature)
+        self._seq += 1
+        entry = _Entry(size, ast, values, calls, self._seq)
         self.bank[kind].append(entry)
         layer.append(entry)
         return entry
@@ -471,29 +677,21 @@ class _Search:
             pass
 
     # -- evaluation helpers ---------------------------------------------
-    def _apply(self, op, kind, arg_entries):
+    def _apply1(self, fn, kind, entry):
         try:
-            values = [OPERATIONS[op](*column) for column in
-                      zip(*(entry.values for entry in arg_entries))]
+            values = [fn(value) for value in entry.values]
         except (ValueError, ArithmeticError, LookupError, TypeError,
                 OverflowError):
             return None
-        if not all(_valid(value, kind) for value in values):
-            return None
-        return values
+        return values if _all_valid(values, kind) else None
 
-    def _execute(self, ast, kind):
-        program = {"input_type": self.task.input_type,
-                   "output_type": kind, "ast": ast}
+    def _apply2(self, fn, kind, left, right):
         try:
-            values = [execute(program, value, self.skills, checked=True)[0]
-                      for value in self.inputs]
+            values = [fn(a, b) for a, b in zip(left.values, right.values)]
         except (ValueError, ArithmeticError, LookupError, TypeError,
-                RecursionError):
+                OverflowError):
             return None
-        if not all(_valid(value, kind) for value in values):
-            return None
-        return values
+        return values if _all_valid(values, kind) else None
 
     def _bodies_for(self, item_type):
         if item_type not in self._bodies:
@@ -504,241 +702,246 @@ class _Search:
             self._bodies[item_type] = _dedup_bodies(item_type, extra)
         return self._bodies[item_type]
 
-    def _body_value(self, body, program, item):
-        key = (id(body), _sig_value(item))
-        if key not in self._body_cache:
-            try:
-                self._body_cache[key] = execute(program, item, checked=True)[0]
-            except (ValueError, ArithmeticError, LookupError, TypeError):
-                self._body_cache[key] = None
-        return self._body_cache[key]
-
     # -- generation layers ------------------------------------------------
+    # Entries of a smaller size layer are never mutated while a layer is
+    # generated (additions land in the current size), so layers iterate
+    # the bank lists directly instead of copying them.
     def _entries(self, kind, size=None, max_size=None):
         if size is not None:
-            return list(self.by_size[kind].get(size, ()))
+            return self.by_size[kind].get(size, ())
         return [entry for entry in self.bank[kind]
                 if max_size is None or entry.size <= max_size]
 
     def _unary_layer(self, size):
-        for op, (params, kind) in SIGNATURES.items():
-            if len(params) != 1:
-                continue
-            for entry in self._entries(params[0], size=size - 1):
-                if op.startswith(_MECHANISM_PREFIXES) \
-                        and entry.ast.get("op") != "input":
-                    continue
-                if not self._count():
+        by_size = self.by_size
+        count, add = self._count, self.add
+        for op, param, kind, fn, mechanism in _UNARY_OPS:
+            entries = by_size[param].get(size - 1, ())
+            if mechanism:
+                entries = [entry for entry in entries
+                           if entry.ast.get("op") == "input"]
+            for entry in entries:
+                if not count():
                     return
-                values = self._apply(op, kind, [entry])
+                values = self._apply1(fn, kind, entry)
                 if values is not None:
-                    self.add(node(op, kind, entry.ast), kind, values, size, entry.calls)
+                    add(node(op, kind, entry.ast), kind, values, size,
+                        entry.calls)
 
     def _call_layer(self, size):
         generated = 0
         for skill_id, known in self.skills.items():
             kind = known["output_type"]
-            for entry in self._entries(known["input_type"], size=size - 1):
+            cache = self._skill_cache.setdefault(skill_id, {})
+            for entry in self.by_size[known["input_type"]].get(size - 1, ()):
                 if skill_id in entry.calls or generated >= 3000:
                     continue
                 generated += 1
                 if not self._count():
                     return
+                if skill_id not in self._skill_fns:
+                    try:
+                        self._skill_fns[skill_id] = _compile_program(
+                            known["ast"], self.skills)
+                    except (ValueError, ArithmeticError, LookupError,
+                            TypeError, RecursionError):
+                        self._skill_fns[skill_id] = None
+                skill_fn = self._skill_fns[skill_id]
                 values = []
                 for value in entry.values:
-                    key = (skill_id, _sig_value(value))
-                    if key not in self._skill_cache:
+                    key = _sig_value(value)
+                    if key not in cache:
                         try:
-                            self._skill_cache[key] = execute(
-                                known, value, self.skills, checked=True)[0]
+                            if skill_fn is None or (
+                                    entry.ast.get("op") == "input"
+                                    and not self._inputs_valid):
+                                raise ValueError("skill unavailable")
+                            cache[key] = skill_fn(value, None, None)
                         except (ValueError, ArithmeticError, LookupError,
                                 TypeError, RecursionError):
-                            self._skill_cache[key] = None
-                    values.append(self._skill_cache[key])
-                if any(value is None for value in values) or not all(
-                        _valid(value, kind) for value in values):
+                            cache[key] = None
+                    values.append(cache[key])
+                if any(value is None for value in values) \
+                        or not _all_valid(values, kind):
                     continue
                 self.add(node("call", kind, entry.ast, skill=skill_id),
                          kind, values, size, entry.calls | {skill_id})
 
     def _binary_layer(self, size):
-        # Comparisons and structural ops first: their exact forms are
-        # small, and arithmetic pair enumeration must not consume the
-        # layer before they are generated.
-        order = ("eq", "lt", "text_lt", "neighbors", "append_num",
-                 "append_text", "concat", "dot", "mod", "add", "sub",
-                 "mul", "div", "and", "or", "pearson")
-        for op in order:
-            params, kind = SIGNATURES[op]
-            if len(params) != 2:
-                continue
-            left_kind, right_kind = params
+        count, add = self._count, self.add
+        for op, left_kind, right_kind, kind, fn in _BINARY_OPS:
             if left_kind == right_kind and size % 2 == 1 and size > 11:
                 # Same-expression pairs beyond the medium-pair bound.
-                for entry in self._entries(left_kind, size=(size - 1) // 2):
-                    if entry.is_const or not self._count():
+                for entry in self.by_size[left_kind].get((size - 1) // 2, ()):
+                    if entry.is_const or not count():
                         continue
-                    values = self._apply(op, kind, [entry, entry])
+                    values = self._apply2(fn, kind, entry, entry)
                     if values is not None:
-                        self.add(node(op, kind, entry.ast, entry.ast),
-                                 kind, values, size, entry.calls)
+                        add(node(op, kind, entry.ast, entry.ast),
+                            kind, values, size, entry.calls)
+            commutative = op in _COMMUTATIVE
+            diagonal_only_ops = op in ("concat", "dot", "pearson")
             for left_size in range(1, size - 1):
                 right_size = size - 1 - left_size
                 if right_size < 1:
                     continue
-                if min(left_size, right_size) > 3 \
-                        and max(left_size, right_size) > 5:
+                smaller = min(left_size, right_size)
+                larger = max(left_size, right_size)
+                if smaller > 3 and larger > 5:
                     continue
-                lefts = self._entries(left_kind, size=left_size)
-                rights = self._entries(right_kind, size=right_size)
+                # concat/dot/pearson pairs with both sides above the
+                # small bound are only the same-expression diagonal;
+                # other pairs were skipped before counting, so skipping
+                # the whole size combination (or iterating just the
+                # diagonal) preserves the counted sequence exactly.
+                diagonal = diagonal_only_ops and smaller > 2
+                if diagonal and left_size != right_size:
+                    continue
+                lefts = self.by_size[left_kind].get(left_size, ())
+                rights = self.by_size[right_kind].get(right_size, ())
                 if left_size > 3:
                     lefts = lefts[:80]
                 if right_size > 3:
                     rights = rights[:80]
                 if not lefts or not rights:
                     continue
+                # Hoisted pair filters: each excluded pair was skipped
+                # before counting, so filtering a side first preserves
+                # order and counts.
+                if op in ("div", "mod"):
+                    rights = [entry for entry in rights
+                              if not (entry.is_const
+                                      and entry.const_value == 0)]
+                if op in ("add", "sub", "mul", "div"):
+                    if right_size > 6:
+                        lefts = [entry for entry in lefts
+                                 if not entry.is_const
+                                 or entry.const_value in (-1, 0, 1)]
+                    if left_size > 6:
+                        rights = [entry for entry in rights
+                                  if not entry.is_const
+                                  or entry.const_value in (-1, 0, 1)]
+                right_seqs = {entry.seq for entry in rights} \
+                    if diagonal else None
                 for left in lefts:
-                    for right in rights:
+                    if diagonal and left.seq not in right_seqs:
+                        continue
+                    for right in ((left,) if diagonal else rights):
                         if left.is_const and right.is_const:
                             continue
-                        if not (min(left_size, right_size) <= 3
-                                or left is right
-                                or max(left_size, right_size) <= 5):
+                        if smaller > 3 and larger > 5 and left is not right:
                             continue
-                        if op == "concat" and not (
-                                left is right or min(left_size, right_size) <= 2):
+                        if commutative and left.seq > right.seq:
                             continue
-                        if op in ("dot", "pearson") and not (
-                                left is right or min(left_size, right_size) <= 2):
-                            continue
-                        if op in _COMMUTATIVE and id(left) > id(right):
-                            continue
-                        if op in ("div", "mod") and right.is_const \
-                                and right.ast.get("value") == 0:
-                            continue
-                        if op in ("add", "sub", "mul", "div") and (
-                                (left.is_const and right_size > 6
-                                 and left.ast.get("value") not in (-1, 0, 1))
-                                or (right.is_const and left_size > 6
-                                    and right.ast.get("value")
-                                    not in (-1, 0, 1))):
-                            continue
-                        if not self._count():
+                        if not count():
                             return
-                        values = self._apply(op, kind, [left, right])
+                        values = self._apply2(fn, kind, left, right)
                         if values is not None:
-                            self.add(node(op, kind, left.ast, right.ast),
-                                     kind, values, size,
-                                     left.calls | right.calls)
+                            add(node(op, kind, left.ast, right.ast),
+                                kind, values, size,
+                                left.calls | right.calls)
 
     def _map_layer(self, size):
+        count, add = self._count, self.add
         for source_kind in ("nums", "texts"):
             item_type = source_kind[:-1]
             # Smallest source first: a map over the input itself is the
             # compositional step; maps over large derived lists must not
-            # consume the layer quota before it is generated.
-            bodies = sorted(self._bodies_for(item_type),
-                            key=lambda pair: -_size(pair[0]))
-            for body, body_kind, program in bodies:
-                source_size = size - 1 - _size(body)
+            # consume the layer quota before it is generated.  Bodies
+            # are grouped by size; descending body size is ascending
+            # source size, the previous generation order.
+            grouped = self._bodies_for(item_type)
+            for body_size in range(size - 2, size - 8, -1):
+                source_size = size - 1 - body_size
                 if not 1 <= source_size <= 6:
                     continue
-                kind = body_kind + "s"
-                for source in self._entries(source_kind, size=source_size):
-                    if not self._count():
-                        return
-                    values = []
-                    for row in source.values:
-                        mapped = [self._body_value(body, program, item)
-                                  for item in row]
-                        if any(value is None for value in mapped):
-                            values = None
-                            break
-                        values.append(mapped)
-                    if values is not None and all(
-                            _valid(value, kind) for value in values):
-                        self.add(node("map", kind, source.ast, body),
-                                 kind, values, size, source.calls)
+                sources = self.by_size[source_kind].get(source_size, ())
+                if not sources:
+                    continue
+                for body, body_kind, compiled in grouped.get(body_size, ()):
+                    kind = body_kind + "s"
+                    cache = self._body_cache.get(id(body))
+                    if cache is None:
+                        cache = self._body_cache[id(body)] = {}
+                    for source in sources:
+                        if not count():
+                            return
+                        values = []
+                        for row in source.values:
+                            mapped = []
+                            for item in row:
+                                try:
+                                    value = cache[item]
+                                except KeyError:
+                                    try:
+                                        value = compiled(None, item)
+                                    except (ValueError, ArithmeticError,
+                                            LookupError, TypeError):
+                                        value = None
+                                    # An out-of-range body result rejects
+                                    # every candidate using it, exactly
+                                    # like the previous whole-column
+                                    # validity check; cache it as unusable.
+                                    if value is not None and not _valid(
+                                            value, body_kind):
+                                        value = None
+                                    cache[item] = value
+                                if value is None:
+                                    mapped = None
+                                    break
+                                mapped.append(value)
+                            if mapped is None:
+                                values = None
+                                break
+                            values.append(mapped)
+                        if values is not None:
+                            add(node("map", kind, source.ast, body),
+                                kind, values, size, source.calls)
 
     def _fold_layer(self, size):
+        count, add = self._count, self.add
         for source_kind in ("nums", "texts"):
             item_type = source_kind[:-1]
             for acc_type in ("num", "bool", "text", "nums", "texts"):
-                key = (item_type, acc_type)
-                if key in _STEP_CACHE:
-                    self._steps[key] = _STEP_CACHE[key]
-                if key not in self._steps:
-                    steps = _fold_steps(item_type, acc_type)
-                    # Dedup step templates by size+shape signature on a
-                    # probe fold so equivalent steps are tried once.
-                    seen, kept = set(), []
-                    for step, init in steps:
-                        probe = {"input_type": source_kind,
-                                 "output_type": acc_type,
-                                 "ast": node("fold", acc_type,
-                                             node("input", source_kind),
-                                             init, step)}
-                        sample = _PROBES[item_type][:6]
-                        try:
-                            signature = tuple(
-                                _sig_value(execute(probe, sample[:cut],
-                                                   checked=True)[0])
-                                for cut in range(len(sample) + 1))
-                        except (ValueError, ArithmeticError, LookupError,
-                                TypeError):
-                            continue
-                        if signature in seen:
-                            continue
-                        seen.add(signature)
-                        kept.append((step, init))
-                    self._steps[key] = kept
-                    _STEP_CACHE[key] = kept
-                steps = sorted(self._steps[key],
-                               key=lambda pair: -_size(pair[0]))
-                for step, init in steps:
-                    source_size = size - 1 - _size(step) - _size(init)
+                grouped = _steps_for(item_type, acc_type)
+                if not grouped:
+                    continue
+                # Descending step size = ascending source size, the
+                # previous generation order.  Init is a constant (size
+                # 1), so source_size = size - 2 - step_size.
+                for step_size in range(size - 3, size - 9, -1):
+                    source_size = size - 2 - step_size
                     if not 1 <= source_size <= 6:
                         continue
-                    for source in self._entries(source_kind,
-                                                size=source_size):
-                        if not self._count():
-                            return
-                        ast = node("fold", acc_type, source.ast, init, step)
-                        values = self._fold_values(source, init, step,
-                                                   acc_type)
-                        if values is not None:
-                            self.add(ast, acc_type, values, size, source.calls)
+                    sources = self.by_size[source_kind].get(source_size, ())
+                    if not sources:
+                        continue
+                    for step, init, compiled, init_value in grouped.get(
+                            step_size, ()):
+                        for source in sources:
+                            if not count():
+                                return
+                            values = self._fold_values(
+                                source, init_value, compiled, acc_type)
+                            if values is not None:
+                                add(node("fold", acc_type, source.ast,
+                                         init, step),
+                                    acc_type, values, size, source.calls)
 
-    def _fold_values(self, source, init, step, acc_type):
+    def _fold_values(self, source, init_value, compiled, acc_type):
         """Evaluate a fold from the source entry's values directly."""
-        def evaluate(ast, acc, item):
-            op = ast["op"]
-            if op == "acc":
-                return acc
-            if op == "item":
-                return item
-            if op == "const":
-                return list(ast["value"]) if isinstance(
-                    ast["value"], list) else ast["value"]
-            args = ast.get("args", [])
-            if op == "if":
-                return evaluate(args[1] if evaluate(args[0], acc, item)
-                                else args[2], acc, item)
-            return OPERATIONS[op](*(evaluate(arg, acc, item)
-                                    for arg in args))
-
         values = []
         try:
             for row in source.values:
-                acc = list(init["value"]) if isinstance(
-                    init["value"], list) else init["value"]
+                acc = list(init_value) if type(init_value) is list \
+                    else init_value
                 for item in row:
-                    acc = evaluate(step, acc, item)
+                    acc = compiled(acc, item)
                 values.append(acc)
         except (ValueError, ArithmeticError, LookupError, TypeError,
                 OverflowError):
             return None
-        if not all(_valid(value, acc_type) for value in values):
+        if not _all_valid(values, acc_type):
             return None
         return values
 
@@ -748,13 +951,18 @@ class _Search:
             return
         for kind in ("num", "text", "nums", "texts", "bool"):
             small = [entry for entry in self.bank[kind] if entry.size <= 3][:24]
+            rights_by_size = {}
             for cond in conds:
                 rest = size - 1 - cond.size
                 for left in small:
                     right_size = rest - left.size
                     if right_size < 1:
                         continue
-                    for right in self._entries(kind, size=right_size)[:80]:
+                    rights = rights_by_size.get(right_size)
+                    if rights is None:
+                        rights = rights_by_size[right_size] = \
+                            self.by_size[kind].get(right_size, ())[:80]
+                    for right in rights:
                         if left is right:
                             continue
                         for first, second in ((left, right), (right, left)):

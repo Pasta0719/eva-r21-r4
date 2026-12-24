@@ -319,7 +319,21 @@ class Browser:
             await context.close()
 
 
-async def discover(frontend, query, permitted, *, reader_factory=Reader, browser_factory=Browser):
+def failure_reason(error):
+    """A stable reason code for a failed candidate fetch.
+
+    The code travels to the caller's record instead of being discarded,
+    so an excluded host (robots pacing, cross-host redirect, access
+    restriction) stays visible in diagnostics and user-facing replies.
+    """
+    text = str(error)
+    if isinstance(error, ValueError) and re.fullmatch(r"[a-z][a-z0-9_]{2,63}", text):
+        return text
+    return type(error).__name__
+
+
+async def discover(frontend, query, permitted, *, reader_factory=Reader,
+                   browser_factory=Browser, on_failure=None):
     url = search_url(frontend, query)
     reader = reader_factory(permitted)
     try:
@@ -352,13 +366,19 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader, browser
                         body = await reader.document(target)
                         check(permitted)
                         title, excerpt = await browser.read(body, searching=False)
-                    except (httpx.HTTPError, ValueError, OSError):
+                    except (httpx.HTTPError, ValueError, OSError) as error:
+                        if on_failure is not None:
+                            on_failure(urlsplit(target).hostname,
+                                       failure_reason(error))
                         return None
                     check(permitted)
                     title = " ".join(title.split())[:250]
                     excerpt = " ".join(excerpt.split())[:4600]
                     if title and len(excerpt) >= 80:
                         return (target, title, excerpt)
+                    if on_failure is not None:
+                        on_failure(urlsplit(target).hostname,
+                                   "web_page_too_short")
                     return None
 
             results = []

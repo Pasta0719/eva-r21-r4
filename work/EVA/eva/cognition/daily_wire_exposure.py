@@ -33,9 +33,17 @@ def _strings(value):
             yield from _strings(child)
 
 
-# Generated numeric inputs are bounded integers. Track alternate JSON spellings
-# and signs in addition to (never instead of) the existing literal journal.
-NUMBER=re.compile(r"[+-]?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?")
+# Generated numeric inputs are bounded integers, plus bounded fractions
+# with a five-digit mantissa (last digit nonzero) at scales 10^-5..10^-8
+# (0.12345, 0.012345, ...) used where a saturating kind such as clip01
+# needs interior values to reach three distinct answers.  A fraction's
+# atom is the digit token of its canonical spelling (12345, 012345,
+# ...), which the literal journal has always captured, so inventories
+# recorded before fractions existed still cover them; at the 10^-5
+# scale that token is also the integer mantissa's atom, which is
+# stricter, never weaker.  Track alternate JSON spellings and signs in
+# addition to (never instead of) the existing literal journal.
+NUMBER=re.compile(r"[+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?")
 def numeric_keys(fields):
     from decimal import Decimal
     for value in _strings(fields):
@@ -44,6 +52,12 @@ def numeric_keys(fields):
             n=Decimal(hit[0]).copy_abs()
             if 10000<=n<=99999 and n==n.to_integral_value():
                 yield literal(str(int(n)))
+            for exponent in range(4) if n<1 else ():
+                scaled=n*10**(5+exponent)
+                if (10000<=scaled<=99999
+                        and scaled==scaled.to_integral_value()
+                        and int(scaled)%10):
+                    yield literal("0"*exponent+str(int(scaled)))
 
 # Research documents: "label=value label=value" (documents joined by
 # " | " in a text input).  The exposure atoms are the planted values;
@@ -93,9 +107,24 @@ def general_atoms(value):
     return atoms or None
 
 
+def _fraction_atom(value):
+    """Digit-token atom of a bounded fraction, or None."""
+    for exponent in range(4):
+        scaled=abs(value)*10**(5+exponent)
+        mantissa=round(scaled)
+        if 10000<=mantissa<=99999 and mantissa%10 \
+                and abs(scaled-mantissa)<=1e-6:
+            return literal("0"*exponent+str(mantissa))
+    return None
+
+
 def typed_atoms(value):
     if type(value) is int and 10000<=abs(value)<=99999:
         return {literal(str(abs(value)))}
+    if type(value) is float:
+        atom=_fraction_atom(value)
+        if atom is not None:
+            return {atom}
     if type(value) is str and re.fullmatch(r" *[A-Za-z0-9-]{1,60} *",value):
         return {literal(value)}
     atoms = research_atoms(value)
@@ -106,7 +135,7 @@ def typed_atoms(value):
         return atoms
     if type(value) is dict and set(value)=={"root"}:
         value=value["root"]
-    if type(value) is list and 1<=len(value)<=12 and all(type(x) in (int,str) for x in value):
+    if type(value) is list and 1<=len(value)<=12 and all(type(x) in (int,str,float) for x in value):
         return set().union(*(typed_atoms(x) for x in value))
     raise ValueError("atom_out_of_scope")
 

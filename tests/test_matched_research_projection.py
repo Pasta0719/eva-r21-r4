@@ -13,7 +13,7 @@ from time import time
 from automatic_synthetic_material import synthetic_cohort
 from eva.kernel import canonical, digest
 from eva.laboratory.guarded_input import bound_source
-from eva.learning import Task, input_signature, typed_method_dispatch as dispatch
+from eva.learning import Task, input_signature, task_description, typed_method_dispatch as dispatch
 from eva.learning import typed_method_inheritance as inheritance
 from eva.learning.method_selection_binding import bind
 from eva.learning.preview_commit_corroboration import _ClosedReadStore
@@ -54,7 +54,7 @@ def test_real_typed_and_full_ordinary_acquisition_share_captured_scope(tmp_path)
             task_key="experience:"+digest(["nums","num",[
                 sorted(canonical([input_signature(x),input_signature(y)]) for x,y in entries[k])
                 for k in ("training","holdout")]])
-            task=Task(task_key,"観測された例からの限定操作","nums","num",entries["training"],entries["holdout"])
+            task=Task(task_key,task_description(group["spec"]),"nums","num",entries["training"],entries["holdout"])
             replay=[x for x, in entries["replay"]]
             scope=digest(["typed-observed-task/1",task.key,sources])
 

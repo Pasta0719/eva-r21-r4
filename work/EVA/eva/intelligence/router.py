@@ -46,6 +46,10 @@ class Router:
         self.protected = {}
         self.busy_endpoints = {}
         self.foreground_endpoint_priority = False
+        # Bounded wait for a reconnecting local model on interactive
+        # requests; background work never waits here (discovery
+        # retries and cognition resumes when the route appears).
+        self.model_wait_seconds = 6.
 
     def _policy(self, request):
         settings=self.store.get("operational","inference",{})
@@ -226,16 +230,16 @@ class Router:
             task.cancel()
         return task is not None
 
-    async def close(self):
+    async def close(self, *, timeout=8.):
         self.closing = True
-        if self.service:
-            self.service.cancel()
-            await asyncio.gather(self.service, return_exceptions=True)
-        jobs = tuple(self.jobs.values())
-        for job in jobs:
-            job.cancel()
-        if jobs:
-            await asyncio.gather(*jobs, return_exceptions=True)
+        tasks = [task for task in
+                 [self.service, *self.jobs.values()] if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            # A job ignoring cancellation must not freeze shutdown;
+            # queued futures are still released below.
+            await asyncio.wait(tasks, timeout=timeout)
         while not self.queue.empty():
             *_, future, _handler = self.queue.get_nowait()
             future.cancel()
@@ -254,7 +258,31 @@ class Router:
             return max(default,request.timeout+queue) if occupied>0 else default
         return max(default, sum(n or request.timeout for n in configured) + queue)
 
+    async def _await_route(self, request):
+        """Interactive request with no route: trigger an immediate
+        reconnect attempt and wait briefly for the model to appear,
+        instead of failing at once while discovery is mid-retry."""
+        try:
+            rows = self.registry.connection_status()
+        except Exception:
+            rows = []
+        if rows and all(row.get("status") == "online" for row in rows):
+            return
+        if self.ranked(request):
+            return
+        self.registry.request_refresh()
+        deadline = monotonic() + self.model_wait_seconds
+        while not self.closing:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.25, remaining))
+            if self.ranked(request):
+                return
+
     async def generate(self, request):
+        if request.priority <= 2 and not self.closing:
+            await self._await_route(request)
         return await self._submit(request, self._generate)
 
     def _generation_window(self, request, configured):

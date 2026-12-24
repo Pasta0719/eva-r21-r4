@@ -216,7 +216,8 @@ class ExpandedBrokerTest(unittest.TestCase):
                 "pc.open_file_readonly", "pc.launch_app",
                 "pc.clipboard_write", "pc.create_file", "pc.write_file",
                 "pc.delete_path", "pc.external_write", "pc.purchase",
-                "pc.read_file", "pc.list_dir", "pc.clipboard_read"})
+                "pc.read_file", "pc.list_dir", "pc.clipboard_read",
+                "pc.fetch_url", "pc.search_web"})
             broker.stop()
             self.assertEqual(broker.available_capabilities(), ())
 

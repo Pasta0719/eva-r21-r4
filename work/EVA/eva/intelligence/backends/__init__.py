@@ -13,7 +13,7 @@ import httpx
 from jsonschema import Draft202012Validator
 
 from ...kernel import digest, now, uid
-from ..prompt_budget import LocalUsage, Packet, compact, length_cause, pack, payload_estimate, TEMPLATE_GUARD
+from ..prompt_budget import LocalUsage, Packet, compact, length_cause, pack, payload_bytes, payload_estimate, TEMPLATE_GUARD
 
 LOCAL_NAMES = {"127.0.0.1", "::1", "localhost"}
 
@@ -497,10 +497,16 @@ class InferenceBackend:
         selected_floor=None
         if req.adaptive_budget and req.context_length:
             _, initial = self._render_payload(model,req,stream,structured_capable,thinking)
-            raw=payload_estimate(initial,bool(req.packet and req.packet.reserve_native_schema))
+            reserve=bool(req.packet and req.packet.reserve_native_schema)
+            # Calibration samples are tokens per wire byte; the cold
+            # plan is the script-aware token estimate.  Calibrated
+            # usage may only lower the plan, as in pack().
+            raw=payload_bytes(initial,reserve)
             profile=self._profile(model,req,structured_capable)
             factor=profile.factor(raw) if profile and not req.extra_prompt_guard and not force_conservative else None
-            estimated=min(raw, int(raw*factor+.999999)+TEMPLATE_GUARD) if factor is not None else raw
+            estimated=payload_estimate(initial,reserve)
+            if factor is not None:
+                estimated=min(estimated, int(raw*factor+.999999)+TEMPLATE_GUARD)
             headroom = req.context_length - estimated - req.extra_prompt_guard
             # Prefer retaining whole evidence units to reserving unneeded
             # completion space. Otherwise pack optional evidence as before.

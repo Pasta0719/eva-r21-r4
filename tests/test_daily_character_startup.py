@@ -1,6 +1,10 @@
 """Real Qt/Bridge/Daily startup; substitute only speech devices and model answers."""
 import time
 
+import pytest
+
+pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
+
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from eva import gui

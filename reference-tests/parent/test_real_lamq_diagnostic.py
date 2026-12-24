@@ -10,7 +10,7 @@ from eva.app import EVA
 from eva.cognition import session
 from eva.cognition.grounding import bind_session,CitationError
 from eva.intelligence.backends import InferenceRequest
-from eva.intelligence.prompt_budget import wire_estimate
+from eva.intelligence.prompt_budget import wire_bytes, wire_estimate
 from test_cognition_session import app_for,assessment,import_file
 from test_inquiry_phases import server
 from test_prompt_budget import attach,result,MODEL
@@ -30,16 +30,18 @@ def test_lamq_1939_7335_512_replay_then_calibration_falls_back_on_provider_overf
             count+=1
             if count<=3:
                 sample=samples[count-1]
-                assert wire_estimate(body["messages"])==sample["input_estimate"]
+                assert wire_bytes(body["messages"])==sample["input_estimate"]
                 assert sample["prompt_tokens"]+body["max_tokens"]<=8192
                 return result("正常",sample["prompt_tokens"],sample["completion_tokens"])
             if count==4:
                 return httpx.Response(400,json={"error":"maximum context length"})
-            assert body["max_tokens"]<=8192-7000-384
+            # Conservative retry plans by token estimate, not wire bytes:
+            # 7000 bytes of kanji is ~2333 planning tokens.
+            assert body["max_tokens"]<=8192-wire_estimate(body["messages"])-384
             return result("正常",2000,90)
         provider=attach(app,handler,maximum=6144)
         def request(sample):
-            size=sample["input_estimate"]-wire_estimate([{"role":"user","content":""}])
+            size=sample["input_estimate"]-wire_bytes([{"role":"user","content":""}])
             # Payload reconstruction from counters only. Include multimodal-width
             # Unicode but never copy the operator's prompt.
             text="記"*(size//3)+"a"*(size%3)
@@ -49,7 +51,7 @@ def test_lamq_1939_7335_512_replay_then_calibration_falls_back_on_provider_overf
             for sample in samples[:2]:
                 req=request(sample)
                 await app.router.generate(req)
-                assert req.diagnostics[0]["token_estimator"]=="utf8_bytes_with_template_guard"
+                assert req.diagnostics[0]["token_estimator"]=="script_aware_token_estimate_with_template_guard"
             req=request(samples[2])
             await app.router.generate(req)
             measured,=req.diagnostics

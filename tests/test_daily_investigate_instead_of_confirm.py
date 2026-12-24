@@ -106,7 +106,7 @@ def test_general_question_is_investigated_and_falls_back(tmp_path, monkeypatch):
                     "evidence": [{"source": 1, "quote": "富士山の標高は3776メートルです。"}]}, \
                 "local-fixture"
 
-        async def discover(frontend, terms, allowed):
+        async def discover(frontend, terms, allowed, **_kwargs):
             assert allowed()
             queries.append(terms)
             if "富士山" in terms:

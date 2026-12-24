@@ -285,16 +285,24 @@ class Bridge(QObject):
             self.ready.emit(self._snapshot(self.app))
             await self.stop_signal.wait()
         finally:
-            if self.peer_task:
-                self.peer_task.cancel()
-            await asyncio.gather(*([self.peer_task] if self.peer_task else []), return_exceptions=True)
-            if self.replica:
-                self.replica.close()
-            tasks = tuple(self.calls)
+            # Bounded, failure-isolated shutdown: a stuck peer/call must
+            # not keep the window (or the single-instance lock) alive
+            # forever, and app.close() (the save) always gets its turn.
+            tasks = [task for task in [self.peer_task, *self.calls]
+                     if task is not None and not task.done()]
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await self.app.close()
+            if tasks:
+                await asyncio.wait(tasks, timeout=10.)
+            if self.replica:
+                try:
+                    self.replica.close()
+                except Exception:
+                    pass
+            try:
+                await self.app.close()
+            except Exception as exc:
+                log.warning("EVA close failed: %s", exc)
 
     @staticmethod
     def _snapshot(app):
@@ -1448,8 +1456,22 @@ class Window(QMainWindow):
         self.chat_models.setText(f"対話モデル {model_count} 件利用可" if model_count else
             "推論モデルが見つかりません。Ollamaを起動するか、知能資源で llama.cpp または互換APIを接続してください。")
         if data.get("daily_status") and not model_count:
-            self.chat_models.setText("設定した推論モデルに接続できるまで待機中")
-            self.indicator.setText("● モデル未接続（待機中）")
+            waiting = [row for row in data.get("model_connection") or []
+                       if isinstance(row, dict)
+                       and row.get("status") != "online"]
+            detail = " / ".join(
+                str(row.get("url") or row.get("kind") or "")
+                + (f"（{row['error']}）" if row.get("error") else "")
+                + (f" 次の再接続まで約{row['retry_in_seconds']:.0f}秒"
+                   if isinstance(row.get("retry_in_seconds"), (int, float))
+                   else "")
+                for row in waiting[:2])
+            self.chat_models.setText(
+                "モデル未接続（自動で再接続を試行中）"
+                + (f": {detail}" if detail else "")
+                + "。モデルサーバーを起動すると自動で繋がり再開します。")
+            self.chat_models.setToolTip(detail)
+            self.indicator.setText("● モデル未接続（再接続試行中）")
             if getattr(self, "mascot_status", None) is not None:
                 self.mascot_status.setText("モデル接続待ち")
         for key, table in self.tables.items():
@@ -2139,6 +2161,17 @@ class Window(QMainWindow):
             self.hide()
             event.ignore()
             return
+        if getattr(self, "_close_waiting", False) and \
+                self.bridge.thread.is_alive():
+            # The owner closed again while saving: honour it instead of
+            # trapping them in a window that may be stuck shutting down.
+            # The store is WAL/checkpointed per write, so this risks at
+            # most the final backup, not the saved state itself.
+            self.statusBar().showMessage("保存を待たずに終了します")
+            self.tray.hide()
+            event.accept()
+            QApplication.instance().quit()
+            return
         self.really_closing = True
         if self.desktop_mascot is not None:
             self.desktop_mascot.close()
@@ -2147,7 +2180,9 @@ class Window(QMainWindow):
         if self.archive_inspector is not None:
             self.archive_inspector.close()
         if self.bridge.thread.is_alive():
-            self.statusBar().showMessage("EVAの状態を保存しています")
+            self._close_waiting = True
+            self.statusBar().showMessage(
+                "EVAの状態を保存しています（もう一度閉じると保存を待たず終了）")
             self.bridge.stop()
             event.ignore()
             return

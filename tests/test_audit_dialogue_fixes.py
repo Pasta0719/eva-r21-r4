@@ -10,7 +10,8 @@ import pytest
 
 from eva.cognition import dialogue_recall, dialogue_web as lookup
 from eva.cognition.respond import _rejection_reason
-from eva.cognition.spoken_final import final_text, final_text_reason, salvage_sentences
+from eva.cognition.spoken_final import (
+    failure_message, final_text, final_text_reason, salvage_sentences)
 from eva.perception import aivis, live_audio
 from eva.research import browser_web as web
 from eva.research.jma_dialogue import JST, Place, forecast_on
@@ -276,3 +277,60 @@ def test_aivis_text_is_chunked_not_cut():
     assert len(chunks) > 1
     assert "".join(chunks) == text
     assert all(len(chunk) <= 180 for chunk in chunks)
+
+
+# --- remaining fixes: failure reasons are recorded, not discarded ----------
+
+def test_discover_reports_excluded_host_reasons():
+    class FakeBrowser:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def read(self, markup, *, searching):
+            if searching:
+                return [f"https://host{i}.example.jp/page" for i in range(6)]
+            return ["題名", markup]
+
+    class FakeReader:
+        def __init__(self, permitted):
+            self.permitted = permitted
+            self.http = self
+
+        async def aclose(self):
+            pass
+
+        async def document(self, url):
+            if "host0" in url:
+                raise web.WebStopped("web_robots_pacing_over_budget")
+            if "host1" in url:
+                raise ValueError("web_redirect_not_followed")
+            return "本文です。" * 30
+
+    failures = []
+
+    async def run():
+        return await web.discover(
+            "https://search.example.jp/search", "query", lambda: True,
+            reader_factory=FakeReader, browser_factory=FakeBrowser,
+            on_failure=lambda host, code: failures.append((host, code)))
+
+    results = asyncio.run(run())
+    assert len(results) == 4
+    assert ("host0.example.jp", "web_robots_pacing_over_budget") in failures
+    assert ("host1.example.jp", "web_redirect_not_followed") in failures
+    message = lookup._fetch_failure_message(failures)
+    assert "待ち時間が長すぎて" in message
+    assert "別のサイトへ転送" in message
+    assert lookup._fetch_failure_message([]) == lookup.FAIL
+    assert "取得できませんでした" in lookup._fetch_failure_message(
+        [("x.example.jp", "some_unknown_code")])
+
+
+def test_final_apology_carries_reason_even_for_unknown_codes():
+    assert "考え方のメモ" in failure_message("draft_meta")
+    assert "検証を通りませんでした" in failure_message("totally_unknown")
+    assert _rejection_reason("totally_unknown") == "回答の検証を通りませんでした"
+    assert _rejection_reason("") == ""

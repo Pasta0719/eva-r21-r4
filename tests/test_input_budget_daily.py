@@ -55,18 +55,26 @@ def test_search_path_selector_resolves_to_unique_catalogued_basename():
     assert conditions["document"]["id"] == "doc1"
 
 
-def test_search_path_selector_refuses_ambiguous_or_unknown():
+def test_search_path_selector_ambiguous_or_unknown_binds_nothing():
+    # Path form and basename form are the same selector (see
+    # test_prepare_choice_funnel): an ambiguous or uncatalogued basename
+    # executes unbound -- the retrieval layer excludes ambiguous
+    # same-name snapshots and reports uncatalogued names as
+    # explicit_not_observed -- instead of a form-only refusal loop.
+    # It must never bind to one of the ambiguous snapshots.
     catalogue = {"N1": {"id": "d1", "sha256": "a" * 64, "file": "notes.md"},
                  "N2": {"id": "d2", "sha256": "b" * 64, "file": "notes.md"}}
-    for files in (["docs/notes.md"], ["docs/unknown.md"]):
+    for files, basename in ((["docs/notes.md"], "notes.md"),
+                            (["docs/unknown.md"], "unknown.md")):
         plan = {"search_plan": {"terms": ["alpha"], "scope": "documents",
                                 "files": files}}
-        try:
-            session_search.plan_for(plan, catalogue)
-        except session_search.SearchPlanError as error:
-            assert error.details["cause"] == "filename_must_be_basename"
-        else:
-            raise AssertionError(files)
+        conditions = session_search.plan_for(plan, catalogue)
+        assert conditions["files"] == [basename]
+        assert conditions.get("document") is None
+        basename_plan = {"search_plan": {"terms": ["alpha"],
+                                         "scope": "documents",
+                                         "files": [basename]}}
+        assert conditions == session_search.plan_for(basename_plan, catalogue)
 
 
 def test_brief_preserves_search_error_when_truncating():

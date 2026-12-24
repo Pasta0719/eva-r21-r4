@@ -91,7 +91,20 @@ def test_daily_replans_only_after_observed_term_partition(tmp_path,case):
             else:
                 assert seen==["original"] and len(recs)==1
                 assert not recs[0]["search"].get("public_term_partition")
-                assert recs[0]["status"]==("records_retrieved_unassessed" if case=="joint" else "no_local_match")
+                if case=="joint":
+                    assert recs[0]["status"]=="records_retrieved_unassessed"
+                else:
+                    # Zero: only one named source matches a term subset,
+                    # so there is no partition to replan from.  Current
+                    # partial-match semantics return that excerpt as
+                    # navigation (match_level=partial, missing terms
+                    # named), not as an AND match and not as no match.
+                    assert recs[0]["status"]=="records_retrieved_unassessed"
+                    assert recs[0]["search"]["match_level"]=="partial"
+                    # Indexes refer to conditions.terms (sorted):
+                    # grid balance + network scheduling matched.
+                    assert recs[0]["search"]["matched_term_indexes"]==[1,3]
+                    assert recs[0]["search"]["missing_term_indexes"]==[0,2]
         finally:
             await app.close()
     asyncio.run(run())
