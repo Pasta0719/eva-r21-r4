@@ -63,6 +63,45 @@ class FakeReader:
         return result
 
 
+def test_feed_urls_request_shape_words_are_not_a_topic():
+    # Terms built from 「お昼のニュースについてまとめて」 must read
+    # the top feeds, not keyword-search the request-shape fragments.
+    for terms in ("お昼 ニュース 見出し 2026年12月24日",
+                  "ついてま めて ニュース 見出し 2026年12月24日",
+                  "夕方 まとめて ニュース 2026年12月24日"):
+        assert news_feed.feed_urls(terms) == [
+            news_feed.NHK_TOP, news_feed.YAHOO_TOP,
+            news_feed.GOOGLE_TOP], terms
+    topical = news_feed.feed_urls("野球 ニュース 見出し 2026年12月24日")
+    assert all("search" in url for url in topical)
+
+
+def test_keyword_feed_refusal_falls_back_to_top_feeds():
+    # A topical request whose keyword index refuses automated
+    # fetching must not end the headline route: the top feeds are
+    # read next (the caller filters them by relevance), and the
+    # same publisher is not asked twice after a refusal.
+    async def run():
+        failures = []
+        keyword = news_feed.feed_urls("野球 ニュース 見出し")
+        feeds = {url: ValueError("web_robots_disallowed")
+                 for url in keyword}
+        feeds.update({news_feed.NHK_TOP: RSS,
+                      news_feed.YAHOO_TOP: RSS,
+                      news_feed.GOOGLE_TOP: RSS})
+        reader = FakeReader(None, feeds)
+        pages, items = await news_feed.headlines(
+            "野球 ニュース 見出し", lambda: True,
+            reader_factory=lambda permitted: reader,
+            on_failure=lambda host, code: failures.append((host, code)))
+        assert len(items) == 2 and len(pages) == 2
+        assert reader.seen.count(keyword[0]) == 1
+        assert keyword[1] not in reader.seen
+        assert ("news.google.com", "web_robots_disallowed") in failures
+
+    asyncio.run(run())
+
+
 def test_headlines_fall_back_to_second_feed_and_report_failures():
     async def run():
         failures = []
