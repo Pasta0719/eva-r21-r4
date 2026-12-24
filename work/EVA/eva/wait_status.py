@@ -76,7 +76,11 @@ def snapshot_wait_message(waited, tick_age, activity):
         return (f"状態の集計に時間がかかっています（{int(waited)}秒）。"
                 f"EVA自体は動いています（{activity}）。"
                 "画面は前回の状態を表示しています。", False)
-    stale = int(tick_age) if tick_age is not None else int(waited)
+    # The refresh wait and the heartbeat age measure the same stall
+    # from different starts; showing the smaller one rewound the
+    # display (100s refresh wait, 2.1s tick age -> "2秒") and
+    # dropped the restart advice.  Show the larger elapsed time.
+    stale = int(max(waited, tick_age)) if tick_age is not None else int(waited)
     if activity in _INFERENCE_ACTIVITIES \
             and stale < INFERENCE_WAIT_LIMIT_SECONDS:
         return (f"{activity}中です（{stale}秒経過）。"
