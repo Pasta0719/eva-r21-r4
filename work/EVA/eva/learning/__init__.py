@@ -103,13 +103,45 @@ def affine(feature, predictions, targets):
     return node("add", "num", expression, constant(offset)) if offset else expression
 
 
+def _round_robin_by_used(entries):
+    """Interleave entries so each dependency set takes turns.
+
+    Generation order groups every chain through the first inherited
+    skill before the second skill appears at all, so a bounded agenda
+    or a bounded attempt budget only ever reached the earliest skills
+    however many had accumulated.  Bucketing by the exact set of
+    skills used and taking one entry per bucket in turn gives every
+    skill (and the no-skill bridges) a parent slot and a yield slot
+    before any one of them gets a second.
+    """
+    buckets = {}
+    for entry in entries:
+        buckets.setdefault(entry[1], []).append(entry)
+    ordered = []
+    queues = list(buckets.values())
+    while queues:
+        remaining = []
+        for queue in queues:
+            ordered.append(queue.pop(0))
+            if queue:
+                remaining.append(queue)
+        queues = remaining
+    return ordered
+
+
 def composed_features(arg, output, skills):
     """Search bounded chains with inherited behavior and typed primitive adapters."""
     unary = [(op, params[0], kind) for op, (params, kind) in SIGNATURES.items() if len(params) == 1]
     agenda = [(arg, frozenset(), 0)]
     visited = {digest(arg)}
+    # The agenda bound grows with the catalogue: a fixed 40 parents
+    # meant chains through any skill past the first few were never
+    # generated once skills accumulated (measured: with 30 same-type
+    # skills, depth-3 chains only passed through the first two).
+    agenda_limit = max(40, min(240, 40 + 4 * len(skills)))
     for depth in range(1, 4):
         layer = []
+        yields = []
         for expr, used, _ in agenda:
             edges = [(node("call", known["output_type"], expr, skill=key), used | {key})
                      for key, known in skills.items() if key not in used and known["input_type"] == expr["type"]]
@@ -120,10 +152,31 @@ def composed_features(arg, output, skills):
                     continue
                 visited.add(key)
                 if depth >= 2 and dependencies and candidate["type"] == output:
-                    yield candidate
+                    yields.append((candidate, dependencies, depth))
                 layer.append((candidate, dependencies, depth))
-        # Preserve paths with independently learned stages, then admit primitive bridges.
-        agenda = sorted(layer, key=lambda entry: -len(entry[1]))[:40]
+        # Yield and carry forward interleaved by dependency set, so
+        # every inherited skill's chains are reached within a bounded
+        # attempt budget instead of only the earliest skills' chains.
+        # Single-skill and multi-skill chains alternate: bucketing by
+        # exact dependency set alone let the hundreds of two-skill
+        # buckets consume the whole agenda before most single-skill
+        # parents (op over one inherited skill) were carried forward.
+        def alternating(entries):
+            single = _round_robin_by_used(
+                [entry for entry in entries if len(entry[1]) <= 1])
+            multi = _round_robin_by_used(
+                [entry for entry in entries if len(entry[1]) >= 2])
+            ordered = []
+            for index in range(max(len(single), len(multi))):
+                if index < len(single):
+                    ordered.append(single[index])
+                if index < len(multi):
+                    ordered.append(multi[index])
+            return ordered
+
+        for candidate, _dependencies, _depth in alternating(yields):
+            yield candidate
+        agenda = alternating(layer)[:agenda_limit]
 
 
 def _legacy_features(task):
@@ -298,10 +351,15 @@ def _finalists(ranking):
     provenance, without semantic simplification or replacing a score.
 
     The best composed candidate (an inherited skill combined with
-    something else) and the best candidate without any inherited skill
+    something else), the best direct reuse (a bare call of an
+    inherited skill), the best candidate without any inherited skill,
+    and then the best candidate using each further inherited skill
     each keep a frontier slot when they were evaluated, so neither
     cumulative reuse nor its comparison arm can be crowded out of the
     independent evaluation by near-duplicates of the other kind.
+    Reserving only the single best composed candidate dropped direct
+    reuse scoring above it, and dropped every other skill's best
+    candidate, before independent evaluation ever saw them.
     """
     distinct, seen = [], set()
     for quality,cost,candidate,*origin in ranking:
@@ -315,19 +373,36 @@ def _finalists(ranking):
                          "recipe":origin[0] if origin else None})
     accepted = distinct[:6]
     reserved = []
-    for predicate in (_is_composed,
-                      lambda ast: not _ast_skill_ids(ast)):
-        best = next((row for row in distinct
-                     if predicate(row["program"]["ast"])), None)
-        if best is None:
-            continue
+
+    def reserve(best):
+        if best is None or best in reserved:
+            return
         reserved.append(best)
         if best in accepted:
-            continue
+            return
         for index in range(len(accepted) - 1, 0, -1):
             if accepted[index] not in reserved:
                 accepted[index] = best
-                break
+                return
+
+    for predicate in (_is_composed,
+                      lambda ast: ast.get("op") == "call"
+                      and bool(_ast_skill_ids(ast)),
+                      lambda ast: not _ast_skill_ids(ast)):
+        reserve(next((row for row in distinct
+                      if predicate(row["program"]["ast"])), None))
+    # One slot per further inherited skill, best-ranked first, while
+    # unreserved frontier slots remain.
+    covered = set()
+    for row in reserved:
+        covered |= _ast_skill_ids(row["program"]["ast"])
+    for row in distinct:
+        if len(reserved) >= len(accepted):
+            break
+        skills_used = _ast_skill_ids(row["program"]["ast"])
+        if skills_used and not skills_used <= covered:
+            reserve(row)
+            covered |= skills_used
     accepted.sort(key=distinct.index)
     return accepted
 
@@ -559,18 +634,21 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
                 break
             if perfect_since is None:
                 perfect_since = attempts
-            # A few composed candidates, not just the first: the
-            # composed family's first yield is often a junk wrapper,
-            # and stopping there would record reuse as worse even
-            # when the next composed candidate fits perfectly.  Only
-            # wait when the perfect candidate does not itself reuse
-            # a skill; if reuse already produced the fit, extra
-            # comparison attempts would only inflate the recorded
-            # acquisition cost that matched attribution grades.
-            waiting = (composed_possible and composed_evaluated < 4
+            # Enough composed candidates to cover the outer-operation
+            # shapes, not just the first few: the composed family's
+            # early yields are often junk wrappers in signature order,
+            # and stopping at four recorded reuse as worse even when
+            # the sixth composed candidate (the matching outer op over
+            # the inherited skill) fit perfectly.  Only wait while the
+            # perfect candidate does not itself reuse a skill; if
+            # reuse already produced the fit, extra comparison
+            # attempts would only inflate the recorded acquisition
+            # cost that matched attribution grades.  The overall
+            # attempt budget still caps the wait.
+            waiting = (composed_possible and composed_evaluated < 12
                        and composed_best < .999999
                        and without_best >= .999999)
-            if not waiting or attempts - perfect_since >= 12:
+            if not waiting or attempts - perfect_since >= 48:
                 break
     # Equal training quality: a candidate that reuses an existing
     # capability is evaluated before one that does not, so cumulative

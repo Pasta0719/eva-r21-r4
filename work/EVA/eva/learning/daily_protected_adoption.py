@@ -136,6 +136,11 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
             method = record_method(store, task, method_id, verdict["decision"] == "passed", attempts,
                 {"evaluation_scope": "protected_signed_verdict", "receipt_sha256": result["receipt_sha256"],
                  "outcome_kind": "protected_verdict", "quality_measured": True,
+                 # No-degradation evidence for method adoption: the
+                 # signed verdict's own regression result, on the
+                 # trial record instead of only in the result row.
+                 "prior_capabilities_preserved":
+                     verdict["prior_capabilities_preserved"],
                  "reuse_comparison": result.get("reuse_comparison"),
                  "used_skills": dependencies(nomination.program["ast"])}, admit_recipe=False)
         if verdict["decision"] == "passed":

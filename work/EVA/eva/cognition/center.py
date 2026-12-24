@@ -205,9 +205,14 @@ async def run(app,row):
                     "sources":[{"id":key,**{k:r[k] for k in ("file","line","end_line","text")}} for key,r in sources.items()],
                     "experiences":briefs,"local_matches":row["experience_refs"],
                     "related_goals":related_goals,
+                    # Rank by relevance to the focus instead of taking
+                    # the oldest four: a fixed prefix hid every skill
+                    # adopted after the fourth from this packet.
                     "capabilities":[{"id":s["id"],"input":s.get("input_type"),"output":s.get("output_type"),
                                      "description":str(s.get("description") or "")[:80]}
-                                    for s in app.evolution.skill_catalog()[:4]],
+                                    for s in sorted(app.evolution.skill_catalog(),
+                                                    key=lambda s: -related(
+                                                        focus, str(s.get("description") or "")))[:4]],
                     "previous_findings":[{k:v for k,v in r.items() if k in {"finding","question","scope"}}
                                          for r in row["findings"][-2:]],
                     "previous_receipt":{"reason":previous.get("result"),"search_hits":len(row["refs"])-len(seed["refs"])}}

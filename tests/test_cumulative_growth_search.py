@@ -159,3 +159,82 @@ def test_below_bar_composed_candidate_is_not_adopted(tmp_path):
         store.close()
 
     asyncio.run(run())
+
+
+def test_frontier_reserves_direct_reuse_and_each_skill():
+    # Six perfect primitives used to crowd out a direct reuse scoring
+    # 0.9 and the second skill's best composed candidate: only the
+    # single best composed candidate was reserved.
+    def row(score, ast):
+        return (score, 1.0, {"input_type": "texts", "output_type": "texts",
+                             "ast": ast}, ast)
+
+    inp = node("input", "texts")
+    ranking = [row(1.0, node(op, "texts", inp))
+               for op in ("sort_texts", "reverse_texts", "general_claims",
+                          "general_summarize", "general_infer",
+                          "general_contradict")]
+    ranking.append(row(0.9, node("call", "texts", inp, skill="s1")))
+    ranking.append(row(0.5, node("sort_texts", "texts",
+                                 node("call", "texts", inp, skill="s2"))))
+    ranking.append(row(0.4, node("sort_texts", "texts",
+                                 node("call", "texts", inp, skill="s1"))))
+    finalists = _finalists(ranking)
+    assert len(finalists) == 6
+    assert finalists[0]["train_score"] == 1.0
+    used = {skill for row_ in finalists
+            for skill in dependencies(row_["program"]["ast"])}
+    assert used == {"s1", "s2"}
+    assert any(row_["program"]["ast"]["op"] == "call"
+               for row_ in finalists)
+
+
+def test_perfect_without_skill_waits_for_matching_composed():
+    # The matching composed candidate is the sixth composed yield
+    # (general_summarize over the inherited reverse skill); stopping
+    # after four composed candidates recorded reuse as worse.
+    skills = {"skill-reverse": _skill("reverse_texts")}
+    finalists, _attempts = synthesize(_summarize_task(), skills, "compose")
+    comparison = reuse_comparison(finalists)
+    assert comparison["composed_best_train_score"] >= 0.999999
+    assert comparison["without_skill_best_train_score"] >= 0.999999
+    assert comparison["verdict"] == "tie"
+
+
+def test_composed_chains_reach_every_skill():
+    # With 30 same-type skills, depth-3 chains used to pass only
+    # through the first two skills, and the yield order grouped all
+    # of the first skill's chains before the second skill appeared.
+    from eva.learning import _ast_depth, composed_features
+
+    inp = node("input", "texts")
+    skills = {f"s{i}": _skill("sort_texts") for i in range(30)}
+    first = []
+    for ast in composed_features(inp, "texts", skills):
+        first.append(ast)
+        if len(first) >= 60:
+            break
+    early = {skill for ast in first
+             for skill in dependencies(ast)}
+    assert len(early) >= 20, early
+    deep_inner = set()
+    for ast in composed_features(inp, "texts", skills):
+        if _ast_depth(ast) == 4:
+            inner = ast["args"][0]["args"][0]
+            if inner.get("skill"):
+                deep_inner.add(inner["skill"])
+    assert len(deep_inner) >= 20, deep_inner
+
+
+def test_skill_catalog_keeps_older_skills():
+    # The catalogue EVA is shown kept only the latest ten skills.
+    class FakeStore:
+        def get(self, _table, key):
+            return {"task": f"task:{key}", "description": f"desc {key}",
+                    "input_type": "texts", "output_type": "texts"}
+
+    evolution = Evolution.__new__(Evolution)
+    evolution.store = FakeStore()
+    evolution.inherited = lambda: {f"s{i}": {} for i in range(15)}
+    catalog = evolution.skill_catalog()
+    assert [row["id"] for row in catalog] == [f"s{i}" for i in range(15)]

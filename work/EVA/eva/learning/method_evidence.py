@@ -44,6 +44,18 @@ BUILTIN_METHODS = {
 }
 STAGES = ("reuse", "compose", "novelty")
 KIND = "proposed_learning_method"
+# Evidence must not silently fall off the end of a newest-first read:
+# with more shape x method rows than the old 200-row cap, a candidate's
+# recorded trials vanished from selection and adoption alike. Read the
+# whole table; it is one row per shape x method, each holding at most
+# the last 30 results, so this stays proportional to real evidence.
+EVIDENCE_ROW_LIMIT = 1000000
+# A candidate that already had its initial trials but did not reach
+# adoption quality is not frozen out forever: it earns a recovery
+# trial slot on every Nth selection (when no candidate still needs
+# its initial evidence), so its evidence can change. Bounded, so a
+# poor method cannot take over selection.
+RECOVERY_SLOT_EVERY = 8
 # Resource guard for one search, not a limit on what may be declared:
 # a larger requested budget is recorded and run at this ceiling.
 MAX_BUDGET = 400
@@ -461,7 +473,7 @@ def register_proposed_method(store, text, features=None):
 def proposed_methods(store):
     out = {}
     try:
-        rows = store.rows("operational", 500, kind=KIND)
+        rows = store.rows("operational", EVIDENCE_ROW_LIMIT, kind=KIND)
     except Exception:
         return out
     for _, row in rows:
@@ -526,22 +538,36 @@ def _wilson_lower(successes, trials, z=1.0):
     return max(0.0, (centre - spread) / denom)
 
 
+def _empty_evidence():
+    return {
+        "successes": 0.0, "trials": 0.0, "attempts": 0.0, "quality": 0.0,
+        "quality_trials": 0.0, "raw_trials": 0, "reuse_successes": 0,
+        "reuse_skill_ids": set(), "shapes": set(), "same_shape_trials": 0,
+        # Trials whose candidate was made but whose independent verdict
+        # has not returned yet. They are real trials of the method and
+        # must count for allocation, or the same candidate keeps being
+        # handed slots while its verdicts are outstanding and its
+        # evidence looks like zero. They never count for adoption.
+        "pending_trials": 0, "pending_shapes": set(),
+        # No-degradation evidence: successes where the regression gate
+        # confirmed prior capabilities were preserved, and successes
+        # recorded despite a degradation failure.
+        "preserved_successes": 0, "degraded_successes": 0,
+        "degradation_failures": 0}
+
+
 def method_evidence(store, features):
     """Per-method evidence: same-shape outcomes full weight, other shapes half."""
     evidence = {}
     try:
-        rows = store.rows("improvement_methods", 200)
+        rows = store.rows("improvement_methods", EVIDENCE_ROW_LIMIT)
     except Exception:
         rows = []
     for _, row in rows:
         if not isinstance(row, dict) or not row.get("strategy"):
             continue
         weight = 1.0 if row.get("features") == features else 0.5
-        entry = evidence.setdefault(row["strategy"], {
-            "successes": 0.0, "trials": 0.0, "attempts": 0.0, "quality": 0.0,
-            "quality_trials": 0.0, "raw_trials": 0, "reuse_successes": 0,
-            "reuse_skill_ids": set(),
-            "shapes": set(), "same_shape_trials": 0})
+        entry = evidence.setdefault(row["strategy"], _empty_evidence())
         counted = False
         for result in row.get("evaluation_results", []):
             if result.get("outcome_kind") == "already_covered":
@@ -573,8 +599,40 @@ def method_evidence(store, features):
                     else float(bool(result.get("success"))))
             if weight == 1.0:
                 entry["same_shape_trials"] += 1
+            preserved = result.get("prior_capabilities_preserved")
+            if preserved is True and result.get("success"):
+                entry["preserved_successes"] += 1
+            elif preserved is False:
+                entry["degradation_failures"] += 1
+                if result.get("success"):
+                    entry["degraded_successes"] += 1
         if counted:
             entry["shapes"].add(row.get("features"))
+    # Pending independent verdicts: the daily path records the trial
+    # only when the signed verdict returns, so a candidate that was
+    # made and is awaiting judgement left no trace in the evidence
+    # above. The nomination row itself is that trace; count it here
+    # for allocation until its status moves off pending_evaluation,
+    # at which point the verdict record replaces it (no double count).
+    try:
+        pending_rows = store.rows(
+            "operational", EVIDENCE_ROW_LIMIT,
+            kind="daily-protected-nomination")
+    except Exception:
+        pending_rows = []
+    for _, row in pending_rows:
+        if not isinstance(row, dict) or row.get("status") != "pending_evaluation":
+            continue
+        measured = row.get("ordinary_training") or {}
+        method_id = measured.get("method") or measured.get("strategy")
+        nomination = row.get("nomination") or {}
+        if not method_id:
+            continue
+        entry = evidence.setdefault(method_id, _empty_evidence())
+        entry["pending_trials"] += 1
+        if nomination.get("input_type") and nomination.get("output_type"):
+            entry["pending_shapes"].add(
+                f"{nomination['input_type']}>{nomination['output_type']}")
     return evidence
 
 
@@ -648,10 +706,17 @@ def select_method(store, task, has_skills, stagnant=False):
     outscores the UCB term of an untried candidate, so score alone
     never gives a proposed method its first trials. Trial slots are
     therefore allocated deterministically: a candidate with fewer
-    than 3 recorded trials, or with fewer than 2 shapes when this
-    task's shape is new to it, takes the slot (least trials first,
-    then fewest shapes, then score, then id). Adoption conditions
-    are unchanged; this only decides who gets measured.
+    than 3 recorded trials (pending verdicts included), or with
+    fewer than 2 shapes when this task's shape is new to it, takes
+    the slot. Candidates closest to completing their initial
+    evidence go first, so a stream of newly written candidates
+    cannot keep pushing a partly measured one back forever; fresh
+    candidates follow once no partial evidence is outstanding.
+    A candidate that completed its initial trials without reaching
+    adoption quality earns a bounded recovery slot every
+    RECOVERY_SLOT_EVERY selections instead of being frozen out.
+    Adoption conditions are unchanged; this only decides who gets
+    measured.
     """
     methods = {name: {**spec, "status": "builtin"}
                for name, spec in BUILTIN_METHODS.items()}
@@ -668,16 +733,15 @@ def select_method(store, task, has_skills, stagnant=False):
             other = evidence.pop(alias, None)
             if not other:
                 continue
-            entry = evidence.setdefault(name, {
-                "successes": 0.0, "trials": 0.0, "attempts": 0.0,
-                "quality": 0.0, "quality_trials": 0.0, "raw_trials": 0,
-                "reuse_successes": 0, "reuse_skill_ids": set(),
-                "shapes": set(), "same_shape_trials": 0})
+            entry = evidence.setdefault(name, _empty_evidence())
             for field in ("successes", "trials", "attempts", "quality",
                           "quality_trials", "raw_trials",
-                          "reuse_successes", "same_shape_trials"):
-                entry[field] += other[field]
+                          "reuse_successes", "same_shape_trials",
+                          "pending_trials", "preserved_successes",
+                          "degraded_successes", "degradation_failures"):
+                entry[field] += other.get(field, 0)
             entry["shapes"] |= other["shapes"]
+            entry["pending_shapes"] |= other.get("pending_shapes", set())
             entry["reuse_skill_ids"] |= other["reuse_skill_ids"]
     total_trials = sum(entry["trials"] for entry in evidence.values())
     receipt = {"kind": "method_selection_evidence", "task": task.key,
@@ -704,6 +768,13 @@ def select_method(store, task, has_skills, stagnant=False):
                        if quality_trials else 0,
             "quality_trials": round(quality_trials, 2),
             "same_shape_trials": entry["same_shape_trials"] if entry else 0,
+            "pending_trials": entry.get("pending_trials", 0) if entry else 0,
+            "pending_shapes": len(entry.get("pending_shapes", ()))
+                              if entry else 0,
+            "preserved_successes": entry.get("preserved_successes", 0)
+                                   if entry else 0,
+            "degraded_successes": entry.get("degraded_successes", 0)
+                                  if entry else 0,
             "stages": effective["stages"],
             "declared_stages": effective["declared_stages"],
             "skipped_stages": effective["skipped_stages"],
@@ -720,6 +791,7 @@ def select_method(store, task, has_skills, stagnant=False):
                 receipt["methods"][name]["score"] = round(
                     receipt["methods"][name]["score"] + 0.15, 4)
     exploration = []
+    recovery = []
     for name, spec in methods.items():
         if not name.startswith("method:"):
             continue
@@ -727,17 +799,54 @@ def select_method(store, task, has_skills, stagnant=False):
             continue
         entry = evidence.get(name)
         raw_trials = entry["raw_trials"] if entry else 0
-        shapes = entry["shapes"] if entry else set()
-        if raw_trials < 3 or (len(shapes) < 2
-                              and task.features not in shapes):
+        pending = entry.get("pending_trials", 0) if entry else 0
+        shapes = set(entry["shapes"]) if entry else set()
+        if entry:
+            shapes |= entry.get("pending_shapes", set())
+        # Pending verdicts are trials already spent: they count
+        # toward the initial-evidence quota so allocation does not
+        # keep handing the same candidate slots while judgement is
+        # outstanding.
+        if raw_trials + pending < 3 or (len(shapes) < 2
+                                        and task.features not in shapes):
             exploration.append(name)
+        elif raw_trials >= 3 and len(entry["shapes"]) >= 2:
+            # Initial evidence complete but adoption not reached:
+            # eligible for the bounded recovery slot below.
+            recovery.append(name)
     receipt["exploration_candidates"] = sorted(exploration)
+    receipt["recovery_candidates"] = sorted(recovery)
+    # Selection counter drives the recovery slot; it is recorded in
+    # the receipt so the allocation stays auditable.
+    try:
+        counter_row = store.get("operational", "method-selection-counter", {})
+        selection_count = int(counter_row.get("count", 0)) + 1
+        store.put("operational", "method-selection-counter",
+                  {"kind": "method_selection_counter",
+                   "count": selection_count})
+    except Exception:
+        selection_count = 0
+    receipt["selection_count"] = selection_count
     if exploration:
+        # Finish partly measured candidates before starting fresh
+        # ones: most trials first, then most shapes. A fresh
+        # candidate (0 trials) still gets its slot as soon as no
+        # partial evidence is outstanding, and new candidates
+        # arriving cannot starve an older partial one.
         chosen = min(exploration, key=lambda name: (
-            receipt["methods"][name]["raw_trials"],
-            receipt["methods"][name]["shapes"],
+            -(receipt["methods"][name]["raw_trials"]
+              + receipt["methods"][name]["pending_trials"]),
+            -len((evidence.get(name) or {}).get("shapes", set())
+                 | (evidence.get(name) or {}).get("pending_shapes", set())),
             -receipt["methods"][name]["score"], name))
         receipt["reason"] = "exploration_trial_slot"
+    elif recovery and selection_count % RECOVERY_SLOT_EVERY == 0:
+        # Closest to adoption quality first, so recovery evidence is
+        # spent where it can actually change the outcome.
+        chosen = min(recovery, key=lambda name: (
+            -receipt["methods"][name]["quality"],
+            receipt["methods"][name]["raw_trials"], name))
+        receipt["reason"] = "exploration_recovery_slot"
     else:
         receipt["reason"] = ("stagnation_exploration_bonus" if stagnant
                              else "highest_evidence_score")
@@ -764,9 +873,16 @@ def select_method(store, task, has_skills, stagnant=False):
 def refresh_method_status(store, method_id):
     """Adopt a proposed method only on cross-shape recorded evidence.
 
-    Adoption needs at least 3 trials across at least 2 shapes and a Wilson
-    lower bound above 0.3. Until then it stays a candidate that selection
-    may still try through the exploration bonus.
+    Adoption needs at least 3 trials across at least 2 shapes, a Wilson
+    lower bound above 0.3, measured quality at least 0.8, and recorded
+    no-degradation evidence: at least one success where the regression
+    gate confirmed prior capabilities were preserved, and no success
+    recorded despite a degradation failure. Evidence recorded under a
+    bundled duplicate's old id (alias) belongs to the same executable
+    plan and counts here exactly as it does in selection; otherwise
+    selection would treat the candidate as measured while adoption
+    never saw the trials. Pending verdicts never count. Until then it
+    stays a candidate that selection may still try.
     """
     if method_id in BUILTIN_METHODS:
         return "builtin"
@@ -774,10 +890,19 @@ def refresh_method_status(store, method_id):
     row = store.get("operational", key, {})
     if not row:
         return None
+    # Resolve the alias group: representative plus bundled duplicates,
+    # whichever of them was asked about.
+    group = {method_id}
+    for representative, spec in proposed_methods(store).items():
+        aliases = set(spec.get("aliases") or [])
+        if method_id == representative or method_id in aliases:
+            group = {representative} | aliases
+            break
     trials = successes = quality = quality_trials = 0.0
+    preserved_successes = degraded_successes = degradation_failures = 0
     shapes = set()
-    for _, method in store.rows("improvement_methods", 200):
-        if method.get("strategy") != method_id:
+    for _, method in store.rows("improvement_methods", EVIDENCE_ROW_LIMIT):
+        if method.get("strategy") not in group:
             continue
         for result in method.get("evaluation_results", []):
             if result.get("outcome_kind") == "already_covered":
@@ -792,26 +917,46 @@ def refresh_method_status(store, method_id):
                 quality_trials += 1
                 quality += (float(score) if isinstance(score, (int, float))
                             else float(bool(result.get("success"))))
+            preserved = result.get("prior_capabilities_preserved")
+            if preserved is True and result.get("success"):
+                preserved_successes += 1
+            elif preserved is False:
+                degradation_failures += 1
+                if result.get("success"):
+                    degraded_successes += 1
             shapes.add(method.get("features"))
     # Adoption requires verified quality: accurate on unseen cases,
-    # usable on another shape, not merely fast or once lucky. Existing
-    # capabilities are re-checked by the regression gate at adoption of
-    # each capability, so a method that degrades them cannot pass there.
+    # usable on another shape, not merely fast or once lucky, and a
+    # recorded regression-gate confirmation that existing capabilities
+    # were preserved. A comment claiming the gate runs elsewhere is
+    # not evidence; the confirmation must be on the trial record.
     adopted = (trials >= 3 and len(shapes) >= 2
                and _wilson_lower(successes, trials) > 0.3
-               and quality_trials > 0 and quality / quality_trials >= 0.8)
+               and quality_trials > 0 and quality / quality_trials >= 0.8
+               and preserved_successes >= 1 and degraded_successes == 0)
     status = "adopted" if adopted else "candidate"
-    if row.get("status") != status:
-        store.put("operational", key, {**row, "status": status,
-                                       "evidence_trials": trials,
-                                       "evidence_shapes": len(shapes),
-                                       "evidence_successes": successes,
-                                       "evidence_quality":
-                                           round(quality / quality_trials, 4)
-                                           if quality_trials else 0,
-                                       "evidence_wilson_lower": round(
-                                           _wilson_lower(successes, trials),
-                                           4)})
+    evidence_fields = {
+        "status": status,
+        "evidence_trials": trials,
+        "evidence_shapes": len(shapes),
+        "evidence_successes": successes,
+        "evidence_quality": round(quality / quality_trials, 4)
+                            if quality_trials else 0,
+        "evidence_wilson_lower": round(_wilson_lower(successes, trials), 4),
+        "evidence_preserved_successes": preserved_successes,
+        "evidence_degraded_successes": degraded_successes,
+        "evidence_degradation_failures": degradation_failures,
+    }
+    # Keep every row of the alias group in the same state, so the
+    # representative selection sees is never behind the alias whose
+    # trials earned (or lost) adoption.
+    for member in sorted(group):
+        member_key = KIND + ":" + member
+        member_row = store.get("operational", member_key, {})
+        if member_row and any(member_row.get(field) != value
+                              for field, value in evidence_fields.items()):
+            store.put("operational", member_key,
+                      {**member_row, **evidence_fields})
     return status
 
 

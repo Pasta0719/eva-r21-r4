@@ -63,8 +63,10 @@ def test_proposed_method_can_win_and_be_adopted_across_shapes(tmp_path):
     task = _task()
     other = _task("t2", "text", "num")
     for _ in range(4):
-        record_method(store, task, method_id, True, 8, {})
-        record_method(store, other, method_id, True, 8, {})
+        record_method(store, task, method_id, True, 8,
+                      {"prior_capabilities_preserved": True})
+        record_method(store, other, method_id, True, 8,
+                      {"prior_capabilities_preserved": True})
         record_method(store, task, "compose", False, 40, {})
     assert refresh_method_status(store, method_id) == "adopted"
     chosen, spec, receipt = select_method(store, task, True)
@@ -205,3 +207,122 @@ def test_declared_steps_become_phases_in_order():
         "最後に失敗例を集めて共通点を抜く")
     assert reordered["plan_fingerprint"] != spec["plan_fingerprint"]
     assert reordered["id"] != spec["id"]
+
+
+def _good(store, task, method_id):
+    record_method(store, task, method_id, True, 8,
+                  {"holdout_score": 1.0,
+                   "prior_capabilities_preserved": True})
+
+
+def test_alias_evidence_counts_for_adoption(tmp_path):
+    store = _store(tmp_path)
+    method_id = register_proposed_method(
+        store, "境界の振る舞いを眺めてから不変量でふるいにかける", "nums>num")
+    row = store.get("operational", "proposed_learning_method:" + method_id)
+    # Same executable plan registered under an old id.
+    store.put("operational", "proposed_learning_method:method:alias1",
+              {**row, "id": "method:alias1"})
+    for target in (_task(), _task("t2", "text", "num"), _task()):
+        _good(store, target, "method:alias1")
+    # Adoption sees the alias trials whichever id is asked about, and
+    # both rows end in the same state.
+    assert refresh_method_status(store, method_id) == "adopted"
+    assert store.get(
+        "operational", "proposed_learning_method:" + method_id)["status"] == "adopted"
+    assert store.get(
+        "operational", "proposed_learning_method:method:alias1")["status"] == "adopted"
+
+
+def test_evidence_beyond_200_rows_still_counts(tmp_path):
+    store = _store(tmp_path)
+    method_id = register_proposed_method(
+        store, "周期性に注目して位相のずれから当たりを付ける", "nums>num")
+    for target in (_task(), _task("t2", "text", "num"), _task()):
+        _good(store, target, method_id)
+    for index in range(205):
+        store.put("improvement_methods", f"filler{index}", {
+            "features": "x>y", "strategy": f"filler{index}",
+            "evaluation_results": [{"success": True, "attempts": 1,
+                                    "holdout_score": 1.0}]})
+    from eva.learning.method_evidence import method_evidence
+    assert method_evidence(store, "nums>num")[method_id]["raw_trials"] == 3
+    assert refresh_method_status(store, method_id) == "adopted"
+
+
+def test_poor_candidate_earns_bounded_recovery_slot(tmp_path):
+    store = _store(tmp_path)
+    poor = register_proposed_method(
+        store, "周期性に注目して位相のずれから当たりを付ける", "nums>num")
+    for target in (_task(), _task("t2", "text", "num"),
+                   _task(), _task("t2", "text", "num")):
+        record_method(store, target, poor, False, 8, {"holdout_score": 0.2})
+    for _ in range(6):
+        _good(store, _task(), "compose")
+    chosen = [select_method(store, _task(), True)[0] for _ in range(8)]
+    # Not frozen out, and not taking over: exactly the bounded slot.
+    assert chosen.count(poor) == 1
+    assert chosen[-1] == poor
+
+
+def test_partly_measured_candidate_not_starved_by_new_ones(tmp_path):
+    store = _store(tmp_path)
+    old = register_proposed_method(
+        store, "対称性を使って候補を減らす方法", "nums>num")
+    _good(store, _task(), old)
+    _good(store, _task(), old)
+    new = register_proposed_method(
+        store, "単調性に注目して外挿する方法", "nums>num")
+    chosen, _spec, _receipt = select_method(store, _task(), True)
+    assert chosen == old
+    # Once the partial evidence completes, the fresh candidate follows.
+    _good(store, _task("t2", "text", "num"), old)
+    chosen, _spec, _receipt = select_method(store, _task(), True)
+    assert chosen == new
+
+
+def test_adoption_requires_recorded_no_degradation(tmp_path):
+    store = _store(tmp_path)
+    method_id = register_proposed_method(
+        store, "method/1:stages=compose>novelty;recipes=on;budget=60",
+        "nums>num")
+    for target in (_task(), _task("t2", "text", "num"), _task()):
+        # Accurate across shapes, but no regression-gate confirmation
+        # on any trial record: still a candidate.
+        record_method(store, target, method_id, True, 8,
+                      {"holdout_score": 1.0})
+    assert refresh_method_status(store, method_id) == "candidate"
+    _good(store, _task("t2", "text", "num"), method_id)
+    assert refresh_method_status(store, method_id) == "adopted"
+    # A success recorded despite a degradation failure blocks adoption.
+    other_id = register_proposed_method(
+        store, "method/1:stages=novelty>compose;recipes=off;budget=60",
+        "nums>num")
+    for target in (_task(), _task("t2", "text", "num"), _task()):
+        _good(store, target, other_id)
+    record_method(store, _task(), other_id, True, 8,
+                  {"holdout_score": 1.0,
+                   "prior_capabilities_preserved": False})
+    assert refresh_method_status(store, other_id) == "candidate"
+
+
+def test_pending_verdict_counts_for_allocation_not_adoption(tmp_path):
+    store = _store(tmp_path)
+    method_id = register_proposed_method(
+        store, "単調性に注目して外挿する方法", "nums>num")
+    for index in range(3):
+        store.put("operational", f"daily-protected-nomination:{index}", {
+            "kind": "daily-protected-nomination",
+            "status": "pending_evaluation",
+            "ordinary_training": {"method": method_id},
+            "nomination": {"input_type": "nums", "output_type": "num"}})
+    from eva.learning.method_evidence import method_evidence
+    entry = method_evidence(store, "nums>num")[method_id]
+    assert entry["pending_trials"] == 3 and entry["raw_trials"] == 0
+    # Pending trials are not adoption evidence.
+    assert refresh_method_status(store, method_id) == "candidate"
+    # And allocation does not keep handing it initial-evidence slots
+    # on this shape while verdicts are outstanding.
+    _chosen, _spec, receipt = select_method(store, _task(), True)
+    assert receipt["methods"][method_id]["pending_trials"] == 3
+    assert method_id not in receipt["exploration_candidates"]

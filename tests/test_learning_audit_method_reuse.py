@@ -78,7 +78,8 @@ def test_training_no_fit_is_failed_trial_with_unmeasured_quality(tmp_path):
         "nums>num")
     for target in (task, other, task):
         record_method(store, target, method_id, True, 8,
-                      {"holdout_score": 1.0})
+                      {"holdout_score": 1.0,
+                       "prior_capabilities_preserved": True})
     record_method(store, task, method_id, False, 40,
                   {"outcome_kind": "training_no_fit",
                    "holdout_score": None, "quality_measured": False,

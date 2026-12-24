@@ -129,7 +129,12 @@ class Evolution:
                 continue
             catalog.append({"id": key, "description": skill.get("description") or descriptions.get(skill["task"], skill["task"]),
                 "input_type": skill["input_type"], "output_type": skill["output_type"]})
-        return catalog[-10:]
+        # Every inherited skill stays in the catalogue EVA is shown:
+        # keeping only the latest ten silently removed older skills
+        # from EVA's choices (and from lookups by description) once
+        # more than ten had accumulated.  Prompt-facing callers bound
+        # or rank what they display; the catalogue itself is complete.
+        return catalog
 
     def apply(self, key, value):
         skills = self.inherited()
@@ -696,8 +701,29 @@ class Evolution:
                 # The offer is fixed before evaluating any held-out input.
                 # Use one existing frontier slot, not an expanded holdout budget.
                 work = [(p,n) for p,n in work if p["program"]!=component_program]
+                # Keep the reserved arms inside the three remaining
+                # slots: taking work[:3] dropped the composed/direct
+                # reuse candidate _finalists had reserved at the tail
+                # of the frontier, so it never reached independent
+                # evaluation whenever a component candidate existed.
+                kept = []
+                def keep(predicate):
+                    for item in work:
+                        if item not in kept and predicate(item[0]["program"]["ast"]):
+                            kept.append(item)
+                            return
+                keep(lambda ast: True)
+                keep(lambda ast: bool(dependencies(ast)) and ast.get("op") != "call")
+                keep(lambda ast: ast.get("op") == "call" and bool(dependencies(ast)))
+                keep(lambda ast: not dependencies(ast))
+                for item in work:
+                    if len(kept) >= 3:
+                        break
+                    if item not in kept:
+                        kept.append(item)
+                kept.sort(key=work.index)
                 work = [({"program":component_program,"train_score":1.,"recipe":None,
-                          "component_revision":component_trace},None),*work[:3]]
+                          "component_revision":component_trace},None),*kept[:3]]
                 component_program = None
             if nomination is not None:
                 # The separately scoped nomination is precommitted from training
@@ -839,7 +865,12 @@ class Evolution:
                     # A success records the accepted candidate's own
                     # score/skills pair, not an earlier candidate's.
                     best_outcome = (result["score"], used)
-                    outcome.update(holdout_score=result["score"], used_skills=used)
+                    outcome.update(holdout_score=result["score"], used_skills=used,
+                                   # Regression gate confirmed prior
+                                   # capabilities preserved; recorded on
+                                   # the trial as method-adoption
+                                   # no-degradation evidence.
+                                   prior_capabilities_preserved=True)
                     outcome.update(recipe=proposal.get("recipe"), candidate_steps=result["steps"],
                                    reused_recipe=proposal.get("recipe") in recipes)
                     accepted = (key, candidate, outcome)
@@ -851,6 +882,11 @@ class Evolution:
                     else getattr(self, "_regression_reason", None)
                     or "regression_failed")
                 last_rejection_reason = candidate["rejection_reason"]
+                if result["passed"]:
+                    # Passed holdout but failed the regression gate:
+                    # degradation evidence on the trial record. A
+                    # later preserved candidate overwrites this.
+                    outcome["prior_capabilities_preserved"] = False
                 with guarded_commit():
                     check_attempt_source()
                     self.store.put("evolution_candidates", key, candidate)
