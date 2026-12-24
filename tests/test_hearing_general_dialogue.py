@@ -275,22 +275,29 @@ def test_transcribe_passes_hotwords_and_records_confidence(monkeypatch):
         hint="会話の話題：上野動物園。", hotwords="上野動物園 開館時間 ドル円相場")
     assert "上野動物園" in text
     assert calls[0]["hotwords"] == "上野動物園 開館時間 ドル円相場"
-    assert calls[0]["initial_prompt"] == "会話の話題：上野動物園。"
+    # Hotwords and the initial prompt are not stacked: prompt text is
+    # what Whisper continues out of noise, so doubling the recent
+    # topic bias manufactures context fragments.
+    assert "initial_prompt" not in calls[0]
     confidence = worker.last_voice_confidence
     assert confidence["avg_logprob"] == -0.8
     assert 0.44 < confidence["score"] < 0.46
 
 
 def test_transcribe_without_hotwords_support_does_not_break(monkeypatch):
+    seen = {}
     def transcribe(self, audio, language=None, beam_size=None,
                    vad_filter=None, temperature=None,
                    condition_on_previous_text=None, initial_prompt=None):
+        seen["initial_prompt"] = initial_prompt
         return iter([_segment("株価は", -0.1)]), None
     worker = _fake_whisper(monkeypatch, transcribe)
     text = perception.Perception._transcribe(
         worker, "fixture", [], "ja", conversation=True, segmented=True,
-        hotwords="株価 ドル円相場")
+        hint="会話の話題：株価。", hotwords="株価 ドル円相場")
     assert "株価は" in text
+    # Without hotwords support the prompt form is the fallback bias.
+    assert seen["initial_prompt"] == "会話の話題：株価。"
     assert worker.last_voice_confidence["score"] > 0.9
 
 
