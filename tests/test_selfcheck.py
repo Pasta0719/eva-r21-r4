@@ -186,6 +186,43 @@ def test_partial_success_is_a_pass_with_the_failure_noted():
     assert ok and "まとめられませんでした" in reason
 
 
+def test_synthesised_topic_news_answer_passes_without_quotes():
+    # Real machine, 2026-12-24: 野球のニュース教えて was answered by
+    # synthesis over three obtained baseball headlines, with no
+    # quote marks and no word 野球, and judged fail for missing
+    # content.  The answer being about its sources is the proof
+    # the route worked.
+    sources = [
+        {"title": "巨人・阿部前監督が編成担当として球団復帰へ",
+         "url": "https://example.invalid/1", "source_name": "Yahoo!ニュース"},
+        {"title": "阪神が新外国人選手の獲得を発表",
+         "url": "https://example.invalid/2", "source_name": "NHK"},
+        {"title": "大谷翔平が自主トレを公開",
+         "url": "https://example.invalid/3", "source_name": "NHK"},
+    ]
+    ok, _reason = selfcheck.judge(
+        "news",
+        "巨人の前監督だった阿部さんが、編成の役職で球団に戻って"
+        "くるんだって。",
+        "public_lookup_news_feed", sources)
+    assert ok
+    # Empty, generic, and off-topic answers still fail even with
+    # the same sources obtained.
+    assert not selfcheck.judge(
+        "news", "", "public_lookup_news_feed", sources)[0]
+    assert not selfcheck.judge(
+        "news", "今日の見出しです。", "public_lookup_news_feed",
+        sources)[0]
+    assert not selfcheck.judge(
+        "news", "明日の天気は晴れで、最高気温は12度です。",
+        "public_lookup_news_feed", sources)[0]
+    # A topical-sounding answer with no obtained source proves
+    # nothing about the route.
+    assert not selfcheck.judge(
+        "news", "野球のニュースです。巨人が勝ちました。",
+        "public_lookup_news_feed")[0]
+
+
 def test_known_region_names_the_weather_and_library_questions(tmp_path):
     # The settled weather region outlives the twelve-hour
     # conversation window: asked bare the next morning, weather and
@@ -281,6 +318,8 @@ def test_record_write_failure_does_not_abort_checks(tmp_path):
     async def respond(app_, bundle, turn, trace):
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
+                bundle.provenance["dialogue_web_sources"] = [
+                    {"title": "出典", "url": "https://example.invalid/x"}]
                 return GOOD[check["id"]]
         raise AssertionError(bundle.query)
 

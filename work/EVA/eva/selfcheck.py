@@ -168,6 +168,45 @@ class _Trace:
         return rows
 
 
+# Bigrams that appear in headlines of every topic; sharing only
+# these with a source title says nothing about the answer being
+# about that source.
+_NEWS_GENERIC_BIGRAMS = {
+    "今日", "明日", "昨日", "今年", "日本", "発表", "見出", "出し",
+    "最新", "情報", "午前", "午後", "記者", "会見", "速報", "話題",
+    "ニュ", "ュー", "ース",
+}
+_CONTENT_RUN = re.compile(r"[一-龯々]{2,}|[ァ-ヶー]{2,}|[A-Za-z0-9]{2,}")
+
+
+def _news_answer_matches_sources(text, sources):
+    """Whether a synthesised news answer is about its sources.
+
+    Topic news is answered by synthesis, not by quoting headlines:
+    「巨人の前監督だった阿部さんが、編成の役職で球団に戻ってくる
+    んだって」 carries neither 「」 nor the word 野球, yet it is
+    plainly the obtained baseball headlines retold.  Requiring the
+    quote marks or the topic word failed exactly that healthy
+    shape.  What proves the route worked is obtained sources plus
+    an answer sharing their content: a non-generic two-character
+    piece of a source title （巨人, 阿部, 監督, 編成…) appearing in
+    the answer.  An empty, generic, or off-topic answer shares
+    none and still fails.
+    """
+    for source in sources or ():
+        if not isinstance(source, dict):
+            continue
+        title = str(source.get("title") or "")
+        for run in _CONTENT_RUN.findall(title):
+            for index in range(len(run) - 1):
+                bigram = run[index:index + 2]
+                if bigram in _NEWS_GENERIC_BIGRAMS:
+                    continue
+                if bigram in text:
+                    return True
+    return False
+
+
 def judge(check_id, answer, route, sources=()):
     """(ok, reason) for one check answer.
 
@@ -200,14 +239,30 @@ def judge(check_id, answer, route, sources=()):
             return True, ("基準レートは取れましたが、公開ページでの"
                           "現在値確認はできませんでした")
         return True, ""
-    if check_id == "news" and sources and "「" in text and "」" in text:
-        # Headlines themselves, with their sources: a category
-        # headline about 巨人 need not contain the word 野球, and
-        # requiring it failed the check on exactly the headlines
-        # the category feeds exist to return.
+    if check_id == "news":
+        if not sources:
+            # A news answer with no obtained source proves nothing
+            # about the feed/search route, however topical it reads:
+            # it could be the model answering from memory.
+            return False, f"出典がありません: {text[:200]}"
+        if "「" in text and "」" in text:
+            # Headlines themselves, with their sources: a category
+            # headline about 巨人 need not contain the word 野球, and
+            # requiring it failed the check on exactly the headlines
+            # the category feeds exist to return.
+            if failed:
+                return True, "見出しは取れましたが、答えにまとめられませんでした"
+            return True, ""
+        if _news_answer_matches_sources(text, sources):
+            # Synthesised from the obtained headlines: no quote
+            # marks and no topic word required, as long as the
+            # answer is actually about those sources.
+            if failed:
+                return True, "見出しは取れましたが、答えにまとめられませんでした"
+            return True, ""
         if failed:
-            return True, "見出しは取れましたが、答えにまとめられませんでした"
-        return True, ""
+            return False, text[:200]
+        return False, f"答えに必要な内容がありません: {text[:200]}"
     if check_id == "library" and all(
             re.search(pattern, text) for pattern in _EXPECT["library"]):
         if failed:
