@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -146,6 +147,12 @@ class EVA:
         if self.settings.get("pc_operation_enabled") is False:
             self.pc_operation.stop()
         self.closed = False
+        # Name of the synchronous section currently holding the event
+        # loop, if any.  The GUI heartbeat reads this so a slow status
+        # refresh can say what EVA is doing instead of only advising a
+        # restart.  Plain attribute: written on the loop thread, read
+        # from the GUI thread.
+        self.sync_activity = None
         self._close_done = False
         self.close_errors = []
         self.supervisors = set()
@@ -164,6 +171,21 @@ class EVA:
         self.chat_pending = set()
         self.topology_runtime_epoch = 0
         self.deliberation_lock = asyncio.Lock()
+
+    @contextmanager
+    def sync_section(self, label):
+        """Mark a synchronous stretch that holds the event loop.
+
+        Anything that can take seconds without awaiting (backup copy,
+        exposure scan, snapshot aggregation) runs inside one of these
+        so the GUI can name it while a status refresh waits.
+        """
+        prior = self.sync_activity
+        self.sync_activity = (label, time.monotonic())
+        try:
+            yield
+        finally:
+            self.sync_activity = prior
 
     @property
     def settings(self):
@@ -330,11 +352,16 @@ class EVA:
             if count % 30 == 0:
                 if self.daily is not None:
                     if count == 30 or count % 150 == 0:
-                        self.daily.backup(self)
-                    self.daily.monitor(self)
+                        # The backup copy can take far longer than a
+                        # status refresh may wait.  It runs on its own
+                        # connection in a thread; the event loop (and
+                        # therefore status) stays responsive.
+                        await asyncio.to_thread(self.daily.backup, self)
+                    with self.sync_section("状態の記録"):
+                        self.daily.monitor(self)
                 elif self.resources.storage_available():
                     self.store.checkpoint()
-                    self.store.backup()
+                    await asyncio.to_thread(self.store.backup)
             await asyncio.sleep(2)
 
     @staticmethod
@@ -1939,6 +1966,10 @@ class EVA:
             save_status("proposed")
 
     def snapshot(self):
+        with self.sync_section("状態の集計"):
+            return self._snapshot_body()
+
+    def _snapshot_body(self):
         store = self.store
         projection = GUIProjection(store)
         with store.transaction():

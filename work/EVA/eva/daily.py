@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,15 @@ VOICE = (
     "日常の返事では見出しや箇条書き、根拠欄は作りません。固有名詞や引用を除き日本語で話します。"
 )
 RECENT = re.compile(r"最近.{0,8}(?:研究|調査|公開資料)|(?:研究|調査)で.{0,8}(?:何か|何を).{0,8}(?:分か|見つけ)", re.I)
+
+
+@contextmanager
+def _section(app, label):
+    """Name a synchronous stretch for the GUI wait display, if the
+    app carries the marker (test doubles may not)."""
+    section = getattr(app, "sync_section", None)
+    with section(label) if section is not None else nullcontext():
+        yield
 LATIN_WORDS = re.compile(r"\b[a-z][a-z]{2,}\b")
 
 
@@ -272,6 +282,9 @@ class Daily:
     def status(self, app, stage):
         store = app.store
         latest = read(self.public / "state.json")
+        # One scan of the operational rows serves both pending counts;
+        # status is read by every GUI refresh and every daily cycle.
+        operational = store.rows("operational", 200)
         return {"format": "eva-daily/1", "instance": self.instance, "pid": os.getpid(), "at": now(),
                 "stage": stage, "identity": store.identity()["id"], "generation": store.genome()["generation"],
                 "skills": len(store.genome()["inherited_skill_ids"]),
@@ -289,13 +302,13 @@ class Daily:
                     "exposure": store.get("operational",
                                           "daily-evaluation-exposure", {})},
                 "self_rewrite_pending": sum(
-                    1 for key, row in store.rows("operational", 200)
+                    1 for key, row in operational
                     if key.startswith("self_rewrite_proposal:")
                     and isinstance(row, dict)
                     and row.get("status") in {"proposed",
                         "pending_external_review", "ready_to_adopt"}),
                 "pc_approvals_pending": sum(
-                    1 for key, row in store.rows("operational", 200)
+                    1 for key, row in operational
                     if key.startswith("pc_operation_pending_approval:")
                     and isinstance(row, dict) and row.get("status") == "pending"),
                 "backends": (app.registry.connection_status()
@@ -478,7 +491,8 @@ class Daily:
                     if app.resources.storage_available():
                         for name in self.public_providers:
                             try:
-                                self.ingest(app, read(provider_state(self.public, name)))
+                                with _section(app, "公開資料の取り込み"):
+                                    self.ingest(app, read(provider_state(self.public, name)))
                             except Exception as exc:
                                 # One provider's bad batch must not stall
                                 # the others or freeze daily-status.
@@ -543,7 +557,8 @@ class Daily:
                                    else "no_pending_requests")
                 if self.wire is not None and requests:
                     try:
-                        seen = visible_examples(app.store)
+                        with _section(app, "評価資料の露出確認"):
+                            seen = visible_examples(app.store)
                         exposure = self.wire.typed_snapshot(requests, seen)
                         exposure_reason = self.wire.status_reason(requests, seen)
                     except (ValueError, sqlite3.Error) as exc:
