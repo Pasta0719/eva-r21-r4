@@ -72,14 +72,17 @@ def test_separate_endpoint_modes(tmp_path, monkeypatch):
                 assert settings["endpoints"] == CONFIG["endpoints"]
                 # Per-model context lengths survive into settings.
                 assert sorted(settings["contexts"].values()) == [8192, 32768]
-                # Only the backends the mode routes to are enabled, so
-                # a swapped-out server is never waited on.
+                # Mode A enables Qwen only; modes B/C also enable Qwen
+                # as the automatic fallback when Glimmer is swapped
+                # out, so EVA never stalls on a dead endpoint.
                 enabled = {name: app.store.get("intelligence_backends", name)["enabled"]
                            for name in dm.BACKENDS.values()}
                 assert enabled == {
-                    dm.BACKENDS["qwen"]: mode in ("A", "C"),
+                    dm.BACKENDS["qwen"]: True,
                     dm.BACKENDS["glimmer"]: mode in ("B", "C"),
                 }
+                if mode in ("B", "C"):
+                    assert settings["fallback"] is not None
                 await app.registry.refresh()
                 for task, model_id in expected.items():
                     req = InferenceRequest(
@@ -148,6 +151,45 @@ def test_mode_c_falls_back_to_qwen_when_glimmer_down(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_mode_b_falls_back_to_qwen_when_glimmer_down(tmp_path, monkeypatch):
+    """The efficient default (mode B, Glimmer alone) must not stall
+    when Glimmer is swapped out: every task falls back to Qwen."""
+    path = workspace(tmp_path)
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(dm, "CONFIG", cfg)
+    cfg.write_text(json.dumps({**CONFIG, "mode": "B"}))
+    posted = []
+
+    def glimmer_down(req):
+        raise httpx.ConnectError("swapped out", request=req)
+
+    transports = {
+        dm.BACKENDS["qwen"]: httpx.MockTransport(
+            _handler("qwen4-35b-a3b", posted, 8000)),
+        dm.BACKENDS["glimmer"]: httpx.MockTransport(glimmer_down),
+    }
+
+    async def run():
+        daily = Daily(path)
+        app = EVA(path / "eva.db", path / "experiments", daily=daily,
+                  transports=transports)
+        try:
+            daily.configure(app)
+            await app.registry.refresh()
+            for task in ("chat", "think", "research", "extract"):
+                req = InferenceRequest(
+                    task, [{"role": "user", "content": "test"}],
+                    local_only=True)
+                options = app.router.ranked(req)
+                assert [row["model_id"] for _, row in options] == ["qwen4-35b-a3b"]
+                await app.router.generate(req)
+                assert posted[-1] == "qwen4-35b-a3b"
+        finally:
+            await app.close()
+
+    asyncio.run(run())
+
+
 def test_invalid_endpoints_and_contexts_rejected(tmp_path, monkeypatch):
     path = workspace(tmp_path)
     cfg = tmp_path / "settings.json"
@@ -178,13 +220,26 @@ def test_glimmer_scripts_and_docs():
     assert "Muse-Glimmer-1.5-30B-IQ3_S.gguf" in setup
     assert "Uncensored-GGUF/resolve" not in setup
     assert "18082" in setup and "legacy" in setup
+    # The default is the efficient state: mode B (Glimmer alone).
+    assert '[string]$Mode = "B"' in setup
+    assert "Start-EVA.ps1" in setup
     start = (ROOT / "Start-Glimmer.ps1").read_text(encoding="utf-8")
-    for flag in ("-fa on", "-ctk q8_0", "-ctv q8_0", "--jinja",
-                 "muse-glimmer-1.5-iq3s"):
+    for flag in ('"-fa", "on"', '"-ctk", "q8_0"', '"-ctv", "q8_0"', "--jinja",
+                 "muse-glimmer-1.5-iq3s", "-Background"):
         assert flag in start
     daily = (ROOT / "work/EVA/Start-Daily.ps1").read_text(encoding="utf-8")
     assert "endpoints.qwen" in daily and "endpoints.glimmer" in daily
+    assert "Qwen fallback" in daily
+    # One command starts supply, the Glimmer server and EVA, writes
+    # the mode B config only when none exists, and never overwrites
+    # an explicit mode choice.
+    start_eva = (ROOT / "Start-EVA.ps1").read_text(encoding="utf-8")
+    for fragment in ("Register-Supply.ps1", "Start-Glimmer.ps1",
+                     "Start-Desktop-EVA.ps1", "Setup-Glimmer.ps1",
+                     "daily-models.json", "Qwen fallback"):
+        assert fragment in start_eva
     example = json.loads(
         (ROOT / "daily-models.glimmer.example.json").read_text(encoding="utf-8"))
+    assert example["mode"] == "B"
     assert example["endpoints"]["glimmer"].endswith(":18082/v1")
     assert example["contexts"] == [8192, 32768]

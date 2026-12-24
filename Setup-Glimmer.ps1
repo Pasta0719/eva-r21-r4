@@ -10,6 +10,13 @@
 #   .\Setup-Glimmer.ps1                 # download + write config (mode B)
 #   .\Setup-Glimmer.ps1 -Mode C         # research/extract -> Glimmer
 #   .\Setup-Glimmer.ps1 -SkipDownload   # config only
+#
+# The default mode B (Glimmer alone, Qwen as automatic fallback) is
+# the most efficient state on VRAM 16 GB: both models weigh about
+# 11.7-11.8 GB and cannot stay resident together, so split routing
+# (mode C) would force partial offload, while Glimmer alone measured
+# faster generation, about 4x faster long-prompt reading, and a
+# 32768 context against Qwen's 8192 on the same GPU.
 [CmdletBinding()]
 param(
     [string]$ModelDir = "C:\EVA-Models",
@@ -64,9 +71,10 @@ $configPath = Join-Path $repoRoot "daily-models.json"
 $config | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $configPath -Encoding UTF8
 Write-Output "Wrote $configPath (mode $Mode)"
 Write-Output ""
-Write-Output "Next:"
+Write-Output "Next (one command starts supply, Glimmer and EVA):"
 Write-Output "  1. Stop the LAMQ Qwen server (VRAM 16 GB holds one model at a time)."
-Write-Output "  2. .\Start-Glimmer.ps1 -ModelDir `"$ModelDir`"   # leave this window open"
-Write-Output "  3. Start EVA as usual; mode B routes every task to Glimmer."
+Write-Output "  2. .\Start-EVA.ps1"
+Write-Output "  Mode $Mode is configured; in mode B every task goes to Glimmer and"
+Write-Output "  Qwen is only the automatic fallback when Glimmer is not answering."
 Write-Output "  Back to Qwen: .\Setup-Glimmer.ps1 -Mode legacy -SkipDownload, stop"
 Write-Output "  llama-server, start LAMQ, restart EVA."

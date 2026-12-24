@@ -57,11 +57,11 @@ class Router:
         selected=request.model_preference or routes.get(request.task_type)
         if settings.get("multi") in ("A","B") and request.task_type in ("chat","think","research","extract"):
             selected=routes[request.task_type]
-        # Mode C research prefers Glimmer but must not stall when it
-        # is swapped out of VRAM; its Qwen fallback applies even to
+        # Modes B/C prefer Glimmer but must not stall when it is
+        # swapped out of VRAM; their Qwen fallback applies even to
         # preference requests.  Other preferences stay pinned.
         fallback=settings.get("fallback") or None
-        if request.model_preference and settings.get("multi") != "C":
+        if request.model_preference and settings.get("multi") not in ("B", "C"):
             fallback=None
         # An invalid toggle must not silently enable Auto.
         auto=settings.get("auto",True) is True
@@ -105,7 +105,11 @@ class Router:
             if request.local_only and not _local_destination(
                     self.registry.backends.get(model["backend_id"]), model):
                 continue
-            if settings.get("multi") in ("A","B") and capability=="chat" and key!=settings["routes"]["chat"]:
+            if (settings.get("multi") in ("A","B") and capability=="chat"
+                    and key not in (settings["routes"]["chat"], fallback_key)):
+                # Single-model modes stay pinned to their route, except
+                # the configured fallback (mode B -> Qwen when Glimmer
+                # is not answering).
                 continue
             if settings.get("multi") and capability=="chat" and key not in settings["limits"]:
                 continue
