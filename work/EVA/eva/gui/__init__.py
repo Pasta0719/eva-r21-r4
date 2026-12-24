@@ -1265,7 +1265,7 @@ class Window(QMainWindow):
                     self.snapshot_hung = stuck
                     self.indicator.setText(
                         "● EVA内部の処理が止まっています" if stuck
-                        else "● 状態を集計中です")
+                        else "● EVAは処理中です")
                     self.statusBar().showMessage(message, 4000)
                     if self.desktop_mascot is not None:
                         # The mascot stays usable while EVA is merely
