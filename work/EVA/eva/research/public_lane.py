@@ -22,6 +22,15 @@ from . import browser_web
 
 ENDPOINT = "https://api.crossref.org/works"
 WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
+# Japanese and English editions side by side: a Japanese (or absent,
+# i.e. random-discovery) query goes to the Japanese edition -- the
+# owner's language -- and an English query to the English edition,
+# with the other edition as fallback when the first returns nothing.
+# References carry the edition ("ja:123") because pageids collide
+# across editions; a bare legacy pageid still means English.
+WIKIPEDIA_ENDPOINTS = {"ja": "https://ja.wikipedia.org/w/api.php",
+                       "en": WIKIPEDIA}
+JAPANESE = re.compile(r"[一-龯ぁ-んァ-ヶー]")
 ARXIV = "https://export.arxiv.org/api/query"
 PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV, "Web": None}
 # Normal operation opens every public input channel by default; an explicit
@@ -121,8 +130,11 @@ def source_url(provider, item):
         return None
     if provider == "Crossref" and len(item) <= 200 and DOI.fullmatch(item):
         return "https://doi.org/" + quote(item, safe="/._-()")
-    if provider == "Wikipedia" and re.fullmatch("[1-9][0-9]{0,13}", item):
-        return "https://en.wikipedia.org/?curid=" + item
+    if provider == "Wikipedia":
+        match = re.fullmatch(r"(?:(ja|en):)?([1-9][0-9]{0,13})", item)
+        if match:
+            return (f"https://{match[1] or 'en'}.wikipedia.org/?curid="
+                    + match[2])
     if provider == "arXiv" and len(item) <= 35 and ARXIV_ID.fullmatch(item):
         return "https://arxiv.org/abs/" + item
     if provider == "Web":
@@ -181,17 +193,29 @@ async def catalogue(http, *, query=None, permitted, provider="Crossref"):
         data = json.loads(await download(http, ENDPOINT, args, permitted, {"application/json"}))
         return [row for item in data["message"]["items"][:12] if (row := source(item))]
     if provider == "Wikipedia":
-        args = {"action": "query", "format": "json", "formatversion": 2, "prop": "extracts",
-                "exintro": 1, "explaintext": 1, "exlimit": 5, "maxlag": 5}
-        args.update({"generator": "search", "gsrnamespace": 0, "gsrsearch": query, "gsrlimit": 5}
-                    if query else {"generator": "random", "grnnamespace": 0, "grnlimit": 5})
-        agent = user_agent()
-        data = json.loads(await download(http, WIKIPEDIA, args, permitted, {"application/json"},
-                                         headers={"User-Agent": agent, "Api-User-Agent": agent}))
-        if "error" in data:
-            raise ValueError("public_provider_error")
-        return [row for item in data.get("query", {}).get("pages", [])[:12] if
-                (row := entry(provider, str(item.get("pageid")), item.get("title"), item.get("extract")))]
+        async def edition(lang):
+            args = {"action": "query", "format": "json", "formatversion": 2, "prop": "extracts",
+                    "exintro": 1, "explaintext": 1, "exlimit": 5, "maxlag": 5}
+            args.update({"generator": "search", "gsrnamespace": 0, "gsrsearch": query, "gsrlimit": 5}
+                        if query else {"generator": "random", "grnnamespace": 0, "grnlimit": 5})
+            agent = user_agent()
+            data = json.loads(await download(
+                http, WIKIPEDIA_ENDPOINTS[lang], args, permitted,
+                {"application/json"},
+                headers={"User-Agent": agent, "Api-User-Agent": agent}))
+            if "error" in data:
+                raise ValueError("public_provider_error")
+            return [row for item in data.get("query", {}).get("pages", [])[:12] if
+                    (row := entry(provider, f"{lang}:{item.get('pageid')}",
+                                  item.get("title"), item.get("extract")))]
+        primary = "ja" if not query or JAPANESE.search(query) else "en"
+        rows = await edition(primary)
+        if not rows and query:
+            # The other edition may hold what this one lacks (a
+            # Japanese term with only an English article, or the
+            # reverse); an empty result is not a provider failure.
+            rows = await edition("en" if primary == "ja" else "ja")
+        return rows
     if provider != "arXiv":
         raise ValueError("public_provider_not_allowed")
     end = datetime.now(timezone.utc)

@@ -317,7 +317,11 @@ def _method_ordered(stream, method_spec, budget):
             order = (0 if "call" in ops else 1, index)
         elif ordering == "primitive_first":
             order = (1 if "call" in ops else 0, index)
-        elif ordering == "diverse" or seed:
+        elif ordering == "diverse":
+            # Only a declared diverse ordering shuffles. By default the
+            # candidate families keep their round-robin order, so a
+            # method's trial measures its declared plan rather than a
+            # wording-derived shuffle.
             order = (digest([seed, feature]),)
         else:
             order = (index,)
@@ -378,7 +382,12 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
             continue
         if ranking and max(row[0] for row in ranking) >= .999999 and strategy != "novelty":
             break
-    ranking.sort(key=lambda row: (-row[0], row[1]))
+    # Equal training quality: a candidate that reuses an existing
+    # capability is evaluated before one that does not, so cumulative
+    # reuse gets its chance at the frontier instead of losing every
+    # tie to a cheaper primitive. Quality still decides first.
+    ranking.sort(key=lambda row: (
+        -row[0], 0 if "call" in _ast_ops(row[2]["ast"]) else 1, row[1]))
     return _finalists(ranking), attempts
 
 
@@ -433,8 +442,16 @@ def record_method(store, task, strategy, succeeded, attempts, metrics, *, admit_
     store.put("improvement_methods", key, {
         "features": task.features, "applicable_problem_features": [task.features],
         "strategy": strategy, "required_capabilities": metrics.get("used_skills", []),
-        "historical_success_rate": fmean(row["success"] for row in previous),
-        "historical_cost": fmean(row["attempts"] for row in previous), "evaluation_results": previous,
+        # already_covered is a reuse achievement, not a method trial:
+        # it stays in the record with its skill ids but does not move
+        # the method's success rate or cost.
+        "historical_success_rate": fmean(
+            [row["success"] for row in previous
+             if row.get("outcome_kind") != "already_covered"] or [0]),
+        "historical_cost": fmean(
+            [row["attempts"] for row in previous
+             if row.get("outcome_kind") != "already_covered"] or [0]),
+        "evaluation_results": previous,
         "recipes": recipes,
     })
     from .method_evidence import refresh_method_status

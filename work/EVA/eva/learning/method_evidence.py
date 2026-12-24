@@ -67,15 +67,60 @@ _NEGATION = ("使わない", "使わず", "除外", "避け", "禁止", "なし�
              "avoid", "exclude", "never", "no ")
 
 
+_STAGE_NEGATION_AFTER = ("を使わない", "は使わない", "を使わず", "は使わず",
+                         "使わない", "使わず", "を避け", "は避け", "避ける",
+                         "を除外", "除外する", "なしで", "禁止",
+                         "not ", "never", "avoid", "exclude", "without")
+_STAGE_NEGATION_BEFORE = ("without", "avoid", "exclude", "never", "not ", "no ")
+
+
+def _mention_negated(text, start, end):
+    before = text[max(0, start - 14):start].lower()
+    after = text[end:end + 9].lower()
+    return (any(mark in after for mark in _STAGE_NEGATION_AFTER)
+            or any(mark in before for mark in _STAGE_NEGATION_BEFORE))
+
+
+def _stage_interpretation(text):
+    """Stages in mention order, with negated mentions excluded.
+
+    "既存能力を使わないで探索する" must not run reuse first merely
+    because the word appears first: a stage whose every mention is
+    negated is excluded, and the interpretation is returned so the
+    reading can be audited.  A stage with at least one plain mention
+    stays, even if another mention negates it.
+    """
+    positive, negated = {}, set()
+    for stage, words in _STAGE_WORDS:
+        for word in words:
+            start = 0
+            while True:
+                at = text.find(word, start)
+                if at < 0:
+                    break
+                if _mention_negated(text, at, at + len(word)):
+                    negated.add(stage)
+                elif stage not in positive or at < positive[stage]:
+                    positive[stage] = at
+                start = at + len(word)
+    excluded = sorted(negated - set(positive))
+    stages = [stage for stage, _ in sorted(positive.items(),
+                                           key=lambda item: item[1])]
+    fallback = None
+    if not stages:
+        stages = [stage for stage in ("compose", "novelty")
+                  if stage not in excluded]
+        if not stages:
+            # Every stage was negated; something must still run for the
+            # candidate to be measured, and the fallback is recorded.
+            stages, fallback = ["compose"], "compose"
+    return stages, {"stages": list(stages), "excluded_stages": excluded,
+                    "fallback_stage": fallback}
+
+
 def _stage_order(text):
     """Executable stages in the order the declaration mentions them."""
-    hits = []
-    for stage, words in _STAGE_WORDS:
-        positions = [text.find(word) for word in words if word in text]
-        if positions:
-            hits.append((min(positions), stage))
-    stages = [stage for _, stage in sorted(hits)]
-    return stages or ["compose", "novelty"]
+    return _stage_interpretation(text)[0]
 
 
 def _directives(text):
@@ -108,9 +153,13 @@ def _directives(text):
     match = re.search(r"(?:深さ|段数|depth)\s*[=:]?\s*([0-9]{1,2})", low)
     if match:
         depth = max(1, int(match.group(1)))
+    # The seed belongs to the executable plan, not the wording: two
+    # declarations with the same directives shuffle identically (and
+    # are the same candidate), whatever prose carried them.
     return {"preferred_ops": preferred, "excluded_ops": excluded,
             "ordering": ordering, "max_depth": depth,
-            "seed": digest(text)[:16]}
+            "seed": digest([preferred, sorted(excluded), ordering,
+                            depth])[:16]}
 
 
 def _budget(text):
@@ -133,6 +182,25 @@ def _recipes(text):
     return True
 
 
+def plan_fingerprint(spec):
+    """Identity of what a method would actually execute.
+
+    Stage order, recipe use, attempt budget and search directives.
+    The seed only shapes execution under a diverse ordering, so it is
+    part of the plan only there; stage labels and requested (uncapped)
+    budget never change what runs.
+    """
+    directives = spec.get("directives") or {}
+    return digest([
+        list(spec.get("stages") or []), bool(spec.get("recipes", True)),
+        int(spec.get("budget", 40)),
+        list(directives.get("preferred_ops") or []),
+        sorted(directives.get("excluded_ops") or []),
+        directives.get("ordering"), directives.get("max_depth"),
+        directives.get("seed")
+        if directives.get("ordering") == "diverse" else None])
+
+
 def parse_method_spec(text):
     """Turn any EVA-written method declaration into an executable plan.
 
@@ -144,9 +212,13 @@ def parse_method_spec(text):
         return None
     declaration = " ".join(text.split())
     if declaration in BUILTIN_METHODS:
+        stages = list(BUILTIN_METHODS[declaration]["stages"])
         return {"id": declaration, **BUILTIN_METHODS[declaration],
                 "builtin": True, "declaration": declaration,
-                "stage_labels": list(BUILTIN_METHODS[declaration]["stages"]),
+                "stage_labels": stages,
+                "interpretation": {"stages": stages,
+                                   "excluded_stages": [],
+                                   "fallback_stage": None},
                 "directives": _directives(declaration)}
     # Structured declarations keep every field as part of the method text,
     # so unknown keys still shape the plan instead of being dropped.
@@ -168,21 +240,31 @@ def parse_method_spec(text):
         mapped = next((stage for stage, words in _STAGE_WORDS
                        if label.lower() in words or label in words), None)
         stages.append(mapped or ("novelty" if not stages else "compose"))
-    if not stages:
-        stages = _stage_order(plan_text)
+    if stages:
+        interpretation = {"stages": list(stages), "excluded_stages": [],
+                          "fallback_stage": None}
+    else:
+        stages, interpretation = _stage_interpretation(plan_text)
         labels = list(stages)
     budget, requested = _budget(plan_text)
     spec = {"stages": stages, "stage_labels": labels,
             "recipes": _recipes(plan_text), "budget": budget,
             "requested_budget": requested, "declaration": declaration,
+            "interpretation": interpretation,
             "directives": _directives(plan_text)}
+    spec["plan_fingerprint"] = plan_fingerprint(spec)
     for name, builtin in BUILTIN_METHODS.items():
         if (spec["stages"] == builtin["stages"]
                 and spec["recipes"] == builtin["recipes"]
                 and spec["budget"] == builtin["budget"]
                 and declaration.startswith("method/1:")):
             return {"id": name, **spec, "builtin": True}
-    return {"id": "method:" + digest(declaration)[:16], **spec, "builtin": False}
+    # Identity is the executable plan, not the wording: declarations
+    # that would run identically are one candidate, so their trial
+    # evidence accumulates together instead of splitting across
+    # paraphrases.
+    return {"id": "method:" + spec["plan_fingerprint"][:16], **spec,
+            "builtin": False}
 
 
 def register_proposed_method(store, text, features=None):
@@ -196,14 +278,30 @@ def register_proposed_method(store, text, features=None):
         return None
     if spec["builtin"]:
         return spec["id"]
+    # Bundle with an already-registered candidate whose executable
+    # plan is identical, including rows written under the old
+    # wording-based identity, so evidence is not split.
+    for existing_id, existing_spec in proposed_methods(store).items():
+        if existing_spec.get("plan_fingerprint") == spec["plan_fingerprint"]:
+            key = KIND + ":" + existing_id
+            row = store.get("operational", key, {})
+            declarations = list(row.get("declarations")
+                                or [row.get("declaration") or existing_id])
+            if spec["declaration"] not in declarations:
+                store.put("operational", key, {
+                    **row, "declarations": declarations + [spec["declaration"]]})
+            return existing_id
     key = KIND + ":" + spec["id"]
-    existing = store.get("operational", key, {})
-    if not existing:
+    if not store.get("operational", key, {}):
         store.put("operational", key, {
             "kind": KIND, "id": spec["id"], "stages": spec["stages"],
             "stage_labels": spec["stage_labels"], "recipes": spec["recipes"],
             "budget": spec["budget"], "requested_budget": spec["requested_budget"],
-            "declaration": spec["declaration"], "directives": spec["directives"],
+            "declaration": spec["declaration"],
+            "declarations": [spec["declaration"]],
+            "interpretation": spec["interpretation"],
+            "plan_fingerprint": spec["plan_fingerprint"],
+            "directives": spec["directives"],
             "status": "candidate", "proposed_for": features,
         })
     return spec["id"]
@@ -221,7 +319,7 @@ def proposed_methods(store):
             # declaration/directives; rebuild them from what is stored
             # instead of dropping the method.
             declaration = row.get("declaration") or row["id"]
-            out[row["id"]] = {
+            spec = {
                 "stages": list(row.get("stages") or ["compose", "novelty"]),
                 "stage_labels": list(row.get("stage_labels")
                                      or row.get("stages") or []),
@@ -230,9 +328,41 @@ def proposed_methods(store):
                 "requested_budget": int(row.get("requested_budget",
                                                  row.get("budget", 40))),
                 "declaration": declaration,
+                "declarations": list(row.get("declarations")
+                                     or [declaration]),
                 "directives": row.get("directives") or _directives(declaration),
                 "status": row.get("status", "candidate")}
-    return out
+            # Normalise the seed to the plan-derived form so rows
+            # written under the wording-derived seed bundle with the
+            # same executable plan registered today.
+            directives = spec["directives"]
+            spec["directives"] = {**directives, "seed": digest([
+                list(directives.get("preferred_ops") or []),
+                sorted(directives.get("excluded_ops") or []),
+                directives.get("ordering"),
+                directives.get("max_depth")])[:16]}
+            spec["interpretation"] = row.get("interpretation") or {
+                "stages": list(spec["stages"]), "excluded_stages": [],
+                "fallback_stage": None}
+            spec["plan_fingerprint"] = plan_fingerprint(spec)
+            out[row["id"]] = spec
+    # Identical executable plans registered under different wording
+    # are one candidate: keep a single representative (adopted first,
+    # then lowest id, deterministically) so selection cannot spend
+    # two trial slots on the same plan.
+    representatives = {}
+    for method_id in sorted(out, key=lambda name: (
+            out[name].get("status") != "adopted", name)):
+        representatives.setdefault(
+            out[method_id]["plan_fingerprint"], method_id)
+    keep = set(representatives.values())
+    bundled = {}
+    for method_id, spec in out.items():
+        representative = representatives[spec["plan_fingerprint"]]
+        if method_id != representative:
+            bundled.setdefault(representative, []).append(method_id)
+    return {name: {**spec, "aliases": sorted(bundled.get(name, []))}
+            for name, spec in out.items() if name in keep}
 
 
 def _wilson_lower(successes, trials, z=1.0):
@@ -259,21 +389,41 @@ def method_evidence(store, features):
         weight = 1.0 if row.get("features") == features else 0.5
         entry = evidence.setdefault(row["strategy"], {
             "successes": 0.0, "trials": 0.0, "attempts": 0.0, "quality": 0.0,
+            "quality_trials": 0.0, "raw_trials": 0, "reuse_successes": 0,
+            "reuse_skill_ids": set(),
             "shapes": set(), "same_shape_trials": 0})
+        counted = False
         for result in row.get("evaluation_results", []):
+            if result.get("outcome_kind") == "already_covered":
+                # Reuse achievement, recorded with the skills that
+                # covered the task. It is neither a method success
+                # nor a trial: the method did not have to learn
+                # anything, so it must not earn adoption or a failure.
+                entry["reuse_successes"] += 1
+                entry["reuse_skill_ids"].update(
+                    result.get("used_skills") or [])
+                continue
+            counted = True
             entry["trials"] += weight
+            entry["raw_trials"] += 1
             entry["successes"] += weight * bool(result.get("success"))
             entry["attempts"] += weight * float(result.get("attempts") or 0)
             # Quality, not only speed: holdout accuracy on unseen cases.
             # A success without a recorded score counts as full accuracy;
-            # a failure counts its recorded partial score.
+            # a failure counts its recorded partial score. An outcome
+            # whose quality was never measured (training_no_fit: no
+            # candidate reached evaluation) is a failed trial, but it
+            # does not enter the quality average as a measured zero.
             score = result.get("holdout_score")
-            entry["quality"] += weight * (
-                float(score) if isinstance(score, (int, float))
-                else float(bool(result.get("success"))))
+            if result.get("quality_measured") is not False and not (
+                    "holdout_score" in result and score is None):
+                entry["quality_trials"] += weight
+                entry["quality"] += weight * (
+                    float(score) if isinstance(score, (int, float))
+                    else float(bool(result.get("success"))))
             if weight == 1.0:
                 entry["same_shape_trials"] += 1
-        if row.get("evaluation_results"):
+        if counted:
             entry["shapes"].add(row.get("features"))
     return evidence
 
@@ -295,7 +445,9 @@ def score_method(entry, total_trials=0.0):
     exploration = 0.45 * math.sqrt(
         math.log(2.0 + total_trials) / (1.0 + trials))
     cost = 0.002 * min(mean_attempts, 120.0)
-    quality = (entry["quality"] / trials) if entry and trials else 0.0
+    quality_trials = (entry.get("quality_trials", trials)
+                      if entry else 0.0)
+    quality = (entry["quality"] / quality_trials) if quality_trials else 0.0
     return _wilson_lower(successes, trials) + quality + exploration - cost
 
 
@@ -303,15 +455,35 @@ def _score_parts(entry, total_trials):
     trials = entry["trials"] if entry else 0.0
     successes = entry["successes"] if entry else 0.0
     mean_attempts = (entry["attempts"] / trials) if entry and trials else 40.0
+    quality_trials = entry.get("quality_trials", trials) if entry else 0.0
     return {
         "wilson_lower": round(_wilson_lower(successes, trials), 4),
-        "quality": round(entry["quality"] / trials, 4)
-                   if entry and trials else 0,
+        "quality": round(entry["quality"] / quality_trials, 4)
+                   if quality_trials else 0,
         "exploration": round(0.45 * math.sqrt(
             math.log(2.0 + total_trials) / (1.0 + trials)), 4),
         "mean_attempts": round(mean_attempts, 2),
         "cost": round(0.002 * min(mean_attempts, 120.0), 4),
     }
+
+
+def _effective_spec(name, spec, has_skills):
+    """The plan as it will actually run for this task's shape.
+
+    With no compatible inherited capability a reuse stage can only
+    find nothing, so it is skipped instead of spending attempts (and
+    cost evidence) on an empty stage. The declared stages and the
+    skipped ones stay on the returned spec for audit.
+    """
+    declared = list(spec.get("stages") or [])
+    if has_skills:
+        return {**spec, "declared_stages": declared, "skipped_stages": []}
+    stages = [stage for stage in declared if stage != "reuse"]
+    skipped = [stage for stage in declared if stage == "reuse"]
+    if not stages:
+        stages = ["compose"]
+    return {**spec, "stages": stages, "declared_stages": declared,
+            "skipped_stages": skipped}
 
 
 def select_method(store, task, has_skills, stagnant=False):
@@ -321,31 +493,70 @@ def select_method(store, task, has_skills, stagnant=False):
     evidence and score, so why this method was chosen is auditable and the
     choice changes as evidence accumulates. Stagnation adds a recorded
     exploration bonus instead of forcing one built-in method.
+
+    A successful incumbent's Wilson bound plus quality permanently
+    outscores the UCB term of an untried candidate, so score alone
+    never gives a proposed method its first trials. Trial slots are
+    therefore allocated deterministically: a candidate with fewer
+    than 3 recorded trials, or with fewer than 2 shapes when this
+    task's shape is new to it, takes the slot (least trials first,
+    then fewest shapes, then score, then id). Adoption conditions
+    are unchanged; this only decides who gets measured.
     """
     methods = {name: {**spec, "status": "builtin"}
                for name, spec in BUILTIN_METHODS.items()}
     methods.update(proposed_methods(store))
-    # No method is removed from the choice for its form. A reuse-first
-    # plan with no inherited capability simply finds nothing in that
-    # stage and moves to its next stage; the outcome is recorded either
-    # way, so the evidence, not the programme, decides its worth.
+    # No proposed method is removed from the choice for its form. The
+    # built-in reuse plan is the one exception when no compatible
+    # capability exists: run without its reuse stage it would be the
+    # compose plan credited to the wrong method.
     evidence = method_evidence(store, task.features)
+    # Evidence recorded under a bundled duplicate's old id belongs to
+    # the same executable plan: fold it into the representative.
+    for name, spec in methods.items():
+        for alias in spec.get("aliases") or []:
+            other = evidence.pop(alias, None)
+            if not other:
+                continue
+            entry = evidence.setdefault(name, {
+                "successes": 0.0, "trials": 0.0, "attempts": 0.0,
+                "quality": 0.0, "quality_trials": 0.0, "raw_trials": 0,
+                "reuse_successes": 0, "reuse_skill_ids": set(),
+                "shapes": set(), "same_shape_trials": 0})
+            for field in ("successes", "trials", "attempts", "quality",
+                          "quality_trials", "raw_trials",
+                          "reuse_successes", "same_shape_trials"):
+                entry[field] += other[field]
+            entry["shapes"] |= other["shapes"]
+            entry["reuse_skill_ids"] |= other["reuse_skill_ids"]
     total_trials = sum(entry["trials"] for entry in evidence.values())
     receipt = {"kind": "method_selection_evidence", "task": task.key,
                "features": task.features, "stagnant": bool(stagnant),
-               "methods": {}}
+               "has_skills": bool(has_skills), "methods": {}}
     for name, spec in methods.items():
         entry = evidence.get(name)
+        effective = _effective_spec(name, spec, has_skills)
+        quality_trials = (entry.get("quality_trials", entry["trials"])
+                          if entry else 0)
         receipt["methods"][name] = {
             "status": spec.get("status", "builtin"),
             "declaration": spec.get("declaration", name),
+            "interpretation": spec.get("interpretation"),
+            "eligible": bool(has_skills or name != "reuse"),
             "trials": round(entry["trials"], 2) if entry else 0,
+            "raw_trials": entry["raw_trials"] if entry else 0,
             "successes": round(entry["successes"], 2) if entry else 0,
+            "reuse_successes": entry["reuse_successes"] if entry else 0,
+            "reuse_skill_ids": sorted(entry["reuse_skill_ids"])
+                               if entry else [],
             "shapes": len(entry["shapes"]) if entry else 0,
-            "quality": round(entry["quality"] / entry["trials"], 4)
-                       if entry and entry["trials"] else 0,
+            "quality": round(entry["quality"] / quality_trials, 4)
+                       if quality_trials else 0,
+            "quality_trials": round(quality_trials, 2),
             "same_shape_trials": entry["same_shape_trials"] if entry else 0,
-            "stages": list(spec.get("stages") or []),
+            "stages": effective["stages"],
+            "declared_stages": effective["declared_stages"],
+            "skipped_stages": effective["skipped_stages"],
             "budget": spec.get("budget"),
             **_score_parts(entry, total_trials),
             "score": round(score_method(entry, total_trials), 4),
@@ -358,14 +569,36 @@ def select_method(store, task, has_skills, stagnant=False):
             if "novelty" in spec["stages"] or name.startswith("method:"):
                 receipt["methods"][name]["score"] = round(
                     receipt["methods"][name]["score"] + 0.15, 4)
-        receipt["reason"] = "stagnation_exploration_bonus"
+    exploration = []
+    for name, spec in methods.items():
+        if not name.startswith("method:"):
+            continue
+        if spec.get("status", "candidate") != "candidate":
+            continue
+        entry = evidence.get(name)
+        raw_trials = entry["raw_trials"] if entry else 0
+        shapes = entry["shapes"] if entry else set()
+        if raw_trials < 3 or (len(shapes) < 2
+                              and task.features not in shapes):
+            exploration.append(name)
+    receipt["exploration_candidates"] = sorted(exploration)
+    if exploration:
+        chosen = min(exploration, key=lambda name: (
+            receipt["methods"][name]["raw_trials"],
+            receipt["methods"][name]["shapes"],
+            -receipt["methods"][name]["score"], name))
+        receipt["reason"] = "exploration_trial_slot"
     else:
-        receipt["reason"] = "highest_evidence_score"
-    # On an exact tie an untried EVA-proposed method goes first (that is
-    # the trial slot), then the compose incumbent among built-ins.
-    chosen = max(methods, key=lambda name: (
-        receipt["methods"][name]["score"], name.startswith("method:"),
-        name == "compose"))
+        receipt["reason"] = ("stagnation_exploration_bonus" if stagnant
+                             else "highest_evidence_score")
+        # On an exact tie an untried EVA-proposed method goes first,
+        # then the compose incumbent among built-ins.
+        chosen = max(
+            (name for name in methods
+             if receipt["methods"][name]["eligible"]),
+            key=lambda name: (receipt["methods"][name]["score"],
+                              name.startswith("method:"),
+                              name == "compose"))
     receipt["chosen"] = chosen
     receipt["total_trials"] = round(total_trials, 2)
     receipt["chosen_evidence"] = receipt["methods"][chosen]
@@ -375,7 +608,7 @@ def select_method(store, task, has_skills, stagnant=False):
                   receipt)
     except Exception:
         pass
-    return chosen, methods[chosen], receipt
+    return chosen, _effective_spec(chosen, methods[chosen], has_skills), receipt
 
 
 def refresh_method_status(store, method_id):
@@ -391,17 +624,24 @@ def refresh_method_status(store, method_id):
     row = store.get("operational", key, {})
     if not row:
         return None
-    trials = successes = quality = 0.0
+    trials = successes = quality = quality_trials = 0.0
     shapes = set()
     for _, method in store.rows("improvement_methods", 200):
         if method.get("strategy") != method_id:
             continue
         for result in method.get("evaluation_results", []):
+            if result.get("outcome_kind") == "already_covered":
+                continue
             trials += 1
             successes += bool(result.get("success"))
             score = result.get("holdout_score")
-            quality += (float(score) if isinstance(score, (int, float))
-                        else float(bool(result.get("success"))))
+            # Unmeasured quality (training_no_fit) counts as a failed
+            # trial but does not dilute the measured quality average.
+            if result.get("quality_measured") is not False and not (
+                    "holdout_score" in result and score is None):
+                quality_trials += 1
+                quality += (float(score) if isinstance(score, (int, float))
+                            else float(bool(result.get("success"))))
             shapes.add(method.get("features"))
     # Adoption requires verified quality: accurate on unseen cases,
     # usable on another shape, not merely fast or once lucky. Existing
@@ -409,7 +649,7 @@ def refresh_method_status(store, method_id):
     # each capability, so a method that degrades them cannot pass there.
     adopted = (trials >= 3 and len(shapes) >= 2
                and _wilson_lower(successes, trials) > 0.3
-               and quality / trials >= 0.8)
+               and quality_trials > 0 and quality / quality_trials >= 0.8)
     status = "adopted" if adopted else "candidate"
     if row.get("status") != status:
         store.put("operational", key, {**row, "status": status,
@@ -417,8 +657,8 @@ def refresh_method_status(store, method_id):
                                        "evidence_shapes": len(shapes),
                                        "evidence_successes": successes,
                                        "evidence_quality":
-                                           round(quality / trials, 4)
-                                           if trials else 0,
+                                           round(quality / quality_trials, 4)
+                                           if quality_trials else 0,
                                        "evidence_wilson_lower": round(
                                            _wilson_lower(successes, trials),
                                            4)})

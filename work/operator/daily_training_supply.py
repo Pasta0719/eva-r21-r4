@@ -31,11 +31,122 @@ def _offer_unusable(offer, now):
     return expires > issued + 86400
 
 
+def formal_triple(row):
+    """((criterion, input_type, output_type), reference) or None.
+
+    The formal semantic kind is re-derived here, independent-side,
+    from the original wording (``criterion_original`` when carried,
+    else the criterion wording) and the operation wording -- never
+    trusted from the learner's stated canonical string.  Material and
+    request are then bound by this formal triple, so a paraphrase, an
+    authored spec, or a general/research wording is not discarded for
+    failing to match the material schema field-for-field, and the
+    family's types replace the proposal's declared types.  A stated
+    criterion that is a different formal kind than the one the
+    original wording re-derives to does not bind.
+    """
+    try:
+        task = row["task"]
+        stated = task.get("criterion")
+        original = task.get("criterion_original") or stated
+        operation = task.get("operation")
+        source, target = task.get("input_type"), task.get("output_type")
+        from daily_evaluation_supply import _derive_canonical
+        derived, _paraphrased = _derive_canonical(
+            original, operation, source, target)
+        if derived is None and stated != original:
+            derived, _paraphrased = _derive_canonical(
+                stated, operation, source, target)
+            original = stated
+        if derived is None:
+            return None
+        from eva.cognition.criterion_general import (
+            general_triple, is_general)
+        from eva.cognition.criterion_research import (
+            is_research, research_triple)
+        from eva.cognition.criterion_spec import is_spec, spec_triple
+        triple = None
+        if is_general(derived):
+            triple = general_triple(derived)
+        elif is_research(derived):
+            triple = research_triple(derived)
+        elif is_spec(derived):
+            triple = spec_triple(derived)
+        if triple is None:
+            triple = (derived, source, target)
+        if stated not in (triple[0], derived, original):
+            return None
+        return triple, derived
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def _request_task(row):
+    """Request task bound by the formal triple, original wording kept."""
+    formal = formal_triple(row)
+    if formal is None:
+        raise ValueError("criterion_triple_outside_approved_references")
+    (criterion, source, target), _reference = formal
+    task = row["task"]
+    original = task.get("criterion_original") or task.get("criterion")
+    return {"dataset": task["dataset"], "criterion": criterion,
+            "input_type": source, "output_type": target,
+            **({"operation": task["operation"]}
+               if task.get("operation") else {}),
+            **({"criterion_original": original}
+               if original and original != criterion else {})}
+
+
+def _publish_supply_notice(inbox, issuer, row, reason):
+    """Signed reason code back to the learner; no material/answers."""
+    try:
+        from eva.cognition.independent_material import (
+            NOTICE_REASONS, SUPPLY_NOTICE_FORMAT)
+        if reason not in NOTICE_REASONS:
+            return
+        path = inbox / (row["id"] + ".supply.json")
+        if path.is_symlink():
+            return
+        try:
+            existing, _ = bounded_json(path, 32_000)
+            notice = existing.get("notice") or {}
+            if (notice.get("request") == row["id"]
+                    and notice.get("reason") == reason
+                    and notice.get("identity") == row["identity"]):
+                return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        notice = {"format": SUPPLY_NOTICE_FORMAT, "request": row["id"],
+                  "identity": row["identity"], "state": "held",
+                  "reason": reason,
+                  "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00",
+                                      time.gmtime())}
+        publish(path, {"notice": notice,
+                       "signature": issuer.sign(
+                           canonical(notice).encode()).hex()})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+
+
+def _withdraw_supply_notice(inbox, ident):
+    try:
+        path = inbox / (ident + ".supply.json")
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
+
+
 def screened(row, exposure, approved):
     if not approved:
         return False
     _,item,spec,_=approved
-    if any(spec[k]!=row["task"][k] for k in FIELDS):
+    formal=formal_triple(row)
+    if formal is None:
+        return False
+    triple,_reference=formal
+    if spec["dataset"]!=row["task"]["dataset"] or (
+            spec["criterion"],spec["input_type"],spec["output_type"])!=triple:
         return False
     origins=item["provenance"]
     names=[origins[k].strip().casefold() for k in ("training","holdout","replay")]
@@ -71,9 +182,7 @@ def screened(row, exposure, approved):
 def propose(row,records,policy,pin):
     request={"request":row["id"],"identity":row["identity"],"research_sources":row["sources"],
         **({"signal_anchor":row["signal_anchor"]} if row.get("signal_anchor") else {}),
-        "task":{**{k:row["task"][k] for k in FIELDS},
-                **{k:row["task"][k] for k in
-                   ("operation","criterion_original") if row["task"].get(k)}},
+        "task":_request_task(row),
         "state":"requires_independent_review"}
     return prepare(records,policy,pin,request)
 
@@ -105,10 +214,11 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
         scope=digest(row)
         # Record definitive non-acceptance distinctly from a transient
         # shortage of reviewed material, so the pending ledger shows why.
-        from daily_evaluation_supply import supply_reason
+        # The kind is re-derived from the original wording: a formal
+        # general/research/spec task is supplyable even though its
+        # stated criterion is the formal wording, not the reference id.
         reason=("criterion_triple_outside_approved_references"
-                if supply_reason(row)=="criterion_triple_outside_approved_references"
-                else "review_required")
+                if formal_triple(row) is None else "review_required")
         try:
             if (not row["sources"] or not all(HEX.fullmatch(k) for k in row["sources"])
                 or ident!=digest([row["session"],row["task"],row["sources"],"protected_training/1"])):
@@ -116,9 +226,7 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
             approved=reviewed_material(reviewed,reviewer,row)
             if not approved and workspace:
                 queue={"request":ident,"identity":row["identity"],"research_sources":row["sources"],
-                       "task":{**{k:row["task"][k] for k in FIELDS},
-                **{k:row["task"][k] for k in
-                   ("operation","criterion_original") if row["task"].get(k)}},
+                       "task":_request_task(row),
         "state":"requires_independent_review"}
                 pending=workspace/(ident+".queue.json")
                 if not pending.exists():
@@ -174,7 +282,11 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
                     else:
                         db.execute("UPDATE delivery SET body=? WHERE id=?",
                                    (canonical(payload),ident))
-                decode(canonical(payload).encode(),issuer.public_key(),row,now)
+                _formal=formal_triple(row)
+                _decode_row=row if _formal is None else {**row,"task":{
+                    **row["task"],"criterion":_formal[0][0],
+                    "input_type":_formal[0][1],"output_type":_formal[0][2]}}
+                decode(canonical(payload).encode(),issuer.public_key(),_decode_row,now)
                 db.execute("DELETE FROM pending WHERE id=?",(ident,))
             path=inbox/(ident+".training.json")
             reason="destination_conflict"
@@ -197,12 +309,21 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
                 publish(path,payload)
             elif not path.exists():
                 publish(path,payload)
+            _withdraw_supply_notice(inbox,ident)
             result[ident]="delivered"
-        except (ValueError,TypeError,AttributeError,KeyError,OSError,sqlite3.IntegrityError):
+        except (ValueError,TypeError,AttributeError,KeyError,OSError,sqlite3.IntegrityError) as exc:
+            # Name the actual gate when it is a stable code, instead of
+            # the generic stage reason (destination_conflict and the
+            # expiry bound keep their established codes).
+            code=str(exc) if type(exc) is ValueError else ""
+            if reason in ("review_required","reserved_or_changed") and \
+                    re.fullmatch(r"[a-z0-9_:/-]{1,80}",code or ""):
+                reason=code
             with db:
                 db.execute("""INSERT INTO pending VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET
                     scope=excluded.scope,reason=excluded.reason WHERE scope!=excluded.scope OR reason!=excluded.reason""",
                     (ident,scope,reason))
+            _publish_supply_notice(inbox,issuer,row,reason)
             result[ident]=reason
     return result
 

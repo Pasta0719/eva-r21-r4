@@ -1541,7 +1541,9 @@ class Window(QMainWindow):
         if daily := data.get("daily_status"):
             public = daily["public"]
             detail = {"disabled": "停止中", "requesting": "公開資料を取得中", "read": "公開資料を取得済み",
-                      "no_new_evidence": "新規資料なし・休止", "waiting_provider": "公開資料の取得待ち"}
+                      "no_new_evidence": "新規資料なし・休止", "waiting_provider": "公開資料の取得待ち",
+                      "waiting_public_query": "検索語の材料待ち", "waiting": "待機中",
+                      "error": "取得エラー", "disabled": "停止中"}
             labels = [f"{name} {detail.get(row.get('status'), '開始待ち')}"
                       + (" " + row["error"] if row.get("error") else "")
                       for name, row in public.get("providers", {}).items()]

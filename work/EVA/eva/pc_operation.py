@@ -239,6 +239,15 @@ MAX_FETCH_REDIRECTS = 5
 MAX_READ_CHARS = 4000
 DEFAULT_READ_CHARS = 4000
 READ_CHUNK_BYTES = 65536
+
+
+def _clamp_max_chars(value) -> int:
+    """An over-large max_chars is rounded down to the delivery cap,
+    not refused: the proposal's intent (read as much as allowed) is
+    unambiguous.  Missing/invalid values take the default."""
+    if type(value) is int and value > 0:
+        return min(value, MAX_READ_CHARS)
+    return DEFAULT_READ_CHARS
 MAX_LIST_ENTRIES = 200
 EXTERNAL_TIMEOUT_SECONDS = 20
 DNS_TIMEOUT_SECONDS = 5
@@ -425,9 +434,25 @@ def required_effects(request: PresentSearchRequest) -> frozenset[Effect]:
     return _BASE_EFFECTS | {profile}
 
 
+def _provider_detail(provider, providers) -> str:
+    """What EVA can actually put in provider, for refusal detail: a
+    bare provider_template_invalid taught it nothing to retry with."""
+    names = ", ".join(sorted(providers)) or "(none)"
+    return (f"provider={str(provider)[:120]!r} は使えない。"
+            f"使える値: {names}（大小文字は問わない）、または検索URL"
+            "テンプレート（https://…、スキーム省略可、{query} を"
+            "含めればそこへ検索語が入る）")
+
+
 def build_search_url(provider: str, query: str,
                      providers: Mapping[str, str] = DEFAULT_PROVIDERS) -> str:
-    base = providers.get(provider, provider)
+    name = provider.strip() if isinstance(provider, str) else ""
+    # Provider names are case-insensitive ("Bing" is bing), and a
+    # scheme-less search URL template gets https:// completed.
+    base = next((url for key, url in providers.items()
+                 if key.casefold() == name.casefold()), None)
+    if base is None:
+        base = _normalize_url(name) or name
     parts = urlsplit(base)
     if parts.scheme not in {"http", "https"} or not parts.hostname \
             or parts.username or parts.password:
@@ -629,11 +654,40 @@ def credential_like_text(text: str) -> bool:
     return False
 
 
+def _normalize_url(url):
+    """Complete a scheme-less URL with https://, or return None.
+
+    "example.com/path", "//example.com/path" and "localhost:8000/x"
+    are unambiguous URL proposals; a bare word or a relative path is
+    not, and stays invalid instead of being guessed into a host.
+    Credential-carrying forms are completed too, so the credential
+    check downstream refuses them by name rather than as url_invalid.
+    """
+    if not isinstance(url, str):
+        return None
+    text = url.strip()
+    if not text or _CONTROL.search(text) or any(c.isspace() for c in text):
+        return None
+    if text.startswith("//"):
+        return "https:" + text
+    if "://" in text:
+        return text
+    host = text.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    host = host.rsplit("@", 1)[-1]
+    hostname = host.split(":", 1)[0]
+    if hostname == "localhost" or (
+            "." in hostname and not hostname.startswith(".")
+            and not hostname.endswith(".")
+            and re.fullmatch(r"[A-Za-z0-9.\-]+", hostname)):
+        return "https://" + text
+    return None
+
+
 def _validate_external_url(url):
     """Return (parts, None) or (None, reason).  Credential URLs refused."""
     if not isinstance(url, str) or not url.strip() or _CONTROL.search(url):
         return None, "url_invalid"
-    parts = urlsplit(url.strip())
+    parts = urlsplit(_normalize_url(url) or url.strip())
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         return None, "url_invalid"
     if parts.username or parts.password:
@@ -739,6 +793,42 @@ def html_to_text(markup: str) -> str:
     lines = [re.sub(r"\s+", " ", line).strip()
              for line in "".join(parser.parts).splitlines()]
     return "\n".join(line for line in lines if line)
+
+
+# A search frontend answering with a human-check / bot-block page is a
+# failed search, not results: returning it as done/ok taught EVA that
+# the challenge text was the answer.  Phrases are deliberately strong
+# (a results page *about* captchas must not trip this), matching the
+# known Bing/DuckDuckGo/Cloudflare challenge wordings in EN/JA.
+_SEARCH_BLOCK_PATTERNS = tuple(re.compile(pattern, re.I) for pattern in (
+    r"verify (?:that )?you are (?:a )?human",
+    r"are you a robot",
+    r"complete the (?:following )?challenge",
+    r"solve the (?:challenge|captcha)[^.\n]{0,60}(?:continue|below)",
+    r"(?:enter|type) the (?:characters|captcha|code)[^.\n]{0,60}"
+    r"(?:continue|below|shown)",
+    r"our systems have detected unusual traffic",
+    r"unusual traffic from your (?:computer|network)",
+    r"bots use duckduckgo too",
+    r"checking your browser before accessing",
+    r"enable javascript and cookies to continue",
+    r"人間であることを確認",
+    r"ロボットではありません",
+    r"自動アクセス[^。\n]{0,30}(?:確認|ブロック|制限)",
+    r"アクセスが(?:ブロック|制限)されています",
+    r"セキュリティチェックを完了",
+))
+
+
+def search_block_marker(text: str):
+    """The matched challenge phrase, or None for ordinary results."""
+    if not isinstance(text, str):
+        return None
+    for pattern in _SEARCH_BLOCK_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return match.group(0)[:80]
+    return None
 
 
 def _decode_body(body: bytes, content_type: str) -> str:
@@ -965,11 +1055,12 @@ class Broker:
 
     # -- search / browsing ---------------------------------------------------
     def present_search(self, request: PresentSearchRequest) -> Receipt:
-        def refuse(reason: str) -> Receipt:
+        def refuse(reason: str, detail: str = "") -> Receipt:
             self._emit("refused", reason, request)
             return Receipt("refused", reason,
                            request.query if isinstance(request.query, str)
-                           else "", request.provider)
+                           else "", request.provider,
+                           detail=detail, error=detail)
 
         query = request.query.strip() if isinstance(request.query, str) else ""
         if not query or len(query) > MAX_QUERY_CHARS or _CONTROL.search(query):
@@ -983,7 +1074,9 @@ class Broker:
             url = build_search_url(request.provider or "bing", query,
                                    self._providers)
         except ValueError:
-            return refuse("provider_template_invalid")
+            return refuse("provider_template_invalid",
+                          _provider_detail(request.provider,
+                                           self._providers))
         receipt = self._present_url("pc.present_search", url, query)
         return Receipt(receipt.status, receipt.reason, query,
                        request.provider, url=receipt.url, argv=receipt.argv,
@@ -999,7 +1092,8 @@ class Broker:
         parts, reason = _validate_external_url(request.url)
         if reason:
             return self._refuse("pc.open_url", reason)
-        return self._present_url("pc.open_url", request.url.strip(),
+        return self._present_url("pc.open_url",
+                                 _normalize_url(request.url),
                                  request.url)
 
     # -- local paths ----------------------------------------------------------
@@ -1092,9 +1186,7 @@ class Broker:
             return self._refuse("pc.read_file", "credential_path_refused")
         offset = request.offset if isinstance(request.offset, int) \
             and request.offset > 0 else 0
-        limit = request.max_chars if isinstance(request.max_chars, int) \
-            and request.max_chars > 0 else DEFAULT_READ_CHARS
-        limit = min(limit, MAX_READ_CHARS)
+        limit = _clamp_max_chars(request.max_chars)
         # Stream past the offset instead of reading a head window and
         # slicing it: the tail of a large file must stay reachable by
         # paging.  Only the requested slice (plus one peek char) is
@@ -1307,14 +1399,21 @@ class Broker:
         parts, reason = _validate_external_url(request.url)
         if reason:
             return self._refuse(capability_id, reason)
-        method = (request.method or "POST").upper()
+        # Method case/whitespace is presentation, not meaning:
+        # "post" is POST, not a refusal.
+        method = (request.method.strip().upper()
+                  if isinstance(request.method, str) and request.method.strip()
+                  else "POST")
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
-            return self._refuse(capability_id, "method_invalid")
+            return self._refuse(
+                capability_id, "method_invalid",
+                f"method={str(request.method)[:40]!r} は使えない。"
+                "使える値: POST, PUT, PATCH, DELETE（小文字可）")
         body = request.body if isinstance(request.body, str) else ""
         if len(body.encode("utf-8")) > MAX_EXTERNAL_BODY_BYTES:
             return self._refuse(capability_id, "body_too_large")
         normalized = ExternalWriteRequest(
-            url=request.url.strip(), method=method, body=body,
+            url=_normalize_url(request.url), method=method, body=body,
             content_type=request.content_type or "application/json")
         try:
             detail = self._external_writer(normalized)
@@ -1333,7 +1432,7 @@ class Broker:
             return self._fail(capability_id, "external_write_failed", exc,
                               request.url)
         self._emit_generic(capability_id, "done", "ok", request.url)
-        return Receipt("done", "ok", url=request.url.strip(),
+        return Receipt("done", "ok", url=normalized.url,
                        capability=capability_id, detail=str(detail))
 
     def _http_failure(self, capability_id, request, status, body=""):
@@ -1365,7 +1464,8 @@ class Broker:
         _parts, reason = _validate_external_url(request.url)
         if reason:
             return self._refuse("pc.fetch_url", reason)
-        return self._fetch_public("pc.fetch_url", request.url.strip(),
+        return self._fetch_public("pc.fetch_url",
+                                  _normalize_url(request.url),
                                   request.offset, request.max_chars)
 
     def search_web(self, request: SearchWebRequest) -> Receipt:
@@ -1378,9 +1478,25 @@ class Broker:
             url = build_search_url(request.provider or "bing", query,
                                    self._providers)
         except ValueError:
-            return self._refuse("pc.search_web", "provider_template_invalid")
+            return self._refuse(
+                "pc.search_web", "provider_template_invalid",
+                _provider_detail(request.provider, self._providers))
         receipt = self._fetch_public("pc.search_web", url,
                                      request.offset, request.max_chars)
+        if receipt.status == "done":
+            marker = search_block_marker(receipt.content)
+            if marker:
+                detail = (f"search_challenge_or_blocked: 検索先が人間確認/"
+                          f"ブロックらしいページを返した（{marker!r}）。"
+                          "検索結果ではないため失敗として返す。"
+                          "別のproviderや検索語で再試行できる。")
+                self._emit_generic("pc.search_web", "launch_failed",
+                                   "search_challenge_or_blocked", query)
+                return Receipt("launch_failed",
+                               "search_challenge_or_blocked", query,
+                               request.provider, url=receipt.url,
+                               capability="pc.search_web", detail=detail,
+                               content="", error=detail)
         return Receipt(receipt.status, receipt.reason, query,
                        request.provider, url=receipt.url,
                        capability="pc.search_web", detail=receipt.detail,
@@ -1389,9 +1505,7 @@ class Broker:
     def _fetch_public(self, capability_id, url, offset, max_chars) -> Receipt:
         """Fetch and return text to EVA; 401/403 is the login step."""
         offset = offset if isinstance(offset, int) and offset > 0 else 0
-        limit = max_chars if isinstance(max_chars, int) and max_chars > 0 \
-            else DEFAULT_READ_CHARS
-        limit = min(limit, MAX_READ_CHARS)
+        limit = _clamp_max_chars(max_chars)
         # Retain enough body to reach offset+limit chars (4 UTF-8
         # bytes/char worst case) past the base window, bounded by
         # MAX_FETCH_RETAIN_BYTES.  Reading only the first

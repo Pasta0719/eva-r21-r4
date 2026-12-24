@@ -129,7 +129,7 @@ def _prepare_learning_guide():
         "一覧に無い操作は平易な言い方（偶数かどうか等）かoperationに仕様:式で定義。"
         "式はx入力でadd/sub/mul/div/mod/abs/lt/eq/and/or/not/if/map/fold等を型が合う形で"
         "（例:spec/1:eq(mod(x,2),0)）。定数化・そのまま返す式は不受理。"
-        "上限:dataset64・operation160・criterion160・collection220・method1000字。"
+        "上限:dataset64・operation160・criterion160・collection1000・method4000字。"
         "必須criterion/input_type/output_type、他は省略可。")
     return "".join(parts)
 
@@ -191,7 +191,7 @@ def input_channels_guide(providers=None):
         "通常稼働では公開資料も届く"
         + (f"（{channels}）" if channels else "")
         + "。不足に合う経路を自分で選び、合わなければ待機/別件も可。"
-        "公開検索語は公開資料由来のみで、会話や非公開資料は外部へ送られない。"
+        "公開資料レーンの検索語は公開資料由来のみ。pc_operate経由の検索は対象外で、私的文脈由来の検索語も可。"
         "理念「人を助け、ともに歩む」で判断。"
     )
 
@@ -283,7 +283,7 @@ CITATION_FEEDBACK_GUIDES = {
 MENU_MEANINGS = {
     "recall": "手元資料・記憶を検索",
     "calculate": "既存値の隔離計算",
-    "prepare_learning": "操作の不足を学習課題化し独立資料を要求（供給待ち）。新学習方式はmethod欄（1000字まで）に自由に書ける（例:既存能力を先に試し200回まで探索。試行上限400回）。根拠で比較され良ければ採用",
+    "prepare_learning": "操作の不足を学習課題化し独立資料を要求（供給待ち）。新学習方式はmethod欄（4000字まで）に自由に書ける（例:既存能力を先に試し200回まで探索。試行上限400回）。根拠で比較され良ければ採用",
     "learn": "提示教材で学習",
     "public": "許可済み公開題材の取得",
     "branch": "根拠付きの別疑問",
@@ -293,7 +293,7 @@ MENU_MEANINGS = {
     "request_approval": "提示済み公開題材の登録（承認不要）",
     "ask": "人への質問",
     "share": "根拠付き発見の共有",
-    "pc_operate": "PC操作",
+    "pc_operate": "PC操作（検索・URL取得・ファイル読み書き・画面提示など、承認不要）",
     "wait": "合理的待機",
     "finish": "活動終了",
     "switch": "別件へ移動",

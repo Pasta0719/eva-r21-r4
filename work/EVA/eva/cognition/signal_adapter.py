@@ -155,14 +155,19 @@ def _parse_time(value):
 def _family(session: dict, entry: dict) -> str:
     """Coarse, structured-only task family. Deliberately not semantic:
     semantic grouping is EVA's judgement inside the fired session."""
+    # PC-operation / self-rewrite entries keep their own family even
+    # inside a learning session: folding them into the session's
+    # learn:* family hid repeated PC gaps inside the learning type.
+    if entry.get("kind") == "pc_operation" or (
+            entry.get("kind") == "method_failure"
+            and entry.get("status") == "pc_operation_not_offered"):
+        return f"pc:{entry.get('capability') or 'unknown'}"
+    if entry.get("kind") == "self_rewrite_proposal":
+        return "self_rewrite"
     task = session.get("learning_preparation") or {}
     if task.get("input_type") and task.get("output_type"):
         return f"learn:{task['input_type']}->{task['output_type']}"
     action = entry.get("action")
-    if entry.get("kind") == "pc_operation" and entry.get("capability"):
-        return f"pc:{entry['capability']}"
-    if entry.get("kind") == "self_rewrite_proposal":
-        return "self_rewrite"
     if action:
         return f"action:{action}"
     seed_table = (session.get("seed") or {}).get("table") or "unknown"
@@ -183,6 +188,10 @@ SELF_REWRITE_FAILURE_STATUSES = {"refused", "rejected", "invalid_proposal",
 # proposed / pending_external_review / ready_to_adopt have not been
 # adopted yet; only an actual adoption is a success.
 SELF_REWRITE_SUCCESS_STATUSES = {"adopted"}
+# Interpretation citation outcomes that are errors.  Successful
+# bindings (exact, span_selected, wrapper_removed, ...) and abstention
+# (not_provided) are deliberately absent: they are not failures.
+CITATION_ERROR_CODES = {"source_changed", "unbound_proposal"}
 
 
 def classify_entry(entry: dict) -> str:
@@ -208,8 +217,18 @@ def classify_entry(entry: dict) -> str:
         return "failure"
     if kind == "retrieval" and status not in (None, "records_retrieved"):
         return "failure"
-    if kind == "interpretation" and entry.get("citation"):
-        return "failure"
+    if kind == "interpretation":
+        # The citation field carries the binding outcome code, not a
+        # failure flag: exact / span_selected are successful bindings
+        # and not_provided is an abstention.  Only error codes
+        # (invalid_*, source_changed, unbound_proposal, ...) are
+        # failures; counting successes as failures mined a phantom
+        # gap out of every grounded interpretation.
+        citation = entry.get("citation")
+        if isinstance(citation, str) and (
+                citation.startswith("invalid_")
+                or citation in CITATION_ERROR_CODES):
+            return "failure"
     return "neutral"
 
 
@@ -729,11 +748,12 @@ def seed_for(candidate: dict) -> dict:
     not be fabricated. prepare_learning in a signal session may create
     an independent-material request anchored only by a hash of this
     candidate (see independent_material.request signal_anchor)."""
+    evidence = candidate.get("evidence") or {}
     return {
         "table": SEED_TABLE,
         "record": candidate["id"],
         "content": digest([candidate["cluster_key"],
-                           candidate["evidence"].get("evidence_bucket", 0)]),
+                           evidence.get("evidence_bucket", 0)]),
         "label": candidate["label"],
         "experience": candidate["experience"],
         "refs": [],
@@ -741,6 +761,13 @@ def seed_for(candidate: dict) -> dict:
         "signal_type": candidate["signal_type"],
         "cluster_key": candidate["cluster_key"],
         "signal_candidate_id": candidate["id"],
+        # When this candidate was made and which period its evidence
+        # covers, so EVA can judge staleness instead of treating an
+        # old aggregate as current fact.
+        "candidate_created_at": candidate.get("created_at"),
+        "evidence_first_at": evidence.get("first_at"),
+        "evidence_last_at": evidence.get("last_at"),
+        "evidence_window_days": evidence.get("window_days"),
         # Exploration track: experience-derived attention, never a
         # research-linked origin. No origin_source_ids (see docstring).
         "track": "exploration",
@@ -791,10 +818,17 @@ def choose_next(pending, state, moment, config: Config = Config()):
     the curiosity quota, and a same-family repeat penalty. Returns
     (candidate, new_state) or (None, state). Pure and deterministic."""
     state = dict(state or {})
-    # No silent expiry: a pending candidate stays choosable until it
-    # fires or is superseded by a newer bucket; aging (below) keeps
-    # old candidates from starving behind fresh ones.
-    pending = [c for c in pending if c.get("state") == "pending"]
+    # Aging (below) keeps old candidates from starving behind fresh
+    # ones, but a candidate older than twice the evidence window is
+    # stale: its aggregate no longer describes the recent logs, so it
+    # is not chosen.  It is excluded, not deleted -- the record stays
+    # pending for audit, and a fresh scan can re-mine the cluster if
+    # the pattern is still present.  Candidates without a parseable
+    # creation time cannot be proven stale and stay choosable.
+    stale_before = moment - timedelta(days=2 * config.window_days)
+    pending = [c for c in pending if c.get("state") == "pending"
+               and not ((_parse_time(c.get("created_at")) or moment)
+                        < stale_before)]
     # An older bucket of a cluster that also has a newer pending
     # bucket is never choosable (admit_next persists the closure).
     stale_ids = {id(c) for c in superseded_pending(pending)}
@@ -937,6 +971,13 @@ def presentation(seed: dict) -> dict:
         "signal_type": seed.get("signal_type"),
         "cluster_key": seed.get("cluster_key"),
         "candidate_id": seed.get("signal_candidate_id") or seed.get("record"),
+        "candidate_created_at": seed.get("candidate_created_at")
+        or seed.get("created_at"),
+        "evidence_period": {
+            "first_at": seed.get("evidence_first_at"),
+            "last_at": seed.get("evidence_last_at"),
+            "window_days": seed.get("evidence_window_days"),
+        },
         "provenance": "own_structured_logs_not_a_public_source",
         "independent_material_request": "available_via_prepare_learning",
         "choice": SIGNAL_GUIDE,

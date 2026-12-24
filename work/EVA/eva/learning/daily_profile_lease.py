@@ -135,8 +135,12 @@ def apply_inbox_before_start(database, scratch, inbox, *, training_signer, verdi
             outcome = consume_locked(database, scratch, wire, pinned_key=verdict_signer, held=held)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error):
-            outcomes.append({"request": request, "status": "refused"})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, sqlite3.Error) as exc:
+            # Keep a stable reason code so a stuck verdict is diagnosable
+            # instead of an unexplained refusal repeated every start.
+            reason = str(exc) if str(exc).replace("_", "").isalnum() and len(str(exc)) <= 80 else type(exc).__name__
+            outcomes.append({"request": request, "status": "refused",
+                             "reason": reason})
         else:
             outcomes.append({"request": request, "status": outcome["status"]})
     if not held():

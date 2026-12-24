@@ -87,7 +87,7 @@ class Evolution:
                 reopen=recorded is None or \
                     recorded!=capability_fingerprint(self.store)
             if not old or (explore and not task.key.startswith("lab:") and
-                           old.get("status")!="adopted" and
+                           old.get("status") not in ("adopted","already_covered") and
                            (old.get("attempts",0)<3 or reopen)):
                 eligible.append(task)
         if not eligible:return None
@@ -507,7 +507,10 @@ class Evolution:
                 check_attempt_source()
 
         total_attempts = 0
-        for strategy in stages:
+        # Best (holdout_score, used_skills) pair, kept together from
+        # the same candidate across every stage of this one task.
+        best_outcome = None
+        for stage_index, strategy in enumerate(stages):
             pending_guarded = ({"source_check":bound_source(check_pending_nomination,self.store.transaction)}
                                if typed_attempt_bound else guarded)
             stage_recipe = recipe if strategy == chosen else None
@@ -573,7 +576,11 @@ class Evolution:
                                                                self.lab.scratch, **pending_guarded))
                     check_pending_nomination()
                     if any(score(entry.get("outputs",[]),expected) >= .999999999 for entry in equivalent):
+                        covered_by = [ident for ident,entry in zip(compatible,equivalent)
+                                      if entry.get("outputs")==expected]
                         result = {"status":"rejected","reason":"already_covered_by_inherited_skill","holdout_score":1.,
+                                  "outcome_kind":"already_covered",
+                                  "used_skills":covered_by,
                                   "recipe_policy":trace}
                         # Preserve the existing admission decision. A coverage
                         # receipt is stricter: exact, repeated, and unseen in the
@@ -595,6 +602,7 @@ class Evolution:
                                                                         skills, self.lab.scratch, **pending_guarded))
                             repeated={k:origin for (k,origin),entry in zip(matched.items(),reproduced)
                                       if entry.get("outputs")==expected}
+                        verified=[]
                         with guarded_commit():
                             check_pending_nomination()
                             if self.store.genome()["genome_id"]==parent and self.inherited()==skills:
@@ -614,10 +622,30 @@ class Evolution:
                                         self.store.put("operational",key,evidence)
                                     result["inherited_holdout"]={"receipt":key,
                                         **{k:evidence[k] for k in ("scope","skill_ids","cases","field_effect")}}
-                            self.store.put("operational",learned_key,{**result,"attempts":attempts_so_far()})
+                            # Record the reuse achievement with the
+                            # capability ids that covered the task.
+                            # Method evidence keeps it distinct from a
+                            # learning success, and the learned marker
+                            # takes the task out of re-presentation
+                            # without sealing it as a failure.
+                            used_skills = verified or covered_by
+                            result["used_skills"] = used_skills
+                            if automatic_teacher is None:
+                                record_method(self.store,task,chosen_method,False,attempts,
+                                    {"outcome_kind":"already_covered",
+                                     "holdout_score":1.,
+                                     "used_skills":used_skills,
+                                     "evaluation_scope":"already_covered_by_inherited_skill"},
+                                    admit_recipe=False)
+                            self.store.put("operational",learned_key,
+                                           {**result,"status":"already_covered",
+                                            "attempts":attempts_so_far()})
                             self.store.put("learning_results",uid(),
                                            {"task":task.key,"status":"already_covered",
                                             "reason":"already_covered_by_inherited_skill",
+                                            "outcome_kind":"already_covered",
+                                            "method":chosen_method,
+                                            "used_skills":used_skills,
                                             "holdout_score":1.,"attempts":attempts,
                                             "recorded_at":now()})
                         return result
@@ -642,7 +670,9 @@ class Evolution:
                                                                          **pending_guarded,**local_record)
                     check_pending_nomination()
                     method_trial.update(features=strategy_inputs(task,bool(diagnostic_recipes),False),family=task.features)
-            outcome = {"holdout_score": 0., "comparison_without_inherited": comparison,
+            outcome = {"holdout_score": best_outcome[0] if best_outcome else 0.,
+                       **({"used_skills": best_outcome[1]} if best_outcome else {}),
+                       "comparison_without_inherited": comparison,
                        "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
                        **({"component_revision":component_trace} if component_trace else {}),
                        **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
@@ -716,8 +746,15 @@ class Evolution:
                     return stop_unmeasured("unverified",attempts)
                 key = uid()
                 used = dependencies(program["ast"])
-                if typed is None:
-                    outcome = {**outcome, "holdout_score": max(result["score"], outcome["holdout_score"]),
+                if typed is None and (best_outcome is None
+                                      or result["score"] > best_outcome[0]
+                                      or (result["score"] == best_outcome[0]
+                                          and used and not best_outcome[1])):
+                    # Score and skills move together, from this same
+                    # candidate; a later weaker candidate must not
+                    # overwrite the skills behind the recorded score.
+                    best_outcome = (result["score"], used)
+                    outcome = {**outcome, "holdout_score": result["score"],
                                "used_skills": used}
                 with guarded_commit():
                     check_candidate()
@@ -794,8 +831,10 @@ class Evolution:
                             "attempts":typed.attempts,"training_wall_s":typed.elapsed_s,
                             "status":"evaluated" if preserved else "rejected","at":now()})
                 if preserved:
-                    if typed is not None:
-                        outcome.update(holdout_score=result["score"], used_skills=used)
+                    # A success records the accepted candidate's own
+                    # score/skills pair, not an earlier candidate's.
+                    best_outcome = (result["score"], used)
+                    outcome.update(holdout_score=result["score"], used_skills=used)
                     outcome.update(recipe=proposal.get("recipe"), candidate_steps=result["steps"],
                                    reused_recipe=proposal.get("recipe") in recipes)
                     accepted = (key, candidate, outcome)
@@ -814,18 +853,26 @@ class Evolution:
                     why=("automatic_teacher_prior_capability_regression" if result["passed"]
                          else "automatic_teacher_frozen_candidate_failed_foreign_gate")
                     return stop_teacher(why,score=result["score"])
-            with guarded_commit():
-                check_attempt_source()
-                method = (None if (automatic_teacher is not None or source_check is not None) and accepted else
-                          record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
-                                        admit_recipe=False))
-                learning = {"task": task.key,
-                            "method": ("typed_proposal" if accepted_typed is not None else chosen_method),
-                            "attempts": (accepted_typed.attempts if accepted_typed is not None else attempts), **outcome,
-                            "status": "validated" if accepted else "rejected", "recorded_at": now()}
-                result_id = uid()
-                if source_check is None or not accepted:
-                    self.store.put("learning_results", result_id, learning)
+            # One task, one method record: intermediate stages are
+            # part of the same trial, so recording each stage would
+            # count the task (and its cumulative attempts) once per
+            # stage. Record on acceptance, or after the final stage.
+            method = None
+            learning = None
+            result_id = None
+            if accepted or stage_index == len(stages) - 1:
+                with guarded_commit():
+                    check_attempt_source()
+                    method = (None if (automatic_teacher is not None or source_check is not None) and accepted else
+                              record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
+                                            admit_recipe=False))
+                    learning = {"task": task.key,
+                                "method": ("typed_proposal" if accepted_typed is not None else chosen_method),
+                                "attempts": (accepted_typed.attempts if accepted_typed is not None else attempts), **outcome,
+                                "status": "validated" if accepted else "rejected", "recorded_at": now()}
+                    result_id = uid()
+                    if source_check is None or not accepted:
+                        self.store.put("learning_results", result_id, learning)
             if accepted:
                 key, candidate, _ = accepted
                 try:

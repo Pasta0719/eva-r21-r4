@@ -100,8 +100,8 @@ def test_independent_evaluation_rejection_and_missing_evidence(tmp_path):
         record["id"],
         independent_evaluator=lambda r: {"adopt": True,
                                          "evidence_ref": ""})
-    assert evaluated["status"] == "rejected"
-    assert evaluated["reason"] == "independent_evaluation_not_passed"
+    assert evaluated["status"] == "evaluation_inconclusive"
+    assert evaluated["reason"] == "independent_evaluation_unavailable"
     assert (root / "cognition" / "worker.py").read_text() == OLD
 
 

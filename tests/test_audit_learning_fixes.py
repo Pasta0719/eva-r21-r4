@@ -150,7 +150,7 @@ def test_guide_discloses_limits_and_plan_families():
                    "select", "choose", "translate"):
         assert family in guide
     meanings = session_prompt.MENU_MEANINGS["prepare_learning"]
-    assert "1000字" in meanings and "400回" in meanings
+    assert "4000字" in meanings and "400回" in meanings
 
 
 def test_generated_sign_predicates_have_both_outcomes(tmp_path):
