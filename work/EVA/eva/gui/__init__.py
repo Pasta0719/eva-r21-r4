@@ -1569,6 +1569,15 @@ class Window(QMainWindow):
                 as_mapping(daily.get("evaluation"))))
             for loop, reason in as_mapping(daily.get("loop_errors")).items():
                 problems.append(f"{loop}でエラー: {reason}")
+            selfcheck = as_mapping(daily.get("selfcheck"))
+            if selfcheck.get("overall") == "fail":
+                for check in selfcheck.get("checks") or []:
+                    if isinstance(check, dict) and not check.get("ok"):
+                        problems.append(
+                            f"自己点検で{check.get('label')}が失敗: "
+                            f"{check.get('reason') or check.get('route')}")
+            elif selfcheck.get("overall") == "running":
+                problems.append("自己点検を実行中です")
             if daily.get("self_rewrite_pending"):
                 problems.append(f"自己書き換え提案が{daily['self_rewrite_pending']}件審査待ちです")
             if daily.get("pc_approvals_pending"):

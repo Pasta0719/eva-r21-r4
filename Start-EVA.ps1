@@ -11,6 +11,14 @@
 #   .\Start-EVA.ps1
 #
 # What this does, in order:
+#   0. Updates this checkout to the latest main (fast-forward only)
+#      and restarts itself once, so starting EVA is also updating
+#      EVA; nobody has to git pull by hand and then wonder which
+#      build is running.  Local changes, a non-main branch, a
+#      diverged history, or a failed fetch never destroy anything:
+#      the reason is printed and EVA starts on the current build.
+#      -NoUpdate (or EVA_NO_UPDATE=1) skips this step.  The outcome
+#      is recorded in <Profile>\startup-update.json.
 #   1. If the Glimmer model file exists and daily-models.json does
 #      not, writes the mode B config.  An existing config (including
 #      an explicit A/C/legacy choice) is respected, never overwritten.
@@ -30,7 +38,8 @@ param(
     [string]$EvaluationRoot = "C:\EVA-Eval",
     [string]$ModelDir = "C:\EVA-Models",
     [string]$LlamaServer = "",
-    [switch]$NoSupply
+    [switch]$NoSupply,
+    [switch]$NoUpdate
 )
 $ErrorActionPreference = "Stop"
 $repoRoot = $PSScriptRoot
@@ -41,6 +50,106 @@ function Test-ModelServed([string]$Url, [string]$Id) {
         return @($models.data | ForEach-Object { $_.id }) -contains $Id
     } catch {
         return $false
+    }
+}
+
+function Write-UpdateRecord([hashtable]$Record) {
+    # The outcome is readable from the profile directory afterwards,
+    # so "which build started, and did the update happen" never has
+    # to be guessed from console scrollback.
+    try {
+        if (Test-Path -LiteralPath $Profile -PathType Container) {
+            $Record["at"] = (Get-Date).ToUniversalTime().ToString("o")
+            $json = $Record | ConvertTo-Json -Depth 4
+            [IO.File]::WriteAllText(
+                (Join-Path $Profile "startup-update.json"), $json,
+                (New-Object Text.UTF8Encoding($false)))
+        }
+    } catch {
+        Write-Warning "Could not record the update outcome: $($_.Exception.Message)"
+    }
+}
+
+# --- Step 0: update to the latest main, then restart once. --------
+if ($env:EVA_SELF_UPDATED -ne "1") {
+    $update = @{ result = "skipped"; reason = ""; from = ""; to = "" }
+    $priorPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if ($NoUpdate -or $env:EVA_NO_UPDATE -eq "1") {
+            $update.reason = "update disabled (-NoUpdate / EVA_NO_UPDATE=1)"
+            Write-Output "Skipping the self-update (-NoUpdate). Starting the current build."
+        } elseif (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+            $update.reason = "git not found on PATH"
+            Write-Warning "git was not found, so EVA cannot update itself. Starting the current build."
+        } elseif (-not (Test-Path -LiteralPath (Join-Path $repoRoot ".git"))) {
+            $update.reason = "not a git checkout"
+            Write-Warning "This folder is not a git checkout, so EVA cannot update itself. Starting the current build."
+        } else {
+            $branch = (& git -C $repoRoot rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+            $head = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+            $update.from = $head
+            $update.to = $head
+            $dirty = (& git -C $repoRoot status --porcelain 2>$null | Out-String).Trim()
+            if ($branch -ne "main") {
+                $update.reason = "on branch '$branch', not main"
+                Write-Warning "This checkout is on branch '$branch', not main, so it was left untouched. Starting the current build."
+            } elseif ($dirty) {
+                $update.reason = "local changes present"
+                Write-Warning "Local changes are present, so the self-update was skipped to avoid destroying them. Starting the current build."
+            } else {
+                & git -C $repoRoot fetch --quiet origin main 2>$null
+                if ($LASTEXITCODE -ne 0) {
+                    $update.reason = "git fetch failed (offline?)"
+                    Write-Warning "Could not fetch the latest EVA (offline?). Starting the current build."
+                } else {
+                    $remote = (& git -C $repoRoot rev-parse origin/main 2>$null | Out-String).Trim()
+                    if ($remote -eq $head) {
+                        $update.result = "up_to_date"
+                        Write-Output "EVA is already up to date ($($head.Substring(0, 7)))."
+                    } else {
+                        & git -C $repoRoot merge-base --is-ancestor HEAD origin/main 2>$null
+                        if ($LASTEXITCODE -ne 0) {
+                            $update.reason = "local history has diverged from origin/main"
+                            Write-Warning "This checkout has diverged from origin/main, so it was left untouched. Starting the current build."
+                        } else {
+                            & git -C $repoRoot pull --ff-only --quiet origin main 2>$null
+                            if ($LASTEXITCODE -ne 0) {
+                                $update.reason = "git pull --ff-only failed"
+                                Write-Warning "The self-update failed. Starting the current build."
+                            } else {
+                                $update.result = "updated"
+                                $update.to = $remote
+                                Write-Output ("EVA updated $($head.Substring(0, 7)) -> " +
+                                    "$($remote.Substring(0, 7)). Restarting the launcher once.")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        $update.result = "skipped"
+        $update.reason = "update check failed: $($_.Exception.Message)"
+        Write-Warning "The self-update check failed ($($_.Exception.Message)). Starting the current build."
+    } finally {
+        $ErrorActionPreference = $priorPreference
+    }
+    Write-UpdateRecord $update
+    if ($update.result -eq "updated") {
+        # The running launcher is still the old file; restart it once
+        # so the new startup logic is what actually starts EVA.  The
+        # environment flag keeps the restarted copy from updating (or
+        # overwriting the record) again.
+        $env:EVA_SELF_UPDATED = "1"
+        $restartArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", $PSCommandPath,
+            "-Profile", $Profile, "-EvaluationRoot", $EvaluationRoot,
+            "-ModelDir", $ModelDir, "-NoUpdate")
+        if ($LlamaServer) { $restartArgs += @("-LlamaServer", $LlamaServer) }
+        if ($NoSupply) { $restartArgs += "-NoSupply" }
+        & powershell.exe @restartArgs
+        exit $LASTEXITCODE
     }
 }
 
