@@ -261,6 +261,6 @@ def test_llama_server_auto_install():
     assert "Install-LlamaServer" in start and "NoInstall" in start
     # Waiting displays name Glimmer, not a generic model server.
     daily = (ROOT / "work/EVA/Start-Daily.ps1").read_text(encoding="utf-8")
-    assert "Glimmer（llama-server）" in daily
+    assert "Glimmer (llama-server)" in daily
     start_eva = (ROOT / "Start-EVA.ps1").read_text(encoding="utf-8")
-    assert "Glimmer（llama-server、127.0.0.1:18082）の起動を待っています" in start_eva
+    assert "Waiting for Glimmer (llama-server, 127.0.0.1:18082)" in start_eva
