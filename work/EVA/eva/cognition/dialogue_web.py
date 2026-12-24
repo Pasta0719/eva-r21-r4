@@ -193,24 +193,49 @@ _FETCH_FAILURE_REASONS = {
 }
 
 
+# Hosts of the news feeds: a failure there is the headline route
+# failing, not a candidate page, and the reply must say which route
+# it was instead of listing undifferentiated reasons.
+_FEED_HOSTS = {"www.nhk.or.jp", "news.web.nhk", "news.yahoo.co.jp",
+               "news.google.com"}
+_FEED_FAILURE_REASONS = {
+    "web_robots_disallowed": "ニュース配信元が自動取得を許可していませんでした",
+    "web_robots_pacing": "ニュース配信元の指定する待ち時間を守るため取得を見送りました",
+    "web_robots_pacing_over_budget": "ニュース配信元の指定する待ち時間が長すぎて取得を見送りました",
+    "web_access_restricted": "ニュース配信元にアクセスを制限されました",
+    "web_challenge": "ニュース配信元が人間確認を求めたため取得を止めました",
+    "web_login_required": "ニュース配信元がログインを求めたため取得を止めました",
+    "TimeoutError": "ニュース配信元の応答が時間切れになりました",
+    "ConnectError": "ニュース配信元に接続できませんでした",
+    "ConnectTimeout": "ニュース配信元への接続が時間切れになりました",
+    "ReadTimeout": "ニュース配信元からの応答が時間切れになりました",
+}
+
+
 def _failure_reason_texts(failures):
     """Distinct plain-language reasons from candidate failure codes.
 
-    Search-route stops (Edge pacing, human check, start failure)
-    come first: they are why the broad route did not answer, and a
-    generic "nothing found" from a later fallback must not push
-    them out of the three reasons the reply can carry.
+    Headline-route and search-route stops (feed refusal, Edge
+    pacing, human check, start failure) come first: they are why
+    the broad route did not answer, and a generic "nothing found"
+    from a later fallback must not push them out of the three
+    reasons the reply can carry.
     """
     def priority(item):
-        code = item[1]
+        host, code = item
         return 0 if code.startswith("web_edge") \
+            or host in _FEED_HOSTS \
             or code in {"web_search_challenge", "web_login_required",
-                        "web_browser_dependency_missing"} else 1
+                        "web_browser_dependency_missing",
+                        "news_feed_empty"} else 1
 
     reasons = []
-    for _host, code in sorted(failures, key=priority):
-        text = _FETCH_FAILURE_REASONS.get(
-            code, "候補のページを取得できませんでした")
+    for host, code in sorted(failures, key=priority):
+        if host in _FEED_HOSTS and code in _FEED_FAILURE_REASONS:
+            text = _FEED_FAILURE_REASONS[code]
+        else:
+            text = _FETCH_FAILURE_REASONS.get(
+                code, "候補のページを取得できませんでした")
         if text not in reasons:
             reasons.append(text)
     return reasons
@@ -710,10 +735,21 @@ _CURRENT_INFO = re.compile(
     r"ニュース|見出し|時事|今日の出来事|最新情報|株価|為替|ドル円|ユーロ円|"
     r"ポンド円|豪ドル円|相場|日経平均|試合結果|新製品|新しい製品|新発売")
 _CURRENT_NOT_NEWS = re.compile(r"作り方|書き方|歴史|由来|とは|って何")
+# Time-of-day and request-shape words name when / how the owner wants
+# the news, never its topic.  「今日、お昼のニュースについてまとめて
+# 教えて」 (2026-12-24 14:54, real machine) kept について and まとめて
+# as content words -- split on particles they became ついてま / めて --
+# so a broad request was treated as a topical one, the top feeds were
+# never read, a keyword search for the fragments found nothing, and
+# the turn ended in the search failures.  Stripping the request shape
+# before content words are taken is what keeps every phrasing of a
+# broad request on the headline route.
 _CURRENT_STRIP = re.compile(
     r"今日の朝の時点で|今日の朝|今朝|今日|きょう|昨日|きのう|明日|あした|"
-    r"明後日|あさって|一昨日|おととい|今|いま|時点|朝|夜|"
+    r"明後日|あさって|一昨日|おととい|今夜|昨夜|今|いま|時点|"
+    r"お昼|昼間|昼の|正午|午前中|午前|午後|夕方|深夜|朝|夜|"
     r"ちょっと|面白そうな|面白い|気になる|何か|なにか|新しい|"
+    r"について|まとめて|まとめ|要約して|要約|一覧|見せて|聞かせて|読んで|"
     r"とかってあるよ|とかって|ってあるよ|とかありますか|とかあります|"
     r"ありますか|あります|ありますね|あるよ|あるかな|あるか|"
     r"どうなってますか|どうなってます|どうですか|どう|"
@@ -723,6 +759,12 @@ _CURRENT_FILLER = {
     "朝", "時点", "面白", "面白そう", "気になる", "何か", "新しい", "製品",
     "あります", "どう", "今", "今日", "昨日", "明日", "今朝", "最新",
     "情報", "出来事", "先生",
+    # Fragments the particle split makes of request-shape words, and
+    # the words themselves, in case a phrasing reaches content words
+    # without passing the strip above.
+    "お昼", "昼", "正午", "午前", "午後", "夕方", "夕", "深夜", "今夜",
+    "昨夜", "について", "ついて", "ついてま", "まとめて", "まとめ",
+    "めて", "要約", "要約して", "一覧", "見せて", "聞かせて",
 }
 
 
@@ -1611,7 +1653,10 @@ def _broad_news_terms(terms):
     """
     words = [word for word in terms.split()
              if not re.fullmatch(r"\d+年\d+月\d+日", word)]
-    return bool(words) and set(words) <= {"ニュース", "見出し"}
+    # Time-of-day / request-shape words that survive into the terms
+    # do not make the request topical either.
+    return bool(words) and set(words) <= (
+        {"ニュース", "見出し", "最新", "情報"} | _CURRENT_FILLER)
 
 
 def _source_fallback(excerpts, provenance, reason, candidate_failures):

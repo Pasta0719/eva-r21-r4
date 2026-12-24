@@ -28,6 +28,42 @@ def test_broad_news_request_becomes_dated_headline_search():
         today=TODAY) == terms
 
 
+def test_time_of_day_and_summary_phrasing_stay_broad_news():
+    # 2026-12-24 14:54 real machine: 「今日、お昼のニュースについて
+    # まとめて教えて」 kept について / まとめて as topic fragments
+    # (ついてま / めて), so the top feeds were never read and the turn
+    # ended in keyword-search failures.  Time-of-day and request
+    # shape are not topics, whatever the phrasing.
+    terms = "ニュース 見出し 2026年12月24日"
+    for question in (
+            "今日、お昼のニュースについてまとめて教えて",
+            "今日のニュースをまとめて教えて",
+            "お昼のニュース教えて",
+            "夕方のニュースまとめて",
+            "ニュースを要約して教えて",
+            "今日の出来事をまとめて教えて",
+            "今のニュース一覧を見せて"):
+        assert lookup.search_terms(question, today=TODAY) == terms, question
+        assert lookup._broad_news_terms(terms), question
+    # A named topic stays topical, summary phrasing or not.
+    assert lookup.search_terms(
+        "野球のニュースをまとめて教えて", today=TODAY) == \
+        "野球 ニュース 見出し 2026年12月24日"
+    assert lookup.search_terms(
+        "昼食のニュースを教えて", today=TODAY) == \
+        "昼食 ニュース 見出し 2026年12月24日"
+
+
+def test_failure_reasons_name_the_route_that_failed():
+    reasons = lookup._failure_reason_texts([
+        (None, "web_edge_no_results"),
+        (None, "web_edge_search_pacing"),
+        ("news.google.com", "web_robots_disallowed"),
+    ])
+    assert "ニュース配信元が自動取得を許可していませんでした" in reasons
+    assert "候補のサイトが自動取得を許可していませんでした" not in reasons
+
+
 def test_current_information_class_is_investigated_without_question_shape():
     cases = {
         "ドル円は今どうなってます": "ドル円 為替 2026年12月24日",
