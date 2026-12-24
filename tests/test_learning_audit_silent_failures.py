@@ -7,6 +7,7 @@ silence in EVA's next packet.
 import json
 
 import self_rewrite_operator as operator
+from eva.cognition.signal_adapter import classify_entry
 
 
 def test_watch_survives_cycle_error(tmp_path, monkeypatch):
@@ -46,3 +47,13 @@ def test_writeback_failure_is_logged(tmp_path, capsys):
     assert operator._writeback(profile, record) is False
     out = capsys.readouterr().out
     assert "writeback_failed" in out
+
+
+def test_successful_retrieval_is_not_a_failure_signal():
+    # Production recall success is records_retrieved_unassessed; the
+    # signal adapter used to count every one as a failure.
+    entry = {"kind": "retrieval",
+             "status": "records_retrieved_unassessed"}
+    assert classify_entry(entry) == "success"
+    assert classify_entry(
+        {"kind": "retrieval", "status": "no_local_match"}) == "failure"
