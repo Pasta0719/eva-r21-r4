@@ -374,37 +374,49 @@ def visible_examples(store):
                 if (answer.get("status") not in {"read", "processing", "complete"}
                         or evaluation_only(store, answer)):
                     continue
-                characters = answer.get("characters")
-                if type(characters) is not int or not 0 < characters <= 2_000_000:
-                    # Fail closed (an unscannable document must not be
-                    # treated as unseen), but name the document and the
-                    # defect so the one blocking record can be found
-                    # instead of every registration stopping silently.
-                    if "characters" not in answer:
-                        defect = "characters_missing"
-                    elif type(characters) is not int or characters <= 0:
-                        defect = "characters_invalid"
-                    else:
-                        defect = "characters_too_large"
+                # Scan the actual chunks, not the characters metadata:
+                # a missing/stale metadata field on an otherwise
+                # complete document must not stop every registration,
+                # and the metadata must not be trusted over the bytes
+                # either.  Fail closed only when the content itself
+                # cannot be scanned completely, naming the document.
+                def incomplete(defect):
                     document = str(key)
                     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", document):
                         document = hashlib.sha256(
                             document.encode()).hexdigest()
-                    raise ValueError(
+                    return ValueError(
                         "evaluation_exposure_inventory_incomplete"
                         f":document={document}:{defect}")
+                count = answer.get("chunk_count")
+                if type(count) is not int or not 0 <= count <= 100_000:
+                    raise incomplete("chunk_count_invalid")
+                texts = []
+                total = 0
                 try:
-                    parts = list(chunks(store, answer))
-                    if any(part is None for part in parts):
-                        continue
-                    parsed = parse_selected_table(
-                        "".join(part["text"] for part in parts), ext)
-                    if parsed and parsed[1] == "training":
-                        seen.update(digest(input_signature(pair[0]))
-                                    for pair in parsed[2])
-                except (file_access.ReadDenied, ValueError, UnicodeError,
-                        TypeError, RecursionError):
-                    continue
+                    for part in chunks(store, answer):
+                        if not isinstance(part, dict) \
+                                or not isinstance(part.get("text"), str):
+                            raise incomplete("chunks_incomplete")
+                        total += len(part["text"])
+                        if total > 2_000_000:
+                            raise incomplete("characters_too_large")
+                        texts.append(part["text"])
+                except ValueError:
+                    raise
+                except (file_access.ReadDenied, UnicodeError, TypeError,
+                        KeyError, RecursionError) as exc:
+                    raise incomplete("chunks_unreadable") from exc
+                if len(texts) != count:
+                    raise incomplete("chunks_incomplete")
+                try:
+                    parsed = parse_selected_table("".join(texts), ext)
+                except (ValueError, UnicodeError, TypeError,
+                        RecursionError):
+                    parsed = None
+                if parsed and parsed[1] == "training":
+                    seen.update(digest(input_signature(pair[0]))
+                                for pair in parsed[2])
     return seen
 
 
@@ -732,6 +744,7 @@ class Inbox:
         start = getattr(self, "notice_cursor", 0) % max(1, len(notices))
         self.notice_cursor = start + 32 if start + 32 < len(notices) else 0
         for path in notices[start:start + 32]:
+            version = None
             try:
                 stamp = path.stat()
                 version = (stamp.st_mtime_ns, stamp.st_size)
@@ -749,6 +762,7 @@ class Inbox:
         start = getattr(self, "cursor", 0) % max(1, len(paths))
         self.cursor = start + 32 if start + 32 < len(paths) else 0
         for path in paths[start:start + 32]:
+            version = None
             try:
                 stamp = path.stat()
                 version = (stamp.st_mtime_ns, stamp.st_size)
@@ -772,6 +786,27 @@ class Inbox:
             if ticket.get("state") == "staging" and ticket.get(
                     "staging_reason"):
                 failures[path] = (version, time.time() + 60)
+                app.store.put("operational", "daily-evaluation-ingress",
+                              {"at": now(),
+                               "status": "rejected_or_unavailable",
+                               "reason": ticket["staging_reason"],
+                               "file": path.name})
                 continue
             self.seen[path] = version
             failures.pop(path, None)
+        # A failure record must not outlive the failure: once no file
+        # is failing (accepted, fixed, or removed), the global ingress
+        # state returns to available instead of showing the old
+        # rejection on screen forever.  Per-file records stay for
+        # diagnostics.
+        present = set(notices) | set(paths)
+        for path in list(failures):
+            if path not in present:
+                failures.pop(path, None)
+        if not failures:
+            ingress = app.store.get("operational",
+                                    "daily-evaluation-ingress", {})
+            if ingress.get("status") == "rejected_or_unavailable":
+                app.store.put("operational", "daily-evaluation-ingress",
+                              {"at": now(), "status": "available",
+                               "reason": None})

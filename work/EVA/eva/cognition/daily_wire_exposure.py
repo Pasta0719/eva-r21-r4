@@ -139,6 +139,32 @@ def typed_atoms(value):
         return set().union(*(typed_atoms(x) for x in value))
     raise ValueError("atom_out_of_scope")
 
+def _has_image(value):
+    """Structural image-part detection.
+
+    A substring scan treated ordinary text mentioning "image_url" or
+    "data:image/" as an uncapturable attachment, closing the epoch on
+    every such conversation and stopping supply until the topic moved
+    on.  Only actual image parts (typed parts, image_url fields, or
+    data: image payloads as values) are outside text capture.
+    """
+    if isinstance(value, str):
+        return value.startswith("data:image/")
+    if isinstance(value, list):
+        return any(_has_image(child) for child in value)
+    if isinstance(value, dict):
+        if value.get("type") in {"image_url", "input_image", "image"}:
+            return True
+        for key, child in value.items():
+            if key == "image_url" and isinstance(child, (dict, str)):
+                return True
+            if key == "images" and isinstance(child, list) and child:
+                return True
+            if _has_image(child):
+                return True
+    return False
+
+
 class WireExposure:
     """Wire inventory with exposure epochs.
 
@@ -234,19 +260,32 @@ class WireExposure:
             if len(body) > 512_000:
                 raise ValueError("wire_capture_size")
             fields = json.loads(body)
-            if not isinstance(fields, dict) or any(marker in body for marker in (b"data:image/", b'"image_url"', b'"images"')):
+            if not isinstance(fields, dict) or _has_image(fields):
                 raise ValueError("wire_capture_non_text")
             keys = {literal(match.group()) for s in _strings(fields) for match in TOKEN.finditer(s)
                     if len(match.group()) <= 60}
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='typed_capture'").fetchone():
                 keys.update(numeric_keys(json.loads(body,parse_int=str,parse_float=str)))
+            calls, head, incomplete, *_ = self._row()
+            if incomplete:
+                # A past gap closed the previous epoch; this request is
+                # the first captured one of the next epoch.
+                self._start_epoch(self._row()[6] or "capture_gap")
+                calls, head = 0, self._row()[1]
+            existing = self.db.execute(
+                "SELECT count(*) FROM tokens").fetchone()[0]
+            if existing + len(keys) > MAX_TOKENS and len(keys) <= MAX_TOKENS:
+                # Inventory full: roll to a new epoch and capture this
+                # request as its first call, instead of marking a gap
+                # and waiting for a later request that may not come
+                # while EVA is idle.  Epoch-mixed generation keeps
+                # unseen-ness causal, so dropping the old inventory at
+                # the epoch boundary is not a relaxation.
+                with self.db:
+                    self.db.execute("DELETE FROM tokens")
+                self._start_epoch("wire_capture_token_limit")
+                calls, head = 0, self._row()[1]
             with self.db:
-                calls, head, incomplete, *_ = self._row()
-                if incomplete:
-                    # A past gap closed the previous epoch; this request is
-                    # the first captured one of the next epoch.
-                    self._start_epoch(self._row()[6] or "capture_gap")
-                    calls, head = 0, self._row()[1]
                 self.db.executemany("INSERT OR IGNORE INTO tokens VALUES (?)", ((key,) for key in keys))
                 if self.db.execute("SELECT count(*) FROM tokens").fetchone()[0] > MAX_TOKENS:
                     raise ValueError("wire_capture_token_limit")
