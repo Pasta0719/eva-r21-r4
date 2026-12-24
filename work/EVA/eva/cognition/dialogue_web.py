@@ -157,6 +157,8 @@ _FETCH_FAILURE_REASONS = {
     "web_media_refused": "候補のページが読める形式ではありませんでした",
     "web_document_limit": "候補のページが大きすぎて読み切れませんでした",
     "web_search_no_results": "検索しても該当するページが見つかりませんでした",
+    "web_search_challenge": "検索先が自動アクセスの確認を求めたため検索を止めました",
+    "web_search_invalid_response": "検索先の応答を読み取れませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
     "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
     "web_browser_start_failed": "ページを読むためのブラウザを起動できませんでした",
@@ -1112,12 +1114,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     last_error = None
     candidate_failures = []
     if current:
-        # Headlines, prices and results live in news feeds, not in the
-        # small-site index behind the general Web frontend: searching
-        # there for ニュース 見出し returns no candidates at all, which
-        # is how a broad news request used to end in a bare failure
-        # sentence.  Read the feeds first; the Web search below stays
-        # as the fallback when no feed yields anything.
+        # Headlines, prices and results live in news feeds; a general
+        # search index is the wrong shape for them and the old
+        # Wiby-only frontend returned no candidates at all for a
+        # Japanese headline request.  Read the feeds first; the Web
+        # search below stays as the fallback when no feed yields
+        # anything.
         try:
             async with asyncio.timeout(25):
                 pages, headline_items = await news_feed.headlines(

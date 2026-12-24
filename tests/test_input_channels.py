@@ -19,10 +19,10 @@ from test_daily_desktop import SAMPLE, response, workspace
 ALL = ("Crossref", "Wikipedia", "arXiv", "Web")
 
 
-def test_default_channels_open_every_provider_with_wiby():
+def test_default_channels_open_every_provider_with_duckduckgo():
     providers, frontend = resolve_input_channels()
     assert providers == ALL == lane.DEFAULT_PROVIDERS
-    assert frontend == web.WIBY == lane.DEFAULT_WEB_FRONTEND
+    assert frontend == web.DUCKDUCKGO == lane.DEFAULT_WEB_FRONTEND
     # The three public-material providers are all in the default set.
     assert {"Crossref", "Wikipedia", "arXiv"} <= set(providers)
 
@@ -36,9 +36,9 @@ def test_explicit_provider_list_narrows_and_wins():
     assert frontend is None
 
 
-def test_explicit_web_without_frontend_defaults_to_wiby():
+def test_explicit_web_without_frontend_defaults_to_duckduckgo():
     providers, frontend = resolve_input_channels(["Crossref", "Web"])
-    assert providers == ("Crossref", "Web") and frontend == web.WIBY
+    assert providers == ("Crossref", "Web") and frontend == web.DUCKDUCKGO
     providers, frontend = resolve_input_channels(
         ["Crossref", "Web"], "https://authorized-search.example.org/search")
     assert frontend == "https://authorized-search.example.org/search"
@@ -58,7 +58,7 @@ def test_invalid_channel_combinations_are_refused():
 def test_daily_defaults_and_explicit_narrowing(tmp_path):
     daily = Daily(workspace(tmp_path))
     assert daily.public_providers == ALL
-    assert daily.web_frontend == web.WIBY
+    assert daily.web_frontend == web.DUCKDUCKGO
     (tmp_path / "narrowed").mkdir()
     narrowed = Daily(tmp_path / "narrowed", public_providers=["Crossref"])
     assert narrowed.public_providers == ("Crossref",)
@@ -72,7 +72,7 @@ def test_cli_defaults_leave_channels_to_resolution(monkeypatch):
     assert args.web_frontend is None
     providers, frontend = resolve_input_channels(
         args.public_provider, args.web_frontend)
-    assert providers == ALL and frontend == web.WIBY
+    assert providers == ALL and frontend == web.DUCKDUCKGO
     monkeypatch.setattr(sys, "argv", ["eva", "--daily", "--public-research",
                                       "--public-provider", "Wikipedia"])
     args = entry.arguments()
@@ -159,7 +159,7 @@ def test_default_selection_reaches_every_provider(tmp_path, monkeypatch):
             assert sources and all(row["provider"] == provider
                                    for row in sources), provider
         # Web ran against the default frontend with a public-derived query.
-        assert seen_frontends and seen_frontends[0][0] == web.WIBY
+        assert seen_frontends and seen_frontends[0][0] == web.DUCKDUCKGO
         assert "river" in seen_frontends[0][1]
     asyncio.run(run())
 

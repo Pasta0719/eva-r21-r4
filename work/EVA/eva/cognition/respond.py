@@ -254,7 +254,9 @@ def dialogue_public_status(app):
     # Daily's isolated public worker is not the older Research HTTP client.
     # Only project configuration and permission, never infer a successful fetch.
     enabled = app.store.get("permissions", "web", {}).get("enabled") is True
-    providers = ["Wiby" if name == "Web" and daily.web_frontend == "https://wiby.me/"
+    providers = ["DuckDuckGo" if name == "Web"
+                 and daily.web_frontend == "https://html.duckduckgo.com/html/"
+                 else "Wiby" if name == "Web" and daily.web_frontend == "https://wiby.me/"
                  else "Web検索" if name == "Web" else name for name in daily.public_providers]
     return {"enabled": enabled, "state": (
         "permission_disabled" if not enabled else "paused" if not app.settings["background_enabled"]

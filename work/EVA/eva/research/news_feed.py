@@ -1,8 +1,8 @@
 """Current headlines from public news feeds.
 
-The general Web frontend (Wiby by default) indexes small personal sites;
-Japanese news headlines, prices and results are simply not in that index,
-so a headline request searched there returns no candidates at all.  News
+Headlines, prices and results change by the hour and a general search
+index is the wrong shape for them (the old Wiby-only frontend returned
+no candidates at all for a Japanese headline request).  News
 is therefore read from the feeds publishers provide for feed readers:
 Google News (top and keyword search, Japanese edition) and, for a broad
 "any news?" request, NHK's main feed as a second source.  Fetching goes

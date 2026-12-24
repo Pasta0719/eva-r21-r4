@@ -26,8 +26,8 @@ def arguments():
     parser.add_argument("--public-research", action="store_true", help="enable read-only public research for the daily profile")
     parser.add_argument("--public-provider", action="append", choices=["Crossref", "Wikipedia", "arXiv", "Web"],
                         help="allow only these public providers (default Crossref, Wikipedia, arXiv and Web)")
-    parser.add_argument("--web-frontend", help="Wiby or authorized SearXNG HTML search page for browser Web "
-                        "(default Wiby when Web is enabled)")
+    parser.add_argument("--web-frontend", help="DuckDuckGo HTML, Wiby or authorized SearXNG HTML search page "
+                        "for browser Web (default DuckDuckGo chain when Web is enabled)")
     parser.add_argument("--meta-approval", type=Path, help="separately signed learning-source evaluation")
     parser.add_argument("--meta-signer", help="independently trusted learning evaluator public key in hex")
     parser.add_argument("--evaluation-inbox", type=Path, help="local folder for externally signed Daily evaluation material")
@@ -224,7 +224,7 @@ def main():
             or (args.evaluation_inbox or args.protected_training_inbox) and not args.daily):
         raise SystemExit("通常稼働で独立評価の受領先と署名公開鍵をセットで指定してください。")
     # No provider list opens every public channel, Web included, with the
-    # default Wiby frontend; an explicit list narrows it. Naming a search
+    # default DuckDuckGo chain; an explicit list narrows it. Naming a search
     # frontend still requires the daily profile and public-research opt-in.
     if args.web_frontend and (not args.daily or not args.public_research
             or args.headless_seconds is not None):

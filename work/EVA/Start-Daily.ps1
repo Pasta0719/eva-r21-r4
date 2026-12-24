@@ -1,5 +1,5 @@
 # -PublicResearch alone opens every public input channel by default:
-# Crossref, Wikipedia, arXiv and general Web search (Wiby frontend).
+# Crossref, Wikipedia, arXiv and general Web search (DuckDuckGo chain).
 # -PublicProvider narrows that set; -WebFrontend overrides the search page.
 # Queries are derived from public material only, never from dialogue.
 # -EvaluationRoot C:\EVA-Eval derives the evaluation inbox and signer from
