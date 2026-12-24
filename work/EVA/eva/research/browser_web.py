@@ -1,8 +1,23 @@
-"""Experimental, read-only Web discovery using a dedicated offline renderer.
+"""Read-only Web discovery using a dedicated offline renderer.
 
 Only the guarded HTTPS client has network access. Chromium parses the static
-documents in a fresh, offline context; page code never runs. The search
-frontend is an opt-in Wiby or authorized SearXNG HTML page, not a search API.
+documents in a fresh, offline context; page code never runs.
+
+The default search chain is DuckDuckGo's HTML frontend (a general
+index whose robots.txt permits the search path; from the measurement
+network on 2026-12-24 it answered a bot-check page instead of
+results, so what it returns from a home line is a real-machine check,
+not a measured fact), then the Japanese Wikipedia API (an official
+programmatic interface; encyclopedia coverage, strong on facts and
+places, weak on
+products and procedures), then Wiby (a small personal-site index that
+returns nothing for ordinary Japanese queries, kept only as a last
+resort).  Bing, Yahoo! JAPAN, Brave and Mojeek were measured on
+2026-12-24: all four return rich Japanese results, but their robots.txt
+disallows automated reading of the search path, so they are not used.
+Public SearXNG instances mostly answered 429 to automated queries, so
+they are not a default either; an owner-named SearXNG or Wiby frontend
+is still honoured as the single frontend, exactly as configured.
 """
 from __future__ import annotations
 
@@ -10,16 +25,22 @@ import asyncio
 import ipaddress
 import html
 from html.parser import HTMLParser
+import json
 import os
 import re
 import socket
-from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import httpx
 
 NAME = "Web"
 WIBY = "https://wiby.me/"
+DUCKDUCKGO = "https://html.duckduckgo.com/html/"
+WIKIPEDIA_JA_API = "https://ja.wikipedia.org/w/api.php"
+# The chain tried, in order, when the configured frontend is the
+# default.  "wikipedia-ja" is an API step, not an HTML frontend.
+DEFAULT_SEARCH_CHAIN = (DUCKDUCKGO, "wikipedia-ja", WIBY)
 AGENT = "EVA-Public-Reader"
 MAX_BYTES = 750_000
 DENIED_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".onion", ".arpa",
@@ -62,8 +83,13 @@ def search_url(frontend, query):
         raise ValueError("web_search_frontend_or_query_invalid")
     if base == WIBY:
         return base + "?" + urlencode({"q": query})
+    if base == DUCKDUCKGO:
+        # kl=jp-jp asks for Japanese-region results; without it a
+        # Japanese query still works but ranks global pages first.
+        return base + "?" + urlencode({"q": query, "kl": "jp-jp"})
     if (not base or urlsplit(base).path != "/search" or urlsplit(base).query
-            or urlsplit(base).hostname == "wiby.me"):
+            or urlsplit(base).hostname in {"wiby.me", "html.duckduckgo.com",
+                                           "duckduckgo.com"}):
         raise ValueError("web_search_frontend_or_query_invalid")
     return base + "?" + urlencode({"q": query, "categories": "general"})
 
@@ -90,7 +116,8 @@ class Reader:
             timeout=httpx.Timeout(6), limits=httpx.Limits(max_keepalive_connections=0),
             headers={"User-Agent": AGENT + "/1.0", "Accept-Encoding": "identity"})
 
-    async def get(self, url, media, *, absent_ok=False, _redirects=0):
+    async def get(self, url, media, *, absent_ok=False, headers=None,
+                  _redirects=0):
         canonical = public_url(url)
         if canonical != url:
             raise ValueError("web_url_refused")
@@ -110,16 +137,18 @@ class Reader:
         check(self.permitted)
         try:
             return await self._get_once(url, host, pinned, media, absent_ok,
-                                        _redirects)
+                                        _redirects, headers)
         except _SameHostRedirect as redirect:
             # The stream is closed here; re-validate the target through
             # the full public-URL/DNS pinning path.
             return await self.get(redirect.target, media,
-                                  absent_ok=absent_ok,
+                                  absent_ok=absent_ok, headers=headers,
                                   _redirects=_redirects + 1)
 
-    async def _get_once(self, url, host, pinned, media, absent_ok, _redirects):
-        async with self.http.stream("GET", pinned, headers={"Host": host},
+    async def _get_once(self, url, host, pinned, media, absent_ok, _redirects,
+                        headers=None):
+        async with self.http.stream("GET", pinned,
+                headers={"Host": host, **(headers or {})},
                 extensions={"sni_hostname": host}) as response:
             check(self.permitted)
             status = response.status_code
@@ -346,67 +375,205 @@ def failure_reason(error):
     return type(error).__name__
 
 
-async def discover(frontend, query, permitted, *, reader_factory=Reader,
-                   browser_factory=Browser, on_failure=None):
-    url = search_url(frontend, query)
-    reader = reader_factory(permitted)
-    try:
-        async with browser_factory() as browser:
-            check(permitted)
-            html = await reader.document(url)
-            check(permitted)
-            links = await browser.read(html, searching="wiby" if public_url(frontend) == WIBY else True)
-            # Distinct hosts, in search order.  A failed host does not
-            # consume a result slot: fetching continues down the list
-            # until enough pages are read or candidates run out, with
-            # a small concurrency bound instead of strict serial waits.
-            candidates = []
-            seen_hosts = {urlsplit(url).hostname}
-            for value in links[:12]:
-                target = public_url(value)
-                if not target:
-                    continue
-                host = urlsplit(target).hostname
-                if host in seen_hosts:
-                    continue
-                seen_hosts.add(host)
-                candidates.append(target)
-            if not candidates and on_failure is not None:
-                # An empty result list is a reason, not silence: the
-                # caller must be able to say the search found nothing
-                # instead of ending in a bare failure sentence.
-                on_failure(urlsplit(url).hostname, "web_search_no_results")
-            semaphore = asyncio.Semaphore(3)
+def duckduckgo_result_links(markup):
+    """Result URLs from a DuckDuckGo HTML results page.
 
-            async def fetch(target):
-                async with semaphore:
+    Organic results are anchors with class result__a whose href is a
+    duckduckgo.com/l/?uddg=<encoded target> redirect.  The target is
+    unwrapped here, in plain parsing, so the redirect host itself is
+    never fetched and only public HTTPS targets survive.  An anomaly
+    (bot-check) page carries no results; it is reported as a challenge
+    instead of looking like an empty index.
+    """
+    links = []
+    for match in re.finditer(
+            r'<a\b[^>]*\bclass="[^"]*\bresult__a\b[^"]*"[^>]*\bhref="([^"]+)"'
+            r'|<a\b[^>]*\bhref="([^"]+)"[^>]*\bclass="[^"]*\bresult__a\b[^"]*"',
+            markup):
+        href = html.unescape(match.group(1) or match.group(2))
+        parsed = urlsplit(urljoin("https://duckduckgo.com/", href))
+        if parsed.hostname in {"duckduckgo.com", "html.duckduckgo.com"}:
+            targets = parse_qs(parsed.query).get("uddg") or []
+            href = unquote(targets[0]) if targets else ""
+        if target := public_url(href):
+            links.append(target)
+    if not links and re.search(
+            r"anomaly|challenge|verify (?:that )?you are human|captcha",
+            markup, re.I):
+        raise WebStopped("web_search_challenge")
+    return links
+
+
+def _wiki_contact():
+    contact = os.environ.get("EVA_WIKIMEDIA_CONTACT", "").strip()
+    if not (contact and contact.isascii() and contact.isprintable()
+            and len(contact) <= 200 and not set(contact) & set('()<>"')):
+        contact = "https://github.com/Pasta0719/eva-r21-r4"
+    return f"EVA-Local/1.2 ({contact}; read-only public research)"
+
+
+async def _wikipedia_ja_pages(reader, query, permitted, on_failure):
+    """Japanese Wikipedia search extracts through the official API.
+
+    This is the chain's encyclopedia step: it needs no browser, so it
+    still answers when the renderer is unavailable, and its coverage
+    (facts, places, named things) complements a general index.  It is
+    not a substitute for one: product specifications, opening hours
+    and official procedures are usually absent or stale here.
+    """
+    url = WIKIPEDIA_JA_API + "?" + urlencode({
+        "action": "query", "format": "json", "formatversion": "2",
+        "prop": "extracts", "exintro": "1", "explaintext": "1",
+        "exlimit": "5", "generator": "search", "gsrnamespace": "0",
+        "gsrsearch": query, "gsrlimit": "5", "maxlag": "5"})
+    agent = _wiki_contact()
+    body = await reader.get(url, {"application/json"},
+                            headers={"User-Agent": agent,
+                                     "Api-User-Agent": agent})
+    check(permitted)
+    try:
+        data = json.loads(body)
+    except (TypeError, ValueError) as error:
+        raise ValueError("web_search_invalid_response") from error
+    if not isinstance(data, dict) or "error" in data:
+        raise ValueError("web_search_invalid_response")
+    pages = (data.get("query") or {}).get("pages") or []
+    pages = sorted((page for page in pages if isinstance(page, dict)),
+                   key=lambda page: page.get("index") or 99)
+    results = []
+    for page in pages[:5]:
+        page_id = page.get("pageid")
+        title = " ".join(str(page.get("title") or "").split())[:250]
+        excerpt = " ".join(str(page.get("extract") or "").split())[:4600]
+        target = public_url(f"https://ja.wikipedia.org/?curid={page_id}") \
+            if isinstance(page_id, int) and page_id > 0 else None
+        if target and title and len(excerpt) >= 80:
+            results.append((target, title, excerpt))
+    if not results and on_failure is not None:
+        on_failure("ja.wikipedia.org", "web_search_no_results")
+    return results[:4]
+
+
+async def _discover_frontend(frontend, query, permitted, reader,
+                             browser_factory, on_failure):
+    url = search_url(frontend, query)
+    async with browser_factory() as browser:
+        check(permitted)
+        markup = await reader.document(url)
+        check(permitted)
+        if public_url(frontend) == DUCKDUCKGO:
+            # Parsed here, not in the renderer: result hrefs are
+            # redirect wrappers the inert-document filter would drop.
+            links = duckduckgo_result_links(markup)
+        else:
+            links = await browser.read(
+                markup,
+                searching="wiby" if public_url(frontend) == WIBY else True)
+        # Distinct hosts, in search order.  A failed host does not
+        # consume a result slot: fetching continues down the list
+        # until enough pages are read or candidates run out, with
+        # a small concurrency bound instead of strict serial waits.
+        candidates = []
+        seen_hosts = {urlsplit(url).hostname}
+        for value in links[:12]:
+            target = public_url(value)
+            if not target:
+                continue
+            host = urlsplit(target).hostname
+            if host in seen_hosts:
+                continue
+            seen_hosts.add(host)
+            candidates.append(target)
+        if not candidates and on_failure is not None:
+            # An empty result list is a reason, not silence: the
+            # caller must be able to say the search found nothing
+            # instead of ending in a bare failure sentence.
+            on_failure(urlsplit(url).hostname, "web_search_no_results")
+        semaphore = asyncio.Semaphore(3)
+
+        async def fetch(target):
+            async with semaphore:
+                check(permitted)
+                try:
+                    body = await reader.document(target)
                     check(permitted)
-                    try:
-                        body = await reader.document(target)
-                        check(permitted)
-                        title, excerpt = await browser.read(body, searching=False)
-                    except (httpx.HTTPError, ValueError, OSError) as error:
-                        if on_failure is not None:
-                            on_failure(urlsplit(target).hostname,
-                                       failure_reason(error))
-                        return None
-                    check(permitted)
-                    title = " ".join(title.split())[:250]
-                    excerpt = " ".join(excerpt.split())[:4600]
-                    if title and len(excerpt) >= 80:
-                        return (target, title, excerpt)
+                    title, excerpt = await browser.read(body, searching=False)
+                except PermissionError:
+                    raise
+                except (httpx.HTTPError, ValueError, OSError) as error:
                     if on_failure is not None:
                         on_failure(urlsplit(target).hostname,
-                                   "web_page_too_short")
+                                   failure_reason(error))
                     return None
+                check(permitted)
+                title = " ".join(title.split())[:250]
+                excerpt = " ".join(excerpt.split())[:4600]
+                if title and len(excerpt) >= 80:
+                    return (target, title, excerpt)
+                if on_failure is not None:
+                    on_failure(urlsplit(target).hostname,
+                               "web_page_too_short")
+                return None
 
-            results = []
-            for start in range(0, len(candidates), 4):
-                batch = candidates[start:start + 4]
-                fetched = await asyncio.gather(*(fetch(t) for t in batch))
-                results.extend(row for row in fetched if row)
-                if len(results) >= 4:
-                    break
-            return results[:4]
+        results = []
+        for start in range(0, len(candidates), 4):
+            batch = candidates[start:start + 4]
+            fetched = await asyncio.gather(*(fetch(t) for t in batch))
+            results.extend(row for row in fetched if row)
+            if len(results) >= 4:
+                break
+        return results[:4]
+
+
+async def discover(frontend, query, permitted, *, reader_factory=Reader,
+                   browser_factory=Browser, on_failure=None):
+    """Search, returning [(url, title, excerpt)] from readable pages.
+
+    With the default frontend the chain is DuckDuckGo HTML, then the
+    Japanese Wikipedia API, then Wiby: one step failing or finding
+    nothing readable moves to the next, and every step's failure
+    reason is reported through on_failure instead of being discarded.
+    An owner-named frontend (SearXNG, Wiby) is the single step, as
+    configured.  Permission revocation always stops the whole search.
+    """
+    search_url(frontend, query)  # validate before any fetching
+    chain = DEFAULT_SEARCH_CHAIN if public_url(frontend) == DUCKDUCKGO \
+        else (frontend,)
+    reader = reader_factory(permitted)
+    last_error = None
+    try:
+        for step in chain:
+            check(permitted)
+            try:
+                if step == "wikipedia-ja":
+                    results = await _wikipedia_ja_pages(
+                        reader, query, permitted, on_failure)
+                else:
+                    results = await _discover_frontend(
+                        step, query, permitted, reader, browser_factory,
+                        on_failure)
+            except PermissionError:
+                raise
+            except (httpx.HTTPError, ValueError, OSError) as error:
+                last_error = error
+                if on_failure is not None:
+                    host = urlsplit(step).hostname if step != "wikipedia-ja" \
+                        else "ja.wikipedia.org"
+                    on_failure(host, failure_reason(error))
+                continue
+            check(permitted)
+            if results:
+                return results
+        if last_error is not None and len(chain) == 1:
+            # A single configured frontend keeps its old contract:
+            # the caller sees the stop/failure itself (the public
+            # lane parks the channel on WebStopped, for example).
+            raise last_error
+        if last_error is not None and isinstance(last_error, WebStopped):
+            # Every step was stopped or empty; surfacing the stop
+            # lets the public lane park instead of hammering, while
+            # on_failure already carries each step's reason.
+            raise last_error
+        return []
     finally:
         await reader.http.aclose()

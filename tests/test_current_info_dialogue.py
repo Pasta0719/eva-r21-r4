@@ -104,9 +104,10 @@ def test_failed_current_lookup_reports_reason_instead_of_refusing(monkeypatch):
 
 
 def test_dialogue_prompts_say_web_covers_current_information():
-    assert "フィードがないことを理由に" in spoken_final.INSTRUCTION
+    assert "手元に資料がないことを理由に" in spoken_final.INSTRUCTION
+    assert "DuckDuckGo" in spoken_final.INSTRUCTION
     guide = session_prompt.input_channels_guide(["Web"])
-    assert "ニュース見出し" in guide
+    assert "DuckDuckGo" in guide and "ニュース配信" in guide
 
 
 def test_obtained_headlines_are_answered_even_if_synthesis_fails(monkeypatch):

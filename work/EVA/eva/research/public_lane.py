@@ -25,12 +25,13 @@ WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
 ARXIV = "https://export.arxiv.org/api/query"
 PROVIDERS = {"Crossref": ENDPOINT, "Wikipedia": WIKIPEDIA, "arXiv": ARXIV, "Web": None}
 # Normal operation opens every public input channel by default; an explicit
-# provider list narrows it. Web discovery needs a search frontend and uses
-# the already-approved Wiby HTML page unless the owner names another one.
+# provider list narrows it. Web discovery uses the default search chain
+# (DuckDuckGo HTML, Japanese Wikipedia API, Wiby last; see browser_web)
+# unless the owner names another frontend.
 # The query side stays public-only either way: this process receives no
 # dialogue, model context or private material (MASTER_SPEC section 9).
 DEFAULT_PROVIDERS = ("Crossref", "Wikipedia", "arXiv", "Web")
-DEFAULT_WEB_FRONTEND = browser_web.WIBY
+DEFAULT_WEB_FRONTEND = browser_web.DUCKDUCKGO
 # Wikimedia blocks API clients whose User-Agent carries no contact
 # information (HTTP 403). Identify the client and give the public project
 # page as the contact; the owner may override it with EVA_WIKIMEDIA_CONTACT

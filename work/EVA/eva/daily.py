@@ -133,8 +133,8 @@ def resolve_input_channels(public_providers=None, web_frontend=None):
 
     No explicit provider list means every channel is open (Crossref,
     Wikipedia, arXiv and general Web search); an explicit list is the
-    owner's narrowing and wins as-is. Web search defaults to the approved
-    Wiby frontend when none is named. This only resolves configuration:
+    owner's narrowing and wins as-is. Web search defaults to the
+    DuckDuckGo-led search chain when none is named. This only resolves configuration:
     whether anything is fetched still depends on the public-research
     permission, and queries are derived from public material only.
     """

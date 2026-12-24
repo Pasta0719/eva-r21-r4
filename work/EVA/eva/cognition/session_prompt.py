@@ -169,17 +169,21 @@ INPUT_CHANNEL_MEANINGS = {
     "Crossref": "論文要旨",
     "Wikipedia": "百科事典抜粋",
     "arXiv": "プレプリント要旨",
-    "Web": "公開ページ抜粋（ニュース見出し・株価・試合結果など今の情報含む）",
-    "Wiby": "公開ページ抜粋（ニュース見出し・株価・試合結果など今の情報含む）",
+    "Web": "一般Web検索の公開ページ抜粋（DuckDuckGo、日本語Wikipedia、Wibyの順。今の情報はニュース配信も）",
+    "DuckDuckGo": "一般Web検索の公開ページ抜粋（日本語Wikipedia、Wibyへ順に予備）",
+    "Wiby": "小規模サイト索引の公開ページ抜粋（日本語の一般質問はほぼ拾えない）",
 }
 
 
 def input_channels_guide(providers=None):
     names = [name for name in (providers or INPUT_CHANNEL_MEANINGS)
              if name in INPUT_CHANNEL_MEANINGS]
-    # Wiby is the Web frontend's display name; never list both.
-    if "Web" in names and "Wiby" in names:
-        names.remove("Wiby")
+    # A frontend display name and "Web" are the same channel; never
+    # list both.
+    if "Web" in names:
+        for alias in ("DuckDuckGo", "Wiby"):
+            if alias in names:
+                names.remove(alias)
     channels = "、".join(f"{name}（{INPUT_CHANNEL_MEANINGS[name]}）" for name in names)
     return (
         "入力経路は選択肢。手元資料・記憶はrecall、許可済み公開題材はpublic、"

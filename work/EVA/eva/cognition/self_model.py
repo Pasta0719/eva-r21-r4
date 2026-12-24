@@ -38,7 +38,7 @@ def public_research_view(status):
     elif status.get("enabled") is True:
         state=_WEB_VIEW_STATES.get(status.get("state"),"利用状態は確認できません")
         providers="・".join(p for p in status.get("providers_configured",())
-                              if p in {"Crossref","Wikipedia","arXiv","Web","Wiby"})
+                              if p in {"Crossref","Wikipedia","arXiv","Web","Wiby","DuckDuckGo","Web検索"})
         opening="公開Web調査は許可されています。状態："+state+"。"
         if providers:
             opening+="設定済みの提供元："+providers+"。"
