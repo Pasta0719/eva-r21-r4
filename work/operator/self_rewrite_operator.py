@@ -268,7 +268,13 @@ def _writeback(profile, record, state=None):
                        (json.dumps(updated, ensure_ascii=False), key))
             db.commit()
         return True
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, ValueError) as exc:
+        # Callers ignore the return value; at least leave the reason
+        # in the operator log instead of silence in EVA's packet.
+        print(json.dumps({"status": "writeback_failed",
+                          "id": record.get("id"),
+                          "reason": f"{type(exc).__name__}: {exc}"[:300]},
+                         ensure_ascii=False), flush=True)
         return False
 
 
@@ -840,8 +846,15 @@ def watch(root, profile, source_root, *, interval=30, timeout=60,
         os.write(fd, str(os.getpid()).encode())
         os.close(fd)
         while max_cycles is None or cycles < max_cycles:
-            result = auto_cycle(root, profile, source_root,
-                                timeout=timeout)
+            try:
+                result = auto_cycle(root, profile, source_root,
+                                    timeout=timeout)
+            except Exception as exc:
+                # One bad cycle must not kill the resident (the wrapper
+                # would restart it into the same failure); log the
+                # reason and keep cycling.
+                result = {"status": "cycle_error",
+                          "reason": f"{type(exc).__name__}: {exc}"[:300]}
             out(json.dumps(result, ensure_ascii=False))
             cycles += 1
             if max_cycles is None or cycles < max_cycles:
