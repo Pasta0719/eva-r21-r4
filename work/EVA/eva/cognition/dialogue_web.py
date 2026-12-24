@@ -172,6 +172,12 @@ _FETCH_FAILURE_REASONS = {
     "web_edge_no_results": "専用ブラウザの検索では該当するページが見つかりませんでした",
     "web_edge_timeout": "専用ブラウザの検索が時間切れになりました",
     "web_edge_search_failed": "専用ブラウザの検索結果を読み取れませんでした",
+    "web_edge_results_unparsed": "専用ブラウザの検索結果ページの形が変わっていて読み取れませんでした",
+    "web_edge_consent_wall": "検索先がクッキー同意を求めたため検索を止めました",
+    "web_edge_dns_failed": "検索先の接続先が見つかりませんでした",
+    "web_edge_tls_failed": "検索先との安全な接続を作れませんでした",
+    "web_edge_connection_failed": "検索先に接続できませんでした",
+    "web_edge_navigation_failed": "検索ページの移動が終わらず読めませんでした",
     "web_search_invalid_response": "検索先の応答を読み取れませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
     "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
@@ -1804,7 +1810,8 @@ def _relevant_pages(pages, terms):
         def in_body(word):
             return fold(word) in folded_body
 
-        title_hits = [word for word in distinctive if in_title(word)]
+        title_hits = [word for word in distinctive
+                      if in_title(word) or fold(word) in folded_url]
         body_hits = [word for word in distinctive if in_body(word)]
         if len(distinctive) == 1:
             if title_hits or body_hits:
@@ -1816,14 +1823,23 @@ def _relevant_pages(pages, terms):
         # the title or host, or returning to it across the body
         # together with the asked attribute, is aboutness.
         first = distinctive[0]
-        first_in_title = in_title(first) or fold(first) in folded_url
         first_count = folded_body.count(fold(first))
         attribute_hit = any(
             fold(word) in folded_title + folded_body
             for word in attributes)
-        if (first_in_title and len(set(title_hits + body_hits)) >= 2) \
+        # Title naming only the first term is not enough: 練馬区立
+        # 美術館 was kept for 練馬区 図書館 開館時間 because its
+        # body mentions 図書館 in passing, and its description was
+        # quoted as the relevant passage (2026-12-24 16:39).  The
+        # title must name every distinctive term, or the body must
+        # be about all of them with the asked attribute present.
+        if set(title_hits) == set(distinctive) \
+                or (len(title_hits) >= 2
+                    and len(body_hits) == len(distinctive)) \
                 or (len(body_hits) == len(distinctive)
-                    and first_count >= 3 and attribute_hit):
+                    and first_count >= 3 and attribute_hit
+                    and all(folded_body.count(fold(word)) >= 3
+                            for word in distinctive)):
             kept.append((url, title, body))
     return kept
 
@@ -2039,7 +2055,8 @@ def _broad_news_terms(terms):
         {"ニュース", "見出し", "最新", "情報"} | _CURRENT_FILLER)
 
 
-def _source_fallback(excerpts, provenance, reason, candidate_failures):
+def _source_fallback(excerpts, provenance, reason, candidate_failures,
+                     terms=""):
     """Obtained material, presented as material, when no answer verifies.
 
     Pages were fetched but synthesis could not produce a grounded
@@ -2073,9 +2090,22 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures):
               "本文まで読めた資料は" + "、".join(parts) + "です。")
     # The obtained passage itself is material the owner can use;
     # naming only titles throws away what was read.  Quote the
-    # relevant passage of the first source as source text, without
-    # asserting anything beyond it.
-    snippet = " ".join(str(chosen[0].get("text") or "").split())[:220]
+    # passage that actually touches the asked terms -- the first
+    # source's opening was quoted even when it was a museum
+    # description with nothing about opening hours.  With no term
+    # match anywhere, quote nothing rather than unrelated text.
+    words = [word for word in terms.split() if len(word) >= 2]
+
+    def term_score(row):
+        text = str(row.get("text") or "")
+        title = str(row.get("title") or "")
+        return (sum(word in text for word in words),
+                sum(text.count(word) for word in words),
+                sum(word in title for word in words))
+
+    best = max(chosen, key=term_score) if words else chosen[0]
+    snippet = " ".join(str(best.get("text") or "").split())[:220] \
+        if not words or term_score(best)[0] else ""
     if len(snippet) >= 25:
         answer += f"該当箇所は「{snippet}」です。"
     reasons = _failure_reason_texts(candidate_failures)
@@ -2260,7 +2290,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                       if isinstance(error, TimeoutError) else
                       "答えを作る推論が使えませんでした")
             return _source_fallback(excerpts, provenance, reason,
-                                    candidate_failures)
+                                    candidate_failures, terms)
         trace.stage("reasoning", "public_page_synthesis",
                     attempts=request.diagnostics)
         answer, sources, disposition = _support(result, excerpts, question)
@@ -2292,7 +2322,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         return _source_fallback(
             excerpts, provenance,
             reasons.get(disposition, "確かな答えにまとめられませんでした"),
-            candidate_failures)
+            candidate_failures, terms)
     provenance["dialogue_web_sources"] = sources
     return answer, model
 

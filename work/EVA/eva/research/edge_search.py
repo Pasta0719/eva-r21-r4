@@ -65,7 +65,8 @@ MAX_CANDIDATES_TRIED = 8
 MAX_RESULTS = 4
 
 _STOP_REASONS = {"web_search_challenge", "web_edge_rate_limited",
-                 "web_login_required", "web_access_restricted"}
+                 "web_login_required", "web_access_restricted",
+                 "web_edge_consent_wall"}
 
 
 def bing_search_url(query):
@@ -194,18 +195,107 @@ class _BingResults(HTMLParser):
             self._title.append(data)
 
 
+class _HeadingLinks(HTMLParser):
+    """Fallback: h2 anchors outside ad blocks.
+
+    Bing changes the result markup from time to time (the real
+    machine returned a page the b_algo parser could not read on
+    2026-12-24, and the lookup fell back to Wikipedia).  Organic
+    results have kept an h2 anchor through those changes, so when
+    no b_algo item parses, heading anchors are the candidates.
+    Ads and Bing-internal links stay excluded.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.results = []
+        self._ad_depth = 0
+        self._in_heading = False
+        self._href = None
+        self._title = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if "b_ad" in classes or (self._ad_depth and tag in {
+                "li", "div", "section", "article"}):
+            self._ad_depth += 1
+            return
+        if self._ad_depth:
+            return
+        if tag == "h2":
+            self._in_heading = True
+            self._href = None
+            self._title = []
+        elif tag == "a" and self._in_heading and self._href is None:
+            self._href = attrs.get("href")
+
+    def handle_endtag(self, tag):
+        if tag in {"li", "div", "section", "article"} \
+                and self._ad_depth:
+            self._ad_depth -= 1
+            return
+        if tag == "h2" and self._in_heading:
+            self._in_heading = False
+            target = _unwrap_bing_href(self._href)
+            title = " ".join("".join(self._title).split())[:250]
+            if target:
+                self.results.append((target, title))
+
+    def handle_data(self, data):
+        if self._in_heading and not self._ad_depth:
+            self._title.append(data)
+
+
 def bing_result_links(markup):
     """[(url, title)] from a Bing results page, search order kept."""
     parser = _BingResults()
     parser.feed(markup or "")
     parser.close()
+    rows = parser.results
+    if not rows:
+        fallback = _HeadingLinks()
+        fallback.feed(markup or "")
+        fallback.close()
+        rows = fallback.results
     seen = set()
     results = []
-    for url, title in parser.results:
+    for url, title in rows:
         if url not in seen:
             seen.add(url)
             results.append((url, title))
     return results[:12]
+
+
+def bing_rss_links(markup):
+    """[(url, title)] from Bing's RSS output for the same query.
+
+    The RSS view is the alternative reading of the search when the
+    HTML results page will not parse: same dedicated browser, same
+    query, no extra service and no fee.  Only item links become
+    candidates; bodies are still read from the pages themselves.
+    """
+    results = []
+    for item in re.findall(r"<item\b.*?</item>", markup or "",
+                           re.I | re.S):
+        link = re.search(r"<link>(.*?)</link>", item, re.I | re.S)
+        title = re.search(r"<title>(.*?)</title>", item, re.I | re.S)
+        if not link:
+            continue
+        target = _unwrap_bing_href(
+            html.unescape(link.group(1).strip()))
+        if target:
+            text = html.unescape(
+                re.sub(r"<[^>]+>", "", title.group(1))) \
+                if title else ""
+            results.append((target, " ".join(text.split())[:250]))
+    seen = set()
+    unique = []
+    for url, title in results:
+        if url not in seen:
+            seen.add(url)
+            unique.append((url, title))
+    return unique[:12]
 
 
 _CHALLENGE = re.compile(
@@ -255,9 +345,10 @@ def stop_reason(url, markup, *, has_results=False):
             r"cookie.{0,40}(?:consent|同意|許可)|クッキー.{0,20}同意|"
             r"同意して(?:続行|検索)|accept (?:all )?cookies",
             body[:200_000], re.I):
-        # A consent wall with no results is a stop with a reason,
-        # not an empty index.
-        return "web_search_challenge"
+        # A consent wall with no results is a stop with its own
+        # reason, not an empty index and not a human check: the
+        # owner can tell the two apart in the reply.
+        return "web_edge_consent_wall"
     return None
 
 
@@ -644,8 +735,45 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         if reason is not None:
             raise WebStopped(reason)
         if not links:
+            # The HTML results page would not parse (structure
+            # change, late render).  Read the same query's RSS
+            # view in the same browser before giving up: falling
+            # straight to Wikipedia turned a library-hours
+            # question into unrelated encyclopedia pages.
+            try:
+                rss_response = await page.goto(
+                    url + "&format=rss",
+                    wait_until="domcontentloaded",
+                    timeout=int(min(10.0, max(
+                        1.0, deadline - time.monotonic())) * 1000))
+                check(permitted)
+                rss_status = rss_response.status \
+                    if rss_response is not None else 0
+                if rss_status == 429:
+                    raise WebStopped("web_edge_rate_limited")
+                if rss_status in (401, 403):
+                    raise WebStopped("web_access_restricted")
+                rss_markup = await page.content()
+                links = bing_rss_links(rss_markup)
+                if not links:
+                    reason = stop_reason(
+                        page.url, rss_markup, has_results=False)
+                    if reason is not None:
+                        raise WebStopped(reason)
+            except (PermissionError, WebStopped):
+                raise
+            except Exception:
+                links = []
+        if not links:
             if on_failure is not None:
-                on_failure(BING_HOST, "web_edge_no_results")
+                # "No results" and "results page unreadable" are
+                # different facts; only the first means Bing had
+                # nothing for the query.
+                empty = bool(re.search(
+                    r"no results|結果が見つかりません|"
+                    r"該当する.*ありません", markup or "", re.I))
+                on_failure(BING_HOST, "web_edge_no_results" if empty
+                           else "web_edge_results_unparsed")
             return []
         # First result per host first, then same-host extras, in
         # search order: a person opens the official site's other
@@ -727,9 +855,16 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         # fallback entirely and the reply carried no Edge reason at
         # all.  Name the stop so the caller falls back and can say
         # why the broad route did not answer.
-        code = "web_edge_timeout" \
-            if "timeout" in type(error).__name__.lower() \
-            else "web_edge_search_failed"
+        classified = candidate_failure(error)
+        code = {
+            "web_candidate_timeout": "web_edge_timeout",
+            "web_candidate_dns_failed": "web_edge_dns_failed",
+            "web_candidate_tls_failed": "web_edge_tls_failed",
+            "web_candidate_connection_failed":
+                "web_edge_connection_failed",
+            "web_candidate_navigation_failed":
+                "web_edge_navigation_failed",
+        }.get(classified, "web_edge_search_failed")
         raise ValueError(code) from error
     finally:
         try:

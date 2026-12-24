@@ -448,7 +448,7 @@ def test_edge_no_results_names_the_edge_route():
     results, failures, _page, _context, _profiles = run_search(
         candidate_pages(search_markup="<html><title>検索</title></html>"))
     assert results == []
-    assert ("www.bing.com", "web_edge_no_results") in failures
+    assert ("www.bing.com", "web_edge_results_unparsed") in failures
 
 
 def _pages_with(extra_links, extra_pages):
@@ -645,3 +645,90 @@ def test_extraction_script_uses_textcontent_and_richest_root():
     # not hide the body.  The script is the contract here.
     assert "textContent" in edge._EXTRACT_SCRIPT
     assert "document.body" in edge._EXTRACT_SCRIPT
+
+
+def test_heading_anchor_fallback_when_b_algo_markup_changes():
+    # 2026-12-24 16:39 real machine: the results page would not
+    # parse and the lookup fell back to Wikipedia.  Organic h2
+    # anchors outside ad blocks are the fallback candidates.
+    markup = """
+    <html><body><div id="b_results">
+    <div class="b_ad"><h2><a href="https://ads.example.com/x">広告</a></h2></div>
+    <div class="result"><h2><a href="https://www.lib.example.jp/hours">
+    練馬区立図書館 開館時間</a></h2></div>
+    <div class="result"><h2><a href="https://www.bing.com/search?q=x">
+    関連検索</a></h2></div>
+    </div></body></html>"""
+    links = edge.bing_result_links(markup)
+    assert links == [("https://www.lib.example.jp/hours",
+                      "練馬区立図書館 開館時間")]
+
+
+def test_rss_view_is_read_when_html_results_will_not_parse():
+    search_url = edge.bing_search_url("練馬区 図書館 開館時間")
+    rss = """<rss><channel>
+    <item><title>練馬区立図書館 開館時間</title>
+    <link>https://www.lib.example.jp/hours</link></item>
+    </channel></rss>"""
+    pages = candidate_pages(
+        search_markup="<html><title>検索</title><body>読み込み中</body></html>")
+    pages[search_url + "&format=rss"] = (
+        200, search_url + "&format=rss", rss, "RSS", "")
+    results, failures, page, _context, _profiles = run_search(pages)
+    assert [row[0] for row in results] == [
+        "https://www.lib.example.jp/hours"]
+    assert "午前9時" in results[0][2]
+    assert any("format=rss" in url for url in page.visited)
+
+
+def test_unparsed_results_and_consent_wall_have_own_reasons():
+    search_url = edge.bing_search_url("練馬区 図書館 開館時間")
+    pages = candidate_pages(
+        search_markup="<html><title>検索</title><body>読み込み中</body></html>")
+    pages[search_url + "&format=rss"] = (
+        200, search_url + "&format=rss",
+        "<html><title>検索</title></html>", "検索", "")
+    results, failures, _page, _context, _profiles = run_search(pages)
+    assert results == []
+    assert ("www.bing.com", "web_edge_results_unparsed") in failures
+    consent = ("<html><title>同意</title>クッキーに同意して検索"
+               " accept all cookies</html>")
+    assert edge.stop_reason(
+        "https://www.bing.com/search?q=x", consent,
+        has_results=False) == "web_edge_consent_wall"
+    for code in ("web_edge_results_unparsed", "web_edge_consent_wall",
+                 "web_edge_dns_failed", "web_edge_connection_failed",
+                 "web_edge_navigation_failed", "web_edge_tls_failed"):
+        message = lookup._fetch_failure_message([("www.bing.com", code)])
+        assert "候補のページを取得できませんでした" not in message, code
+
+
+def test_museum_page_is_not_relevant_to_library_hours():
+    # The museum body mentions 図書館 in passing; that must not
+    # keep it as a source for the library question.
+    pages = [
+        ("https://ja.wikipedia.org/wiki/nerima-museum", "練馬区立美術館",
+         "練馬区立美術館は東京都練馬区貫井にある美術館である。"
+         "近くの図書館と連携する。開館時間は午前10時から。" * 2),
+        ("https://www.lib.example.jp/hours", "練馬区立図書館 開館時間",
+         "練馬区立図書館の開館時間は平日午前9時から午後8時までです。" * 4),
+    ]
+    kept = lookup._relevant_pages(pages, "練馬区 図書館 開館時間")
+    assert [title for _url, title, _body in kept] == [
+        "練馬区立図書館 開館時間"]
+
+
+def test_source_fallback_quotes_the_passage_touching_the_terms():
+    excerpts = {
+        1: {"title": "練馬区立美術館",
+            "text": "練馬区立美術館は美術の森緑地にある美術館である。" * 4,
+            "url": "https://ja.wikipedia.org/wiki/nerima-museum"},
+        2: {"title": "練馬区立図書館",
+            "text": "練馬区立図書館の開館時間は午前9時から午後8時までです。" * 4,
+            "url": "https://www.lib.example.jp/hours"},
+    }
+    answer, _route = lookup._source_fallback(
+        excerpts, {}, "資料に答えの根拠が見つかりませんでした", [],
+        "練馬区 図書館 開館時間")
+    assert "該当箇所は「練馬区立図書館の開館時間は" in answer
+    assert "美術の森緑地" not in answer.split("該当箇所は")[1]
