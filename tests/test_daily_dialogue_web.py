@@ -138,7 +138,8 @@ def test_text_and_voice_web_through_chat_with_private_and_failure_paths(tmp_path
             assert model_requests == ["Voyager Golden Recordの中身は？"]
             assert "地球の音" in await app.chat("ASCII tableって何？",turn_id="rephrase")
             assert app.store.get("dialogue_traces","rephrase")["phases"]["retrieval"]["answer_support"] == "supported_rephrase"
-            assert await app.chat("NASAを調べて",turn_id="missing") == lookup.FAIL
+            missing = await app.chat("NASAを調べて",turn_id="missing")
+            assert missing != lookup.FAIL and "接続できませんでした" in missing
             assert await app.chat("こんにちは。",turn_id="back") == "そうですね。"
             answers = {r["provenance"].get("conversation_event"):r for _,r in app.store.rows("episodes",40,kind="assistant")}
             assert answers["voyager"]["provenance"]["dialogue_web_sources"][0]["excerpt"] == QUOTE

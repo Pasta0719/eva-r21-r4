@@ -158,7 +158,7 @@ class Reader:
                 raise ValueError("web_charset_unsupported")
             return buf.decode(encoding, errors="replace")
 
-    async def document(self, url, *, max_pacing_wait=5, on_pacing=None):
+    async def _robots_gate(self, url, *, max_pacing_wait=5, on_pacing=None):
         robots_url = "https://" + urlsplit(url).hostname + "/robots.txt"
         rules = await self.get(robots_url, {"text/plain"}, absent_ok=True)
         if rules is not None:
@@ -194,6 +194,18 @@ class Reader:
                     check(self.permitted)
             elif robots.crawl_delay(AGENT) or robots.request_rate(AGENT):
                 raise WebStopped("web_robots_pacing")
+
+    async def feed(self, url, *, max_pacing_wait=5, on_pacing=None):
+        """An RSS/Atom feed, under the same guards as a document."""
+        await self._robots_gate(url, max_pacing_wait=max_pacing_wait,
+                                on_pacing=on_pacing)
+        return await self.get(url, {"application/rss+xml",
+                                    "application/atom+xml",
+                                    "application/xml", "text/xml"})
+
+    async def document(self, url, *, max_pacing_wait=5, on_pacing=None):
+        await self._robots_gate(url, max_pacing_wait=max_pacing_wait,
+                                on_pacing=on_pacing)
         body = await self.get(url, {"text/html", "application/xhtml+xml"})
         if re.search(r"captcha|challenge-form", body[:20_000], re.I) and not re.search(
                 r'class=["\x27][^"\x27]*\bresult\b', body[:40_000], re.I):
@@ -359,6 +371,11 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                     continue
                 seen_hosts.add(host)
                 candidates.append(target)
+            if not candidates and on_failure is not None:
+                # An empty result list is a reason, not silence: the
+                # caller must be able to say the search found nothing
+                # instead of ending in a bare failure sentence.
+                on_failure(urlsplit(url).hostname, "web_search_no_results")
             semaphore = asyncio.Semaphore(3)
 
             async def fetch(target):
