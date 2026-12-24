@@ -173,10 +173,13 @@ class Reader:
             content_type = response.headers.get("content-type", "")
             if content_type.partition(";")[0].lower().strip() not in media:
                 raise ValueError("web_media_refused")
-            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-                raise ValueError("web_encoding_refused")
+            # We ask for identity encoding, but some publishers gzip
+            # anyway; refusing those pages turned readable feeds and
+            # documents into silent failures.  aiter_bytes decodes
+            # the declared encoding and the cap below bounds the
+            # decoded size, so a compression bomb still stops here.
             buf = bytearray()
-            async for block in response.aiter_raw(16384):
+            async for block in response.aiter_bytes(16384):
                 check(self.permitted)
                 buf.extend(block)
                 if len(buf) > MAX_BYTES:

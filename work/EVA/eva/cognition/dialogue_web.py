@@ -164,6 +164,7 @@ _FETCH_FAILURE_REASONS = {
     "web_browser_start_failed": "ページを読むためのブラウザを起動できませんでした",
     "web_browser_render_failed": "候補のページを表示して読めませんでした",
     "web_encoding_refused": "候補のページの圧縮形式を読めませんでした",
+    "DecodingError": "候補のページの圧縮形式を読めませんでした",
     "web_charset_unsupported": "候補のページの文字コードを読めませんでした",
     "ConnectError": "候補のサイトに接続できませんでした",
     "ConnectTimeout": "候補のサイトへの接続が時間切れになりました",
@@ -173,14 +174,20 @@ _FETCH_FAILURE_REASONS = {
 }
 
 
-def _fetch_failure_message(failures):
-    """Plain-language reason for an empty web lookup, from candidate codes."""
+def _failure_reason_texts(failures):
+    """Distinct plain-language reasons from candidate failure codes."""
     reasons = []
     for _host, code in failures:
         text = _FETCH_FAILURE_REASONS.get(
             code, "候補のページを取得できませんでした")
         if text not in reasons:
             reasons.append(text)
+    return reasons
+
+
+def _fetch_failure_message(failures):
+    """Plain-language reason for an empty web lookup, from candidate codes."""
+    reasons = _failure_reason_texts(failures)
     if not reasons:
         # Never a bare failure sentence: an empty lookup with no
         # recorded candidate failure means the search itself came
@@ -1080,6 +1087,47 @@ def _headline_fallback(items, provenance):
     return "いまの見出しです。" + "、".join(parts) + "。", "public_lookup_news_feed"
 
 
+def _broad_news_terms(terms):
+    """A broad "any interesting news?" request, with no named topic.
+
+    Such a request is answered by presenting the headlines themselves;
+    there is no single fact in the material to ground, and subjective
+    words like 面白い must not become required evidence terms.
+    """
+    words = [word for word in terms.split()
+             if not re.fullmatch(r"\d+年\d+月\d+日", word)]
+    return bool(words) and set(words) <= {"ニュース", "見出し"}
+
+
+def _source_fallback(excerpts, provenance, reason, candidate_failures):
+    """Obtained material, presented as material, when no answer verifies.
+
+    Pages were fetched but synthesis could not produce a grounded
+    answer (or could not run).  Ending in a bare failure sentence
+    throws away what was obtained and hides why; instead the titles
+    that were actually retrieved are named, without asserting
+    anything the material does not say, and the recorded fetch
+    failures travel with the reply.
+    """
+    chosen = list(excerpts.values())[:3]
+    if not chosen:
+        return None
+    parts = []
+    sources = []
+    for row in chosen:
+        title = " ".join(str(row["title"]).split())[:80]
+        parts.append(f"「{title}」")
+        sources.append({"url": row["url"], "title": row["title"],
+                        "retrieved_at": now(), "excerpt": title})
+    provenance["dialogue_web_sources"] = sources
+    answer = (f"調べましたが、{reason}。"
+              "取得できた資料は" + "、".join(parts) + "です。")
+    reasons = _failure_reason_texts(candidate_failures)
+    if reasons:
+        answer += "（" + "、".join(reasons[:3]) + "）"
+    return answer, "public_lookup_sources"
+
+
 async def _web(app, question, terms, turn, trace, allowed, provenance,
                explicit=True, current=False):
     # An explicit 調べて that cannot be served is reported as such.  An
@@ -1188,6 +1236,13 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     trace.stage("retrieval", "public_lookup_read",
                 provider="news_feed" if headline_items else "web",
                 source_count=len(excerpts))
+    if headline_items and _broad_news_terms(terms):
+        # A broad news request is answered by the headlines
+        # themselves, exactly as published with their sources.  No
+        # model synthesis stands between obtained headlines and the
+        # owner, so no grounding check can turn them back into a
+        # failure sentence.
+        return _headline_fallback(headline_items, provenance)
     packet = {"query": question,
               "jst_date": datetime.now(JST).date().isoformat(),
               "jst_tomorrow": (datetime.now(JST).date()
@@ -1228,13 +1283,11 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                         public_reply_error=type(error).__name__)
             if headline_items:
                 return _headline_fallback(headline_items, provenance)
-            if explicit:
-                reason = ("答えを作る推論が時間切れになりました"
-                          if isinstance(error, TimeoutError) else
-                          "答えを作る推論が使えませんでした")
-                return (f"資料は見つかりましたが、{reason}。",
-                        "public_lookup_unavailable")
-            return unavailable
+            reason = ("答えを作る推論が時間切れになりました"
+                      if isinstance(error, TimeoutError) else
+                      "答えを作る推論が使えませんでした")
+            return _source_fallback(excerpts, provenance, reason,
+                                    candidate_failures)
         trace.stage("reasoning", "public_page_synthesis",
                     attempts=request.diagnostics)
         answer, sources, disposition = _support(result, excerpts, question)
@@ -1250,18 +1303,23 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     if not answer or not sources:
         if headline_items:
             return _headline_fallback(headline_items, provenance)
-        if explicit:
-            reasons = {
-                "quote_not_in_page": "見つけた資料の原文と一致する引用を作れませんでした",
-                "quote_too_short": "根拠として示せる引用が短すぎました",
-                "unsupported_number": "資料で裏付けられる数字にまとめられませんでした",
-                "answer_too_long": "答えを短くまとめられませんでした",
-                "non_spoken_answer": "話し言葉の答えにまとめられませんでした",
-                "no_supported_answer": "資料に答えの根拠が見つかりませんでした",
-            }
-            return (f"調べましたが、{reasons.get(disposition, '確かな答えにまとめられませんでした')}。",
-                    "public_lookup_unavailable")
-        return None
+        reasons = {
+            "quote_not_in_page": "見つけた資料の原文と一致する引用を作れませんでした",
+            "quote_too_short": "根拠として示せる引用が短すぎました",
+            "unsupported_number": "資料で裏付けられる数字にまとめられませんでした",
+            "answer_too_long": "答えを短くまとめられませんでした",
+            "non_spoken_answer": "話し言葉の答えにまとめられませんでした",
+            "no_supported_answer": "資料に答えの根拠が見つかりませんでした",
+        }
+        # Material was obtained; present it with the reason no
+        # grounded answer came out of it, including any feed/search
+        # failures recorded on the way.  A bare failure sentence
+        # here is what left the owner with nothing three turns in a
+        # row while the reasons sat in the trace.
+        return _source_fallback(
+            excerpts, provenance,
+            reasons.get(disposition, "確かな答えにまとめられませんでした"),
+            candidate_failures)
     provenance["dialogue_web_sources"] = sources
     return answer, model
 
