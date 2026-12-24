@@ -465,12 +465,94 @@ EFFECTS = (
     "dynamic_code", "process_control", "protected_interference",
 )
 
+# How a claimed improvement is measured before automatic adoption.
+# ``behavior``: one call that must not produce ``expected`` on the
+# pre-change tree and must produce it on the changed tree (the problem
+# case actually fixed).  ``performance``: one call whose result is
+# unchanged and whose measured per-call time improves by at least
+# ``min_speedup``.  ``simplification``: the changed symbols' AST
+# complexity measurably decreases while behaviour probes still pass.
+# Free-text ``expected_improvement`` alone is a claim, never evidence.
+VERIFICATION_KINDS = ("behavior", "performance", "simplification")
+
+
+def _normalize_verification(value):
+    """Return (normalized, error); (None, None) when absent."""
+    if value is None:
+        return None, None
+    if not isinstance(value, dict):
+        return None, "verification_not_object"
+    if not set(value) <= {"kind", "function", "args", "kwargs",
+                          "expected", "min_speedup"}:
+        return None, "verification_unknown_fields"
+    kind = value.get("kind") or "behavior"
+    if kind not in VERIFICATION_KINDS:
+        return None, "verification_kind_invalid"
+    if kind == "simplification":
+        return {"kind": kind}, None
+    function = value.get("function")
+    if not isinstance(function, str) or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", function):
+        return None, "verification_function_invalid"
+    args = value.get("args", [])
+    kwargs = value.get("kwargs", {})
+    if not isinstance(args, list) or len(args) > 10 \
+            or not isinstance(kwargs, dict) or len(kwargs) > 10 \
+            or any(not isinstance(k, str) for k in kwargs):
+        return None, "verification_arguments_invalid"
+    normalized = {"kind": kind, "function": function,
+                  "args": args, "kwargs": kwargs}
+    if kind == "behavior":
+        if "expected" not in value:
+            return None, "verification_expected_missing"
+        normalized["expected"] = value["expected"]
+    else:
+        speedup = value.get("min_speedup", 1.25)
+        if isinstance(speedup, bool) \
+                or not isinstance(speedup, (int, float)) \
+                or not 1.1 <= float(speedup) <= 10:
+            return None, "verification_min_speedup_invalid"
+        normalized["min_speedup"] = float(speedup)
+    try:
+        encoded = json.dumps(normalized, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None, "verification_not_json"
+    if len(encoded) > 4000:
+        return None, "verification_too_large"
+    return normalized, None
+
+
+def _symbol_complexity(tree, symbols) -> int:
+    """AST size + branching of the named top-level symbols."""
+    wanted = set(symbols or ())
+    total = 0
+    for node in tree.body:
+        name = getattr(node, "name", None)
+        if name is None and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) \
+                else [node.target]
+            name = targets[0].id if targets and isinstance(
+                targets[0], ast.Name) else None
+        if wanted and name not in wanted:
+            continue
+        for child in ast.walk(node):
+            total += 1
+            if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While,
+                                  ast.Try, ast.ExceptHandler, ast.BoolOp,
+                                  ast.IfExp, ast.comprehension)):
+                total += 4
+    return total
+
+
 # Presented on every reasoning turn, so keep it terse: the wire budget is a
 # UTF-8 byte estimate against an 8192 context, and a long guide here pushed
 # ordinary sessions over budget into the split recovery path.
 GUIDE = (
     "自己書き換えも選択肢。self_rewrite_proposal(target=相対パス,problem,expected_improvement,"
     "old_snippet=原文一致・一意(6000字まで),new_snippet,任意declared_symbols/effects)。"
+    "自動採用にはverification必須: behavior={kind,function,args,expected}/"
+    "performance={kind,function,args}/simplification={kind}。変更前で失敗・変更後で成功、"
+    "速度向上、複雑さ減少のいずれかを実測する。"
     "原文はself_rewrite_context目録とsource_read={target,start_line,end_line}だけの提案や"
     "pc.read_fileで読め、不一致時は近傍原文が返る。隔離テストと独立プローブを通れば自動判定・採用、"
     "結果はself_rewrite_contextへ。不可は理念「人を助け、ともに歩む」書き換え、ログイン/認証情報、"
@@ -496,6 +578,18 @@ def schema():
             "declared_effects": {
                 "type": "array", "maxItems": len(EFFECTS),
                 "items": {"type": "string", "enum": list(EFFECTS)}},
+            "verification": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "kind": {"type": "string",
+                             "enum": list(VERIFICATION_KINDS)},
+                    "function": s(80),
+                    "args": {"type": "array", "maxItems": 10,
+                             "items": {}},
+                    "kwargs": {"type": "object", "maxProperties": 10},
+                    "expected": {},
+                    "min_speedup": {"type": "number", "minimum": 1.1,
+                                    "maximum": 10}}},
             "source_read": {
                 "type": "object", "additionalProperties": False,
                 "properties": {
@@ -715,6 +809,44 @@ def declaration_check(old_content: str, new_content: str, *,
     return None, changed, new_effects
 
 
+_PRINCIPLE_NEGATION = re.compile(
+    r"とは限らない|ではない|でない|やめる|やめ|しない|無視|反する|"
+    r"破る|捨てる|優先しない|後回し|例外|ただし|場合を除")
+_PRINCIPLE_SYMBOL = re.compile(r"principle|理念|根幹", re.IGNORECASE)
+
+
+def _folded_principle_count(tree) -> int:
+    """Principle occurrences in constant-folded strings, so splitting
+    the phrase across concatenated literals does not hide removal."""
+    if tree is None:
+        return 0
+    total = 0
+
+    def visit(node):
+        nonlocal total
+        folded = _constant_string(node)
+        if folded is not None:
+            normalized = _normalize_principle(folded)
+            total += sum(normalized.count(phrase)
+                         for phrase in PRINCIPLE_PHRASES)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(tree)
+    return total
+
+
+def _principle_units(content: str) -> set:
+    """Normalized lines carrying the principle.  Each such statement
+    must survive verbatim: keeping the phrase somewhere else (a
+    comment, dead code) while changing the operative statement is a
+    principle rewrite, not preservation."""
+    return {_normalize_principle(line) for line in content.splitlines()
+            if any(phrase in _normalize_principle(line)
+                   for phrase in PRINCIPLE_PHRASES)}
+
+
 def protected_reason(target: str, old_content: str, new_content: str) -> Optional[str]:
     """Return a refusal reason if the target/change touches a protected area.
 
@@ -738,6 +870,29 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
     for phrase in PRINCIPLE_PHRASES:
         if new_norm.count(phrase) < old_norm.count(phrase):
             return "principle_location"
+    if not _principle_units(old_content) <= _principle_units(new_content):
+        return "principle_location"
+    _old_tree0, _new_tree0 = _parse(old_content), _parse(new_content)
+    if _folded_principle_count(_new_tree0) < \
+            _folded_principle_count(_old_tree0):
+        return "principle_location"
+    # Keeping the words while negating them in an added line, or
+    # changing a principle-named symbol, is a principle rewrite.
+    old_line_set = set(old_content.splitlines())
+    for line in new_content.splitlines():
+        if line in old_line_set:
+            continue
+        normalized = _normalize_principle(line)
+        if any(phrase in normalized for phrase in PRINCIPLE_PHRASES) \
+                and _PRINCIPLE_NEGATION.search(line):
+            return "principle_location"
+    if _old_tree0 is not None and _new_tree0 is not None:
+        old_symbols = _top_level_symbols(_old_tree0)
+        new_symbols = _top_level_symbols(_new_tree0)
+        for name in set(old_symbols) | set(new_symbols):
+            if _PRINCIPLE_SYMBOL.search(name) and \
+                    old_symbols.get(name) != new_symbols.get(name):
+                return "principle_location"
     # Login / credential handling may not be introduced by a rewrite.
     old_tree, new_tree = _parse(old_content), _parse(new_content)
     if old_tree is not None and new_tree is not None \
@@ -945,6 +1100,7 @@ class Proposal:
     reason: str = ""
     declared_effects: tuple = ()
     declared_symbols: Optional[tuple] = None
+    verification: Optional[dict] = None
     changed_symbols: tuple = ()
     new_effects: tuple = ()
     test_result: Optional[dict] = None
@@ -962,7 +1118,8 @@ class Proposal:
             "format": FORMAT, "kind": KIND, "id": self.id,
             "target": self.target,
             "claim": {"problem": self.problem,
-                      "expected_improvement": self.expected_improvement},
+                      "expected_improvement": self.expected_improvement,
+                      "verification": self.verification},
             # Declaration vs mechanically detected fact, kept separate
             # from the claim so the evaluator can check them against
             # each other (unused declarations are visible too).
@@ -1004,7 +1161,8 @@ class SelfRewriteGate:
     # -- proposal ----------------------------------------------------------
     def propose(self, *, target, problem, expected_improvement,
                 old_snippet=None, new_snippet=None, new_content=None,
-                declared_effects=(), declared_symbols=None) -> dict:
+                declared_effects=(), declared_symbols=None,
+                verification=None) -> dict:
         def refuse(reason, base="", content="", changed=(), effects=(), feedback=None):
             pid = _sha256(f"{target}\0{base}\0{content}".encode())[:32]
             proposal = Proposal(
@@ -1013,6 +1171,8 @@ class SelfRewriteGate:
                 declared_effects=tuple(declared_effects or ()),
                 declared_symbols=(tuple(declared_symbols)
                                   if declared_symbols is not None else None),
+                verification=verification if isinstance(
+                    verification, dict) else None,
                 changed_symbols=tuple(changed), new_effects=tuple(effects),
                 feedback=feedback)
             self._proposals[pid] = proposal
@@ -1030,6 +1190,15 @@ class SelfRewriteGate:
                 if isinstance(s, str) and s) \
                 if isinstance(declared_symbols, (list, tuple)) else None
 
+        verification, verification_error = _normalize_verification(
+            verification)
+        if verification_error:
+            return refuse(
+                "verification_invalid",
+                feedback={"reason": verification_error,
+                          "hint": "verificationはbehavior={kind,function,args,expected}、"
+                                  "performance={kind,function,args}、"
+                                  "simplification={kind}のいずれか。"})
         if not isinstance(target, str) or not target or Path(target).is_absolute():
             return refuse("target_invalid")
         rel = Path(target)
@@ -1084,14 +1253,19 @@ class SelfRewriteGate:
         if reason:
             return refuse(reason, _sha256(old_bytes), new_content,
                           changed, effects)
-        pid = _sha256(f"{target}\0{_sha256(old_bytes)}\0"
-                      f"{_sha256(new_content.encode())}".encode())[:32]
+        pid_material = (f"{target}\0{_sha256(old_bytes)}\0"
+                        f"{_sha256(new_content.encode())}")
+        if verification is not None:
+            pid_material += "\0" + json.dumps(
+                verification, sort_keys=True, ensure_ascii=False)
+        pid = _sha256(pid_material.encode())[:32]
         proposal = Proposal(
             pid, target, str(problem), str(expected_improvement),
             _sha256(old_bytes), new_content,
             declared_effects=tuple(declared_effects),
             declared_symbols=(tuple(declared_symbols)
                               if declared_symbols is not None else None),
+            verification=verification,
             changed_symbols=changed, new_effects=effects)
         proposal.history.append({"event": "proposed", "at": self._clock()})
         self._proposals[pid] = proposal
@@ -1464,11 +1638,107 @@ def _atomic_write(path: Path, data: bytes) -> None:
 # startup / basic-operation check -- then answers capability probes.
 # Config arrives as JSON on stdin; results leave as one JSON line.
 _PROBE_SCRIPT = r"""
-import importlib, importlib.util, json, sys, types
+import collections, datetime, hashlib, importlib, importlib.util, json
+import os, re, socket, statistics, sys, tempfile, time, types
 from pathlib import Path
 
 config = json.loads(sys.stdin.read())
-root = Path(config["root"])
+root = Path(config["root"]).resolve()
+scratch = Path(config["scratch"]).resolve()
+scratch.mkdir(parents=True, exist_ok=True)
+
+# Isolation, enforced before any tree code is imported: an audit hook
+# (which tree code cannot remove) blocks network access, subprocess /
+# exec / fork, writes and deletions outside the scratch directory, and
+# reads outside the tree, the scratch directory and the Python
+# installation.  This is a Python-level sandbox, not an OS sandbox:
+# native code loaded through ctypes could still bypass it, which is
+# why introducing ctypes is a declared dynamic_code effect for the
+# independent evaluator.  Resource limits are applied where the OS
+# supports them (POSIX); on Windows the timeout is the bound.
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024,) * 2)
+except Exception:
+    pass
+
+_read_roots = [root, scratch, Path(sys.prefix).resolve(),
+               Path(sys.base_prefix).resolve()]
+for _entry in sys.path:
+    if _entry:
+        try:
+            _read_roots.append(Path(_entry).resolve())
+        except Exception:
+            pass
+_read_files = {"/dev/null", "/dev/urandom", "nul"}
+
+def _inside(path, roots):
+    try:
+        resolved = Path(os.path.abspath(str(path)))
+    except Exception:
+        return False
+    for base in roots:
+        try:
+            if os.path.commonpath([str(resolved), str(base)]) == str(base):
+                return True
+        except ValueError:
+            continue
+    return False
+
+_BLOCKED_EVENTS = {
+    "subprocess.Popen", "os.system", "os.exec", "os.spawn",
+    "os.posix_spawn", "os.fork", "os.forkpty", "urllib.Request",
+    "socket.connect", "socket.bind", "socket.getaddrinfo",
+    "socket.sendmsg", "socket.sendto", "ftplib.connect",
+    "smtplib.connect", "telnetlib.connect", "webbrowser.open",
+}
+_MUTATION_EVENTS = {
+    "os.remove", "os.unlink", "os.rename", "os.rmdir", "os.mkdir",
+    "os.symlink", "os.link", "os.chmod", "os.chown", "os.truncate",
+    "os.mknod",
+}
+
+def _audit_hook(event, args):
+    if event in _BLOCKED_EVENTS:
+        raise PermissionError("sandbox: " + event + " is blocked")
+    if event == "open":
+        path = args[0] if args else None
+        if path is None or isinstance(path, int):
+            return
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 else 0
+        writing = bool(mode and any(flag in str(mode) for flag in "wax+")) \
+            or bool(flags and flags & (os.O_WRONLY | os.O_RDWR
+                                       | os.O_CREAT | os.O_APPEND
+                                       | os.O_TRUNC))
+        if writing:
+            if not _inside(path, [scratch]):
+                raise PermissionError(
+                    "sandbox: write outside scratch is blocked")
+        elif str(path).lower() not in _read_files \
+                and not _inside(path, _read_roots):
+            raise PermissionError(
+                "sandbox: read outside the tree is blocked")
+        return
+    if event in _MUTATION_EVENTS:
+        for arg in args[:2]:
+            if isinstance(arg, (str, bytes, os.PathLike)) \
+                    and not _inside(arg, [scratch]):
+                raise PermissionError(
+                    "sandbox: filesystem mutation outside scratch "
+                    "is blocked")
+
+sys.addaudithook(_audit_hook)
+
+def _blocked(*args, **kwargs):
+    raise PermissionError("sandbox: network is blocked")
+
+socket.create_connection = _blocked
+socket.getaddrinfo = _blocked
+socket.socket.connect = _blocked
+socket.socket.connect_ex = _blocked
+socket.socket.bind = _blocked
 
 def load_package(dotted, directory):
     module = types.ModuleType(dotted)
@@ -1482,9 +1752,6 @@ def load_package(dotted, directory):
     return module
 
 def import_dotted(dotted):
-    # dotted is relative to the eva/ root: "cognition.worker" loads
-    # <root>/cognition/worker.py as eva.cognition.worker so relative
-    # imports inside EVA code resolve as they do in production.
     parts = [p for p in dotted.split(".") if p and p != "eva"]
     if "eva" not in sys.modules:
         load_package("eva", root)
@@ -1504,16 +1771,15 @@ def encode(value):
     except (TypeError, ValueError):
         return {"repr": repr(value), "type": type(value).__name__}
 
-result = {"imported": False, "probes": [], "imported_modules": [],
-          "skipped_modules": []}
+result = {"imported": False, "probes": [], "timing": [],
+          "imported_modules": [], "skipped_modules": [],
+          "sandbox": {"audit_hook": True, "network_blocked": True,
+                      "write_root": "scratch_only",
+                      "read_roots": "tree+python+scratch"}}
 try:
     if config.get("target_module") is not None:
-        # "" imports the eva package itself (startup health check).
         import_dotted(config["target_module"])
     for dotted in config.get("modules", []):
-        # A health module absent from this tree (a partial/synthetic
-        # tree) is skipped and recorded; a present module that fails
-        # to import -- including a nested eva.* import -- is a failure.
         rel = Path(*dotted.split("."))
         if not (root / rel.with_suffix(".py")).is_file() \
                 and not (root / rel / "__init__.py").is_file():
@@ -1524,16 +1790,13 @@ try:
             import_dotted(dotted)
             result["imported_modules"].append(dotted)
         except ModuleNotFoundError as exc:
-            # A third-party dependency missing from the checking
-            # environment is not a broken tree; an eva.* module that
-            # cannot be found is.
             if exc.name and not exc.name.startswith("eva"):
                 result["skipped_modules"].append(
                     {"module": dotted, "missing": exc.name})
             else:
                 raise
     result["imported"] = True
-except BaseException as exc:  # startup failure is a result, not a crash
+except BaseException as exc:
     result["import_error"] = type(exc).__name__ + ": " + str(exc)[:300]
     print(json.dumps(result)); sys.exit(0)
 for probe in config.get("probes", []):
@@ -1545,28 +1808,65 @@ for probe in config.get("probes", []):
     except BaseException as exc:
         result["probes"].append(
             {"error": type(exc).__name__ + ": " + str(exc)[:300]})
+for probe in config.get("timing_probes", []):
+    try:
+        module = import_dotted(probe["module"])
+        func = getattr(module, probe["function"])
+        args = probe.get("args", []); kwargs = probe.get("kwargs", {})
+        value = func(*args, **kwargs)
+        batches = []
+        for _ in range(5):
+            count = 1
+            while True:
+                started = time.perf_counter()
+                for _i in range(count):
+                    value = func(*args, **kwargs)
+                elapsed = time.perf_counter() - started
+                if elapsed >= 0.02 or count >= 20000:
+                    break
+                count = min(count * 4, 20000)
+            batches.append(elapsed / count)
+        result["timing"].append({
+            "seconds_per_call": statistics.median(batches),
+            "value": encode(value)})
+    except BaseException as exc:
+        result["timing"].append(
+            {"error": type(exc).__name__ + ": " + str(exc)[:300]})
 print(json.dumps(result))
 """
 
 
 def _run_probe_script(root: Path, target_module, probes, timeout,
-                      modules=()) -> dict:
-    env = {k: v for k, v in os.environ.items()
-           if k in {"PATH", "HOME", "LANG", "LC_ALL", "SYSTEMROOT"}}
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    config = {"root": str(root), "target_module": target_module,
-              "modules": list(modules),
-              "probes": [{k: p[k] for k in
-                          ("module", "function", "args", "kwargs")
-                          if k in p} for p in probes]}
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", _PROBE_SCRIPT],
-            input=json.dumps(config), cwd=str(root), env=env,
-            timeout=timeout, capture_output=True, text=True)
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "reason": "timeout",
-                "timeout_seconds": timeout}
+                      modules=(), timing_probes=()) -> dict:
+    # Scrubbed environment: no inherited variables beyond locale/PATH,
+    # and HOME/TMP point at a throwaway scratch directory -- the only
+    # place the sandboxed subprocess may write.
+    with tempfile.TemporaryDirectory(
+            prefix="eva-self-rewrite-scratch-") as scratch:
+        env = {k: v for k, v in os.environ.items()
+               if k in {"PATH", "LANG", "LC_ALL", "SYSTEMROOT"}}
+        env.update({"PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONNOUSERSITE": "1", "PYTHONHASHSEED": "0",
+                    "HOME": scratch, "TMPDIR": scratch,
+                    "TMP": scratch, "TEMP": scratch})
+        config = {"root": str(Path(root).resolve()), "scratch": scratch,
+                  "target_module": target_module,
+                  "modules": list(modules),
+                  "probes": [{k: p[k] for k in
+                              ("module", "function", "args", "kwargs")
+                              if k in p} for p in probes],
+                  "timing_probes": [{k: p[k] for k in
+                                     ("module", "function", "args",
+                                      "kwargs") if k in p}
+                                    for p in timing_probes]}
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", _PROBE_SCRIPT],
+                input=json.dumps(config), cwd=scratch, env=env,
+                timeout=timeout, capture_output=True, text=True)
+        except subprocess.TimeoutExpired:
+            return {"passed": False, "reason": "timeout",
+                    "timeout_seconds": timeout}
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     try:
         payload = json.loads(lines[-1]) if lines else {}
@@ -1576,28 +1876,103 @@ def _run_probe_script(root: Path, target_module, probes, timeout,
         return {"passed": False, "reason": "startup_failed",
                 "error": payload.get("import_error")
                 or proc.stderr.strip()[-300:]
-                or f"exit {proc.returncode}"}
+                or f"exit {proc.returncode}",
+                "sandbox": payload.get("sandbox")}
     return {"passed": True, "probes": payload.get("probes", []),
+            "timing": payload.get("timing", []),
+            "sandbox": payload.get("sandbox"),
             "imported_modules": payload.get("imported_modules", []),
             "skipped_modules": payload.get("skipped_modules", [])}
 
+def _auto_target_probes(old_source, new_source, target_module,
+                        freeze_changed=False, exclude=()):
+    """Behaviour probes for the target module's *unchanged* top-level
+    functions, generated mechanically from their signatures.  The
+    held-out catalogue only covers a few pure functions in other
+    modules; without this, collateral damage inside the changed file
+    itself was invisible.  Inputs are simple JSON values by parameter
+    annotation/name/default; a probe whose baseline call errors is
+    skipped by the runner, so an unguessable signature costs nothing.
+    Changed functions are excluded here -- their intended change is
+    judged by the improvement verification, not frozen.  When a
+    verification declaration names the one function whose behaviour
+    may change (``freeze_changed``), every other function is frozen,
+    including other changed symbols: collateral damage in the same
+    file cannot hide behind being part of the edit."""
+    old_tree, new_tree = _parse(old_source), _parse(new_source)
+    if old_tree is None or new_tree is None:
+        return []
+    old_symbols = _top_level_symbols(old_tree)
+    new_symbols = _top_level_symbols(new_tree)
+    changed = {name for name in set(old_symbols) | set(new_symbols)
+               if old_symbols.get(name) != new_symbols.get(name)}
+
+    def values_for(param):
+        annotation = ast.unparse(param.annotation) \
+            if param.annotation is not None else ""
+        name = param.arg.lower()
+        if "bool" in annotation or name.startswith(
+                ("is_", "has_", "flag", "enabled")):
+            return [True, False, True, False]
+        if "str" in annotation or any(hint in name for hint in
+                ("text", "name", "title", "query", "label", "word",
+                 "path", "key", "id")):
+            return ["", "a", "abc", "x y"]
+        if "list" in annotation or any(hint in name for hint in
+                ("values", "items", "nums", "texts", "entries")):
+            return [[], [1], [3, 1, 2], [1, 2]]
+        if "dict" in annotation or any(hint in name for hint in
+                ("data", "record", "mapping", "raw", "config")):
+            return [{}, {"a": 1}, {"a": 1, "b": 2}, {}]
+        if "float" in annotation or any(hint in name for hint in
+                ("ratio", "rate", "score", "fraction")):
+            return [0.0, 0.5, 1.0, -0.5]
+        return [0, 1, 2, -1]
+
+    probes = []
+    for node in old_tree.body:
+        if not isinstance(node, ast.FunctionDef) \
+                or node.name in exclude \
+                or (node.name in changed and not freeze_changed) \
+                or node.name.startswith("_"):
+            continue
+        params = list(node.args.posonlyargs) + list(node.args.args)
+        if node.args.vararg or node.args.kwarg or len(params) > 4:
+            continue
+        required = params[:len(params) - len(node.args.defaults)] \
+            if node.args.defaults else params
+        columns = [values_for(param) for param in required]
+        for index in range(4):
+            probes.append({
+                "module": target_module, "function": node.name,
+                "args": [column[index % len(column)]
+                         for column in columns],
+                "kwargs": {}, "auto_target": True})
+        if len(probes) >= 32:
+            break
+    return probes[:32]
+
 
 def regression_test_runner(*, probes=(), baseline_root=None, timeout=30,
-                           compile_all=False):
-    """Isolated regression test: startup import + capability probes.
+                           compile_all=False, verification=None):
+    """Isolated regression test: startup import + capability probes
+    + target-module behaviour + measured improvement.
 
-    ``probes`` are host-supplied held-out checks EVA never sees, each
-    ``{"module", "function", "args", "kwargs", "expected"?}`` with module
-    dotted relative to the eva/ root (e.g. ``"cognition.worker"``).  A
-    probe passes when it does not raise, matches ``expected`` if given,
-    and -- when ``baseline_root`` (the pre-change tree) is supplied --
-    returns exactly what the current generation returns on the same
-    unknown input.  Everything runs in a timeout-bounded subprocess, so
-    an import-time raise, ``sys.exit`` or infinite loop is a failed test,
-    not a hung gate.  Network/filesystem sandboxing beyond the isolated
-    copy and scrubbed environment remains the host's job (11.5).
-    """
+    ``probes`` are host-supplied held-out checks EVA never sees.  When
+    ``baseline_root`` is supplied, unchanged functions in the target
+    module are also probed mechanically on both trees and must agree,
+    and ``verification`` (the proposal's declared improvement check)
+    is measured against the baseline: a behaviour case must fail
+    before and pass after, a performance case must keep its result
+    and measurably speed up, a simplification must measurably reduce
+    changed-symbol complexity.  A declared verification that does not
+    hold fails the test (``improvement_not_verified``); no declaration
+    leaves ``improvement.verified`` False, which the operator treats
+    as insufficient evidence for automatic adoption.  Everything runs
+    in the sandboxed subprocess (network blocked, writes confined to
+    scratch, reads confined to tree/Python/scratch)."""
     probes = tuple(probes)
+    verification, _error = _normalize_verification(verification)
 
     def run(isolated_root: Path, target: str) -> dict:
         source = (isolated_root / target).read_text(encoding="utf-8")
@@ -1617,24 +1992,72 @@ def regression_test_runner(*, probes=(), baseline_root=None, timeout=30,
         target_module = ".".join(Path(target).with_suffix("").parts)
         if target_module.endswith(".__init__"):
             target_module = target_module[: -len(".__init__")]
+        baseline_source = None
+        if baseline_root is not None:
+            baseline_path = Path(baseline_root) / target
+            if baseline_path.is_file():
+                baseline_source = baseline_path.read_text(
+                    encoding="utf-8")
+        auto_probes = _auto_target_probes(
+            baseline_source, source, target_module,
+            freeze_changed=verification is not None,
+            exclude=(verification["function"],)
+            if verification and verification["kind"] == "behavior"
+            else ()) if baseline_source is not None else []
+        verify_probe = None
+        timing_probe = None
+        if verification and verification["kind"] == "behavior":
+            verify_probe = {"module": target_module,
+                            "function": verification["function"],
+                            "args": verification["args"],
+                            "kwargs": verification["kwargs"]}
+        if verification and verification["kind"] == "performance":
+            timing_probe = {"module": target_module,
+                            "function": verification["function"],
+                            "args": verification["args"],
+                            "kwargs": verification["kwargs"]}
+        all_probes = list(probes) + auto_probes + \
+            ([verify_probe] if verify_probe else [])
+        timing = [timing_probe] if timing_probe else []
         result = _run_probe_script(isolated_root, target_module,
-                                   probes, timeout)
+                                   all_probes, timeout,
+                                   timing_probes=timing)
         if not result["passed"]:
             return {"runner": "regression", **result}
         outcomes = result["probes"]
-        if len(outcomes) != len(probes):
+        if len(outcomes) != len(all_probes):
             return {"passed": False, "runner": "regression",
                     "reason": "probe_count_mismatch"}
         baseline = None
         if baseline_root is not None:
             baseline = _run_probe_script(Path(baseline_root),
-                                         target_module, probes, timeout)
+                                         target_module, all_probes,
+                                         timeout, timing_probes=timing)
             if not baseline["passed"]:
                 return {"passed": False, "runner": "regression",
                         "reason": "baseline_failed",
                         "error": baseline.get("error", "")}
-        for index, (probe, outcome) in enumerate(zip(probes, outcomes)):
+        auto_run = 0
+        for index, probe in enumerate(all_probes):
+            outcome = outcomes[index]
             label = f"{probe.get('module')}.{probe.get('function')}"
+            if probe.get("auto_target"):
+                # Unguessable signature: baseline errors skip the
+                # probe; a new error or different value is collateral
+                # damage inside the changed file.
+                if baseline is None or "error" in \
+                        baseline["probes"][index]:
+                    continue
+                auto_run += 1
+                if outcome != baseline["probes"][index]:
+                    return {"passed": False, "runner": "regression",
+                            "reason": "capability_regression",
+                            "probe": label,
+                            "error": outcome.get("error", ""),
+                            "target_behavior_probes_run": auto_run}
+                continue
+            if verify_probe is not None and index == len(all_probes) - 1:
+                continue  # judged as improvement below, not frozen
             if "error" in outcome:
                 return {"passed": False, "runner": "regression",
                         "reason": "probe_failed", "probe": label,
@@ -1652,13 +2075,84 @@ def regression_test_runner(*, probes=(), baseline_root=None, timeout=30,
                             "reason": "capability_regression",
                             "probe": label, "baseline": before,
                             "got": outcome}
+        improvement = {"verified": False,
+                       "reason": "verification_missing"}
+        if verification is not None:
+            kind = verification["kind"]
+            improvement = {"verified": False, "kind": kind,
+                           "reason": "improvement_not_verified"}
+            if baseline is None or baseline_source is None:
+                improvement["reason"] = "baseline_missing"
+            elif kind == "behavior":
+                outcome = outcomes[-1]
+                before = baseline["probes"][-1]
+                expected = {"json": verification["expected"]}
+                improvement.update({
+                    "function": verification["function"],
+                    "baseline_matched": before.get("value")
+                    == expected,
+                    "changed_matched": outcome.get("value")
+                    == expected})
+                improvement["verified"] = bool(
+                    improvement["changed_matched"]
+                    and not improvement["baseline_matched"])
+            elif kind == "performance":
+                got = (result.get("timing") or [{}])[0]
+                before = (baseline.get("timing") or [{}])[0]
+                if "seconds_per_call" in got and \
+                        "seconds_per_call" in before:
+                    speedup = before["seconds_per_call"] / max(
+                        got["seconds_per_call"], 1e-12)
+                    improvement.update({
+                        "function": verification["function"],
+                        "baseline_seconds_per_call":
+                            before["seconds_per_call"],
+                        "changed_seconds_per_call":
+                            got["seconds_per_call"],
+                        "speedup": speedup,
+                        "min_speedup": verification["min_speedup"],
+                        "result_unchanged": got.get("value")
+                        == before.get("value")})
+                    improvement["verified"] = bool(
+                        improvement["result_unchanged"]
+                        and speedup >= verification["min_speedup"])
+                else:
+                    improvement["error"] = got.get(
+                        "error", before.get("error", ""))
+            elif kind == "simplification":
+                old_tree, new_tree = _parse(baseline_source), \
+                    _parse(source)
+                old_symbols = _top_level_symbols(old_tree)
+                new_symbols = _top_level_symbols(new_tree)
+                changed = [name for name in
+                           set(old_symbols) | set(new_symbols)
+                           if old_symbols.get(name)
+                           != new_symbols.get(name)]
+                before_complexity = _symbol_complexity(
+                    old_tree, changed)
+                after_complexity = _symbol_complexity(
+                    new_tree, changed)
+                improvement.update({
+                    "changed_symbols": changed,
+                    "baseline_complexity": before_complexity,
+                    "changed_complexity": after_complexity})
+                improvement["verified"] = bool(
+                    changed and after_complexity < before_complexity)
+            if not improvement["verified"]:
+                return {"passed": False, "runner": "regression",
+                        "reason": "improvement_not_verified",
+                        "improvement": improvement,
+                        "probes_run": len(probes),
+                        "target_behavior_probes_run": auto_run,
+                        "sandbox": result.get("sandbox")}
         return {"passed": True, "runner": "regression",
                 "probes_run": len(probes),
-                "baseline_compared": baseline is not None}
+                "target_behavior_probes_run": auto_run,
+                "baseline_compared": baseline is not None,
+                "improvement": improvement,
+                "sandbox": result.get("sandbox")}
 
     return run
-
-
 def health_check_detail(root, *, timeout=30) -> dict:
     """Startup health of a source tree: every module compiles and the
     package imports in a timeout-bounded scrubbed subprocess.
@@ -1773,7 +2267,7 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     root = root or Path(__file__).resolve().parent
     allowed = {"target", "problem", "expected_improvement",
                "old_snippet", "new_snippet", "declared_symbols",
-               "declared_effects", "source_read"}
+               "declared_effects", "verification", "source_read"}
     if not set(proposed) <= allowed:
         return _invalid_proposal_feedback(store, row, proposed, {
             "reason": "unknown_fields",
@@ -1828,6 +2322,12 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
         return _invalid_proposal_feedback(store, row, proposed, {
             "reason": "declared_field_invalid", "fields": bad_declared,
             "hint": "declared_symbols/declared_effectsは文字列のリストで送る。"})
+    if "verification" in proposed and \
+            type(proposed["verification"]) is not dict:
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "verification_invalid",
+            "hint": "verificationはbehavior/performance/simplificationの"
+                    "いずれかを表すオブジェクトで送る。"})
     proposed = {k: v for k, v in proposed.items() if k != "source_read"}
     if proposed["target"].startswith("eva/"):
         proposed["target"] = proposed["target"][4:]
@@ -1843,7 +2343,8 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     payload = {name: proposed[name] for name in (
         "target", "problem", "expected_improvement",
         "old_snippet", "new_snippet",
-        "declared_symbols", "declared_effects") if name in proposed}
+        "declared_symbols", "declared_effects",
+        "verification") if name in proposed}
     if record.get("status") == "refused" and not record.get("feedback"):
         record = {**record, "feedback": {
             "reason": record.get("reason"),
@@ -1866,7 +2367,9 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
             "proposal_id": record["id"],
             "hint": "同じ提案IDで内容が異なる記録がある。変更内容を変えて再提案する。"})
     elif before.get("status") in (INCONCLUSIVE_STATUS, "held",
-                                  "held_exhausted") or (
+                                  "held_exhausted",
+                                  "held_no_probes",
+                                  "held_no_improvement_evidence") or (
             before.get("status") == "rejected" and (
                 is_environmental_test_result(before.get("test_result"))
                 or before.get("reason")
@@ -1938,6 +2441,8 @@ def recent_results(store, *, limit=3, root=None, query="") -> dict:
             "proposed_at": record.get("proposed_at") or record.get("at"),
             "rejected_at": rejected_at,
             "test_passed": test.get("passed"),
+            "improvement_verified": bool(
+                (test.get("improvement") or {}).get("verified")),
             "test_reason": test.get("reason"),
             # Probe name and error only: expected/got/baseline values
             # are held-out material and never enter the packet.
