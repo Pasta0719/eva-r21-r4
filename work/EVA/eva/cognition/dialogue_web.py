@@ -2387,8 +2387,10 @@ _LOCAL_ATTRIBUTE = re.compile(
     r"電話|予約|料金|入場料|最寄り|近く|どこ|ある|教えて|調べ|検索")
 _REGION_NAME = re.compile(
     r"(?:[一-龯々]{2,4}?(?:都|道|府|県))?"
-    r"([一-龯々]{1,6}?(?:市|区|町|村))(?=立|の|に|へ|は|が|、|。|\s|$)"
-    r"|([一-龯々]{2,4}?(?:都|道|府|県))(?=立|の|に|へ|は|が|、|。|\s|$)")
+    r"([一-龯々]{1,6}?(?:市|区|町|村))"
+    r"(?=立|の|に|へ|は|が|と|や|も|から|、|。|\s|$)"
+    r"|([一-龯々]{2,4}?(?:都|道|府|県))"
+    r"(?=立|の|に|へ|は|が|と|や|も|から|、|。|\s|$)")
 _REGION_JUNK = {"市立", "区立", "町立", "村立", "県立", "都立", "国立"}
 
 
@@ -2479,43 +2481,69 @@ def _misheard_facility_modifier(query, terms):
     return facility, heard
 
 
-def _region_from_text(text):
-    """The last municipality/prefecture named in a text, or ''."""
-    found = ""
+def _regions_from_text(text):
+    """Municipalities/prefectures named in a text, in order, unique."""
+    found = []
     for match in _REGION_NAME.finditer(text or ""):
         name = match[1] or match[2]
         if name in _REGION_JUNK or len(name) < 2:
             continue
         if PRIVATE.search(name) or _RELATION.search(name):
             continue
-        found = name
-    return found
+        if name not in found:
+            found.append(name)
+    return tuple(found)
 
 
-def _context_region(app, turn):
-    """The region this conversation is about, for local questions.
+def _region_from_text(text):
+    """The last municipality/prefecture named in a text, or ''."""
+    regions = _regions_from_text(text)
+    return regions[-1] if regions else ""
+
+
+def _context_region_candidates(app, turn):
+    """Region(s) this conversation is about, for local questions.
 
     The owner's own recent turns first (the library they just asked
     about), then the region weather answers already use, then public
     source titles already obtained.  Only the region name itself is
     taken; no other private context reaches the search terms.
+
+    Recency decides between turns: the newest turn naming a region
+    wins over older ones, so moving from Nerima to Suginami in
+    separate turns follows the conversation.  But one turn naming
+    several regions ("練馬区と杉並区の図書館は...") leaves the
+    referent genuinely ambiguous; all of them are returned so the
+    caller asks instead of silently taking the last one mentioned.
+    The weather region breaks such a tie when it is one of the
+    candidates, since it is the region already settled for answers.
     """
     from .dialogue_recall import recent
     history = recent(app.store, turn)
-    for role in ("user",):
-        for row in reversed(history):
-            if row["role"] == role and (region := _region_from_text(row["text"])):
-                return region
     state = _live_state(app, datetime.now(JST))
     place = state.get("place") or ""
-    if place and not state.get("need_place") and _place_like(place) \
-            and not PRIVATE.search(place):
-        return place
+    weather = place if place and not state.get("need_place") \
+        and _place_like(place) and not PRIVATE.search(place) else ""
+    for row in reversed(history):
+        if row["role"] == "user" \
+                and (regions := _regions_from_text(row["text"])):
+            if len(regions) > 1 and weather in regions:
+                return (weather,)
+            return regions
+    if weather:
+        return (weather,)
     for row in reversed(history):
         if row["role"] in ("assistant", "source") \
-                and (region := _region_from_text(row["text"])):
-            return region
-    return _previous_place(app, turn)
+                and (regions := _regions_from_text(row["text"])):
+            return regions
+    previous = _previous_place(app, turn)
+    return (previous,) if previous else ()
+
+
+def _context_region(app, turn):
+    """The single context region, or '' when none or ambiguous."""
+    candidates = _context_region_candidates(app, turn)
+    return candidates[0] if len(candidates) == 1 else ""
 
 
 async def _fx_answer(app, question, turn, trace, allowed, provenance):
@@ -2669,7 +2697,12 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
     if terms is None:
         terms = _source_followup_terms(app, turn, query)
     if facility := _local_facility(query, terms):
-        region = _context_region(app, turn)
+        candidates = _context_region_candidates(app, turn)
+        if len(candidates) > 1:
+            return (f"どこの{facility}ですか？"
+                    f"{'と'.join(candidates)}のどちらですか？",
+                    "public_lookup_clarification")
+        region = candidates[0] if candidates else ""
         if not region:
             return (f"どこの{facility}ですか？地域名を教えてください。",
                     "public_lookup_clarification")
@@ -2685,7 +2718,12 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         # fall to the Wikipedia fallback that never reaches the
         # official page.  The interpretation is named in the reply.
         facility, heard = misheard
-        region = _context_region(app, turn)
+        candidates = _context_region_candidates(app, turn)
+        if len(candidates) > 1:
+            return (f"どこの{facility}ですか？"
+                    f"{'と'.join(candidates)}のどちらですか？",
+                    "public_lookup_clarification")
+        region = candidates[0] if candidates else ""
         if region:
             terms = _truncate_terms(" ".join(
                 region if token == heard else token
