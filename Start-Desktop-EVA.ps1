@@ -24,10 +24,20 @@ param([string]$Python = "", [switch]$NoWeb, [switch]$VoiceDiagnostics, [string]$
       [string]$EvaluationInbox = "", [string]$MetaApproval = "", [string]$MetaSigner = "",
       [string[]]$PublicProvider = @(), [string]$WebFrontend = "",
       [string]$VoiceConfig = "", [switch]$AllowDefaultVoice,
-      [switch]$NoEvaluation, [switch]$NoSelfRewrite)
+      [switch]$NoEvaluation, [switch]$NoSelfRewrite,
+      [int]$ModelWaitSeconds = 60)
 
 $ErrorActionPreference = "Stop"
 $app = Join-Path $PSScriptRoot "work\EVA"
+function Resolve-FromRepo([string]$Path) {
+    # One relative-path rule for every EVA entry point: relative paths
+    # resolve against the repository root (this script's folder), not
+    # the caller's cwd, so the same command cannot silently point at a
+    # different profile.  Absolute paths are untouched.
+    if ([IO.Path]::IsPathRooted($Path)) { return [IO.Path]::GetFullPath($Path) }
+    return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Path))
+}
+if ($Python) { $Python = Resolve-FromRepo $Python }
 if (-not $Python) {
     # Never borrow another checkout's venv silently: it may carry older
     # code/dependencies than this tree. Missing venv is a loud stop.
@@ -38,14 +48,8 @@ if (-not $Python) { throw 'Daily Python environment missing; run work\EVA\Setup-
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Specified Python not found.' }
 & $Python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.12 is required (got a different version from $Python). Re-run work\EVA\Setup-Daily.ps1." }
-function Resolve-FromRepo([string]$Path) {
-    # Relative paths resolve against this repo, not the caller's cwd, so
-    # the same command cannot silently point at a different profile.
-    if ([IO.Path]::IsPathRooted($Path)) { return [IO.Path]::GetFullPath($Path) }
-    return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Path))
-}
 if ($VoiceModel) {
-    $VoiceModel = (Resolve-Path -LiteralPath $VoiceModel).Path
+    $VoiceModel = Resolve-FromRepo $VoiceModel
     if (-not (Test-Path -LiteralPath (Join-Path $VoiceModel 'model.bin') -PathType Leaf)) {
         throw 'The specified VoiceModel folder does not contain model.bin.'
     }
@@ -121,7 +125,10 @@ if (-not $VoiceConfig -and -not $AllowDefaultVoice) {
     }
 }
 if ($VoiceConfig) {
-    $VoiceConfig = (Resolve-Path -LiteralPath $VoiceConfig).Path
+    $VoiceConfig = Resolve-FromRepo $VoiceConfig
+    if (-not (Test-Path -LiteralPath $VoiceConfig -PathType Leaf)) {
+        throw "AivisSpeech voice config not found: $VoiceConfig"
+    }
     try {
         $voice = Get-Content -LiteralPath $VoiceConfig -Raw | ConvertFrom-Json
     } catch {
@@ -145,7 +152,7 @@ $priorSpeech = $env:EVA_DESKTOP_SPEECH
 $priorDiagnostics = $env:EVA_VOICE_DIAGNOSTICS
 $priorModel = $env:EVA_WHISPER_MODEL
 $priorVoiceConfig = $env:EVA_AIVIS_VOICE_CONFIG
-$dailyOptions = @{ Python = $Python }
+$dailyOptions = @{ Python = $Python; ModelWaitSeconds = $ModelWaitSeconds }
 if ($Profile) { $dailyOptions.Profile = (Resolve-FromRepo $Profile) }
 if ($ProtectedTrainingInbox) { $dailyOptions.ProtectedTrainingInbox = (Resolve-FromRepo $ProtectedTrainingInbox) }
 if ($EvaluationSigner) { $dailyOptions.EvaluationSigner = $EvaluationSigner }
@@ -162,13 +169,19 @@ if ($WebFrontend) { $dailyOptions.WebFrontend = $WebFrontend }
 $providerLabel = if ($NoWeb) { 'off' }
     elseif ($PublicProvider.Count -gt 0) { $PublicProvider -join ',' }
     else { 'Crossref,Wikipedia,arXiv,Web' }
-Write-Output ("=== Desktop EVA target: profile={0} evaluationRoot={1} selfRewriteRoot={2} " +
-    "publicProviders={3} voiceConfig={4} ===" -f `
+Write-Output ("=== Desktop EVA target: repo={0} profile={1} python={2} evaluationRoot={3} " +
+    "selfRewriteRoot={4} evaluationInbox={5} protectedTrainingInbox={6} " +
+    "publicProviders={7} voiceConfig={8} modelWaitSeconds={9} ===" -f `
+    $PSScriptRoot, `
     $(if ($Profile) { (Resolve-FromRepo $Profile) } else { '(daily default)' }), `
+    $Python, `
     $(if ($EvaluationRoot) { (Resolve-FromRepo $EvaluationRoot) } else { '(none)' }), `
     $(if ($SelfRewriteRoot) { (Resolve-FromRepo $SelfRewriteRoot) } else { '(none)' }), `
+    $(if ($EvaluationInbox) { (Resolve-FromRepo $EvaluationInbox) } else { '(none)' }), `
+    $(if ($ProtectedTrainingInbox) { (Resolve-FromRepo $ProtectedTrainingInbox) } else { '(none)' }), `
     $providerLabel, `
-    $(if ($VoiceConfig) { $VoiceConfig } else { '(default speaker)' }))
+    $(if ($VoiceConfig) { $VoiceConfig } else { '(default speaker)' }), `
+    $ModelWaitSeconds)
 
 Push-Location -LiteralPath $app
 try {

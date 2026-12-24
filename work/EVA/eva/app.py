@@ -1516,11 +1516,19 @@ class EVA:
         # must not vanish from conversation history forever.  The flag
         # is confirmed (or dropped) once acquisition decides.
         private_turn = {"provisional_local_document": True} if provisional else {}
+        # A cut-off utterance (20 s limit / overflow) is marked on the
+        # turn so the reply knows the rest was never heard.
+        voice_last = self.store.get("operational", "voice-last", {}) if from_microphone else {}
+        if not isinstance(voice_last, dict):
+            voice_last = {}
+        voice_truncated = voice_last.get("truncated") if voice_last.get("text") == text else ""
         trace = TurnTrace(self.store, turn_id)
         try:
             self.workspace.observe(text[:12000], "human", kind="dialogue",
                 metadata={"private": True, "turn_id": turn_id,
-                          **({"voice_transcribed": True} if from_microphone else {}), **private_turn}, key=turn_id)
+                          **({"voice_transcribed": True} if from_microphone else {}),
+                          **({"voice_truncated": voice_truncated} if voice_truncated else {}),
+                          **private_turn}, key=turn_id)
             async with self.chat_lock:
                 prior_doc = self.store.get("operational", "document_conversation", {})
                 prior_self = self.store.get("operational", "self_conversation", {})
@@ -1698,6 +1706,8 @@ class EVA:
                     if row.get("role") != "assistant" or spoken_final.draft_free(row.get("text"))]
             intake = self.store.get("episodes", turn_id, {})
             voice_note = spoken_final.MICROPHONE if intake.get("provenance", {}).get("voice_transcribed") else ""
+            if intake.get("provenance", {}).get("voice_truncated"):
+                voice_note += spoken_final.MICROPHONE_TRUNCATED
             messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + VOICE
                            + "\n" + spoken_final.INSTRUCTION + voice_note}
             language_reference = " ".join([text, *(row["text"] for row in context.get("conversation_history", [])),
@@ -1711,14 +1721,16 @@ class EVA:
             context["eva_self"] = facts
             publish_reason = {}
 
-            def publish(candidate):
+            def publish(candidate, salvage=False):
                 final = spoken_final.final_text(candidate, language_reference)
                 if final and not spoken_final.has_unintroduced_address(final, user_words):
                     return final
-                salvaged = spoken_final.salvage_sentences(
-                    candidate, language_reference, user_words)
-                if salvaged:
-                    return salvaged
+                # Dropping sentences is the last resort, after the
+                # repair generation below has had its chance: a
+                # salvageable first draft still gets rephrased whole.
+                if salvage:
+                    return spoken_final.salvage_sentences(
+                        candidate, language_reference, user_words)
                 publish_reason["code"] = (
                     spoken_final.final_text_reason(candidate, language_reference)
                     or "unintroduced_address")
@@ -1735,6 +1747,8 @@ class EVA:
         async with asyncio.timeout(deadline) as turn_timeout:
             response, key = await self._response(req)
             if self.daily is not None:
+                first_candidate, first_key = response, key
+                refined_candidate = None
                 response = publish(response)
                 if response is None and req.local_only:
                     from dataclasses import replace
@@ -1762,9 +1776,22 @@ class EVA:
                             raise TimeoutError()
                         async with asyncio.timeout(time_left - .1):
                             refined, used = await self._response(retry)
+                        refined_candidate = refined
                         response, key = publish(refined), used
                     except (InferenceUnavailable, TimeoutError):
                         pass
+                if response is None:
+                    # Last resort only now: salvage the repair draft,
+                    # then the first draft, before giving up.
+                    if refined_candidate is not None:
+                        response = publish(refined_candidate, salvage=True)
+                    if response is None:
+                        response = publish(first_candidate, salvage=True)
+                        if response is not None:
+                            key = first_key
+                    if response is not None and trace:
+                        trace.stage("reasoning", "spoken_final_salvaged",
+                                    final_accepted=True)
                 if response is None:
                     if trace:
                         trace.stage("reasoning","spoken_final_unavailable",final_accepted=False)
@@ -1997,8 +2024,8 @@ class EVA:
         Order: stop new work (closed flag, PC broker, owner reads) ->
         cancel background tasks -> external ingress (hub) -> research
         and router (they use registry backends) -> registry (closes
-        backends/processes) -> daily (public worker, backup, stopped
-        status) -> resources -> checkpoint/backup/monitor -> store
+        backends/processes) -> daily (public worker, stopped status)
+        -> resources -> checkpoint/one final backup/monitor -> store
         close -> publish stopped status.  Every step is guarded and
         time-bounded: one stuck or failing component must neither
         freeze shutdown nor skip the save at the end.  Idempotent.
@@ -2052,9 +2079,12 @@ class EVA:
         await step("router", self.router.close())
         await step("registry", self.registry.close())
         if self.daily is not None:
-            # Daily stops its public worker and takes its backup while
-            # the store is still open; the final checkpoint below then
-            # captures anything written during component shutdown.
+            # Daily stops its public worker while the store is still
+            # open.  It deliberately does not back up: the single final
+            # backup below (after the checkpoint) is the shutdown save,
+            # so one shutdown rotates the backup generations once, not
+            # twice.  It runs unconditionally, even if the daily step
+            # above failed or timed out.
             await step("daily", self.daily.close(self), timeout=30.)
         sync_step("resources", self.resources.close)
         sync_step("checkpoint", self.store.checkpoint)

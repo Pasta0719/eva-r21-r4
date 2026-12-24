@@ -21,9 +21,11 @@ emergency stop for the whole capability, not a per-item approval.
 """
 from __future__ import annotations
 
+import codecs
 import concurrent.futures
 import hashlib
 from html.parser import HTMLParser
+import inspect
 import os
 import re
 import shutil
@@ -157,8 +159,9 @@ CAPABILITY_CONTRACTS = {
         {"disk_bytes": 0.0}, _NO_APPROVAL),
     "pc.list_dir": _contract(
         "pc.list_dir", {Effect.LOCAL_DIR_LIST},
-        "list one directory's entries back to EVA; credential "
-        "directories are refused and credential entries omitted",
+        "list one directory's entries back to EVA, paged by entry "
+        "offset; credential directories are refused and credential "
+        "entries omitted",
         {"disk_bytes": 0.0}, _NO_APPROVAL),
     "pc.clipboard_read": _contract(
         "pc.clipboard_read", {Effect.CLIPBOARD_READ},
@@ -187,15 +190,17 @@ CAPABILITY_CONTRACTS = {
         {"external_requests_min": 1.0}, _NO_APPROVAL),
     "pc.purchase": _contract(
         "pc.purchase", {Effect.PURCHASE, Effect.EXTERNAL_WRITE},
-        "send a purchase/order HTTP write to a public URL without "
-        "credentials; a step needing login or payment credentials "
-        "cannot be completed here",
+        "send a purchase/order HTTP write to any URL (including "
+        "localhost/LAN) without credentials or cookies; credential "
+        "URLs are refused and a step needing login or payment "
+        "credentials (401/403) stops there",
         {"external_requests_min": 1.0}, _NO_APPROVAL),
     "pc.fetch_url": _contract(
         "pc.fetch_url", {Effect.EXTERNAL_READ, Effect.EXTERNAL_SEND_QUERY},
-        "fetch one public http/https URL directly (no browser window, "
-        "no credentials or cookies) and return its text to EVA, paged "
-        "by offset/max_chars; credential URLs are refused and a "
+        "fetch one http/https URL of any host (including "
+        "localhost/LAN) directly (no browser window, no credentials "
+        "or cookies) and return its text to EVA, paged by "
+        "offset/max_chars; credential URLs are refused and a "
         "401/403 response is the login step and stops there",
         {"external_requests_min": 1.0}, _NO_APPROVAL),
     "pc.search_web": _contract(
@@ -219,20 +224,65 @@ MAX_CLIPBOARD_CHARS = 100000
 MAX_CREATE_BYTES = 16_000_000
 MAX_EXTERNAL_BODY_BYTES = 1_000_000
 MAX_FETCH_BYTES = 1_000_000
+# A fetch retains enough of the body to reach the requested text
+# offset (up to 4 UTF-8 bytes per char past the base window), bounded
+# so an absurd offset cannot force an unbounded download/retention.
+MAX_FETCH_RETAIN_BYTES = 32_000_000
 MAX_FETCH_REDIRECTS = 5
-# Read-back bounds: one slice per call, EVA pages with offset.
-MAX_READ_CHARS = 20000
-DEFAULT_READ_CHARS = 8000
-MAX_READ_BYTES = 2_000_000
+# Read-back bounds: one slice per call, EVA pages with offset.  The
+# slice is delivered verbatim in the next packet's pc_last_result,
+# which the prompt-budget planner never prunes, against an 8192-token
+# context ceiling; 8000 Japanese chars alone estimate to ~8000 tokens
+# and would crowd out instructions/schema/completion.  Default and
+# maximum therefore both sit at the packet's 4000-char delivery cap,
+# so detail's next_offset always counts chars the model actually got.
+MAX_READ_CHARS = 4000
+DEFAULT_READ_CHARS = 4000
+READ_CHUNK_BYTES = 65536
 MAX_LIST_ENTRIES = 200
 EXTERNAL_TIMEOUT_SECONDS = 20
 DNS_TIMEOUT_SECONDS = 5
 # Credential territory: never revealed, opened, written, or deleted.
-_FORBIDDEN_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws", ".azure",
-                                 "credentials", ".password-store"})
+_FORBIDDEN_SEGMENTS = frozenset({
+    ".ssh", ".gnupg", ".aws", ".azure", "credentials",
+    ".password-store", ".kube", ".docker", "gcloud", "keyrings",
+    ".gnome-keyring", "keychains"})
+# Exact file names that hold credentials/sessions wherever they sit
+# (browser profile stores, netrc-style files, wallet/key stores).
+_FORBIDDEN_EXACT_NAMES = frozenset({
+    ".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc",
+    ".dockercfg", ".htpasswd", ".pgpass", ".my.cnf", ".boto",
+    "auth.json", "wallet.dat", "login data", "login data for account",
+    "cookies", "cookies-journal", "cookies.sqlite", "web data",
+    "key4.db", "cert9.db", "logins.json", "sessionstore.jsonlz4",
+    "current session", "current tabs",
+    # Credential modules: the data-extension rule below would let
+    # these through as ordinary code.
+    "secrets.py", "secret.py", "credentials.py", "passwords.py"})
 _FORBIDDEN_NAME = re.compile(
-    r"(^\.env(\..*)?$|\.(pem|key|pfx|p12)$|id_(rsa|ed25519|ecdsa)(\..*)?$)",
+    r"(^\.env(\..*)?$|\.(pem|key|pfx|p12|ppk|p8|kdbx|kdb|keystore|jks"
+    r"|keytab)$|^id_(rsa|ed25519|ecdsa|dsa)(\..*)?$"
+    r"|(^|[_-])(rsa|ed25519|ecdsa|dsa)(\.(pem|key|ppk))?$"
+    r"|^utc--.*|service[_-]account.*\.json$)",
     re.IGNORECASE)
+# A credential word as a whole name component (token.txt,
+# client_secret.json, my-passwords.csv) in a data file is credential
+# territory; the same word in code/docs (token_counter.py,
+# tokenizer_notes.md, secret_santa_list.md) is ordinary work and stays
+# readable.  Component + data-extension keeps the refusal from
+# swallowing every file that merely mentions tokens or secrets.
+_CREDENTIAL_COMPONENTS = frozenset({
+    "token", "tokens", "secret", "secrets", "password", "passwords",
+    "passwd", "credential", "credentials", "apikey", "auth",
+    "mnemonic", "keystore"})
+_CREDENTIAL_COMPONENT_PAIRS = frozenset({
+    ("api", "key"), ("private", "key"), ("access", "token"),
+    ("seed", "phrase"), ("recovery", "code"), ("recovery", "codes")})
+_DATA_EXTENSIONS = frozenset({
+    "", ".txt", ".json", ".yaml", ".yml", ".ini", ".cfg", ".conf",
+    ".env", ".dat", ".db", ".sqlite", ".sqlite3", ".csv", ".xml",
+    ".toml", ".properties", ".asc", ".gpg", ".zip", ".gz", ".7z",
+    ".tar"})
 # The root principle's own statement files are not deletable/overwritable
 # through PC operation; rewriting the principle is refused.
 _PRINCIPLE_FILES = frozenset({"master_spec.md"})
@@ -317,6 +367,7 @@ class ReadFileRequest:
 @dataclass(frozen=True)
 class ListDirRequest:
     path: str = ""
+    offset: int = 0
     declared_effects: Optional[frozenset[Effect]] = None
 
 
@@ -513,8 +564,69 @@ class ExternalHttpError(Exception):
 
 def _credential_path(path: Path) -> bool:
     parts = {part.lower() for part in path.parts}
-    return bool(parts & _FORBIDDEN_SEGMENTS) or bool(
-        _FORBIDDEN_NAME.search(path.name))
+    if parts & _FORBIDDEN_SEGMENTS:
+        return True
+    name = path.name.lower()
+    if name in _FORBIDDEN_EXACT_NAMES or _FORBIDDEN_NAME.search(name):
+        return True
+    stem, dot, ext = name.rpartition(".")
+    if not dot or name.startswith(".") and name.count(".") == 1:
+        stem, ext = name, ""
+    else:
+        ext = "." + ext
+    if ext not in _DATA_EXTENSIONS:
+        return False
+    components = [c for c in re.split(r"[._\- ]+", stem) if c]
+    if any(c in _CREDENTIAL_COMPONENTS for c in components):
+        return True
+    return any(pair in _CREDENTIAL_COMPONENT_PAIRS
+               for pair in zip(components, components[1:]))
+
+
+# Clipboard text has no file name to judge by, so content patterns are
+# the only signal.  High-precision shapes only: known token formats,
+# private-key blocks, credential assignments, credential URLs, and a
+# lone long mixed alphanumeric string (a copied password/token).  A
+# hit withholds the content from EVA and from the journal entirely --
+# credentials are refused territory, not material to record.  Ordinary
+# copied prose, URLs without credentials, and paths pass through.
+_CREDENTIAL_TEXT_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\."
+               r"[A-Za-z0-9\-_]+\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-_\.=]{16,}"),
+    re.compile(r"https?://[^\s/@:]+:[^\s/@]+@"),
+    re.compile(r"(?i)(?:password|passwd|api[_-]?key|access[_-]?token"
+               r"|secret|token|パスワード|暗証番号)\s*[:=：]\s*"
+               r"[^\s]{8,}"),
+)
+
+
+def credential_like_text(text: str) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if any(pattern.search(text) for pattern in _CREDENTIAL_TEXT_PATTERNS):
+        return True
+    stripped = text.strip()
+    # One lone token-like string: no spaces, not a URL/path, long and
+    # mixed letters+digits (or long hex).  Short words and sentences
+    # are ordinary clipboard content.
+    if (len(stripped) >= 24 and not any(c.isspace() for c in stripped)
+            and "://" not in stripped and "\\" not in stripped
+            and not stripped.startswith(("/", "~", "."))
+            and re.fullmatch(r"[A-Za-z0-9\-_\.+/=]+", stripped)
+            and not re.search(
+                r"(?i)\.(txt|md|py|js|ts|png|jpe?g|gif|pdf|docx?|xlsx?"
+                r"|csv|json|html?|mp4|zip)$", stripped)
+            and any(c.isdigit() for c in stripped)
+            and any(c.isalpha() for c in stripped)):
+        return True
+    return False
 
 
 def _validate_external_url(url):
@@ -661,13 +773,19 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _default_public_fetcher(url: str):
-    """GET one public URL without credentials or cookies.
+def _default_public_fetcher(url: str, *, retain_bytes=MAX_FETCH_BYTES):
+    """GET one URL of any host (localhost/LAN included) without
+    credentials or cookies.
 
-    Returns (status, final_url, content_type, body_bytes).  Non-2xx/3xx
-    raises ExternalHttpError so the caller can treat 401/403 as the
-    login step.  DNS resolution is deadline-bounded like writes.
+    Returns (status, final_url, content_type, body_bytes), retaining
+    at most retain_bytes+1 bytes so the caller can tell the body was
+    larger than the retained window; paging past the base window
+    raises retain_bytes with the requested text offset instead of
+    re-reading only the head.  Non-2xx/3xx raises ExternalHttpError
+    so the caller can treat 401/403 as the login step.  DNS
+    resolution is deadline-bounded like writes.
     """
+    retain_bytes = max(0, min(int(retain_bytes), MAX_FETCH_RETAIN_BYTES))
     parts, reason = _validate_external_url(url)
     if reason:
         raise ValueError(reason)
@@ -687,7 +805,7 @@ def _default_public_fetcher(url: str):
                            "application/json;q=0.9,*/*;q=0.5"})
     try:
         with opener.open(request, timeout=EXTERNAL_TIMEOUT_SECONDS) as response:
-            body = response.read(MAX_FETCH_BYTES + 1)
+            body = response.read(retain_bytes + 1)
             return (response.status, response.geturl(),
                     response.headers.get_content_type() + (
                         "; charset=" + response.headers.get_content_charset()
@@ -977,28 +1095,68 @@ class Broker:
         limit = request.max_chars if isinstance(request.max_chars, int) \
             and request.max_chars > 0 else DEFAULT_READ_CHARS
         limit = min(limit, MAX_READ_CHARS)
+        # Stream past the offset instead of reading a head window and
+        # slicing it: the tail of a large file must stay reachable by
+        # paging.  Only the requested slice (plus one peek char) is
+        # retained; discarded prefix chars are counted, not stored.
         try:
+            size = resolved.stat().st_size
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            skipped = 0
+            collected = []
+            collected_len = 0
+            binary = False
+            eof = False
             with resolved.open("rb") as stream:
-                raw = stream.read(MAX_READ_BYTES + 1)
+                first = True
+                while collected_len <= limit:
+                    raw = stream.read(READ_CHUNK_BYTES)
+                    if not raw:
+                        tail = decoder.decode(b"", final=True)
+                        eof = True
+                        if tail:
+                            raw_text = tail
+                        else:
+                            break
+                    else:
+                        if first and b"\x00" in raw[:8192]:
+                            binary = True
+                            break
+                        first = False
+                        raw_text = decoder.decode(raw)
+                    if skipped < offset:
+                        drop = min(offset - skipped, len(raw_text))
+                        skipped += drop
+                        raw_text = raw_text[drop:]
+                    if raw_text:
+                        collected.append(raw_text)
+                        collected_len += len(raw_text)
+                    if eof:
+                        break
         except OSError as exc:
             return self._fail("pc.read_file", "read_failed", exc,
                               str(resolved))
-        truncated_bytes = len(raw) > MAX_READ_BYTES
-        raw = raw[:MAX_READ_BYTES]
-        if b"\x00" in raw[:8192]:
-            detail = (f"{resolved} binary {resolved.stat().st_size} bytes; "
+        if binary:
+            detail = (f"{resolved} binary {size} bytes; "
                       "text read-back not applicable")
             self._emit_generic("pc.read_file", "done", "ok", str(resolved))
             return Receipt("done", "ok", capability="pc.read_file",
                            detail=detail)
-        text = raw.decode("utf-8", "replace")
-        content = text[offset:offset + limit]
-        detail = (f"{resolved} chars[{offset}:{offset + len(content)}] "
-                  f"of {len(text)}"
-                  + (" (file larger than read cap; page with offset)"
-                     if truncated_bytes else "")
-                  + (f" next_offset={offset + len(content)}"
-                     if offset + len(content) < len(text) else ""))
+        text = "".join(collected)
+        content = text[:limit]
+        has_more = len(text) > limit
+        end = offset + len(content)
+        if eof and not has_more:
+            # The whole tail was seen, so the total is exact.
+            total = skipped + len(text) if skipped < offset else end
+            detail = f"{resolved} chars[{offset}:{end}] of {total}"
+        else:
+            # Total char count was not counted to EOF; say so instead
+            # of presenting the retained window as the whole file.
+            detail = (f"{resolved} chars[{offset}:{end}] of at least "
+                      f"{end + (1 if has_more else 0)} "
+                      f"(file {size} bytes; total chars not counted)"
+                      + (f" next_offset={end}" if has_more else ""))
         self._emit_generic("pc.read_file", "done", "ok", str(resolved))
         return Receipt("done", "ok", capability="pc.read_file",
                        detail=detail, content=content)
@@ -1020,11 +1178,12 @@ class Broker:
         except OSError as exc:
             return self._fail("pc.list_dir", "list_failed", exc,
                               str(resolved))
-        lines, omitted = [], 0
-        for entry in entries:
-            if _credential_path(entry):
-                omitted += 1
-                continue
+        offset = request.offset if isinstance(request.offset, int) \
+            and request.offset > 0 else 0
+        visible = [e for e in entries if not _credential_path(e)]
+        omitted = len(entries) - len(visible)
+        lines, content_len = [], 0
+        for entry in visible[offset:]:
             if len(lines) >= MAX_LIST_ENTRIES:
                 break
             try:
@@ -1032,12 +1191,21 @@ class Broker:
                     f" ({entry.stat().st_size} bytes)"
             except OSError:
                 suffix = ""
-            lines.append(entry.name + suffix)
-        detail = (f"{resolved} {len(entries)} entries"
+            line = entry.name + suffix
+            # Bound the page by delivered chars as well as entry
+            # count, so packet truncation cannot silently hide the
+            # tail of a page that next_offset claims was shown.
+            if lines and content_len + 1 + len(line) > MAX_READ_CHARS:
+                break
+            content_len += len(line) + (1 if lines else 0)
+            lines.append(line)
+        end = offset + len(lines)
+        detail = (f"{resolved} {len(entries)} entries, "
+                  f"showing [{offset}:{end}] of {len(visible)} visible"
                   + (f", {omitted} credential entries omitted" if omitted
                      else "")
-                  + (f", showing first {len(lines)}"
-                     if len(entries) - omitted > len(lines) else ""))
+                  + (f" next_offset={end}" if end < len(visible)
+                     else ""))
         self._emit_generic("pc.list_dir", "done", "ok", str(resolved))
         return Receipt("done", "ok", capability="pc.list_dir",
                        detail=detail, content="\n".join(lines))
@@ -1051,9 +1219,24 @@ class Broker:
             return self._fail("pc.clipboard_read",
                               "clipboard_unavailable", exc)
         text = text if isinstance(text, str) else ""
+        if credential_like_text(text):
+            # Withhold at the broker so the credential never reaches
+            # the journal or the packet, not just the display.
+            self._emit_generic("pc.clipboard_read", "refused",
+                               "credential_like_clipboard_withheld", text)
+            return Receipt(
+                "refused", "credential_like_clipboard_withheld",
+                capability="pc.clipboard_read",
+                detail=(f"{len(text)} chars; 認証情報らしい内容のため"
+                        "本文は渡さず記録にも残さない。"),
+                error="credential_like_clipboard_withheld")
         self._emit_generic("pc.clipboard_read", "done", "ok", text)
+        detail = f"{len(text)} chars" + (
+            f", showing first {MAX_READ_CHARS} (truncated; "
+            "clipboard has no paging)" if len(text) > MAX_READ_CHARS
+            else "")
         return Receipt("done", "ok", capability="pc.clipboard_read",
-                       detail=f"{len(text)} chars",
+                       detail=detail,
                        content=text[:MAX_READ_CHARS])
 
     def create_file(self, request: CreateFileRequest) -> Receipt:
@@ -1175,7 +1358,7 @@ class Broker:
                        url=request.url.strip(), capability=capability_id,
                        detail=detail, error=f"HTTPError:status={status}")
 
-    # -- public information retrieval (direct selection) -------------------
+    # -- direct information retrieval (any host, no credentials) ----------
     def fetch_url(self, request: FetchUrlRequest) -> Receipt:
         if self._stopped:
             return self._refuse("pc.fetch_url", "stopped_or_revoked")
@@ -1209,8 +1392,26 @@ class Broker:
         limit = max_chars if isinstance(max_chars, int) and max_chars > 0 \
             else DEFAULT_READ_CHARS
         limit = min(limit, MAX_READ_CHARS)
+        # Retain enough body to reach offset+limit chars (4 UTF-8
+        # bytes/char worst case) past the base window, bounded by
+        # MAX_FETCH_RETAIN_BYTES.  Reading only the first
+        # MAX_FETCH_BYTES and slicing by offset made the tail of a
+        # large page unreachable.  Injected fetchers that take only a
+        # URL keep working; their returned body is used as-is.
+        retain = min(MAX_FETCH_RETAIN_BYTES,
+                     MAX_FETCH_BYTES + (offset + limit) * 4)
         try:
-            status, final_url, content_type, body = self._public_fetcher(url)
+            try:
+                accepts_retain = "retain_bytes" in inspect.signature(
+                    self._public_fetcher).parameters
+            except (TypeError, ValueError):
+                accepts_retain = False
+            if accepts_retain:
+                status, final_url, content_type, body = \
+                    self._public_fetcher(url, retain_bytes=retain)
+            else:
+                status, final_url, content_type, body = \
+                    self._public_fetcher(url)
         except ExternalHttpError as exc:
             return self._http_failure(
                 capability_id, ExternalWriteRequest(url=url), exc.status,
@@ -1229,8 +1430,11 @@ class Broker:
         if status in (401, 403):
             return self._http_failure(
                 capability_id, ExternalWriteRequest(url=url), status)
-        truncated = len(body) > MAX_FETCH_BYTES
-        body = body[:MAX_FETCH_BYTES]
+        # The fetcher returns retain+1 bytes when the body is larger
+        # than the retained window; that extra byte is the truncation
+        # witness, not content to slice from.
+        truncated = len(body) > retain
+        body = body[:retain]
         mime = (content_type or "").split(";")[0].strip().lower()
         if mime and not (mime.startswith("text/") or mime in {
                 "application/json", "application/xhtml+xml",
@@ -1246,11 +1450,25 @@ class Broker:
                 ("<!doctype html", "<html")):
             text = html_to_text(text)
         content = text[offset:offset + limit]
-        detail = (f"http_{status} {final_url} chars[{offset}:"
-                  f"{offset + len(content)}] of {len(text)}"
-                  + (" (body larger than fetch cap)" if truncated else "")
-                  + (f" next_offset={offset + len(content)}"
-                     if offset + len(content) < len(text) else ""))
+        end = offset + len(content)
+        if truncated:
+            # Extracted length is only a lower bound on the page;
+            # present it as such, and keep paging possible while the
+            # retained window can still grow with offset.  When the
+            # offset is already past everything retained at the
+            # retain cap, say the tail is unreachable instead of
+            # returning a silent empty page.
+            detail = (f"http_{status} {final_url} chars[{offset}:{end}] "
+                      f"of at least {len(text)} (body larger than "
+                      "fetch window; total chars unknown)"
+                      + ("; offset beyond extracted text in retained "
+                         "window, tail unreachable at this offset"
+                         if not content else f" next_offset={end}"))
+        else:
+            detail = (f"http_{status} {final_url} chars[{offset}:{end}] "
+                      f"of {len(text)}"
+                      + (f" next_offset={end}" if end < len(text)
+                         else ""))
         self._emit_generic(capability_id, "done", "ok", url)
         return Receipt("done", "ok", url=final_url,
                        capability=capability_id, detail=detail,

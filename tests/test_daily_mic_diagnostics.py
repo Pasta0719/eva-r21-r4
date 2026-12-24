@@ -66,7 +66,7 @@ def test_playback_cancels_inflight_capture_and_rearms_after_tail(tmp_path, monke
         starts = []
         monkeypatch.setattr(tool,"_local_voice_model",lambda _:Path("fixture"))
 
-        def capture(index, stop):
+        def capture(index, stop, on_event=None):
             starts.append(monotonic())
             if len(starts)==1:
                 live.set()

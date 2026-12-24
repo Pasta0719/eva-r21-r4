@@ -144,16 +144,18 @@ PREPARE_LEARNING_GUIDE = _prepare_learning_guide() + SUPPLY_GUIDE
 # UTF-8 byte estimate against an 8192 context (a long guide here pushed
 # ordinary sessions over budget into the split recovery path).
 PC_OPERATION_GUIDE = (
-    "pc_operateはPC操作。承認不要で実行。公開情報はpc.search_web(query,provider任意)"
-    "で検索結果本文、pc.fetch_url(url,offset,max_chars)でページ本文を直接取得できる"
-    "（画面提示なし、本文はpc_last_resultへ）。pc.present_search(query,provider任意)、"
+    "pc_operateはPC操作。承認不要で実行。pc.search_web(query,provider任意)"
+    "で検索結果本文、pc.fetch_url(url,offset,max_chars)で任意URL(localhost/LAN含む)"
+    "の本文を直接取得できる（画面提示なし）。pc.present_search(query,provider任意)、"
     "pc.open_url(url)、pc.reveal_path(path)、pc.open_file_readonly(path)、"
     "pc.launch_app(app,args)、pc.clipboard_write(text)、pc.clipboard_read、"
-    "pc.read_file(path,offset,max_chars)、pc.list_dir(path)、"
+    "pc.read_file(path,offset,max_chars)、pc.list_dir(path,offset)、"
     "pc.create_file/pc.write_file(name/path,content)、pc.delete_path(path)、"
     "pc.external_write(url,method,body)、pc.purchase(url,method,body)。"
-    "読み戻し・失敗理由は次ターンのpc_last_resultへ。相対パスはrelative_base基準。"
-    "削除・購入・任意のURL・外部書込も可。不可はパスワード突破・ログイン・認証情報使用と"
+    "読み戻し・失敗理由は次ターンのpc_last_resultへ（1回4000字まで、続きはdetailの"
+    "next_offsetをoffsetに）。"
+    "削除・購入・任意のURL・外部書込も可。認証情報付きURLは不可、401/403はログイン"
+    "段階で停止。不可はパスワード突破・ログイン・認証情報使用と"
     "理念「人を助け、ともに歩む」書き換えだけ。画面提示は割り込むため価値がある時だけ、"
     "読み書き・外部書込は割り込まない。"
 )

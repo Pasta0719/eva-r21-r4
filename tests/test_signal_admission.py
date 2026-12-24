@@ -316,3 +316,62 @@ class Presentation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleBucketSupersedeTest(unittest.TestCase):
+    """Old + new bucket of one cluster must not both fire."""
+
+    def setUp(self):
+        self.store = FakeStore()
+        self.create, self.created = make_create_session(self.store)
+
+    def _put(self, key, cluster, bucket, state="pending", score=4.0):
+        row = candidate(key, score=score)
+        row["cluster_key"] = cluster
+        row["evidence"] = {"evidence_bucket": bucket}
+        row["state"] = state
+        self.store.put("operational", row["id"], row)
+        return row
+
+    def test_admit_closes_old_bucket_and_fires_newest_once(self):
+        self._put("old", "curiosity:interest:i1", 100, score=9.0)
+        self._put("new", "curiosity:interest:i1", 101, score=1.0)
+        row = sa.admit_next(self.store, self.create, moment=NOW)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["seed"]["record"], "signal-candidate:new")
+        old = self.store.get("operational", "signal-candidate:old")
+        self.assertEqual(old["state"], "superseded")
+        self.assertEqual(old["superseded_by"], "signal-candidate:new")
+        # After the new bucket finishes and cooldown passes, the old
+        # bucket does not fire back-to-back.
+        self.store.put("operational", row["id"],
+                       {**row, "state": "finished"})
+        self.assertIsNone(sa.admit_next(
+            self.store, self.create, moment=NOW + timedelta(hours=7)))
+        self.assertEqual(len(self.created), 1)
+
+    def test_stale_closed_even_during_cooldown(self):
+        self.store.put("operational", "signal-adapter-state",
+                       {"kind": "signal_adapter_state",
+                        "admissions_total": 1,
+                        "last_admission_at": NOW.isoformat()})
+        self._put("old", "failure:x", 1)
+        self._put("new", "failure:x", 2)
+        self.assertIsNone(sa.admit_next(
+            self.store, self.create,
+            moment=NOW + timedelta(minutes=30)))
+        self.assertEqual(
+            self.store.get("operational",
+                           "signal-candidate:old")["state"],
+            "superseded")
+        self.assertEqual(
+            self.store.get("operational",
+                           "signal-candidate:new")["state"],
+            "pending")
+
+    def test_newer_bucket_after_finished_still_refires(self):
+        self._put("done", "curiosity:interest:i1", 100, state="finished")
+        self._put("new", "curiosity:interest:i1", 101)
+        row = sa.admit_next(self.store, self.create, moment=NOW)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["seed"]["record"], "signal-candidate:new")

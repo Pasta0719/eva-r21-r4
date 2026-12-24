@@ -149,6 +149,13 @@ class DesktopMascot(QWidget):
         self._frame_interval()
         self.raise_()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Any plain show() (dialog return, tray restore, ...) must
+        # restart the frame timer that hideEvent stopped; relying on
+        # show_desktop() alone left a frozen mascot on those paths.
+        self._frame_interval()
+
     def hideEvent(self, event):
         self.frames.stop()
         super().hideEvent(event)

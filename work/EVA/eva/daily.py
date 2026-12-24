@@ -485,7 +485,14 @@ class Daily:
                         exposure = self.wire.typed_snapshot(requests, seen)
                         exposure_reason = self.wire.status_reason(requests, seen)
                     except (ValueError, sqlite3.Error) as exc:
-                        exposure_reason = type(exc).__name__
+                        # Surface the reason code itself (it names the
+                        # blocking document for an incomplete exposure
+                        # inventory); only code-shaped messages pass, so
+                        # no document content can leak into the reason.
+                        code = str(exc)
+                        exposure_reason = code if re.fullmatch(
+                            r"[a-z0-9_:=./-]{1,160}", code) \
+                            else type(exc).__name__
                 if exposure is None and requests:
                     # Record the specific reason under its own key so it
                     # does not overwrite inbox ingestion failures.
@@ -512,8 +519,12 @@ class Daily:
 
     async def close(self, app):
         # Shutdown must be best-effort per step: one failing step (wire,
-        # worker) must not skip the backup or the stopped status, and
-        # must not propagate into the app's close sequence.
+        # worker) must not skip the stopped status, and must not
+        # propagate into the app's close sequence.  No backup here:
+        # EVA.close() takes exactly one final backup after this returns
+        # (after its checkpoint, so it captures shutdown writes too).
+        # Backing up in both places rotated the generations twice per
+        # shutdown and destroyed the previous (.1) copy.
         errors = []
         def guard(label, fn):
             try:
@@ -534,7 +545,6 @@ class Daily:
                         await asyncio.to_thread(self.worker.wait, 5)
             except Exception as exc:
                 errors.append(f"worker:{type(exc).__name__}")
-        guard("backup", lambda: self.backup(app))
         def stopped():
             status = self.status(app, "stopped")
             if errors:

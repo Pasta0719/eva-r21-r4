@@ -351,3 +351,39 @@ def test_name_followup_supplies_actual_prior_assistant_reply(tmp_path, monkeypat
         finally:
             await app.close()
     asyncio.run(run())
+
+
+def test_salvage_is_last_resort_after_repair_generation(tmp_path, monkeypatch):
+    salvageable = ("今日は穏やかな一日でした。rather、続きです。"
+                   "明日も晴れるといいですね。")
+
+    async def scenario(name, replies):
+        root = tmp_path / name
+        root.mkdir()
+        app = EVA(root / "eva.db", root / "experiments", daily=Daily(root))
+        app.daily.configure(app)
+        seen = []
+
+        async def response(req):
+            seen.append(req)
+            return replies[len(seen) - 1], "fixture"
+        monkeypatch.setattr(app, "_response", response)
+        try:
+            return await app.chat("こんにちは"), len(seen)
+        finally:
+            await app.close()
+
+    async def run():
+        # A salvageable first draft still gets a whole rephrasing.
+        reply, calls = await scenario(
+            "repair", [salvageable, "こんにちは。今日は穏やかですね。"])
+        assert reply == "こんにちは。今日は穏やかですね。" and calls == 2
+        # Only when the repair also fails strict publication are
+        # sentences dropped, instead of a canned failure.
+        reply, calls = await scenario(
+            "salvage", [salvageable,
+                        "明日は雨の予報です。rather、続きです。"
+                        "傘を持っていくといいですよ。"])
+        assert calls == 2
+        assert "rather" not in reply and "傘" in reply
+    asyncio.run(run())

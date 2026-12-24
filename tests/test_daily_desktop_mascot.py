@@ -205,7 +205,7 @@ def test_whisper_live_dialogue_uses_ja_and_one_segmenter_without_changing_other_
         p = app.perception
         monkeypatch.setattr(p, "_local_voice_model", lambda config: tmp_path / "cached-model")
         monkeypatch.setattr(p, "_microphone_utterance",
-                            lambda device, cancel: Utterance(np.zeros(32000,dtype=np.float32),1600,16000))
+                            lambda device, cancel, on_event=None: Utterance(np.zeros(32000,dtype=np.float32),1600,16000))
         monkeypatch.setattr(p, "_microphone", lambda device: [0.1])
         try:
             assert await p.voice_input(cancel=Event(), conversation=True) == "夕飯のこと"

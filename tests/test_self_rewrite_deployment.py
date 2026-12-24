@@ -278,3 +278,37 @@ def test_operator_rejecting_verdict_blocks_adoption(tmp_path):
     with pytest.raises(SystemExit, match="not ready_to_adopt"):
         operator.adopt_proposal(root, profile, tree, archived["id"])
     assert (tree / "cognition/worker.py").read_text() == WORKER
+
+
+def test_auto_cycle_recovers_from_probe_shortage_hold(tmp_path):
+    # Fewer than MIN_PROBES probes: hold, never adopt on a token set.
+    # Once a full probe set is provisioned, the next automatic cycle
+    # re-evaluates the held proposal and adopts it -- no manual step.
+    tree = make_tree(tmp_path)
+    profile, archived = archive(tmp_path, tree)
+    root = tmp_path / "EVA-SelfRewrite"
+    operator.provision(root, profile, tree)
+    probe_path = root / "probes" / "probes.json"
+    full = json.loads(probe_path.read_text(encoding="utf8"))
+    assert len(full["probes"]) >= operator.MIN_PROBES
+    probe_path.write_text(
+        canonical({**full, "probes": []}), encoding="utf8")
+
+    result = operator.auto_cycle(root, profile, tree)
+    assert result["results"][0]["status"] == "held_no_probes", result
+    assert (tree / "cognition/worker.py").read_text() == WORKER
+    # A token set below the floor is still short: stays held.
+    probe_path.write_text(
+        canonical({**full, "probes": full["probes"][:3]}),
+        encoding="utf8")
+    result = operator.auto_cycle(root, profile, tree)
+    assert result["results"][0]["status"] == "held_no_probes", result
+    assert (tree / "cognition/worker.py").read_text() == WORKER
+
+    probe_path.write_text(canonical(full), encoding="utf8")
+    result = operator.auto_cycle(root, profile, tree)
+    assert result["results"][0]["status"] == "adopted", result
+    assert "return 2" in (tree / "cognition/worker.py").read_text()
+    state = json.loads(
+        (root / "state" / (archived["id"] + ".json")).read_text())
+    assert state["probes_run"] >= operator.MIN_PROBES

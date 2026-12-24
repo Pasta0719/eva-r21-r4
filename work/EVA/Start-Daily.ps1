@@ -27,18 +27,36 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-function Resolve-FromScript([string]$Path) {
-    # Relative paths resolve against this script's folder, never the
-    # caller's cwd: the same command must always mean the same profile,
-    # or a mistyped cwd silently creates a brand-new individual.
+# One relative-path rule for every EVA entry point (Start-Desktop-EVA,
+# Start/Status/Stop-Daily, work\operator\*): relative paths resolve
+# against the REPOSITORY ROOT, never the caller's cwd and never the
+# script's own folder, so the same relative argument cannot mean a
+# different profile depending on which entry point received it.
+# Absolute paths (the owner's real-machine procedure) are untouched.
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+function Resolve-FromRepo([string]$Path) {
     if ([IO.Path]::IsPathRooted($Path)) { return [IO.Path]::GetFullPath($Path) }
-    return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Path))
+    return [IO.Path]::GetFullPath((Join-Path $repoRoot $Path))
 }
+$profileRelativeArg = if ($Profile -and -not [IO.Path]::IsPathRooted($Profile)) { $Profile } else { "" }
 if (-not $Profile) {
+    # The default profile keeps its historical absolute location.
     $Profile = Join-Path $PSScriptRoot "daily-profile"
     Write-Warning "No -Profile given; using default profile $Profile. Pass -Profile explicitly for the real profile."
 } else {
-    $Profile = Resolve-FromScript $Profile
+    $Profile = Resolve-FromRepo $Profile
+}
+if ($profileRelativeArg -and
+        -not (Test-Path -LiteralPath (Join-Path $Profile "daily-profile.json") -PathType Leaf)) {
+    # A relative profile used to resolve under work\EVA.  If that old
+    # location holds a real profile and the repo-root one does not,
+    # say so loudly instead of silently creating a new individual.
+    $legacyProfile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $profileRelativeArg))
+    if (Test-Path -LiteralPath (Join-Path $legacyProfile "daily-profile.json") -PathType Leaf) {
+        Write-Warning ("Relative -Profile now resolves against the repository root: $Profile " +
+            "(no daily profile there). A daily profile exists at the old script-folder " +
+            "location: $legacyProfile. Pass that absolute path to keep using it.")
+    }
 }
 if ((Test-Path -LiteralPath $Profile -PathType Container) -and
         -not (Test-Path -LiteralPath (Join-Path $Profile "daily-profile.json") -PathType Leaf) -and
@@ -48,25 +66,47 @@ if ((Test-Path -LiteralPath $Profile -PathType Container) -and
 if (-not (Test-Path -LiteralPath $Profile)) {
     Write-Warning "Profile does not exist yet and will be created as a NEW individual: $Profile"
 }
-Write-Output "=== EVA target: profile=$Profile evaluationRoot=$EvaluationRoot ==="
 if (-not $Python) { $Python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe" }
+else { $Python = Resolve-FromRepo $Python }
+foreach ($name in @('EvaluationRoot', 'SelfRewriteRoot', 'EvaluationInbox',
+        'ProtectedTrainingInbox', 'ProtectedVerdictInbox', 'MetaApproval')) {
+    if (Get-Variable $name -ValueOnly) {
+        Set-Variable $name (Resolve-FromRepo (Get-Variable $name -ValueOnly))
+    }
+}
+Write-Output ("=== EVA target: repo=$repoRoot profile=$Profile python=$Python " +
+    "evaluationRoot=$(if ($EvaluationRoot) { $EvaluationRoot } else { '(none)' }) " +
+    "selfRewriteRoot=$(if ($SelfRewriteRoot) { $SelfRewriteRoot } else { '(none)' }) " +
+    "evaluationInbox=$(if ($EvaluationInbox) { $EvaluationInbox } else { '(none)' }) " +
+    "protectedTrainingInbox=$(if ($ProtectedTrainingInbox) { $ProtectedTrainingInbox } else { '(none)' }) ===")
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python 3.12 environment missing. Run Setup-Daily.ps1 first."
 }
 & $Python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.12 is required (got a different version from $Python). Re-run Setup-Daily.ps1." }
 # Model check against the actual configuration, not one fixed URL: with
-# daily-models.json the router on 18081 must serve both configured IDs;
-# without it the legacy LAMQ on 8000 must serve the daily model ID.
-$repoRootForModels = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$dailyModelsFile = Join-Path $repoRootForModels 'daily-models.json'
+# daily-models.json the router on 18081 must serve the IDs the mode
+# actually routes to (A: qwen only, B: glimmer only, C/D: both);
+# waiting for an unused model only delays startup.  Without the file
+# the legacy LAMQ on 8000 must serve the daily model ID.
+$dailyModelsFile = Join-Path $repoRoot 'daily-models.json'
 $modelCheck = $null
 if (Test-Path -LiteralPath $dailyModelsFile -PathType Leaf) {
     try {
         $dailyModels = Get-Content -LiteralPath $dailyModelsFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($dailyModels.mode -and $dailyModels.mode -ne 'legacy') {
+            $neededIds = @(switch ($dailyModels.mode) {
+                'A' { @($dailyModels.qwen) }
+                'B' { @($dailyModels.glimmer) }
+                'C' { @($dailyModels.qwen, $dailyModels.glimmer) }
+                'D' { @($dailyModels.qwen, $dailyModels.glimmer) }
+                default { @() }
+            })
+            if ($neededIds.Count -eq 0) {
+                Write-Warning "daily-models.json mode '$($dailyModels.mode)' is not A/B/C/D/legacy; not waiting for any model. EVA startup will report the exact problem."
+            }
             $modelCheck = @{ Url = 'http://127.0.0.1:18081/v1/models'
-                             Ids = @($dailyModels.qwen, $dailyModels.glimmer) }
+                             Ids = @($neededIds | Where-Object { $_ }) }
         }
     } catch {
         Write-Warning "daily-models.json is unreadable ($($_.Exception.Message)); EVA startup will report the exact problem."
@@ -82,7 +122,7 @@ if (-not $modelCheck) {
 # -- but the owner has had a clear window to start the server first.
 # -ModelWaitSeconds 0 checks once and proceeds immediately.
 $modelDeadline = (Get-Date).AddSeconds([Math]::Max(0, $ModelWaitSeconds))
-$modelReady = $false
+$modelReady = $modelCheck.Ids.Count -eq 0
 $modelProblem = ""
 while (-not $modelReady) {
     try {
@@ -108,12 +148,16 @@ while (-not $modelReady) {
 if (-not $modelReady) {
     Write-Warning "$modelProblem. Starting EVA anyway: the GUI shows model-waiting state with the endpoint and next retry, and EVA reconnects automatically once the server is up. Check daily-models.json / the model server."
 }
-# Web is enabled by default under -PublicResearch; fail loudly here instead
-# of leaving the provider stuck in waiting_provider at runtime.
+# Web is enabled by default under -PublicResearch.  A missing Edge or
+# Playwright must not stop EVA itself: chat and the other providers
+# still work, and the Web provider parks in waiting_provider
+# (web_browser_start_failed / web_browser_dependency_missing) and
+# retries on its backoff, so installing Edge later revives it without
+# an EVA restart.  Warn loudly here, then start anyway.
 if ($PublicResearch -and ($PublicProvider.Count -eq 0 -or $PublicProvider -contains "Web")) {
     & $Python -c "import playwright.async_api" 2>$null
     if ($LASTEXITCODE -ne 0) {
-        throw "Web provider dependency (Playwright) is not installed. Run Setup-Daily.ps1, or narrow providers with -PublicProvider."
+        Write-Warning "Web provider dependency (Playwright) is not installed; EVA starts anyway and the Web provider waits. Run Setup-Daily.ps1 to enable Web search, or narrow providers with -PublicProvider."
     }
     $edgeCandidates = @()
     foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:LOCALAPPDATA)) {
@@ -125,7 +169,7 @@ if ($PublicResearch -and ($PublicProvider.Count -eq 0 -or $PublicProvider -conta
     } catch { }
     $edgeFound = $edgeCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
     if (-not $edgeFound) {
-        throw "Microsoft Edge (msedge.exe) not found; the Web provider drives the installed Edge. Install Edge, or narrow providers with -PublicProvider."
+        Write-Warning "Microsoft Edge (msedge.exe) not found; EVA starts anyway, chat and other providers work, and the Web provider waits (waiting_provider) until Edge is installed. Install Edge, or narrow providers with -PublicProvider."
     }
 }
 $dailyRoot = $Profile
@@ -136,10 +180,8 @@ foreach ($provider in $PublicProvider) { $arguments += @("--public-provider", $p
 if ($WebFrontend) { $arguments += @("--web-frontend", $WebFrontend) }
 if ($MetaApproval -or $MetaSigner) {
     if (-not $MetaApproval -or -not $MetaSigner) { throw "Provide MetaApproval and MetaSigner together." }
-    $arguments += @("--meta-approval", (Resolve-FromScript $MetaApproval), "--meta-signer", $MetaSigner)
+    $arguments += @("--meta-approval", (Resolve-FromRepo $MetaApproval), "--meta-signer", $MetaSigner)
 }
-if ($EvaluationRoot) { $EvaluationRoot = Resolve-FromScript $EvaluationRoot }
-if ($SelfRewriteRoot) { $SelfRewriteRoot = Resolve-FromScript $SelfRewriteRoot }
 if ($EvaluationRoot) {
     if ($ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
     $derivedInbox = Join-Path $EvaluationRoot "inbox"
@@ -155,7 +197,7 @@ if ($EvaluationRoot) {
         throw "Issuer public key file is not 64 lower-case hex digits."
     }
     if ($EvaluationInbox -and
-            (Resolve-FromScript $EvaluationInbox) -ne (Resolve-FromScript $derivedInbox)) {
+            (Resolve-FromRepo $EvaluationInbox) -ne (Resolve-FromRepo $derivedInbox)) {
         throw "EvaluationInbox disagrees with EvaluationRoot."
     }
     if ($EvaluationSigner -and $EvaluationSigner -ne $derivedSigner) {
@@ -167,25 +209,24 @@ if ($EvaluationRoot) {
 if ($EvaluationInbox -and $ProtectedTrainingInbox) { throw "Choose one evaluation intake mode." }
 if ($ProtectedTrainingInbox) {
     if (-not $EvaluationSigner) { throw "Provide ProtectedTrainingInbox and EvaluationSigner together." }
-    $arguments += @("--protected-training-inbox", (Resolve-FromScript $ProtectedTrainingInbox),
+    $arguments += @("--protected-training-inbox", (Resolve-FromRepo $ProtectedTrainingInbox),
                     "--evaluation-signer", $EvaluationSigner)
 } elseif ($EvaluationInbox -or $EvaluationSigner) {
     if (-not $EvaluationInbox -or -not $EvaluationSigner) { throw "Provide EvaluationInbox and EvaluationSigner together." }
-    $arguments += @("--evaluation-inbox", (Resolve-FromScript $EvaluationInbox),
+    $arguments += @("--evaluation-inbox", (Resolve-FromRepo $EvaluationInbox),
                     "--evaluation-signer", $EvaluationSigner)
 }
 if ($ProtectedVerdictInbox -or $ProtectedVerdictSigner) {
     if (-not $ProtectedTrainingInbox -or -not $ProtectedVerdictInbox -or -not $ProtectedVerdictSigner) {
         throw "Provide the protected training inbox and both verdict options."
     }
-    $arguments += @("--protected-verdict-inbox", (Resolve-FromScript $ProtectedVerdictInbox),
+    $arguments += @("--protected-verdict-inbox", (Resolve-FromRepo $ProtectedVerdictInbox),
                     "--protected-verdict-signer", $ProtectedVerdictSigner)
 }
 if ($SelfRewriteRoot) {
     # Pre-start verification: if an adopted self-rewrite broke startup,
     # roll back generations until the tree is healthy; refuse to start
     # on a still-unhealthy tree instead of crash-looping inside EVA.
-    $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
     $operator = Join-Path $repoRoot 'work\operator\self_rewrite_operator.py'
     if (-not (Test-Path -LiteralPath $operator -PathType Leaf)) {
         throw "Self-rewrite operator missing: $operator"

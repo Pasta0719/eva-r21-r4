@@ -165,6 +165,35 @@ def _apply_protected_verdict(args, database, lock):
     return 0
 
 
+def stale_lock_removable(pid, hostname, *, local_hostname=None, pid_exists=None):
+    """True only for a lock left by a dead process on THIS host.
+
+    A lock recorded on another host (shared/synced profile folder) must
+    never be removed from here: its pid means nothing locally, and the
+    other host may still be running EVA on the same profile.
+    """
+    import socket
+    if not hostname:
+        return False
+    recorded = hostname.casefold().rstrip(".")
+    local = (local_hostname or socket.gethostname()).casefold().rstrip(".")
+    # Qt records QHostInfo::localHostName, which may be the FQDN form
+    # of the same host socket.gethostname() reports short (or the
+    # reverse); either form of THIS host matches, another host does not.
+    if recorded != local and recorded.split(".")[0] != local.split(".")[0]:
+        return False
+    if pid_exists is None:
+        try:
+            import psutil
+            pid_exists = psutil.pid_exists
+        except Exception:
+            return False  # cannot prove the holder is dead; keep the lock
+    try:
+        return not pid_exists(pid)
+    except Exception:
+        return False
+
+
 def main():
     args = arguments()
     learning_revision = None
@@ -256,22 +285,21 @@ def main():
 
     database = args.data_dir / "eva.db"
     lock = QLockFile(str(args.data_dir / "eva.lock"))
-    # A crashed EVA must not lock the profile forever: allow Qt's stale
-    # detection (dead pid on this host) instead of disabling it.
-    lock.setStaleLockTime(30_000)
+    # Qt's timed stale detection must stay off: with a stale time set,
+    # tryLock itself may steal a lock whose holder is merely slow to
+    # refresh it, letting two EVAs run on one profile.  A crashed EVA
+    # is handled explicitly below instead: the recorded pid must be
+    # dead AND the recorded hostname must be this host before the
+    # leftover lock file is removed by hand.
+    lock.setStaleLockTime(0)
     if not lock.tryLock(0):
         holder = ""
         try:
             ok, pid, hostname, appname = lock.getLockInfo()
             if ok:
                 holder = f"（pid {pid}、{hostname}、{appname}）"
-                alive = True
-                try:
-                    import psutil
-                    alive = psutil.pid_exists(pid)
-                except Exception:
-                    alive = True
-                if not alive and lock.removeStaleLockFile() and lock.tryLock(0):
+                if stale_lock_removable(pid, hostname) \
+                        and lock.removeStaleLockFile() and lock.tryLock(0):
                     holder = None  # stale lock from a crashed EVA; proceed
         except Exception:
             holder = holder or ""

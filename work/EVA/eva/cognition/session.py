@@ -733,7 +733,10 @@ def _pc_typed_request(capability,request):
             max_chars=max_chars if isinstance(max_chars,int)
             and max_chars>0 else pc_operation.DEFAULT_READ_CHARS)
     if capability=="pc.list_dir":
-        return pc_operation.ListDirRequest(path=get("path"))
+        offset=request.get("offset")
+        return pc_operation.ListDirRequest(
+            path=get("path"),
+            offset=offset if isinstance(offset,int) and offset>0 else 0)
     if capability=="pc.clipboard_read":
         return pc_operation.ClipboardReadRequest()
     if capability=="pc.launch_app":
@@ -785,13 +788,41 @@ def _pc_prepare(app,row,plan,menu):
     return broker,capability,None
 
 
+def _pc_delivered(content,detail):
+    """Cap read-back content at what the packet actually delivers.
+
+    The broker already slices to MAX_READ_CHARS, so this is a guard
+    for legacy journal entries and any future cap drift: truncation
+    is never silent, and a chars[a:b] detail's range/next_offset are
+    rewritten to the delivered char count so paging by next_offset
+    cannot skip the middle."""
+    cap=pc_operation.MAX_READ_CHARS
+    content=content or ""
+    if len(content)<=cap:
+        return content,detail
+    detail=detail or ""
+    match=re.search(r"chars\[(\d+):(\d+)\]",detail)
+    if match and int(match.group(2))-int(match.group(1))>cap:
+        start=int(match.group(1)); end=start+cap
+        detail=detail[:match.start()]+f"chars[{start}:{end}]"+detail[match.end():]
+        if re.search(r"next_offset=\d+",detail):
+            detail=re.sub(r"next_offset=\d+",f"next_offset={end}",detail,count=1)
+        else:
+            detail+=f" next_offset={end}"
+    detail+=(f" (content truncated: {len(content)} chars read, "
+             f"first {cap} delivered)")
+    return content[:cap],detail
+
+
 def _pc_finish(app,row,capability,receipt):
     store=app.store
+    content,detail=_pc_delivered(getattr(receipt,"content","") or "",
+                                  receipt.detail)
     row=record(store,row,"pc_operation",status=receipt.status,
                action="pc_operate",capability=capability,
-               reason=receipt.reason,detail=receipt.detail,
+               reason=receipt.reason,detail=detail,
                error=getattr(receipt,"error","") or None,
-               content=(getattr(receipt,"content","") or "")[:8000] or None,
+               content=content or None,
                url=receipt.url)
     # A refused/failed attempt does not consume the action budget:
     # EVA needs the remaining calls to act on the failure detail.
@@ -2234,7 +2265,14 @@ def packet_for(app,row,refs,*,include_memories=True):
                      ("capability","status","reason","detail","error","url")
                      if entry.get(k)}
             if entry.get("content"):
-                pc_last["content"]=entry["content"][:4000]
+                # Same delivery cap as the journal; legacy entries
+                # longer than the cap get an explicit truncation
+                # note and a next_offset counting delivered chars.
+                content,detail=_pc_delivered(entry["content"],
+                                              entry.get("detail") or "")
+                pc_last["content"]=content
+                if detail:
+                    pc_last["detail"]=detail
             break
     def memory_for_model(card):
         view=memory.describe(card)
@@ -3243,7 +3281,8 @@ async def _reason(app,row):
                 "args":{"type":"array","maxItems":20,"items":STR(1000)},
                 "text":STR(20000),"name":STR(1000),"content":STR(20000),
                 "offset":{"type":"integer","minimum":0},
-                "max_chars":{"type":"integer","minimum":1,"maximum":20000},
+                "max_chars":{"type":"integer","minimum":1,
+                             "maximum":pc_operation.MAX_READ_CHARS},
                 "method":{"enum":["POST","PUT","PATCH","DELETE"]},
                 "body":STR(20000),"content_type":STR(100)}}
     latest_search=next((e for e in reversed(row["journal"]) if e["kind"] in {"retrieval","retrieval_assessment"}),None)

@@ -16,6 +16,21 @@ from eva.learning import input_signature
 from eva.research.public_lane import publish
 
 
+def _offer_unusable(offer, now):
+    """True when a stored offer can never be accepted as-is: already
+    expired, or issued before the one-day bound with a longer expiry
+    (the receiver rejects expires > issued + 86400 outright, so waiting
+    for a seven-day offer to expire would seal the request for days).
+    Such an offer is re-issued immediately, for the same material."""
+    if not isinstance(offer, dict):
+        return True
+    issued, expires = offer.get("issued"), offer.get("expires")
+    if type(issued) is not int or type(expires) is not int \
+            or expires <= now:
+        return True
+    return expires > issued + 86400
+
+
 def screened(row, exposure, approved):
     if not approved:
         return False
@@ -128,13 +143,16 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
                 if old and old[:2]!=(scope,material):
                     raise ValueError("changed")
                 payload=json.loads(old[2]) if old else None
-                if payload is not None and payload["offer"]["expires"]<=now:
+                if payload is not None and _offer_unusable(
+                        payload.get("offer")
+                        if isinstance(payload, dict) else None, now):
                     # The receiver accepts at most a one-day offer, so an
-                    # expired offer is re-issued for the same request,
-                    # owner, sources and reviewed training material --
-                    # never new material under an old reservation -- a
-                    # bounded number of times.  Training inputs stay
-                    # reserved exactly once in used_input.
+                    # expired or pre-update long-expiry offer is
+                    # re-issued for the same request, owner, sources and
+                    # reviewed training material -- never new material
+                    # under an old reservation -- a bounded number of
+                    # times.  Training inputs stay reserved exactly once
+                    # in used_input.
                     row_count=db.execute(
                         "SELECT count FROM reissue WHERE id=?",
                         (ident,)).fetchone()
@@ -163,14 +181,15 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
             if path.is_symlink():
                 raise ValueError("conflict")
             if path.exists() and bounded_json(path,52500)[0]!=payload:
-                # Replacing our own expired offer for this request is
-                # the reissue path; a different live offer is a conflict.
+                # Replacing our own expired or pre-update long-expiry
+                # offer for this request is the reissue path; a
+                # different live offer is a conflict.
                 try:
                     existing,_=bounded_json(path,52500)
                     existing_offer=existing.get("offer") or {}
                     replaceable=(existing_offer.get("request")==ident
                                  and existing_offer.get("owner")==row["identity"]
-                                 and existing_offer.get("expires",0)<=now)
+                                 and _offer_unusable(existing_offer,now))
                 except (OSError,ValueError,AttributeError):
                     replaceable=False
                 if not replaceable:

@@ -340,3 +340,54 @@ class ScanGating(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OutcomeClassificationTest(unittest.TestCase):
+    """Only outcomes that actually happened count as success."""
+
+    def test_pc_presented_and_unknown_are_not_success(self):
+        self.assertEqual(sa.classify_entry(
+            {"kind": "pc_operation", "status": "done"}), "success")
+        for status in ("presented", "something_new", None):
+            self.assertEqual(sa.classify_entry(
+                {"kind": "pc_operation", "status": status}), "neutral",
+                status)
+        for status in ("refused", "launch_failed",
+                       "pc_operation_not_offered"):
+            self.assertEqual(sa.classify_entry(
+                {"kind": "pc_operation", "status": status}), "failure",
+                status)
+
+    def test_self_rewrite_proposed_pending_are_not_success(self):
+        self.assertEqual(sa.classify_entry(
+            {"kind": "self_rewrite_proposal", "status": "adopted"}),
+            "success")
+        for status in ("proposed", "pending_external_review",
+                       "ready_to_adopt", "unknown_status"):
+            self.assertEqual(sa.classify_entry(
+                {"kind": "self_rewrite_proposal", "status": status}),
+                "neutral", status)
+        self.assertEqual(sa.classify_entry(
+            {"kind": "self_rewrite_proposal", "status": "rejected"}),
+            "failure")
+
+    def test_proposed_not_evaluated_is_not_success(self):
+        self.assertEqual(sa.classify_entry(
+            {"kind": "learning_preparation",
+             "status": "proposed_not_evaluated"}), "neutral")
+
+    def test_superseded_pending_keeps_only_newest_bucket(self):
+        def cand(ident, bucket, state="pending", cluster="c1"):
+            return {"id": ident, "cluster_key": cluster, "state": state,
+                    "evidence": {"evidence_bucket": bucket},
+                    "created_at": NOW.isoformat()}
+        stale = sa.superseded_pending(
+            [cand("old", 1), cand("new", 2), cand("other", 1, cluster="c2")])
+        self.assertEqual([c["id"] for c in stale], ["old"])
+        # A pending bucket older than an already-finished newer
+        # bucket is stale; a newer pending bucket may still refire.
+        stale = sa.superseded_pending(
+            [cand("old", 1), cand("done", 2, state="finished")])
+        self.assertEqual([c["id"] for c in stale], ["old"])
+        self.assertEqual(sa.superseded_pending(
+            [cand("done", 1, state="finished"), cand("new", 2)]), [])

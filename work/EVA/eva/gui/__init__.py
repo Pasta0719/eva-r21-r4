@@ -524,6 +524,8 @@ class Window(QMainWindow):
         self.snapshot_started_at = None
         self.snapshot_hung = False
         self.settings_dirty = False
+        self._settings_loaded = False
+        self._settings_programmatic = False
         self._voice_last_signature = None
         self._last_hidden_refresh = 0.
         self.refreshing = False
@@ -1058,12 +1060,12 @@ class Window(QMainWindow):
             self.notice_interval.setEnabled(initiative_on)
         self._couple_settings = couple
         for check in self.settings_checks.values():
-            check.toggled.connect(lambda *_: setattr(self, "settings_dirty", True))
+            check.toggled.connect(lambda *_: self._mark_settings_dirty())
             check.toggled.connect(lambda *_: couple())
-        self.web_arxiv.toggled.connect(lambda *_: setattr(self, "settings_dirty", True))
-        self.web_contact.textChanged.connect(lambda *_: setattr(self, "settings_dirty", True))
-        self.notice_style.currentIndexChanged.connect(lambda *_: setattr(self, "settings_dirty", True))
-        self.notice_interval.valueChanged.connect(lambda *_: setattr(self, "settings_dirty", True))
+        self.web_arxiv.toggled.connect(lambda *_: self._mark_settings_dirty())
+        self.web_contact.textChanged.connect(lambda *_: self._mark_settings_dirty())
+        self.notice_style.currentIndexChanged.connect(lambda *_: self._mark_settings_dirty())
+        self.notice_interval.valueChanged.connect(lambda *_: self._mark_settings_dirty())
         couple()
         layout.addLayout(form)
         self._bar(layout, [("設定を保存", self._save_settings), ("保存先を開く", self._open_data),
@@ -1179,10 +1181,15 @@ class Window(QMainWindow):
                 self.entry.setEnabled(True)
                 self.chat_button.setEnabled(True)
                 self.voice_button.setEnabled(True)
-                if self.desktop_mascot is not None:
-                    self.desktop_mascot.set_ready(True)
                 if self.isVisible():
                     self.entry.setFocus()
+            if self.desktop_mascot is not None and self.entry.isEnabled() \
+                    and not self.startup_failed:
+                # A snapshot that arrived late (after the hang guard
+                # disabled the mascot) must re-enable it even when the
+                # text entry was already enabled; tying this to the
+                # entry's disabled->enabled edge left it dead forever.
+                self.desktop_mascot.set_ready(True)
             latest = data.get("speech_sequence", 0)
             if revision is None or changed and not initial:
                 self._stop_speech()
@@ -1192,7 +1199,7 @@ class Window(QMainWindow):
                 self._next_speech()
         return True
 
-    def _refresh(self):
+    def _refresh(self, *, immediate=False):
         if self.really_closing or self.startup_failed:
             return
         now = time.monotonic()
@@ -1211,15 +1218,18 @@ class Window(QMainWindow):
                     self.desktop_mascot.set_ready(False)
                     self.desktop_mascot.show_error("状態取得が止まっています")
             return
-        if now < self.snapshot_backoff_until:
+        if now < self.snapshot_backoff_until and not immediate:
             return
         visible = (self.isVisible() and not self.isMinimized()
                    or (self.desktop_mascot is not None and self.desktop_mascot.isVisible())
                    or (self.observer is not None and self.observer.isVisible()))
         if not visible:
             # Tray-hidden: a full snapshot every 1.7s is wasted work.
-            # Keep a slow heartbeat for speech/notice state.
-            if now - self._last_hidden_refresh < 30:
+            # Keep a slow heartbeat for speech/notice state.  An
+            # immediate refresh (a spontaneous notice/speech arrived)
+            # bypasses the heartbeat gate so it is reflected at once
+            # instead of up to 30s late.
+            if not immediate and now - self._last_hidden_refresh < 30:
                 return
             self._last_hidden_refresh = now
         if self.bridge.call("snapshot", self.bridge._snapshot):
@@ -1444,8 +1454,12 @@ class Window(QMainWindow):
                 if signature != self._voice_last_signature:
                     self._voice_last_signature = signature
                     heard = voice_last.get("text")
-                    note = (f"聞き取り: {heard}" if heard else
-                            voice_last.get("message") or "音声を認識できませんでした")
+                    # A device switch / cut-off note is shown next to
+                    # the heard text, not instead of it or not at all.
+                    message = voice_last.get("message") or ""
+                    note = (f"聞き取り: {heard}" + (f"（{message}）" if message else "")
+                            if heard else
+                            message or "音声を認識できませんでした")
                     self.mascot_status.setToolTip(note)
                     desk = getattr(self, "desktop_mascot", None)
                     if desk is not None:
@@ -1617,28 +1631,45 @@ class Window(QMainWindow):
         if not recording:
             self.forecast_review.setChecked(False)
 
+    def _mark_settings_dirty(self):
+        # Only the owner's own edits count as unsaved changes.
+        # Programmatic updates (loading a snapshot, the pause button
+        # mirroring its state into the checkbox) must not dirty the
+        # settings page, or the first load would be blocked by the
+        # guard below and real settings would never appear.
+        if not getattr(self, "_settings_programmatic", False):
+            self.settings_dirty = True
+
     def _load_settings(self):
-        if self.settings_dirty:
+        if self.settings_dirty and getattr(self, "_settings_loaded", False):
             # Never overwrite unsaved edits with a snapshot reload.
+            # The FIRST load is exempt: before it, the controls show
+            # defaults, not the owner's settings, so a dirty flag
+            # raised before the first snapshot must not suppress it.
             self.statusBar().showMessage(
                 "未保存の設定変更があるため、画面の設定は上書きしませんでした。"
                 "「設定を保存」で確定してください。", 6000)
             return
         settings = self.data["settings"]
-        for key, control in self.settings_checks.items():
-            if key in (calculation_forecast.SETTING, prediction_origin.SETTING):
-                control.setChecked(settings.get(key) is True)
-            else:
-                flag = self.data["permissions"]["web"].get("enabled", False) if key == "web" else settings.get(key, False)
-                control.setChecked(flag)
-        self._forecast_controls(self.forecast_record.isChecked())
-        self.notice_interval.setValue(settings["notification_interval"])
-        self.notice_style.setCurrentIndex(self.notice_style.findData(settings["notification_style"]))
-        self.web_arxiv.setChecked(self.data["permissions"]["web"].get("arxiv") is True)
-        self.web_contact.setText(self.data["permissions"]["web"].get("wikimedia_contact", ""))
-        if hasattr(self, "_couple_settings"):
-            self._couple_settings()
+        self._settings_programmatic = True
+        try:
+            for key, control in self.settings_checks.items():
+                if key in (calculation_forecast.SETTING, prediction_origin.SETTING):
+                    control.setChecked(settings.get(key) is True)
+                else:
+                    flag = self.data["permissions"]["web"].get("enabled", False) if key == "web" else settings.get(key, False)
+                    control.setChecked(flag)
+            self._forecast_controls(self.forecast_record.isChecked())
+            self.notice_interval.setValue(settings["notification_interval"])
+            self.notice_style.setCurrentIndex(self.notice_style.findData(settings["notification_style"]))
+            self.web_arxiv.setChecked(self.data["permissions"]["web"].get("arxiv") is True)
+            self.web_contact.setText(self.data["permissions"]["web"].get("wikimedia_contact", ""))
+            if hasattr(self, "_couple_settings"):
+                self._couple_settings()
+        finally:
+            self._settings_programmatic = False
         self.settings_dirty = False
+        self._settings_loaded = True
 
     def _pause(self):
         if not self.synced:
@@ -1646,7 +1677,13 @@ class Window(QMainWindow):
                 "まだ状態を取得できていないため、一時停止／再開できません。", 4500)
             return
         flag = not self.data["settings"]["background_enabled"]
-        self.settings_checks["background_enabled"].setChecked(flag)
+        # Mirroring the pause state into the settings checkbox is not
+        # an unsaved edit: the change is sent (saved) immediately.
+        self._settings_programmatic = True
+        try:
+            self.settings_checks["background_enabled"].setChecked(flag)
+        finally:
+            self._settings_programmatic = False
         self._send("pause", lambda app: app.configure(background_enabled=flag))
 
     def _save_settings(self):
@@ -2126,7 +2163,7 @@ class Window(QMainWindow):
             self.tray.showMessage("EVA", ASSISTANT_NOTICE, QSystemTrayIcon.MessageIcon.Information, 5000)
         elif style == "chat":
             self.statusBar().showMessage(ASSISTANT_NOTICE, 6500)
-        self._refresh()
+        self._refresh(immediate=True)
 
     def _restore(self):
         if self.desktop_mascot is not None:

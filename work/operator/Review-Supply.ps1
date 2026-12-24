@@ -15,8 +15,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Repo) { $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
+# One relative-path rule for every EVA entry point: relative paths
+# resolve against the repository root, never the caller's cwd and
+# never the script's own folder.  A relative -Repo resolves against
+# this script's own repository root; other relative paths then
+# resolve against $Repo.  Absolute paths are untouched.
+$repoBase = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if (-not $Repo) { $Repo = $repoBase }
+elseif (-not [IO.Path]::IsPathRooted($Repo)) { $Repo = [IO.Path]::GetFullPath((Join-Path $repoBase $Repo)) }
+if (-not [IO.Path]::IsPathRooted($Root)) { $Root = [IO.Path]::GetFullPath((Join-Path $Repo $Root)) }
 $python = Join-Path $Repo 'work\EVA\.venv\Scripts\python.exe'
+Write-Output "=== review target: repo=$Repo root=$Root python=$python ==="
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw "venv python not found: $python (run Setup-Daily.ps1 first)"
 }

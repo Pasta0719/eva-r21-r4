@@ -7,8 +7,18 @@ param(
 
 $ErrorActionPreference = "Stop"
 $projectRoot = $PSScriptRoot
+# One relative-path rule for every EVA entry point: relative paths
+# resolve against the repository root, never the caller's cwd.
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 if (-not $VirtualEnv) { $VirtualEnv = Join-Path $projectRoot ".venv" }
+elseif (-not [IO.Path]::IsPathRooted($VirtualEnv)) {
+    $VirtualEnv = [IO.Path]::GetFullPath((Join-Path $repoRoot $VirtualEnv))
+}
 $VirtualEnv = [System.IO.Path]::GetFullPath($VirtualEnv)
+if ($Python -and -not [IO.Path]::IsPathRooted($Python)) {
+    $Python = [IO.Path]::GetFullPath((Join-Path $repoRoot $Python))
+}
+Write-Output "=== setup target: repo=$repoRoot venv=$VirtualEnv =="
 
 function Invoke-Checked {
     param([string]$Executable, [string[]]$Arguments)
