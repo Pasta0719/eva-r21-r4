@@ -29,6 +29,7 @@ from datetime import date, datetime, timezone
 from urllib.parse import urlencode, urlsplit
 import json
 import math
+import re
 
 import httpx
 
@@ -93,8 +94,20 @@ def currency_pair(text):
     if len(codes) == 1 and codes[0] != "JPY":
         base = codes[0]
         return base, "JPY", f"{_NAMES[base]}円相場"
-    if "為替" in (text or "") or "相場" in (text or ""):
+    if "為替" in (text or ""):
         return "USD", "JPY", "ドル円相場"
+    if "相場" in (text or ""):
+        # A bare 相場 defaults to ドル円 only when no other topic is
+        # named: 原油の相場 or トルエンの相場 is not an exchange rate,
+        # and answering it as one (silently, under the default) is
+        # how the 2026-12-24 13:09 turn lost its interpretation note.
+        before = (text or "").split("相場", 1)[0]
+        before = re.sub(
+            r"今時点|今|現在|今日|きょう|昨日|明日|時点|の|は|が|を|"
+            r"について|って|どう|教えて|ほしい|知りたい|調べ|検索|"
+            r"あります|ある|いくら|最新|[\s、。！？!?・:：]", "", before)
+        if not before:
+            return "USD", "JPY", "ドル円相場"
     return None
 
 

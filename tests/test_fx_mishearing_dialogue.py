@@ -50,6 +50,26 @@ def test_mishearing_interpretation_generalises_by_reading():
         assert found == label, heard
 
 
+def test_misheard_fx_mixed_kana_kanji_is_interpreted():
+    # 2026-12-24 13:09 real machine: 「今時点でのトルエンの相場」
+    # is ドル円 in kana plus 相場 in kanji.  It slipped past the
+    # kana-only matching, yet the bare 相場 still defaulted the FX
+    # route to ドル円, so the rate came back with no interpretation
+    # note at all.
+    interpreted, label = lookup.interpret_hearing(
+        "今時点でのトルエンの相場教えてほしい")
+    assert interpreted == "今時点でのドル円相場教えてほしい"
+    assert label == "ドル円相場"
+    interpreted, label = lookup.interpret_hearing(
+        "今のユーロエンの相場はどうですか")
+    assert "ユーロ円相場" in interpreted
+    assert label == "ユーロ円相場"
+    # A bare 相場 names its default reading so the reply can say so.
+    interpreted, label = lookup.interpret_hearing("今の相場を教えて")
+    assert interpreted == "今の相場を教えて"
+    assert label == "ドル円相場"
+
+
 def test_real_toluene_question_is_left_alone():
     # No current-state shape and no 相場 heard: toluene stays toluene.
     interpreted, label = lookup.interpret_hearing("トルエンの毒性は？")
@@ -69,6 +89,11 @@ def test_currency_pair_conventions():
     assert fx_rate.currency_pair("豪ドル円の相場")[:2] == ("AUD", "JPY")
     assert fx_rate.currency_pair("為替相場を教えて")[2] == "ドル円相場"
     assert fx_rate.currency_pair("今日の天気は") is None
+    # A named non-currency topic is not an exchange rate, and a bare
+    # 相場 still defaults to ドル円.
+    assert fx_rate.currency_pair("原油の相場を教えて") is None
+    assert fx_rate.currency_pair("トルエンの相場教えてほしい") is None
+    assert fx_rate.currency_pair("今の相場を教えて")[2] == "ドル円相場"
 
 
 def test_fx_answer_reads_reference_rate_with_date(monkeypatch):
@@ -247,7 +272,9 @@ def test_respond_answers_misheard_fx_turns_end_to_end(monkeypatch):
                 pass
 
         for heard in ("今のトルエンソーバってどうですか。",
-                      "今時点のエンとドルのソーバーを教えて欲しい。"):
+                      "今時点のエンとドルのソーバーを教えて欲しい。",
+                      "今時点でのトルエンの相場教えてほしい",
+                      "今の相場を教えて"):
             class Bundle:
                 scopes = []
                 issues = []

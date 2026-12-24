@@ -448,7 +448,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
             raise WebStopped(reason)
         if not links:
             if on_failure is not None:
-                on_failure(BING_HOST, "web_search_no_results")
+                on_failure(BING_HOST, "web_edge_no_results")
             return []
         # Distinct hosts in search order, read one at a time like a
         # person opening tabs; a failed host does not consume a slot.
@@ -486,6 +486,18 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
     except WebStopped as error:
         stop = str(error)
         raise
+    except (PermissionError, ValueError):
+        raise
+    except Exception as error:
+        # Playwright timeouts and navigation errors are not typed as
+        # ValueError/OSError; unconverted they escaped discover()'s
+        # fallback entirely and the reply carried no Edge reason at
+        # all.  Name the stop so the caller falls back and can say
+        # why the broad route did not answer.
+        code = "web_edge_timeout" \
+            if "timeout" in type(error).__name__.lower() \
+            else "web_edge_search_failed"
+        raise ValueError(code) from error
     finally:
         try:
             if context is not None:
