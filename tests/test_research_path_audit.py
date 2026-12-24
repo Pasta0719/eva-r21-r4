@@ -333,4 +333,4 @@ def test_edge_candidate_failure_new_classes():
     assert edge.stop_reason(
         "https://www.bing.com/search",
         "<html>Please accept all cookies to continue</html>",
-        has_results=False) == "web_search_challenge"
+        has_results=False) == "web_edge_consent_wall"
