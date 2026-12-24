@@ -251,6 +251,13 @@ def stop_reason(url, markup, *, has_results=False):
         return "web_login_required"
     if not has_results and _CHALLENGE.search(body[:200_000]):
         return "web_search_challenge"
+    if not has_results and re.search(
+            r"cookie.{0,40}(?:consent|同意|許可)|クッキー.{0,20}同意|"
+            r"同意して(?:続行|検索)|accept (?:all )?cookies",
+            body[:200_000], re.I):
+        # A consent wall with no results is a stop with a reason,
+        # not an empty index.
+        return "web_search_challenge"
     return None
 
 
@@ -378,8 +385,15 @@ def candidate_failure(error):
         return "web_candidate_dns_failed"
     if "err_cert" in text or "ssl" in text or "certificate" in text:
         return "web_candidate_tls_failed"
+    if "err_too_many_redirects" in text or "redirect" in text:
+        return "web_redirect_not_followed"
+    if "err_empty_response" in text or "err_http2" in text \
+            or "err_invalid_response" in text:
+        return "web_site_error"
     if "err_connection" in text or "connection refused" in text \
-            or "connection reset" in text or "err_network" in text:
+            or "connection reset" in text or "err_network" in text \
+            or "err_address_unreachable" in text \
+            or "err_internet_disconnected" in text:
         return "web_candidate_connection_failed"
     if "download" in text or "err_aborted" in text:
         return "web_media_refused"
@@ -407,35 +421,37 @@ _EXTRACT_SCRIPT = """() => {
         // and opening hours often live outside <main> on
         // municipal pages.
         const text = (clone.innerText || clone.textContent || '')
-            .slice(0, 9200);
+            .slice(0, 14000);
         if (text.length > best.length) best = text;
     }
-    return [document.title.slice(0, 250), best.slice(0, 9200)];
+    return [document.title.slice(0, 250), best.slice(0, 14000)];
 }"""
 
 
 async def _extract_text(page):
     title, excerpt = await page.evaluate(_EXTRACT_SCRIPT)
-    excerpt = " ".join(str(excerpt or "").split())[:4600]
-    if len(excerpt) < 80:
-        # Municipal pages often render the body inside a frame, or
-        # finish rendering after domcontentloaded.  Read the frames
-        # too before calling the page unreadable.
-        for frame in getattr(page, "frames", None) or []:
-            if frame is getattr(page, "main_frame", None):
-                continue
-            try:
-                frame_text = await frame.evaluate(
-                    "() => document.body ? "
-                    "(document.body.innerText || "
-                    "document.body.textContent || '') : ''")
-            except Exception:
-                continue
-            frame_text = " ".join(str(frame_text or "").split())
-            if len(frame_text) > len(excerpt):
-                excerpt = frame_text[:4600]
-            if len(excerpt) >= 80:
-                break
+    excerpt = " ".join(str(excerpt or "").split())[:9200]
+    # Municipal pages often render the body inside a frame: the
+    # main document may hold only a header (already over the old
+    # 80-char bar) while the hours live in the frame.  Merge frame
+    # text that is not already present, instead of reading frames
+    # only when the main text is nearly empty.
+    for frame in getattr(page, "frames", None) or []:
+        if frame is getattr(page, "main_frame", None):
+            continue
+        if len(excerpt) >= 9200:
+            break
+        try:
+            frame_text = await frame.evaluate(
+                "() => document.body ? "
+                "(document.body.innerText || "
+                "document.body.textContent || '') : ''")
+        except Exception:
+            continue
+        frame_text = " ".join(str(frame_text or "").split())
+        if len(frame_text) >= 40 and frame_text[:200] not in excerpt:
+            excerpt = (excerpt + " " + frame_text)[:9200] \
+                if excerpt else frame_text[:9200]
     return title, excerpt
 
 
@@ -479,7 +495,12 @@ async def _read_candidate(page, url, fallback_title, permitted,
     if content_type and content_type not in {
             "text/html", "application/xhtml+xml", "text/plain"}:
         if on_failure is not None:
-            on_failure(host, "web_media_refused")
+            # A PDF timetable/hours sheet is a real candidate a
+            # person would open; name it as such instead of the
+            # generic unreadable-format reason.
+            on_failure(host, "web_pdf_unreadable"
+                       if content_type == "application/pdf"
+                       else "web_media_refused")
         return None
     final = candidate_url(page.url)
     if final is None:
@@ -524,7 +545,7 @@ async def _read_candidate(page, url, fallback_title, permitted,
         final = candidate_url(page.url) or final
         title, excerpt = await _extract_text(page)
     check(permitted)
-    if len(excerpt) < 80:
+    if len(excerpt) < 40:
         # Late-rendering pages: one short settle, then judge.
         try:
             await page.wait_for_load_state("networkidle", timeout=1500)
@@ -536,8 +557,9 @@ async def _read_candidate(page, url, fallback_title, permitted,
                 title, excerpt = title2, excerpt2
         except Exception:
             pass
-    title = " ".join(str(title or "").split())[:250] or fallback_title
-    if title and len(excerpt) >= 80:
+    title = " ".join(str(title or "").split())[:250] \
+        or fallback_title or urlsplit(final).hostname or final
+    if len(excerpt) >= 40:
         return (final, title, excerpt)
     if on_failure is not None:
         on_failure(urlsplit(final).hostname, "web_page_too_short")

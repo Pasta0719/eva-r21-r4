@@ -55,40 +55,110 @@ def publisher_name(url, item_source=""):
     return _PUBLISHERS.get(host, host)
 
 
-def _text(element, name):
-    child = element.find(name)
-    if child is None or child.text is None:
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _child(element, *names):
+    for child in element:
+        if _local(child.tag) in names:
+            return child
+    return None
+
+
+def _text(element, *names):
+    child = _child(element, *names)
+    if child is None:
         return ""
-    return " ".join(html.unescape(_TAG.sub(" ", child.text)).split())
+    text = "".join(child.itertext())
+    return " ".join(html.unescape(_TAG.sub(" ", text)).split())
+
+
+def _item_link(element):
+    """The article URL: link text, Atom href, or a permalink guid.
+
+    Plain HTTP article links are kept (official/local publishers
+    still use them); the host shape rules match the Edge candidate
+    rules, so credentials, ports and private suffixes stay out.
+    """
+    candidates = []
+    for child in element:
+        name = _local(child.tag)
+        if name == "link":
+            href = (child.get("href") or "").strip()
+            rel = (child.get("rel") or "alternate").strip()
+            if href and rel in ("alternate", ""):
+                candidates.append(href)
+            elif child.text and child.text.strip():
+                candidates.append(child.text.strip())
+        elif name in ("guid", "id") and child.text:
+            # isPermaLink="false" guids are identifiers, not links
+            # (Yahoo!'s points at the comments page).
+            if child.get("isPermaLink", "true").lower() != "false":
+                candidates.append(child.text.strip())
+    for link in candidates:
+        if browser_web.public_url(link) is not None:
+            return link
+        parsed = urlsplit(link)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "http" and parsed.netloc.lower() == host \
+                and "." in host and host.rsplit(".", 1)[-1].isalpha() \
+                and not host.endswith(browser_web.DENIED_SUFFIXES) \
+                and link.isascii() and "\\" not in link:
+            return link
+    return ""
+
+
+def _published(element):
+    raw = _text(element, "pubDate", "published", "updated", "date")
+    if not raw:
+        return None
+    try:
+        moment = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        moment = None
+    if moment is None:
+        try:
+            from datetime import datetime
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
 
 
 def parse_feed(markup):
-    """RSS 2.0 items as headline dicts; malformed input yields []."""
+    """RSS 2.0 / Atom items as headline dicts; malformed yields [].
+
+    Namespaced elements (Atom, Dublin Core dates) are matched by
+    local name: a feed that answers in Atom instead of RSS used to
+    parse as empty and the headline route reported no headlines.
+    """
     try:
         root = ET.fromstring(markup)
-    except ET.ParseError:
+    except (ET.ParseError, TypeError, ValueError):
         return []
     items = []
-    for element in root.iter("item"):
-        title = _text(element, "title")
-        link = _text(element, "link")
-        if not title or browser_web.public_url(link) is None:
+    for element in root.iter():
+        if _local(element.tag) not in ("item", "entry"):
             continue
-        published = None
-        raw_date = _text(element, "pubDate")
-        if raw_date:
-            try:
-                published = parsedate_to_datetime(raw_date)
-            except (TypeError, ValueError):
-                published = None
-        if published is not None and published.tzinfo is None:
-            published = published.replace(tzinfo=timezone.utc)
+        title = _text(element, "title")
+        link = _item_link(element)
+        if not title or not link:
+            continue
+        source = _text(element, "source")
+        if not source:
+            source_el = _child(element, "source")
+            if source_el is not None:
+                source = _text(source_el, "title", "name")
         items.append({
             "title": title[:250],
             "url": link,
-            "description": _text(element, "description")[:600],
-            "source": _text(element, "source")[:80],
-            "published": published,
+            "description": _text(
+                element, "description", "summary", "content")[:600],
+            "source": source[:80],
+            "published": _published(element),
         })
     # Newest first; undated items keep feed order after dated ones.
     items.sort(key=lambda row: row["published"] is not None, reverse=True)
@@ -141,7 +211,9 @@ def feed_urls(terms):
     topic = [word for word in words if word not in _FILLER_WORDS]
     if not topic:
         return list(TOP_FEEDS)
-    query = " ".join(words)
+    # The keyword query is the topic alone: ニュース / 見出し in it
+    # only narrows the index to headlines containing those words.
+    query = " ".join(topic)
     return [
         GOOGLE_SEARCH + urlencode(
             {"q": query + " when:2d", "hl": "ja", "gl": "JP",
@@ -162,6 +234,11 @@ async def headlines(terms, permitted, *, reader_factory=None,
     reader = (reader_factory or browser_web.Reader)(permitted)
     seen_titles = set()
     items = []
+    # One overall budget inside the caller's: keyword windows plus
+    # the top-feed fallback used to add up past it, so the caller
+    # cancelled everything and even obtained headlines were lost.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 20
 
     def report(url, code):
         if on_failure is not None:
@@ -176,8 +253,12 @@ async def headlines(terms, permitted, *, reader_factory=None,
         even a healthy second feed never answered).
         """
         browser_web.check(permitted)
+        remaining = deadline - loop.time()
+        if remaining < 1:
+            report(url, "TimeoutError")
+            return [], "TimeoutError"
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(min(8, remaining)):
                 markup = await reader.feed(url)
         except TimeoutError:
             report(url, "TimeoutError")
@@ -201,6 +282,7 @@ async def headlines(terms, permitted, *, reader_factory=None,
     # second ask.  Skipping the repeat also leaves time budget for
     # the top-feed fallback below.
     hard_failure = {"web_robots_disallowed", "web_access_restricted",
+                    "web_rate_limited",
                     "web_challenge", "web_login_required",
                     "web_robots_pacing", "web_robots_pacing_over_budget",
                     "TimeoutError"}
@@ -208,29 +290,47 @@ async def headlines(terms, permitted, *, reader_factory=None,
     async def collect(urls):
         hosts = [urlsplit(url).hostname for url in urls]
         if len(set(hosts)) == len(hosts):
-            # Distinct publishers: race them and take the first feed
-            # that actually holds headlines.  Sequential fallbacks
-            # meant one slow or pacing-bound publisher could starve
-            # the rest inside the caller's timeout.
+            # Distinct publishers: race them, then merge whatever
+            # else lands within a short grace.  Taking only the
+            # first feed meant a fast-but-irrelevant publisher
+            # discarded the relevant headlines another publisher
+            # was about to return; waiting for every feed meant one
+            # slow publisher starved the answer.
             found_items = []
             pending = {asyncio.ensure_future(fetch(url)): url
                        for url in urls}
+            grace_until = None
             try:
-                while pending and not found_items:
+                while pending:
+                    wait = None
+                    if grace_until is not None:
+                        wait = max(0.0, grace_until - loop.time())
+                        if wait == 0:
+                            break
                     done, _ = await asyncio.wait(
-                        pending, return_when=asyncio.FIRST_COMPLETED)
+                        pending, timeout=wait,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break
                     for task in done:
                         pending.pop(task)
                         found, _code = task.result()
-                        if found and not found_items:
-                            found_items = found
+                        if found:
+                            found_items.extend(found)
+                            if grace_until is None:
+                                grace_until = loop.time() + 2
             finally:
                 for task in pending:
                     task.cancel()
                 if pending:
                     await asyncio.gather(*pending,
                                          return_exceptions=True)
-            return found_items
+            # Newest first across publishers; undated last.
+            dated = [row for row in found_items
+                     if row["published"] is not None]
+            dated.sort(key=lambda row: row["published"], reverse=True)
+            return dated + [row for row in found_items
+                            if row["published"] is None]
         # Same publisher (keyword search windows): sequential, so
         # its pacing is honoured between requests.
         for url in urls:

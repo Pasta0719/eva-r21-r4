@@ -166,25 +166,44 @@ class Reader:
             check(self.permitted)
             status = response.status_code
             if 300 <= status < 400:
-                # Follow same-host redirects only, re-validating the
-                # target through the full public-URL/DNS pinning path.
-                # Cross-host and private targets stay refused.
+                # Follow redirects to another public HTTPS host too
+                # (www -> apex, publisher -> CDN are how official
+                # pages and feeds actually answer), re-validating
+                # every hop through the full public-URL/DNS pinning
+                # path.  Private, credentialed, ported or plain-HTTP
+                # targets stay refused by public_url, and the hop
+                # count is bounded so a redirect loop ends named.
                 location = response.headers.get("location", "")
                 target = public_url(urljoin(url, location)) if location else None
-                if (target is None or _redirects >= 3
-                        or urlsplit(target).hostname != host):
+                if target is None or _redirects >= 5:
                     raise ValueError("web_redirect_not_followed")
                 # The redirect body is never read: reading it would
                 # pull an unbounded response just to discard it.  The
                 # stream context closes it unread.
                 raise _SameHostRedirect(target)
-            if status in (401, 403, 407, 429, 451):
+            if status in (401, 403, 407, 451):
                 raise WebStopped("web_access_restricted")
+            if status == 429:
+                raise WebStopped("web_rate_limited")
             if absent_ok and status in (404, 410):
                 return None
-            response.raise_for_status()
+            if status in (404, 410):
+                raise ValueError("web_page_not_found")
+            if status >= 500:
+                raise ValueError("web_site_error")
+            if status >= 400:
+                raise ValueError("web_http_error")
             content_type = response.headers.get("content-type", "")
-            if content_type.partition(";")[0].lower().strip() not in media:
+            declared = content_type.partition(";")[0].lower().strip()
+            # Some official servers omit Content-Type entirely or
+            # label everything octet-stream; the bytes are decoded
+            # and judged below either way, so a missing/generic
+            # label must not refuse a readable page.  A declared
+            # different type (PDF, image) still refuses.
+            if declared and declared != "application/octet-stream" \
+                    and declared not in media:
+                if declared == "application/pdf":
+                    raise ValueError("web_pdf_unreadable")
                 raise ValueError("web_media_refused")
             # We ask for identity encoding, but some publishers gzip
             # anyway; refusing those pages turned readable feeds and
@@ -196,30 +215,70 @@ class Reader:
                 check(self.permitted)
                 buf.extend(block)
                 if len(buf) > MAX_BYTES:
+                    if media & {"text/html", "application/xhtml+xml"}:
+                        # A large official page is truncated to its
+                        # readable head instead of refused whole:
+                        # the answer (hours, dates) is usually in
+                        # the part already received, and the cap
+                        # still bounds memory.
+                        del buf[MAX_BYTES:]
+                        break
                     raise ValueError("web_document_limit")
+            if buf.startswith((b"\xff\xfe", b"\xfe\xff")):
+                return bytes(buf).decode("utf-16", errors="replace")
+            if buf.startswith(b"\xef\xbb\xbf"):
+                return bytes(buf).decode("utf-8-sig", errors="replace")
             charset = re.search(r"charset\s*=\s*[\x22']?([a-zA-Z0-9_-]+)", content_type, re.I)
             if charset is None:
                 # Municipal pages often declare Shift_JIS only in a
-                # meta tag; decoding those as UTF-8 turned readable
+                # meta tag, sometimes after a long head full of
+                # scripts; decoding those as UTF-8 turned readable
                 # Japanese into mojibake that no relevance check
                 # could match.
                 meta = re.search(
                     rb"<meta[^>]+charset\s*=\s*[\x22']?([a-zA-Z0-9_-]+)",
-                    bytes(buf[:4096]), re.I)
+                    bytes(buf[:16384]), re.I)
                 charset = meta
             encoding = (charset.group(1).decode("ascii", "replace")
                         if charset and isinstance(charset.group(1), bytes)
                         else charset.group(1) if charset
                         else "utf-8").lower()
+            # The spellings Japanese servers actually use.
             encoding = {"shift-jis": "shift_jis", "sjis": "shift_jis",
-                        "x-sjis": "shift_jis"}.get(encoding, encoding)
-            if encoding not in {"utf-8", "utf8", "iso-8859-1", "windows-1252", "shift_jis", "euc-jp", "iso-2022-jp"}:
-                raise ValueError("web_charset_unsupported")
+                        "x-sjis": "shift_jis", "windows-31j": "shift_jis",
+                        "cp932": "shift_jis", "ms932": "shift_jis",
+                        "eucjp": "euc-jp", "x-euc-jp": "euc-jp",
+                        "iso2022jp": "iso-2022-jp",
+                        "utf8": "utf-8"}.get(encoding, encoding)
+            if encoding not in {"utf-8", "iso-8859-1", "windows-1252", "shift_jis", "euc-jp", "iso-2022-jp"}:
+                # An unknown label with UTF-8 bytes is still
+                # readable; only refuse when UTF-8 also fails.
+                try:
+                    return bytes(buf).decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ValueError("web_charset_unsupported")
             return buf.decode(encoding, errors="replace")
 
     async def _robots_gate(self, url, *, max_pacing_wait=5, on_pacing=None):
         robots_url = "https://" + urlsplit(url).hostname + "/robots.txt"
-        rules = await self.get(robots_url, {"text/plain"}, absent_ok=True)
+        try:
+            rules = await self.get(
+                robots_url, {"text/plain", "text/html"}, absent_ok=True)
+        except ValueError as error:
+            # A robots.txt that itself is refused (403, a redirect
+            # we cannot follow, a non-text error page) carries no
+            # rules: RFC 9309 treats a 4xx robots as unrestricted.
+            # It must not veto a page the site otherwise serves.
+            # Rate limiting and server errors still stop us.
+            if str(error) not in {"web_access_restricted",
+                                  "web_redirect_not_followed",
+                                  "web_media_refused",
+                                  "web_http_error",
+                                  "web_page_not_found"}:
+                raise
+            rules = None
+        if rules is not None and "<html" in rules[:512].lower():
+            rules = None  # an HTML error page is not a robots file
         if rules is not None:
             robots = RobotFileParser()
             robots.parse(rules.splitlines())
@@ -282,11 +341,18 @@ class Reader:
 
 class InertDocument(HTMLParser):
     # Strip active and resource-bearing markup *before* Chromium sees it.
-    DROP = {"script", "style", "template", "iframe", "noscript", "nav", "footer",
-            "form", "aside", "svg", "object", "embed"}
+    # Footer/aside are NOT dropped: opening hours, addresses and
+    # phone numbers on municipal and facility pages very often live
+    # exactly there, and dropping them removed the answer while
+    # keeping the page.  Navigation and forms stay dropped.
+    DROP = {"script", "style", "template", "iframe", "noscript", "nav",
+            "form", "svg", "object", "embed", "button", "select",
+            "textarea"}
     SAFE = {"title", "main", "article", "section", "div", "span", "h1", "h2", "h3",
-            "h4", "p", "a", "ul", "ol", "li", "pre", "blockquote", "table", "tr", "td",
-            "th", "strong", "em", "b", "i", "br", "hr"}
+            "h4", "h5", "h6", "p", "a", "ul", "ol", "li", "pre", "blockquote",
+            "table", "caption", "tr", "td", "th", "dl", "dt", "dd",
+            "header", "footer", "aside", "address", "time", "small",
+            "strong", "em", "b", "i", "br", "hr"}
     VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
             "meta", "param", "source", "track", "wbr"}
 
@@ -390,7 +456,7 @@ class Browser:
                 for (const root of roots) {
                     const clone = root.cloneNode(true);
                     for (const el of clone.querySelectorAll(
-                        'script,style,template,iframe,noscript,nav,footer,form,aside,svg,object,embed,[hidden],[aria-hidden=true]'
+                        'script,style,template,iframe,noscript,nav,form,svg,object,embed,button,select,textarea,[hidden],[aria-hidden=true]'
                     )) el.remove();
                     const text = (clone.innerText
                         || clone.textContent || '').slice(0, 9200);
@@ -420,7 +486,33 @@ def failure_reason(error):
     text = str(error)
     if isinstance(error, ValueError) and re.fullmatch(r"[a-z][a-z0-9_]{2,63}", text):
         return text
-    return type(error).__name__
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status in (404, 410):
+            return "web_page_not_found"
+        if status == 429:
+            return "web_rate_limited"
+        if status in (401, 403, 407, 451):
+            return "web_access_restricted"
+        if status >= 500:
+            return "web_site_error"
+        return "web_http_error"
+    name = type(error).__name__
+    return {
+        "ConnectTimeout": "web_candidate_timeout",
+        "ReadTimeout": "web_candidate_timeout",
+        "PoolTimeout": "web_candidate_timeout",
+        "TimeoutException": "web_candidate_timeout",
+        "ConnectError": "web_candidate_connection_failed",
+        "ReadError": "web_candidate_connection_failed",
+        "WriteError": "web_candidate_connection_failed",
+        "RemoteProtocolError": "web_candidate_connection_failed",
+        "NetworkError": "web_candidate_connection_failed",
+        "DecodingError": "web_encoding_refused",
+        "TooManyRedirects": "web_redirect_not_followed",
+        "InvalidURL": "web_url_refused",
+        "gaierror": "web_candidate_dns_failed",
+    }.get(name, name)
 
 
 def duckduckgo_result_links(markup):
@@ -435,8 +527,8 @@ def duckduckgo_result_links(markup):
     """
     links = []
     for match in re.finditer(
-            r'<a\b[^>]*\bclass="[^"]*\bresult__a\b[^"]*"[^>]*\bhref="([^"]+)"'
-            r'|<a\b[^>]*\bhref="([^"]+)"[^>]*\bclass="[^"]*\bresult__a\b[^"]*"',
+            r"""<a\b[^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["'][^>]*\bhref=["']([^"']+)["']"""
+            r"""|<a\b[^>]*\bhref=["']([^"']+)["'][^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["']""",
             markup):
         href = html.unescape(match.group(1) or match.group(2))
         parsed = urlsplit(urljoin("https://duckduckgo.com/", href))
@@ -495,7 +587,9 @@ async def _wikipedia_ja_pages(reader, query, permitted, on_failure):
         excerpt = " ".join(str(page.get("extract") or "").split())[:4600]
         target = public_url(f"https://ja.wikipedia.org/?curid={page_id}") \
             if isinstance(page_id, int) and page_id > 0 else None
-        if target and title and len(excerpt) >= 80:
+        # A short intro (a small facility, a new term) is still
+        # material; relevance is judged by the caller.
+        if target and title and len(excerpt) >= 40:
             results.append((target, title, excerpt))
     if not results and on_failure is not None:
         on_failure("ja.wikipedia.org", "web_search_no_results")
@@ -560,9 +654,15 @@ async def _discover_frontend(frontend, query, permitted, reader,
                                    failure_reason(error))
                     return None
                 check(permitted)
-                title = " ".join(title.split())[:250]
-                excerpt = " ".join(excerpt.split())[:4600]
-                if title and len(excerpt) >= 80:
+                # A page with no <title> but a readable body is
+                # still a source; name it by its host instead of
+                # discarding it.  The excerpt cap matches the
+                # renderer's, so passage selection in the caller
+                # can reach past a long header/navigation block.
+                title = " ".join(str(title or "").split())[:250] \
+                    or urlsplit(target).hostname or target
+                excerpt = " ".join(str(excerpt or "").split())[:9200]
+                if len(excerpt) >= 40:
                     return (target, title, excerpt)
                 if on_failure is not None:
                     on_failure(urlsplit(target).hostname,

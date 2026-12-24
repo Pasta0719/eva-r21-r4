@@ -255,16 +255,32 @@ def forecast_on(data, place, day: date, instant: datetime):
     pops = None
     winds = None
     temps = None
+    if not isinstance(data, list):
+        return None
     for bulletin in data:
-        issued = datetime.fromisoformat(bulletin["reportDatetime"]).astimezone(JST)
+        # One malformed bulletin/series/area must not kill the
+        # whole forecast: skip the broken part, keep the rest.
+        if not isinstance(bulletin, dict):
+            continue
+        try:
+            issued = datetime.fromisoformat(
+                bulletin["reportDatetime"]).astimezone(JST)
+        except (KeyError, TypeError, ValueError):
+            continue
         if not -timedelta(hours=2) <= instant - issued <= timedelta(hours=36):
             continue
-        for series in bulletin["timeSeries"]:
-            for area in series["areas"]:
+        for series in bulletin.get("timeSeries") or []:
+            if not isinstance(series, dict) \
+                    or not isinstance(series.get("timeDefines"), list):
+                continue
+            for area in series.get("areas") or []:
+                if not isinstance(area, dict) \
+                        or not isinstance(area.get("area"), dict):
+                    continue
                 # Temperature series are published per observation point,
                 # not per forecast district; accept the point whose name
                 # matches the place or its district alongside the district.
-                same_district = area["area"]["code"] == place.district
+                same_district = area["area"].get("code") == place.district
                 if not same_district and area["area"].get("name") not in {
                         place.name, place.name.rstrip("市町村区")}:
                     continue
@@ -275,7 +291,11 @@ def forecast_on(data, place, day: date, instant: datetime):
                             or len(values) != len(series["timeDefines"]):
                         continue
                     for when, value in zip(series["timeDefines"], values):
-                        target = datetime.fromisoformat(when).astimezone(JST)
+                        try:
+                            target = datetime.fromisoformat(
+                                when).astimezone(JST)
+                        except (TypeError, ValueError):
+                            continue
                         if target.date() != day or not isinstance(value, str) \
                                 or not value.strip():
                             continue
@@ -295,7 +315,8 @@ def forecast_on(data, place, day: date, instant: datetime):
                             if best is None or issued > best["issued"]:
                                 best = {"weather": " ".join(value.split()),
                                         "issued": issued,
-                                        "region": area["area"]["name"].strip()}
+                                        "region": str(area["area"].get(
+                                            "name") or place.name).strip()}
                         elif key == "winds" and same_district:
                             if winds is None or issued > winds[0]:
                                 winds = (issued, " ".join(value.split()))
