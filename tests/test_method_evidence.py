@@ -6,7 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "work" / "EVA"))
 
 from eva.learning import Task, record_method, select_method, select_strategy
 from eva.learning.method_evidence import (
-    parse_method_spec, register_proposed_method, refresh_method_status)
+    parse_method_spec, plan_fingerprint, register_proposed_method,
+    refresh_method_status)
 from eva.memory import Store
 
 
@@ -156,3 +157,51 @@ def test_excluded_ops_are_not_tried(tmp_path):
                 [([4, 4], 4), ([1, 1], 1), ([9, 3], 6), ([3, 3], 3)])
     finalists, _ = synthesize(task, {}, "compose", 40, (), method_spec=spec)
     assert finalists
+
+
+def test_unrecognised_method_runs_its_own_plan_not_the_default(tmp_path):
+    from eva.dsl import node
+    from eva.learning import _method_ordered
+    # No stage, operation, ordering or budget keyword anywhere: the
+    # old interpreter collapsed this into the default plan.
+    spec = parse_method_spec("境界の振る舞いを眺めてから不変量でふるいにかける")
+    default = parse_method_spec("compose")
+    assert spec["plan_fingerprint"] != plan_fingerprint(default)
+    assert spec["directives"]["focus_terms"]
+    assert spec["directives"]["phases"]
+    stream = [node("const", "num", value=index) for index in range(16)]
+    ordered = _method_ordered(iter(stream), spec, 40)
+    assert sorted(item["value"] for item in ordered) == list(range(16))
+    # The executed candidate order differs from the default stream
+    # order, and is deterministic for the same declaration.
+    assert ordered != stream
+    assert _method_ordered(iter(stream), spec, 40) == ordered
+
+
+def test_different_unrecognised_methods_are_different_candidates(tmp_path):
+    store = _store(tmp_path)
+    first = register_proposed_method(
+        store, "境界の振る舞いを眺めてから不変量でふるいにかける", "nums>num")
+    second = register_proposed_method(
+        store, "周期性に注目して位相のずれから当たりを付ける", "nums>num")
+    assert first != second
+    # Both survive as separate candidates in selection, each with
+    # its own trial slot, instead of one bundled default candidate.
+    _chosen, _spec, receipt = select_method(store, _task(), True)
+    assert first in receipt["methods"] and second in receipt["methods"]
+    assert set(receipt["exploration_candidates"]) >= {first, second}
+
+
+def test_declared_steps_become_phases_in_order():
+    spec = parse_method_spec(
+        "まず失敗例を集めて共通点を抜く。次に仮説を立てる。"
+        "最後に反例で確かめる")
+    phases = spec["directives"]["phases"]
+    assert [phase["mode"] for phase in phases] == [
+        "observe", "hypothesise", "verify"]
+    # Reordering the steps is a different executable plan.
+    reordered = parse_method_spec(
+        "まず反例で確かめる。次に仮説を立てる。"
+        "最後に失敗例を集めて共通点を抜く")
+    assert reordered["plan_fingerprint"] != spec["plan_fingerprint"]
+    assert reordered["id"] != spec["id"]

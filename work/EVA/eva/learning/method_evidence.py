@@ -6,11 +6,20 @@ method in is never rejected for its form or for being a kind nobody has
 seen before. The declaration is kept verbatim, turned into an executable
 search plan (stage order, recipe use, attempt budget, preferred/excluded
 operations, candidate ordering, depth), and registered as a candidate.
-Anything the interpreter does not recognise still runs: it becomes a
-distinct deterministic search ordering derived from the declaration, so
-the method is tried and measured rather than dropped. A proposed method
-is a candidate, not an adopted conclusion: it earns adoption only from
-recorded outcomes under independent evaluation.
+
+The plan is not limited to recognised keywords. The declaration is also
+split into its steps (phases): each step keeps its own focus terms and,
+when its wording names a way of working (observe, hypothesise, verify
+against counterexamples, decompose, contrast, prune, work backwards,
+iterate, ...), that mode. The executor orders candidates by those
+phases in sequence, so a method whose steps differ runs a different
+search. Focus terms the interpreter cannot map to an operation still
+shape the ordering deterministically (derived from the terms, not from
+the whole wording), so an unheard-of method is tried and measured as
+itself instead of collapsing into the default plan or into another
+method's candidate. A proposed method is a candidate, not an adopted
+conclusion: it earns adoption only from recorded outcomes under
+independent evaluation.
 
 Selection compares every available method on the same evidence: recorded
 success/failure and attempts for this input>output shape, plus discounted
@@ -65,6 +74,47 @@ _OP_WORDS = {
 }
 _NEGATION = ("使わない", "使わず", "除外", "避け", "禁止", "なしで", "without",
              "avoid", "exclude", "never", "no ")
+
+# Ways of working a step can name, beyond stage/operation keywords.
+# Each mode is an executable candidate-ordering criterion in
+# ``eva.learning._method_ordered``; a step naming none of them still
+# contributes its focus terms (see ``_focus_terms``).
+_PHASE_MODES = (
+    ("verify", ("反例", "検証", "確かめ", "裏付け", "反証", "テストで",
+                "verify", "counterexample", "check against")),
+    ("decompose", ("分解", "場合分け", "部分ごと", "分けて考え", "切り分け",
+                   "decompose", "case split", "break down")),
+    ("contrast", ("対照", "比較して", "違いを見", "差分", "contrast",
+                  "compare")),
+    ("analogy", ("類推", "似た例", "似た課題", "過去の例", "analogy",
+                 "similar case")),
+    ("backward", ("逆向き", "答えから", "逆算", "backward", "work back")),
+    ("prune", ("絞り込", "候補を絞", "削って", "切り捨て", "prune",
+               "narrow down")),
+    ("enumerate", ("列挙", "網羅", "全部試", "片っ端", "enumerate",
+                   "exhaustive")),
+    ("iterate", ("繰り返し改善", "改善を重ね", "何度も直", "iterate",
+                 "refine repeatedly")),
+    ("hypothesise", ("仮説", "予想を立て", "見立て", "hypothes",
+                     "conjecture")),
+    ("observe", ("観察", "失敗例を集", "例を集", "共通点を抜", "observe",
+                 "collect examples")),
+    ("simplify", ("単純化", "簡単にして", "小さくして", "simplify")),
+)
+# Words that carry no method-specific focus: request form, sequence
+# markers and the interpreter's own vocabulary. Everything else that
+# looks like a content term is kept as focus, so two methods about
+# different things do not collapse into one plan, while a paraphrase
+# keeping the same content terms still does.
+_FOCUS_STOPWORDS = frozenset((
+    "方法", "やり方", "学習", "候補", "課題", "問題", "答え", "結果",
+    "まず", "次に", "最後", "その後", "そして", "から", "まで", "こと",
+    "もの", "ため", "よう", "試す", "試し", "使う", "使って", "行う",
+    "する", "して", "なる", "ある", "いる", "method", "learning",
+    "candidate", "task", "first", "then", "last", "using", "use",
+))
+_SEQUENCE_MARKERS = ("まず", "最初に", "次に", "つぎに", "その後", "続いて",
+                     "最後に", "そして", "first", "then", "finally")
 
 
 _STAGE_NEGATION_AFTER = ("を使わない", "は使わない", "を使わず", "は使わず",
@@ -123,7 +173,7 @@ def _stage_order(text):
     return _stage_interpretation(text)[0]
 
 
-def _directives(text):
+def _op_directives(text):
     low = text.lower()
     preferred, excluded = [], []
     for op, words in _OP_WORDS.items():
@@ -136,6 +186,94 @@ def _directives(text):
             if op not in target:
                 target.append(op)
             break
+    return preferred, excluded
+
+
+def _focus_terms(text):
+    """Content terms of a declaration/step, in mention order.
+
+    Kanji compounds, katakana words and latin words, minus request
+    form and the interpreter's own vocabulary. These are what a
+    method is *about*; keeping them in the plan is what stops two
+    different unrecognised methods from becoming the same candidate,
+    while a paraphrase with the same content terms still bundles.
+    """
+    known = set(_FOCUS_STOPWORDS)
+    for _stage, words in _STAGE_WORDS:
+        known.update(words)
+    for words in _OP_WORDS.values():
+        known.update(words)
+    for _mode, words in _PHASE_MODES:
+        known.update(words)
+    terms = []
+    for token in re.findall(r"[一-龯々]{2,}|[ァ-ヶー]{2,}|[a-z][a-z0-9_]{2,}",
+                            text.lower()):
+        if token in known or token in terms:
+            continue
+        if any(token in word or word in token for word in known
+               if len(word) >= 2):
+            continue
+        terms.append(token)
+        if len(terms) >= 24:
+            break
+    return terms
+
+
+def _phases(text):
+    """The declaration's steps, each with mode, ops and focus terms.
+
+    Steps are split on sentence/clause separators, arrows and
+    sequence markers (まず/次に/最後に/...), and on JSON step lists.
+    A declaration with no separator is one phase. Every phase is
+    executable: the executor applies the phases' ordering criteria
+    in sequence, so step structure and step content both change
+    what actually runs.
+    """
+    clauses = []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("steps", "phases", "手順", "段階"):
+                steps = parsed.get(key)
+                if isinstance(steps, list) and steps:
+                    clauses = [str(step) for step in steps]
+                    break
+    if not clauses:
+        marked = text
+        for marker in _SEQUENCE_MARKERS:
+            marked = marked.replace(marker, "\n" + marker)
+        clauses = re.split(r"[。；;\n]|→|->", marked)
+    phases = []
+    for clause in clauses:
+        label = " ".join(str(clause).split()).strip(" 、,・")
+        if not label:
+            continue
+        low = label.lower()
+        mode = next((name for name, words in _PHASE_MODES
+                     if any(word in low for word in words)), None)
+        preferred, excluded = _op_directives(label)
+        focus = _focus_terms(label)
+        phases.append({
+            "label": label[:80], "mode": mode,
+            "preferred_ops": preferred, "excluded_ops": excluded,
+            "focus_terms": focus,
+            "seed": digest([mode, preferred, sorted(excluded),
+                            focus])[:16]})
+        if len(phases) >= 8:
+            break
+    if not phases:
+        phases = [{"label": text[:80], "mode": None, "preferred_ops": [],
+                   "excluded_ops": [], "focus_terms": _focus_terms(text),
+                   "seed": digest([None, [], [], _focus_terms(text)])[:16]}]
+    return phases
+
+
+def _directives(text):
+    low = text.lower()
+    preferred, excluded = _op_directives(text)
     ordering = None
     for name, words in (
             ("simple_first", ("簡単なものから", "単純なものから", "小さいものから",
@@ -153,13 +291,21 @@ def _directives(text):
     match = re.search(r"(?:深さ|段数|depth)\s*[=:]?\s*([0-9]{1,2})", low)
     if match:
         depth = max(1, int(match.group(1)))
+    phases = _phases(text)
+    focus_terms = _focus_terms(text)
     # The seed belongs to the executable plan, not the wording: two
-    # declarations with the same directives shuffle identically (and
-    # are the same candidate), whatever prose carried them.
+    # declarations with the same directives, phases and focus terms
+    # run identically (and are the same candidate), whatever prose
+    # carried them. Different steps or different focus run a
+    # different search and stay different candidates.
     return {"preferred_ops": preferred, "excluded_ops": excluded,
             "ordering": ordering, "max_depth": depth,
-            "seed": digest([preferred, sorted(excluded), ordering,
-                            depth])[:16]}
+            "phases": phases, "focus_terms": focus_terms,
+            "seed": digest([preferred, sorted(excluded), ordering, depth,
+                            [(phase["mode"], phase["preferred_ops"],
+                              sorted(phase["excluded_ops"]),
+                              phase["focus_terms"]) for phase in phases],
+                            focus_terms])[:16]}
 
 
 def _budget(text):
@@ -185,20 +331,25 @@ def _recipes(text):
 def plan_fingerprint(spec):
     """Identity of what a method would actually execute.
 
-    Stage order, recipe use, attempt budget and search directives.
-    The seed only shapes execution under a diverse ordering, so it is
-    part of the plan only there; stage labels and requested (uncapped)
-    budget never change what runs.
+    Stage order, recipe use, attempt budget and search directives,
+    including the declaration's phases and focus terms: those order
+    the candidates the executor tries, so methods differing there
+    execute differently and are different candidates. Stage labels
+    and requested (uncapped) budget never change what runs.
     """
     directives = spec.get("directives") or {}
+    phases = directives.get("phases") or []
     return digest([
         list(spec.get("stages") or []), bool(spec.get("recipes", True)),
         int(spec.get("budget", 40)),
         list(directives.get("preferred_ops") or []),
         sorted(directives.get("excluded_ops") or []),
         directives.get("ordering"), directives.get("max_depth"),
-        directives.get("seed")
-        if directives.get("ordering") == "diverse" else None])
+        [(phase.get("mode"), list(phase.get("preferred_ops") or []),
+          sorted(phase.get("excluded_ops") or []),
+          list(phase.get("focus_terms") or [])) for phase in phases],
+        list(directives.get("focus_terms") or []),
+        directives.get("seed")])
 
 
 def parse_method_spec(text):
@@ -332,15 +483,14 @@ def proposed_methods(store):
                                      or [declaration]),
                 "directives": row.get("directives") or _directives(declaration),
                 "status": row.get("status", "candidate")}
-            # Normalise the seed to the plan-derived form so rows
-            # written under the wording-derived seed bundle with the
-            # same executable plan registered today.
+            # Rows written before phases/focus terms entered the plan
+            # carry directives with neither; rebuild them from the
+            # declaration so an old candidate runs its own steps and
+            # focus instead of the shared default plan it used to
+            # collapse into. Its id and recorded evidence stay put.
             directives = spec["directives"]
-            spec["directives"] = {**directives, "seed": digest([
-                list(directives.get("preferred_ops") or []),
-                sorted(directives.get("excluded_ops") or []),
-                directives.get("ordering"),
-                directives.get("max_depth")])[:16]}
+            if "phases" not in directives and "focus_terms" not in directives:
+                spec["directives"] = _directives(declaration)
             spec["interpretation"] = row.get("interpretation") or {
                 "stages": list(spec["stages"]), "excluded_stages": [],
                 "fallback_stage": None}
