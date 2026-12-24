@@ -107,18 +107,20 @@ PLACE_FOLLOW = re.compile(
 _JUNK_PLACE = re.compile(
     r"^(?:る|り|れ|ます|ました|ません|でしょう|かな|かも|どう|何|いつ|どこ|"
     r"確率|傘|.*要.*|いる|必要|さっき|先ほど|その.*|同じ.*|ここ|そこ|あそこ|雨|晴れ|曇り|くもり|雪|"
-    r"あるいは|.*あるい.*|または|それとも|闇|やみ|.*らない.*|.*降る.*)$"
+    r"あるいは|.*あるい.*|または|それとも|闇|やみ|.*らない.*|.*降る.*|.*洗濯.*|.*積も.*|雪積|干せる|晴れる|曇る)$"
     r"|^(?:り|る)(?:ます|ました|ません)")
 PLACE = re.compile(r"[一-龯々ぁ-んァ-ヶー]{1,32}")
 PLACE_SHAPE = re.compile(r"[一-龯々]|[ァ-ヶー]{2,}|[ぁ-ん]{2,}")
 PLACE_CONTEXT = re.compile(r"([一-龯々ァ-ヶー]+)(?:にいます|にいる|に住ん|へ行|に行|に泊|に着)")
-ASK_WEATHER = re.compile(r"[?？]|わか|分か|教え|調べ|検索|どう|ですか|かな|知りたい|見せて|見たい|ほしい|欲しい|お願い|ください|か[。！!]?$|(?:天気|予報|気温|テンキ|てんき)(?:は|も|を)?[。！!]?$")
+ASK_WEATHER = re.compile(r"[?？]|わか|分か|教え|調べ|検索|どう|ですか|かな|知りたい|見せて|見たい|見て|ほしい|欲しい|お願い|ください|まとめて|について|か[。！!]?$|(?:天気|予報|気温|テンキ|てんき)(?:は|も|を)?[。！!]?$")
 LOCATION_LINK = re.compile(r"(?:それとも|または|じゃなくて|ではなくて?|と(?=[\s、]*[一-龯ァ-ヶ]))")
 LOCATION_POLITE = (
     r"で(?:検索|調べ)(?:して|て)?(?:ください|お願いします)?"
-    r"|教えて(?:ください|くれる|もらえますか)?|検索(?:して(?:ください)?)?|調べて(?:ください)?"
+    r"|教えて(?:ください|くれる|くれない|もらえますか|いただけますか)?"
+    r"|検索(?:して(?:ください)?)?|調べて(?:ください)?"
     r"|お願いします|知りたい(?:です)?|(?:わか|分か)(?:りますか|る)?"
-    r"|どう(?:ですか)?|ですか|です|について|かな|って"
+    r"|どう(?:なって(?:る|ますか)|ですか)?|ですか|です|について|まとめて"
+    r"|見せて|見てきて|ニュース|見出し|ある|ないかな|簡単に|ざっくり|かな|って"
 )
 LOCATION_HEAD = re.compile(rf"^(?>{LOCATION_POLITE}|[ 、,。!?のはをでにもが])+")
 LOCATION_TAIL = re.compile(rf"(?>{LOCATION_POLITE}|[ 、,。!?のはをでにもが])+$")
@@ -142,7 +144,7 @@ PUBLIC = re.compile(
 TERMS = re.compile(r"[\w 　・ー\-]{2,64}", re.UNICODE)
 LEAD = re.compile(r"^(?:(?:ねえ|あの|ちょっと|それと|ところで|えっと|すみません)[、 ]*)+")
 CURRENT_VERSION = re.compile(r"(?:最新の(?P<first>.+?)のバージョン|(?P<second>.+?)の最新バージョン)"
-                             r"(?:は|って)?(?:何|どれ|いくつ|わかる)?[。?!！？]*")
+                             r"(?:は|って|を)?(?:何|どれ|いくつ|わかる|教えて|知りたい|調べて)?[。?!！？]*")
 FAIL = "公開情報を確認できませんでした。"
 _FETCH_FAILURE_REASONS = {
     "web_robots_pacing_over_budget": "候補のサイトが指定する待ち時間が長すぎて取得を見送りました",
@@ -306,7 +308,8 @@ _QUESTION = re.compile(
 _NOT_INVESTIGATION = re.compile(
     r"おすすめ|どう思|どうすれば|どうしたら|アドバイス|相談|好き|嫌い|べき|"
     r"作って|書いて|考えて|歌って|話して|翻訳|要約|言い換え|"
-    r"ありがとう|こんにちは|こんばんは|おはよう|さようなら|お疲れ|何日|何曜日|今何時")
+    r"ありがとう|こんにちは|こんばんは|おはよう|さようなら|お疲れ|何日|何曜日|今何時|"
+    r"元気(?:ですか|？|\?|$)|調子はどう")
 _CONTENT_WORD = re.compile(
     r"\d+(?:[.,]\d+)?(?:年|月|日|時|分|円|%|人|回|版)?|[A-Za-z][\w.-]*|"
     r"[一-龯々]+[ぁ-ん]*|[ァ-ヶー]{2,}|[ぁ-ん]{3,}")
@@ -318,6 +321,15 @@ _QUESTION_WORDS = {
     "ですか", "ますか", "でしょうか", "あります", "います", "ください",
     "どうすれば", "どうしたら", "すれば", "したら", "先生", "さん", "くん",
     "ちゃん", "調べる", "調べて", "検索して", "教えてください",
+    # Request-shape words and the fragments particle-splitting makes of
+    # them: how the owner wants the answer, never its topic.  The same
+    # set is stripped before content words are taken (see
+    # _REQUEST_SHAPE), so every route sees the topic alone.
+    "について", "ついて", "まとめて", "まとめ", "めて", "要約", "要約して",
+    "一覧", "箇条書き", "簡単に", "簡単", "ざっくり", "詳しく", "くれる",
+    "くれない", "ないかな", "なってる", "なってます", "どうだった",
+    "知ってる", "いただけますか", "もらえますか", "見せて", "聞かせて",
+    "最近", "直近", "ネタ", "元気", "行く", "どうや", "どうやって",
 }
 # Clauses carrying credentials / contact details / local files are dropped
 # as clauses; they no longer veto a separable public request in another
@@ -330,15 +342,41 @@ _HARD_PRIVATE = re.compile(
     re.I)
 _EXPLICIT_SEARCH = re.compile(r"調べ|検索|最新|公式")
 _PUBLIC_ATTRIBUTE = re.compile(
-    r"営業時間|開館時間|開催日|発売日|公開日|入場料|料金|時刻表|運行状況|"
+    r"営業時間|開館時間|開いてる|何時から|何時まで|開催日|発売日|公開日|"
+    r"入場料|料金|時刻表|運行状況|遅れてる|遅延|運休|場所|"
     r"ニュース|見出し|株価|為替|試合結果|最新|公式|バージョン|天気|予報")
+# The shape of a request -- preamble, summary style, polite/casual
+# request verb and its tail -- composed from parts instead of whole
+# utterances, and stripped before any route reads content words.
+# 「富士山の高さについて教えて」 / 「…をまとめて教えて」 /
+# 「…教えてくれない？」 / 「…教えていただけますか」 all name the
+# same topic; leaving the shape in made fragments （ついて / めて /
+# 教えてくれない) into search terms and, for broad news, into a
+# supposed topic that kept the top feeds unread (2026-12-24 sweep).
+_REQUEST_SHAPE = re.compile(
+    r"について|まとめて|要約して|一覧で|箇条書きで|簡単に|ざっくり|詳しく|"
+    r"どうやって|どう行く|どうなって(?:る|ますか|いますか)|どうだった|"
+    r"(?:教えて|知りたい|調べて|検索して|見せて|聞かせて|読んで)"
+    r"(?:くれない|くれる|いただけますか|もらえますか|ください|ほしい|欲しい)?|"
+    r"知ってる|ないかな|お願いします|お願い")
+# A follow-up that names no topic of its own continues the
+# conversation / re-investigates from the obtained source; it must
+# not become a search for 詳しく / 続き / 具体的.
+_FOLLOWUP_ONLY = re.compile(
+    r"^(?:ねえ[、 ]*)?(?:もっと|もう少し)?"
+    r"(?:詳しく|具体的には|具体的に|続きを?|それはなぜ|なぜ|どうして|"
+    r"それで|あとは|他には|ほかには)"
+    r"(?:教えて|聞かせて|知りたい)?[。?!！？]*$")
 
 
 def _content_words(text):
     words = []
     for chunk in _CONTENT_WORD.findall(text):
         for piece in re.split(r"[はがをにへでとも]", chunk):
-            word = re.sub(r"(?:の|って|さん|くん|ちゃん|先生)$", "", piece) \
+            word = re.sub(
+                r"(?:の|って|さん|くん|ちゃん|先生|から|まで|いつ|どこ|"
+                r"ですか|ますか|でしょうか)$", "", piece)
+            word = re.sub(r"駅ま$", "駅", word) \
                 if len(piece) > 2 else piece
             if 2 <= len(word) <= 24 and word not in _QUESTION_WORDS and word not in words:
                 words.append(word)
@@ -733,7 +771,8 @@ async def _reinterpret_hearing(app, text, turn, trace, *, confidence=None,
 # the date the owner means, so headlines from that day are what is found.
 _CURRENT_INFO = re.compile(
     r"ニュース|見出し|時事|今日の出来事|最新情報|株価|為替|ドル円|ユーロ円|"
-    r"ポンド円|豪ドル円|相場|日経平均|試合結果|新製品|新しい製品|新発売")
+    r"ポンド円|豪ドル円|相場|日経平均|日経|試合結果|試合|新製品|新しい製品|新発売|"
+    r"新しい[^、。]{0,16}出た|遅延|遅れてる|運休|運転見合わせ|運行状況")
 _CURRENT_NOT_NEWS = re.compile(r"作り方|書き方|歴史|由来|とは|って何")
 # Time-of-day and request-shape words name when / how the owner wants
 # the news, never its topic.  「今日、お昼のニュースについてまとめて
@@ -749,11 +788,14 @@ _CURRENT_STRIP = re.compile(
     r"明後日|あさって|一昨日|おととい|今夜|昨夜|今|いま|時点|"
     r"お昼|昼間|昼の|正午|午前中|午前|午後|夕方|深夜|朝|夜|"
     r"ちょっと|面白そうな|面白い|気になる|何か|なにか|新しい|"
+    r"最近|直近|このところ|"
     r"について|まとめて|まとめ|要約して|要約|一覧|見せて|聞かせて|読んで|"
+    r"簡単に|簡単|ざっくり|箇条書きで|箇条書き|詳しく|ネタ|"
     r"とかってあるよ|とかって|ってあるよ|とかありますか|とかあります|"
-    r"ありますか|あります|ありますね|あるよ|あるかな|あるか|"
-    r"どうなってますか|どうなってます|どうですか|どう|"
+    r"ありますか|あります|ありますね|あるよ|あるかな|あるか|ないかな|ないか|"
+    r"どうなってますか|どうなってます|どうなってる|どうだった|どうですか|どう|"
     r"教えてください|教えて|知りたい|欲しい|ほしい|調べてください|調べて|検索して|"
+    r"くれない|くれる|いただけますか|もらえますか|知ってる|"
     r"出ましたか|出ました|出た|ですか|ますか|でしょうか|ください|お願いします|お願い")
 _CURRENT_FILLER = {
     "朝", "時点", "面白", "面白そう", "気になる", "何か", "新しい", "製品",
@@ -765,6 +807,8 @@ _CURRENT_FILLER = {
     "お昼", "昼", "正午", "午前", "午後", "夕方", "夕", "深夜", "今夜",
     "昨夜", "について", "ついて", "ついてま", "まとめて", "まとめ",
     "めて", "要約", "要約して", "一覧", "見せて", "聞かせて",
+    "最近", "直近", "なってる", "くれる", "くれない", "ないかな",
+    "簡単", "ざっくり", "箇条書き", "ネタ", "どうだった", "詳しく",
 }
 
 
@@ -787,6 +831,9 @@ def _current_terms(text, today):
             continue
         day = _when(clause, today) or _other_day(clause, today) or today
         cleaned = _CURRENT_STRIP.sub(" ", clause)
+        # 「新しいiPhone出た？」 names its product between the shape
+        # words; keep the product, drop only the shape around it.
+        cleaned = re.sub(r"新しい\s*(.+?)\s*出た", r" \1 ", cleaned)
         cleaned = _CURRENT_INFO.sub(" ", cleaned)
         cleaned = re.sub(r"最新|情報|出来事", " ", cleaned)
         words = []
@@ -800,17 +847,20 @@ def _current_terms(text, today):
                     and not re.search(r"あります|あるよ|かって|どう|時点|面白|出ました", word)
                     and word not in words):
                 words.append(word)
-        if "株価" in clause or "日経平均" in clause:
+        if "株価" in clause or "日経" in clause:
             core = [*words, "株価"]
+        elif re.search(r"遅延|遅れてる|運休|運転見合わせ|運行状況", clause):
+            core = [*words, "運行状況"]
         elif re.search(r"為替|相場|ドル円|ユーロ円|ポンド円|豪ドル円", clause):
             # The pair is named in either order ("円とドルの相場" is
             # ドル円); the search terms carry the conventional name.
             pair = fx_rate.currency_pair(clause)
             name = pair[2].removesuffix("相場") if pair else "ドル円"
             core = [name, *[w for w in words if w not in name], "為替"]
-        elif "試合結果" in clause:
+        elif "試合" in clause:
             core = [*words, "試合結果"]
-        elif re.search(r"新製品|新しい製品|新発売", clause):
+        elif re.search(r"新製品|新しい製品|新発売|新しい[^、。]{0,16}出た",
+                       clause):
             core = [*words, "新製品", "発売"]
         else:
             core = [*words, "ニュース", "見出し"]
@@ -831,8 +881,20 @@ def _general_terms(text):
         return None
     if not _QUESTION.search(text) and not explicit:
         return None
-    words = _content_words(text)
+    # Request shape is not topic, in any phrasing; a public attribute
+    # glued to its topic (図書館何時から) is split the way a person
+    # types it, so the facility / attribute reading can see both.
+    cleaned = _REQUEST_SHAPE.sub(" ", LEAD.sub("", text))
+    cleaned = re.sub(
+        r"(?<!^)(開館時間|営業時間|何時から|何時まで|開いてる|発売日|"
+        r"公開日|開催日|入場料|料金|時刻表|運行状況|期限|場所)",
+        r" \1", cleaned)
+    words = _content_words(cleaned)
     if not words:
+        facility = next((name for name in _LOCAL_FACILITIES
+                         if name in text), None)
+        if facility and _LOCAL_ATTRIBUTE.search(text):
+            return facility
         return None
     terms = " ".join(words)[:64].strip()
     return terms if TERMS.fullmatch(terms) else None
@@ -856,6 +918,8 @@ _RELATION_STRIP = re.compile(r"(?:" + _RELATION.pattern + r")[のはがとにも
 
 def search_terms(question, today=None):
     text = unicodedata.normalize("NFKC", question).strip()
+    if _FOLLOWUP_ONLY.fullmatch(text):
+        return None
     text, _label = interpret_hearing(text)
     clauses = [part.strip() for part in re.split(r"[。\n;；？?]", text)
                if part.strip()]
@@ -911,7 +975,10 @@ def _search_terms_extracted(question, today=None):
         return current
     if version := CURRENT_VERSION.fullmatch(text):
         topic = _clean_topic(version["first"] or version["second"])
-        return topic + " latest version" if topic and TERMS.fullmatch(topic) else None
+        if topic and TERMS.fullmatch(topic):
+            return topic + " latest version"
+        # An over-long topic (a long preamble glued to the product)
+        # falls through to content words instead of ending the turn.
     match = PUBLIC.fullmatch(text) if len(text) <= 150 else None
     if match:
         topic = _clean_topic(match["topic"])
@@ -1018,8 +1085,22 @@ def weather_request(app, text, turn, today, instant=None):
     # A precipitation follow-up about the region/day already under
     # discussion ("明日は降る？") is a new question to investigate, even
     # without the word 天気; the stored forecast is not its answer.
-    is_weather = bool((_weather_intent(text)
-                       or (has_context and re.search(r"降る|降ります|晴れる|曇る", text)))
+    # 「天気のニュース教えて」 is a news request whose topic is
+    # weather, not a forecast request; the headline route answers it.
+    news_topic = bool(re.search(r"ニュース|見出し", text)
+                      and not re.search(r"予報を(?:教えて|見せて|調べて)|予報は", text))
+    # Precipitation asked by its shape alone （明日は雨？ / 週末晴れる？
+    # / 雪積もる？) is a forecast question even without 天気.
+    precipitation = bool(re.search(
+        r"(?:雨|雪|晴れ|曇り|くもり)(?:は|が)?(?:降|積も|晴れ|曇)"
+        r"|晴れる|曇る|降るか|積もる"
+        r"|(?:今日|明日|明後日|週末|今夜|朝|夜|あした|きょう)[^、。]{0,8}"
+        r"(?:雨|雪|晴れ|曇り)[?？。]?$"
+        r"|(?:傘|洗濯物)[^、。]{0,6}(?:いる|必要|干せる)", text))
+    is_weather = bool(not news_topic
+                      and (_weather_intent(text) or precipitation
+                           or (has_context and re.search(
+                               r"降る|降ります|晴れる|曇る", text)))
                       and ASK_WEATHER.search(text))
     dateless = re.sub(
         r"(?:来週末|今週末|週末|来週|今週|来月|今月|昨日|一昨日|おととい|きのう|"
@@ -1914,9 +1995,10 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
 # tails, instead of enumerating every whole utterance.
 _AFFIRMATION = re.compile(
     r"^(?:うん|ん|はい|ええ|そう|お願い|頼む|合ってる|合っています|正しい|"
-    r"その通り|そのとおり|大丈夫)"
+    r"その通り|そのとおり|その意味で|それで|大丈夫)"
     r"(?:です|だよ|だね|ですね|、?お願いします|でお願いします|、?それで|"
-    r"、?その意味で|、?その意味です|、?お願い|、?頼む)*[。！!]*$")
+    r"、?その意味で|、?その意味です|、?お願い|、?頼む|"
+    r"、(?:うん|はい|そう|そうです|それです|その通り))*[。！!]*$")
 _CONFIRMATION_ASK = re.compile(r"意味|確認|でしょうか")
 
 
@@ -1995,8 +2077,8 @@ _LOCAL_FACILITIES = {
     "植物園", "市場", "商店街", "駐車場", "バス停", "港", "空港",
 }
 _LOCAL_ATTRIBUTE = re.compile(
-    r"開館時間|営業時間|開いて|休館日|定休日|場所|住所|行き方|アクセス|"
-    r"電話|予約|料金|入場料|最寄り|近く|どこ|教えて|調べ|検索")
+    r"開館時間|営業時間|開いて|何時|休館日|定休日|場所|住所|行き方|アクセス|"
+    r"電話|予約|料金|入場料|最寄り|近く|どこ|ある|教えて|調べ|検索")
 _REGION_NAME = re.compile(
     r"(?:[一-龯々]{2,4}?(?:都|道|府|県))?"
     r"([一-龯々]{1,6}?(?:市|区|町|村))(?=立|の|に|へ|は|が|、|。|\s|$)"
@@ -2012,17 +2094,34 @@ def _local_facility(query, terms):
     facility = next((token for token in tokens
                      if token in _LOCAL_FACILITIES), None)
     if facility is None:
-        return None
+        # Glued phrasing （図書館何時から / 近くの薬局どこ / 駅どこ)
+        # keeps the facility inside a token; the question itself
+        # still names a bare facility kind.
+        facility = next((name for name in sorted(
+            _LOCAL_FACILITIES, key=len, reverse=True)
+            if name in query), None)
+        if facility is None:
+            return None
     # A region already named in the question or the terms settles it.
     if any(_place_like(token) for token in tokens) \
             or _REGION_NAME.search(query):
         return None
     # Other distinctive words name a specific facility or topic
     # ("中央図書館" never reaches here, but "図書館 司書 資格" is a
-    # general topic, not the local library).
-    others = [token for token in tokens
-              if token != facility and token not in _GENERIC_TERMS
-              and token not in {"近く", "最寄り", "場所", "住所"}]
+    # general topic, not the local library).  Attribute and
+    # request-shape words are not distinctive, however they were
+    # glued to the facility in the terms.
+    shape = {"近く", "最寄り", "場所", "住所", "何時から", "何時まで",
+             "開いてる", "どこ", "ある", "教えて", "場所教えて"}
+    others = []
+    for token in tokens:
+        rest = token.replace(facility, "", 1) \
+            if facility in token else token
+        if not rest or rest in _GENERIC_TERMS or rest in shape \
+                or _LOCAL_ATTRIBUTE.fullmatch(rest) \
+                or rest in _QUESTION_WORDS:
+            continue
+        others.append(rest)
     return facility if not others else None
 
 
@@ -2176,7 +2275,9 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
             app, query, fx[0], turn, trace, allowed, provenance)
         return note + answer, fx[1]
     terms = search_terms(query)
-    referential = bool(re.search(r"それ|その|あれ|あの|そこ|あそこ|同じ", query))
+    referential = bool(re.search(
+        r"それ|その|あれ|あの|そこ|あそこ|同じ|詳しく|続き|具体的|なぜ",
+        query))
     if referential:
         # A demonstrative alone cannot be searched, but it must not
         # discard concrete words in the same turn ("あのラーメン屋の
@@ -2250,7 +2351,10 @@ async def respond(app, bundle, turn, trace):
                      r"(?:目的|目標|関心|調べ(?:て(?:い|お)る|てる)|取り組)",
                      query, re.I)
         or re.search(r"(?:何|どんなこと)を調べ(?:て(?:い|お)る|てる)",
-                     query))
+                     query)
+        or re.search(r"(?:最近|直近|今|いま)の(?:研究|調査|調べもの)"
+                     r"|自分の(?:研究|調査|目標|目的|関心)"
+                     r"|研究の進み具合", query))
     self_only = set(bundle.scopes) <= {"self"} and not bundle.issues
     if (bundle.scopes or bundle.issues or bundle.public_research_status
             or _RECENT_RESEARCH_QUESTION.search(bundle.query)) \
