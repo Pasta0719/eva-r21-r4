@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from ..dsl import validate
 from ..kernel import canonical, digest, now
-from ..learning import Task, input_signature, record_method, reusable_recipes, select_method, synthesize
+from ..learning import Task, input_signature, record_method, reusable_recipes, reuse_comparison, select_method, synthesize
 from ..perception.example_manifest import parse_table, unique
 from ..research.public_lane import publish
 from .independent_material import HELD_REASON, PENDING_REASON, REQUEST, hold_expired
@@ -201,6 +201,7 @@ class TrainingInbox:
             began = time.monotonic()
             stages = []
             candidate = None
+            comparison = None
             strategy = method_spec["stages"][0]
             # select_method already drops an empty reuse stage when no
             # compatible capability exists; keep the guard here too so
@@ -215,6 +216,10 @@ class TrainingInbox:
                     method_spec if method_id.startswith("method:") else None)
                 best = max(candidates, key=lambda item: item["train_score"],
                            default=None)
+                # With-skill vs without-skill on this frontier; kept
+                # at the top level so the recorded stage shape the
+                # matched replay reproduces stays unchanged.
+                comparison = reuse_comparison(candidates)
                 stages.append({"strategy": strategy, "attempts": attempts,
                                "budget": budget,
                                "best_train_score": best["train_score"]
@@ -246,6 +251,7 @@ class TrainingInbox:
                                                     "directives": (method_spec.get("directives")
                                                                    if method_id.startswith("method:") else None),
                                                     "stagnant": stagnant,
+                                                    "reuse_comparison": comparison,
                                                     "skipped_stages": skipped_stages,
                                                     "training": digest(visible.training), "available_in_order": list(search_skills),
                                                     "milliseconds": round((time.monotonic() - began) * 1000)},

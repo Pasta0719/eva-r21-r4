@@ -15,7 +15,7 @@ from ..kernel import PRINCIPLE, CognitiveEvent, canonical, digest, now, uid
 from ..laboratory import EvaluationAdmissionChanged, Laboratory, evaluate_worker, score, worker_authority
 from ..laboratory.guarded_input import bound_source
 from ..perception.file_access import ReadDenied
-from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, select_method, select_strategy, strategy_inputs, synthesize
+from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
 
 
 def initial_tasks():
@@ -673,6 +673,11 @@ class Evolution:
             outcome = {"holdout_score": best_outcome[0] if best_outcome else 0.,
                        **({"used_skills": best_outcome[1]} if best_outcome else {}),
                        "comparison_without_inherited": comparison,
+                       # With-skill vs without-skill on the same
+                       # training frontier, so whether reuse helped
+                       # is recorded even when the adopted candidate
+                       # does not reuse anything.
+                       "reuse_comparison": reuse_comparison(candidates),
                        "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
                        **({"component_revision":component_trace} if component_trace else {}),
                        **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
