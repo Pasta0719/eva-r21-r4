@@ -13,7 +13,7 @@ import sys
 
 import psutil
 
-from .kernel import CognitiveEvent, digest, now, uid
+from .kernel import CognitiveEvent, digest, elapsed, now, uid
 from .research import SENTENCE
 from .research.public_lane import (DEFAULT_PROVIDERS, DEFAULT_WEB_FRONTEND, PROVIDERS,
                                    material_id, provider_state, publish, read, source_url)
@@ -365,7 +365,18 @@ class Daily:
         with log.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def backup(self, app):
+    def backup(self, app, *, max_age_seconds=None):
+        # Shutdown passes a freshness window: the periodic backup runs
+        # every five minutes, so re-copying the whole database (plus
+        # verifying it and copying the previous generation) at exit
+        # usually repeats work finished minutes ago while the owner
+        # waits at the window.  The state itself is already in the
+        # checkpointed WAL database; the backup is a recovery copy.
+        if (max_age_seconds is not None
+                and getattr(self, "backup_status", None) == "saved"
+                and getattr(self, "backup_at", None)
+                and elapsed(self.backup_at) < max_age_seconds):
+            return False
         if not self.backup_allowed(app):
             self.backup_status = "budget_wait"
             self.backup_failures += 1

@@ -2057,7 +2057,7 @@ class EVA:
             "latest_notice": notice,
         }
 
-    async def close(self, *, task_timeout=10., step_timeout=10.):
+    async def close(self, *, task_timeout=4., step_timeout=4.):
         """Shutdown in dependency order, bounded and failure-isolated.
 
         Order: stop new work (closed flag, PC broker, owner reads) ->
@@ -2093,6 +2093,7 @@ class EVA:
                 return None
 
         self.closed = True
+        self.close_phase = "実行中の作業の終了待ち"
         if self._typed_startup_nomination is not None:
             self.evolution._trusted_typed_nomination = None
             self._typed_startup_nomination = None
@@ -2113,9 +2114,15 @@ class EVA:
                 errors.append("tasks_stuck:" + ",".join(names)[:300])
                 logger.warning("EVA close: tasks did not stop in %ss: %s",
                                task_timeout, names)
-        await step("hub", self.hub.close())
-        await step("research", self.research.close())
-        await step("router", self.router.close())
+        self.close_phase = "接続と推論の終了待ち"
+        # Hub, research HTTP and the inference router do not depend on
+        # each other; waiting for them one after another stacked three
+        # timeouts into the exit the owner was watching.  The registry
+        # still closes after the router, which uses its backends.
+        await asyncio.gather(
+            step("hub", self.hub.close()),
+            step("research", self.research.close()),
+            step("router", self.router.close()))
         await step("registry", self.registry.close())
         if self.daily is not None:
             # Daily stops its public worker while the store is still
@@ -2124,11 +2131,17 @@ class EVA:
             # so one shutdown rotates the backup generations once, not
             # twice.  It runs unconditionally, even if the daily step
             # above failed or timed out.
-            await step("daily", self.daily.close(self), timeout=30.)
+            self.close_phase = "公開資料の常駐処理の終了待ち"
+            await step("daily", self.daily.close(self), timeout=15.)
+        self.close_phase = "状態の保存"
         sync_step("resources", self.resources.close)
         sync_step("checkpoint", self.store.checkpoint)
         if self.daily is not None:
-            sync_step("daily_backup", lambda: self.daily.backup(self))
+            # A backup saved within the last ten minutes (the periodic
+            # one runs every five) is fresh enough as a recovery copy;
+            # the checkpoint above is what saves the current state.
+            sync_step("daily_backup",
+                      lambda: self.daily.backup(self, max_age_seconds=600.))
             sync_step("daily_monitor", lambda: self.daily.monitor(self))
         elif sync_step("storage_available",
                        self.resources.storage_available):
