@@ -184,3 +184,31 @@ def test_wiby_uses_only_html_root_and_preserves_safe_result_markers():
     <a class="tlink" href="file:///test">Refused</a><a class="more" href="{OTHER}">More</a>''')
     assert clean.count('class="tlink"') == 1
     assert "onclick" not in clean and "file:" not in clean and 'class="more"' not in clean
+
+
+def test_meta_charset_shift_jis_is_decoded(monkeypatch):
+    # Municipal pages often declare Shift_JIS only in a meta tag,
+    # with no charset in the HTTP header.
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(
+            loop, "getaddrinfo",
+            lambda *a, **k: lookup(["93.184.216.34"]))
+        body = ('<html><head><meta charset="Shift_JIS">'
+                "<title>図書館</title></head>"
+                "<body>開館時間は午前9時からです。</body></html>"
+                ).encode("shift_jis")
+
+        def transport(request):
+            return httpx.Response(
+                200, content=body,
+                headers={"Content-Type": "text/html"})
+
+        reader = web.Reader(lambda: True)
+        await reader.http.aclose()
+        reader.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(transport))
+        async with reader.http:
+            text = await reader.get(GOOD, {"text/html"})
+        assert "開館時間は午前9時からです" in text
+    asyncio.run(run())

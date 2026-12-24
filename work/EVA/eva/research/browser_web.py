@@ -198,8 +198,22 @@ class Reader:
                 if len(buf) > MAX_BYTES:
                     raise ValueError("web_document_limit")
             charset = re.search(r"charset\s*=\s*[\x22']?([a-zA-Z0-9_-]+)", content_type, re.I)
-            encoding = (charset.group(1) if charset else "utf-8").lower()
-            if encoding not in {"utf-8", "utf8", "iso-8859-1", "windows-1252", "shift_jis", "euc-jp"}:
+            if charset is None:
+                # Municipal pages often declare Shift_JIS only in a
+                # meta tag; decoding those as UTF-8 turned readable
+                # Japanese into mojibake that no relevance check
+                # could match.
+                meta = re.search(
+                    rb"<meta[^>]+charset\s*=\s*[\x22']?([a-zA-Z0-9_-]+)",
+                    bytes(buf[:4096]), re.I)
+                charset = meta
+            encoding = (charset.group(1).decode("ascii", "replace")
+                        if charset and isinstance(charset.group(1), bytes)
+                        else charset.group(1) if charset
+                        else "utf-8").lower()
+            encoding = {"shift-jis": "shift_jis", "sjis": "shift_jis",
+                        "x-sjis": "shift_jis"}.get(encoding, encoding)
+            if encoding not in {"utf-8", "utf8", "iso-8859-1", "windows-1252", "shift_jis", "euc-jp", "iso-2022-jp"}:
                 raise ValueError("web_charset_unsupported")
             return buf.decode(encoding, errors="replace")
 
@@ -369,15 +383,27 @@ class Browser:
                 return await page.locator(selector).evaluate_all(
                     "nodes => nodes.slice(0, 12).map(a => a.getAttribute('href').slice(0, 2049))")
             result = await page.evaluate("""() => {
-                const root = document.querySelector('main, article, [role=main]') || document.body;
-                for (const el of root.querySelectorAll(
-                    'script,style,template,iframe,noscript,nav,footer,form,aside,svg,object,embed,[hidden],[aria-hidden=true]'
-                )) el.remove();
-                return [document.title.slice(0,250), root.innerText.slice(0,9200)];
+                const roots = [...document.querySelectorAll(
+                    'main, article, [role=main]')];
+                if (document.body) roots.push(document.body);
+                let best = '';
+                for (const root of roots) {
+                    const clone = root.cloneNode(true);
+                    for (const el of clone.querySelectorAll(
+                        'script,style,template,iframe,noscript,nav,footer,form,aside,svg,object,embed,[hidden],[aria-hidden=true]'
+                    )) el.remove();
+                    const text = (clone.innerText
+                        || clone.textContent || '').slice(0, 9200);
+                    if (text.length > best.length) best = text;
+                }
+                return [document.title.slice(0,250), best.slice(0,9200)];
             }""")
             return result
         except Exception as exc:
             if exc.__class__.__module__.startswith("playwright."):
+                if "timeout" in type(exc).__name__.lower() \
+                        or "timeout" in str(exc).lower():
+                    raise ValueError("web_candidate_timeout") from exc
                 raise ValueError("web_browser_render_failed") from exc
             raise
         finally:
@@ -495,7 +521,11 @@ async def _discover_frontend(frontend, query, permitted, reader,
         # consume a result slot: fetching continues down the list
         # until enough pages are read or candidates run out, with
         # a small concurrency bound instead of strict serial waits.
+        # First result per host first, then same-host extras: if
+        # the official site's first page will not read, its other
+        # page is still a candidate instead of being discarded.
         candidates = []
+        extras = []
         seen_hosts = {urlsplit(url).hostname}
         for value in links[:12]:
             target = public_url(value)
@@ -503,9 +533,11 @@ async def _discover_frontend(frontend, query, permitted, reader,
                 continue
             host = urlsplit(target).hostname
             if host in seen_hosts:
-                continue
-            seen_hosts.add(host)
-            candidates.append(target)
+                extras.append(target)
+            else:
+                seen_hosts.add(host)
+                candidates.append(target)
+        candidates += extras
         if not candidates and on_failure is not None:
             # An empty result list is a reason, not silence: the
             # caller must be able to say the search found nothing
