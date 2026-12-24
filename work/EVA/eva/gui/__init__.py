@@ -1664,8 +1664,20 @@ class Window(QMainWindow):
                         if not link or public_url(link) != link:
                             continue
                         self._dialogue_links.add(link)
-                        label = html.escape(source.get("title") or "公開ページ")
-                        day = html.escape(source.get("forecast_date", ""))
+                        # The source is who published it, not the
+                        # headline repeated: publisher name when the
+                        # lookup recorded one, else the host.  The
+                        # title stays in the link target's page and
+                        # in the reply text itself.
+                        from urllib.parse import urlsplit
+                        name = (source.get("source_name")
+                                or urlsplit(link).hostname
+                                or source.get("title") or "公開ページ")
+                        label = html.escape(str(name))
+                        day = html.escape(str(
+                            source.get("forecast_date")
+                            or str(source.get("published_at") or "")[:10]
+                            or ""))
                         href = html.escape(link, quote=True)
                         paragraphs.append(f'<p><a href="{href}" style="color:#a7cbc0">出典 · {label} {day}</a></p>')
             self.transcript.setHtml("".join(paragraphs))
