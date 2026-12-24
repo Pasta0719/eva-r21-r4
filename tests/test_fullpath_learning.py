@@ -132,7 +132,7 @@ def test_operator_scripts_surface_failures():
     start_daily = (ROOT / "work/EVA/Start-Daily.ps1").read_text()
     stop_daily = (ROOT / "work/EVA/Stop-Daily.ps1").read_text()
     # Target profile/request count are shown; start is verified alive.
-    assert "Supply target: profile=" in register
+    assert "Supply target: repo=" in register and "profile=$Profile" in register
     assert "Supply resident" in register and "alive: pid=" in register
     assert "EVA-Evaluation-Reviewer" in register
     assert "Auto reviewer" in register and "alive: pid=" in register
@@ -152,8 +152,8 @@ def test_operator_scripts_surface_failures():
     # Start-Daily warns on default profile and unreachable model server
     # (config-aware: daily-models.json router or legacy LAMQ).
     assert "No -Profile given" in start_daily
-    assert "Model server not reachable" in start_daily
-    assert "not served at" in start_daily
-    assert "Waiting for model server" in start_daily
+    assert "Cannot connect to" in start_daily
+    assert "is not answering at" in start_daily
+    assert "Waiting for the model server" in start_daily
     # Stop-Daily guides recovery instead of throwing on a dead pid.
     assert "already gone; nothing to stop" in stop_daily

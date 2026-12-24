@@ -11,7 +11,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
 import pytest
 
-pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
+try:
+    import PySide6.QtWidgets  # noqa: F401
+except ImportError:
+    # importorskip only skips a missing module; a present PySide6
+    # whose Qt shared libraries cannot load (no libEGL) is the
+    # same environment gap, not a product failure.
+    pytest.skip("Qt GUI tests need loadable PySide6", allow_module_level=True)
 
 from eva import __main__, gui
 from eva.app import EVA
@@ -30,6 +36,8 @@ from test_daily_desktop import SAMPLE, workspace
 from test_daily_launch_supply import LENGTH_SPEC, LENGTH_TASK, model_fixture
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="secure inbox reads require an ordinary (non-root) OS user")
 def test_controlled_chain(tmp_path, monkeypatch):
     from eva.intelligence import daily_models as dm
     monkeypatch.setattr(dm,"CONFIG",tmp_path/"config.json")

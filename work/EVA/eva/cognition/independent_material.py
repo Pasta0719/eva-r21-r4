@@ -1057,7 +1057,7 @@ class Inbox:
                 failures.pop(path, None)
         if not failures:
             ingress = app.store.get("operational",
-                                    "daily-evaluation-ingress", {})
+                                    "daily-evaluation-ingress", {}) or {}
             if ingress.get("status") == "rejected_or_unavailable":
                 app.store.put("operational", "daily-evaluation-ingress",
                               {"at": now(), "status": "available",

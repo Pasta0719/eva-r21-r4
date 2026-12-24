@@ -2017,9 +2017,26 @@ def _relevant_pages(pages, terms):
         # keeps the stricter >=3.  With no attribute asked, the
         # same repeated-mention body is enough on its own.
         threshold = 2 if not title_hits else 3
+        # A multi-word name split across title and body is still
+        # aboutness: a page titled "NASA Voyager" whose body says
+        # "The Golden Record includes sounds and images from Earth"
+        # is the page for "Voyager Golden Record", but no single
+        # side named every term, so it was dropped and the question
+        # fell back to small talk.  The terms the title misses must
+        # appear in the body as one contiguous phrase (a lone
+        # passing mention, as in the museum case above, is a single
+        # remaining term and does not qualify).
+        remaining = [word for word in distinctive
+                     if word not in title_hits]
+        phrase_in_body = bool(
+            title_hits and len(remaining) >= 2
+            and set(remaining) <= set(body_hits)
+            and "".join(fold(word) for word in remaining) in folded_body
+            and (attribute_hit or not attributes))
         if set(title_hits) == set(distinctive) \
                 or (len(title_hits) >= 2
                     and len(body_hits) == len(distinctive)) \
+                or phrase_in_body \
                 or (len(body_hits) == len(distinctive)
                     and (attribute_hit or not attributes)
                     and all(folded_body.count(fold(word)) >= threshold
