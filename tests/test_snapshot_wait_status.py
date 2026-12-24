@@ -59,6 +59,30 @@ def test_long_inference_is_not_reported_as_stopped():
         assert "上限時間" in message
 
 
+def test_voice_work_is_not_reported_as_stopped():
+    # 2026-12-24 16:39 real machine: "EVA内部の処理が14秒止まって
+    # います（発話の最中）" while EVA was audibly speaking.  Voice
+    # work has its own bounds (capture 45s, recognition/synthesis
+    # 90s, long read-aloud minutes); inside them it is progress.
+    cases = [("発話", 14), ("音声の聞き取り", 30),
+             ("音声の認識", 60), ("発話の準備", 60)]
+    for activity, stale in cases:
+        message, stuck = snapshot_wait_message(stale, stale, activity)
+        assert stuck is False, activity
+        assert "止まっています" not in message
+        assert "再起動" not in message
+        assert f"{activity}中です（{stale}秒経過）" in message
+
+
+def test_voice_work_beyond_its_limit_is_stuck_again():
+    for activity, stale in [("発話", 400), ("音声の聞き取り", 120),
+                            ("音声の認識", 180), ("発話の準備", 180)]:
+        message, stuck = snapshot_wait_message(stale, stale, activity)
+        assert stuck is True, activity
+        assert "止まっています" in message
+        assert "再起動を検討" in message
+
+
 def test_inference_beyond_its_limit_advises_restart():
     message, stuck = snapshot_wait_message(400, 400, "モデル推論")
     assert stuck is True
