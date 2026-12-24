@@ -48,7 +48,10 @@ def test_daily_stores_citations_without_reciting_them_and_rejects_unknown_ids(tm
                 return out
 
             trace = Trace()
-            turn = bundle("ネットで新しいニュースを調べて、気になるものを深掘りして。")
+            # An explicit search request ("ニュースを調べて") now really
+            # goes to the Web route; this test is about citation
+            # storage, so it asks about the configuration instead.
+            turn = bundle("公開情報を調べる設定になってる？")
             reply, method = await respond.synthesize(app, turn, "normal", trace)
             assert reply == candidate["summary"] and method == "local-fixture"
             assert turn.provenance["citations"] == ["R1"]

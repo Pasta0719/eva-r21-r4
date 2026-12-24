@@ -718,6 +718,23 @@ def test_museum_page_is_not_relevant_to_library_hours():
         "練馬区立図書館 開館時間"]
 
 
+def test_name_split_across_title_and_body_is_relevant():
+    # Title names Voyager, body names the Golden Record as one
+    # phrase: together they are the page asked for.  Dropping it
+    # sent "Voyager Golden Recordの中身は？" back to small talk.
+    page = ("https://www.nasa.gov/voyager/", "NASA Voyager ASCII table",
+            "The Golden Record includes sounds and images from Earth.")
+    assert lookup._relevant_pages([page], "Voyager Golden Record") == [page]
+    # A single remaining term mentioned once in passing still does
+    # not qualify (the museum shape).
+    museum = ("https://ja.wikipedia.org/wiki/nerima-museum",
+              "練馬区立美術館",
+              "練馬区立美術館は美術館である。近くの図書館と連携する。"
+              "開館時間は午前10時から。")
+    assert lookup._relevant_pages(
+        [museum], "練馬区 図書館 開館時間") == []
+
+
 def test_source_fallback_quotes_the_passage_touching_the_terms():
     excerpts = {
         1: {"title": "練馬区立美術館",

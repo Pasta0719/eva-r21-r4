@@ -82,7 +82,11 @@ def test_ingress_cursor(tmp_path,monkeypatch):
     for i in range(65):
         (tmp_path/f"{i:03d}.evidence.json").write_text("{}")
     seen=[]
-    app=SimpleNamespace(store=object())
+    class FakeStore:
+        def __init__(self):self.rows={}
+        def get(self,table,key,default=None):return self.rows.get((table,key),default)
+        def put(self,table,key,value):self.rows[(table,key)]=value
+    app=SimpleNamespace(store=FakeStore())
     monkeypatch.setattr(mat.file_access,"policy",lambda s:SimpleNamespace(local=lambda path,scope:path))
     monkeypatch.setattr(mat.file_access,"directory",lambda root:None)
     async def check(w):pass

@@ -104,6 +104,14 @@ def fixture_gui(seed, profile):
 
 @pytest.mark.parametrize("research", tuple(PROFILES))
 def test_launch_cli_supplies_adopts_and_reopens(tmp_path, research):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        # Secure inbox reads refuse root (ordinary_OS_user_required);
+        # without this the adoption wait just times out.
+        pytest.skip("secure inbox reads require an ordinary (non-root) OS user")
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+    except ImportError:
+        pytest.skip("Qt GUI tests need loadable PySide6")
     spec, task, reference_id = PROFILES[research]
     profile, inbox, pool = (tmp_path / name for name in ("daily", "inbox", "pool"))
     inbox.mkdir()
