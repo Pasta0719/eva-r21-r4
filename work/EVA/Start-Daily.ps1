@@ -111,10 +111,10 @@ if (Test-Path -LiteralPath $dailyModelsFile -PathType Leaf) {
                 # own URL; a swapped-out server is not waited on.
                 $checks = @()
                 if ($dailyModels.mode -in @('A','C','D')) {
-                    $checks += @{ Url = "$($dailyModels.endpoints.qwen)/models"; Ids = @($dailyModels.qwen) }
+                    $checks += @{ Url = "$($dailyModels.endpoints.qwen)/models"; Ids = @($dailyModels.qwen); Label = 'Qwen（LAMQ）' }
                 }
                 if ($dailyModels.mode -in @('B','C','D')) {
-                    $checks += @{ Url = "$($dailyModels.endpoints.glimmer)/models"; Ids = @($dailyModels.glimmer) }
+                    $checks += @{ Url = "$($dailyModels.endpoints.glimmer)/models"; Ids = @($dailyModels.glimmer); Label = 'Glimmer（llama-server）' }
                 }
                 $modelCheck = @{ Checks = $checks }
                 if ($dailyModels.mode -eq 'B') {
@@ -155,10 +155,12 @@ while (-not $modelReady) {
             $servedAll += $servedIds
             $missing = @($check.Ids | Where-Object { $_ -and $servedIds -notcontains $_ })
             if ($missing.Count -gt 0) {
-                $problems += "Configured model(s) $($missing -join ', ') not served at $($check.Url) (served: $($servedIds -join ', '))"
+                $label = if ($check.Label) { $check.Label } else { 'モデル' }
+                $problems += "$label のモデル $($missing -join ', ') が $($check.Url) で応答していません（応答中: $($servedIds -join ', ')）"
             }
         } catch {
-            $problems += "Model server not reachable at $($check.Url) ($($_.Exception.Message))"
+            $label = if ($check.Label) { $check.Label } else { 'モデルサーバー' }
+            $problems += "$label に接続できません: $($check.Url) ($($_.Exception.Message))"
         }
     }
     if ($problems.Count -eq 0) {
@@ -182,7 +184,7 @@ while (-not $modelReady) {
     if (-not $modelReady) {
         $remaining = [int]($modelDeadline - (Get-Date)).TotalSeconds
         if ($remaining -le 0) { break }
-        Write-Output "Waiting for model server (${remaining}s left): $modelProblem"
+        Write-Output "モデルサーバーを待っています（残り${remaining}秒）: $modelProblem"
         Start-Sleep -Seconds ([Math]::Min(3, $remaining))
     }
 }

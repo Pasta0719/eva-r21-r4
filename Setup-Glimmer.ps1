@@ -23,8 +23,10 @@ param(
     [ValidateSet("A", "B", "C", "D", "legacy")]
     [string]$Mode = "B",
     [int]$GlimmerContext = 32768,
-    [switch]$SkipDownload
+    [switch]$SkipDownload,
+    [switch]$SkipServerDownload
 )
+. (Join-Path $PSScriptRoot "LlamaServer.ps1")
 $ErrorActionPreference = "Stop"
 $repoRoot = $PSScriptRoot
 $fileName = "Muse-Glimmer-1.5-30B-IQ3_S.gguf"
@@ -54,6 +56,13 @@ if (Test-Path -LiteralPath $dest) {
     if ($sizeGb -lt 10) { Write-Warning "File looks too small for IQ3_S (expected about 11.7 GB); the download may be incomplete." }
 } else {
     Write-Warning "Model file not present yet: $dest"
+}
+if ($Mode -in @("B", "C", "D") -and -not $SkipServerDownload) {
+    # Glimmer needs llama-server as well as the model.  Install the
+    # official Windows CUDA build now so the first Start-EVA.ps1 does
+    # not stop at a missing executable.  An existing one is kept.
+    $llamaServer = Install-LlamaServer -ModelDir $ModelDir -RepoRoot $repoRoot
+    Write-Output "llama-server: $llamaServer"
 }
 $config = [ordered]@{
     mode      = $Mode
