@@ -120,6 +120,10 @@ _HALLUCINATION_PHRASES = (
     "チャンネル登録よろしくお願いします",
     "次の動画でお会いしましょう",
     "また次の動画でお会いしましょう",
+    "ありがとうございました",
+    "お疲れ様でした",
+    "字幕作成",
+    "ご清聴ありがとうございました",
 )
 
 
@@ -145,14 +149,24 @@ def _segment_is_hallucination(segment, speech_bounds=None):
     if silence is not None and logprob is not None \
             and silence >= .60 and logprob <= -.30:
         return True
+    weak = (silence is not None and silence >= .35) or \
+        (logprob is not None and logprob <= -.35)
     if any(phrase in text for phrase in _HALLUCINATION_PHRASES):
-        if silence is not None and silence >= .35:
-            return True
-        if logprob is not None and logprob <= -.35:
+        if weak:
             return True
         if speech_bounds is not None \
                 and speech_bounds[1] - speech_bounds[0] < .45:
             return True
+    # A long sentence cannot have been spoken inside a very short
+    # segment; with weak acoustics that shape is invention, whatever
+    # the wording.  Clear acoustics keep the segment.
+    try:
+        span = float(segment.end) - float(segment.start)
+    except (TypeError, ValueError, AttributeError):
+        span = None
+    if weak and span is not None and span > 0 \
+            and len(text) > span * 14 + 8:
+        return True
     return False
 
 
@@ -262,6 +276,8 @@ class Perception:
         self.whisper_lock = threading.Lock()
         self.speech_lock = asyncio.Lock()
         self.speech_cancel = None
+        self.speech_generation = 0
+        self._transcribe_active = threading.Event()
         self.dialogue_capture = None
         self.speech_quiet_until = 0.
         self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
@@ -506,10 +522,22 @@ class Perception:
         # Keep explicitly configured languages; Japanese is the default only
         # for live Daily dialogue, not for imported or monitored media.
         language = config.get("language") or ("ja" if conversation else None)
-        return await asyncio.wait_for(asyncio.to_thread(
-            self._transcribe, str(path), path_or_array, language,
-            conversation=conversation, segmented=segmented,
-            speech_bounds=speech_bounds, hint=hint, hotwords=hotwords), timeout=90)
+        active = getattr(self, "_transcribe_active", None)
+        if conversation and active is not None and active.is_set():
+            # A previous recognition thread is still running (its
+            # caller already timed out).  Queueing behind it made the
+            # next utterance wait invisibly for up to another 90s.
+            raise RuntimeError(
+                "前の音声認識がまだ終わっていません。少し待ってから話してください。")
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(
+                self._transcribe, str(path), path_or_array, language,
+                conversation=conversation, segmented=segmented,
+                speech_bounds=speech_bounds, hint=hint, hotwords=hotwords),
+                timeout=90)
+        except TimeoutError:
+            raise TimeoutError(
+                "音声認識が90秒以内に終わりませんでした。") from None
 
     def _record_voice_last(self, text, event=None):
         """Publish what was heard plus any capture event for the GUI.
@@ -522,7 +550,9 @@ class Perception:
         events = list(self.last_voice_events)
         if event and event not in events:
             events.append(event)
-        payload = {"text": text,
+        from datetime import datetime, timezone
+        payload = {"at": datetime.now(timezone.utc).isoformat(),
+                   "text": text,
                    "event": event or self.last_voice_event,
                    "events": events,
                    "truncated": self.last_voice_truncated,
@@ -545,10 +575,21 @@ class Perception:
         async with self.locks["microphone"]:
             if not conversation:
                 self.stop_speech()
-            async with self.speech_lock:
+            try:
+                # Speech can legitimately run long, but waiting for it
+                # with no bound and no display left the microphone
+                # looking dead.  Name the wait instead.
+                await asyncio.wait_for(self.speech_lock.acquire(), timeout=15)
+            except TimeoutError:
+                raise RuntimeError(
+                    "発話が終わるのを待っています。発話停止を押すか、"
+                    "終わってから話してください。") from None
+            try:
                 delay = self.speech_quiet_until - asyncio.get_running_loop().time()
                 if conversation and delay > 0:
                     await asyncio.sleep(delay)
+            finally:
+                self.speech_lock.release()
             stop = cancel or threading.Event()
             if stop.is_set():
                 return ""
@@ -587,6 +628,16 @@ class Perception:
                         stop.set()
                         self.last_voice_event = "capture_timeout"
                         self.last_voice_events.append("capture_timeout")
+                        self._record_voice_last("", "capture_timeout")
+                        # Give the capture thread a bounded chance to
+                        # release the device before the microphone lock
+                        # is dropped; otherwise the next listen can
+                        # overlap a still-open stream.
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(worker), timeout=5)
+                        except Exception:
+                            pass
                         raise OSError(
                             "マイクから音声が届きませんでした。"
                             "デバイスの接続を確認してください。") from None
@@ -654,11 +705,17 @@ class Perception:
                 self.active["microphone"] = "待機" if self.allowed("microphone") else "停止"
 
     def stop_speech(self):
+        # Queued say() calls entered before the stop must not start
+        # playing after it: "発話停止" used to stop only the chunk
+        # currently playing and the queue resumed on its own.
+        self.speech_generation = getattr(self, "speech_generation", 0) + 1
         if self.speech_cancel is not None:
             self.speech_cancel.set()
-
     async def say(self, text):
+        generation = getattr(self, "speech_generation", 0)
         async with self.speech_lock:
+            if generation != getattr(self, "speech_generation", 0):
+                return
             if self.dialogue_capture is not None:
                 self.dialogue_capture.set()
             stop = self.speech_cancel = threading.Event()
@@ -702,6 +759,25 @@ class Perception:
     def _transcribe(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None, hint="", hotwords=""):
         from faster_whisper import WhisperModel
 
+        event = getattr(self, "_transcribe_active", None)
+        if event is None:
+            event = threading.Event()
+            try:
+                self._transcribe_active = event
+            except Exception:
+                pass
+        event.set()
+        try:
+            return Perception._transcribe_locked(
+                self, path, audio, language, conversation=conversation,
+                segmented=segmented, speech_bounds=speech_bounds,
+                hint=hint, hotwords=hotwords)
+        finally:
+            event.clear()
+
+    def _transcribe_locked(self, path, audio, language, *, conversation=False, segmented=False, speech_bounds=None, hint="", hotwords=""):
+        from faster_whisper import WhisperModel
+
         with self.whisper_lock:
             if self.whisper_path != path:
                 self.whisper = WhisperModel(path, device="cpu", compute_type="int8", local_files_only=True, cpu_threads=3)
@@ -728,6 +804,7 @@ class Perception:
                 **({"initial_prompt": hint} if hint else {}),
                 **options)
             pieces, heard = [], []
+            previous_text = None
             for segment in segments:
                 if conversation and _segment_is_hallucination(
                         segment, speech_bounds):
@@ -735,6 +812,13 @@ class Perception:
                 if speech_bounds is not None and (
                         segment.start > speech_bounds[1] + .15 or segment.end < speech_bounds[0] - .15):
                     continue
+                cleaned = re.sub(r"[\s、。！？!?]", "",
+                                 str(segment.text or ""))
+                if conversation and cleaned and cleaned == previous_text:
+                    # Whisper repetition loops emit the same segment
+                    # again and again; one copy is what was said.
+                    continue
+                previous_text = cleaned
                 pieces.append(f"[{segment.start:.1f}–{segment.end:.1f} 秒] {segment.text.strip()}")
                 heard.append(segment)
                 if len(pieces) >= 250:
@@ -943,6 +1027,20 @@ def sapi_voice():
 
 
 def _sapi(text, stop=None, on_play=None):
+    # Long text is read in chunks; the old single call silently cut
+    # everything past 1800 characters.
+    if len(text) > 900:
+        try:
+            from .aivis import split_speech_text
+            chunks = split_speech_text(text, limit=900)
+        except Exception:
+            chunks = [text[i:i + 900] for i in range(0, len(text), 900)]
+        for chunk in chunks:
+            if stop is not None and stop.is_set():
+                return
+            if chunk.strip():
+                _sapi(chunk, stop, on_play)
+        return
     if os.name != "nt":
         raise OSError("音声合成には Windows SAPI が必要です")
     import pythoncom
@@ -951,7 +1049,7 @@ def _sapi(text, stop=None, on_play=None):
     try:
         voice, _ = sapi_voice()
         if stop is None:
-            voice.Speak(text[:1800], 16)  # SVSFIsNotXML
+            voice.Speak(text, 16)  # SVSFIsNotXML
         elif not stop.is_set():
             # SAPI's default audio class can fail even when the installed
             # Japanese voice can synthesize. Separate synthesis from the
@@ -964,7 +1062,7 @@ def _sapi(text, stop=None, on_play=None):
                 output.Open(str(path), 3, False)
                 try:
                     voice.AudioOutputStream = output
-                    voice.Speak(text[:1800], 17)  # SVSFIsNotXML | SVSFlagsAsync
+                    voice.Speak(text, 17)  # SVSFIsNotXML | SVSFlagsAsync
                     while not voice.WaitUntilDone(50):
                         if stop.is_set():
                             voice.Speak("", 19)  # async purge

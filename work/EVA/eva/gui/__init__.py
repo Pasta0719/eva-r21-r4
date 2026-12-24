@@ -314,7 +314,12 @@ class Bridge(QObject):
                 except Exception:
                     pass
             try:
-                await self.app.close()
+                # app.close() bounds its own steps, but its final
+                # synchronous save (checkpoint/backup) has no bound;
+                # a wedged save must not keep the window and the
+                # single-instance lock alive forever.  The owner can
+                # still force-close sooner by closing again.
+                await asyncio.wait_for(self.app.close(), timeout=45.)
             except Exception as exc:
                 log.warning("EVA close failed: %s", exc)
             finally:
@@ -336,9 +341,16 @@ class Bridge(QObject):
                     self.close_phase = phase
                 try:
                     running = runtime_state(app).get("running") or []
+                    sensors = getattr(getattr(app, "perception", None),
+                                      "active", {}) or {}
+                    voice = (sensors.get("microphone")
+                             if sensors.get("microphone") in
+                             ("対話を録音中", "認識中")
+                             else sensors.get("speech"))
                     self.loop_activity = activity_label(
                         getattr(app, "sync_activity", None),
-                        getattr(app, "chat_pending", None), bool(running))
+                        getattr(app, "chat_pending", None), bool(running),
+                        voice=voice)
                 except Exception:
                     # A failed label must not stop the tick itself:
                     # a stale tick is read as "EVA is stuck".
@@ -381,6 +393,11 @@ class Bridge(QObject):
 
         def schedule():
             if self.stop_signal.is_set():
+                # call() already told the GUI the work was accepted;
+                # dropping it silently left chat turns, the snapshot
+                # refresh and the microphone capture waiting forever
+                # on a result that would never arrive.
+                self.failure.emit(name, "EVAの終了処理中のため実行できませんでした")
                 return
             task = self.loop.create_task(process())
             self.calls.add(task)
@@ -388,7 +405,11 @@ class Bridge(QObject):
                 self.chat_calls[name] = task
             task.add_done_callback(finished)
 
-        self.loop.call_soon_threadsafe(schedule)
+        try:
+            self.loop.call_soon_threadsafe(schedule)
+        except RuntimeError:
+            # The loop is already closed (bridge thread died).
+            return False
         return True
 
     def cancel_chat(self, turns):
@@ -568,6 +589,11 @@ class Window(QMainWindow):
         self._memory_dialogs = {}
         self.really_closing = False
         self.startup_failed = False
+        self.bridge_dead = False
+        self._bridge_ready = False
+        self._startup_started_at = time.monotonic()
+        self._problems_signature = None
+        self._speech_retry_after = 0.
         self.snapshot_failures = 0
         self.snapshot_backoff_until = 0.
         self.snapshot_started_at = None
@@ -780,8 +806,15 @@ class Window(QMainWindow):
 
     def _send(self, name, fn, *args, **kwargs):
         if not self.bridge.call(name, fn, *args, **kwargs):
-            reason = ("EVAの起動に失敗しているため送信できません。終了して再起動してください"
-                      if self.startup_failed else "認知中枢を起動しています")
+            if self.startup_failed or getattr(self, "bridge_dead", False):
+                reason = "EVAが停止しているため送信できません。終了して再起動してください"
+            elif self.really_closing:
+                reason = "EVAの終了処理中のため送信できません"
+            else:
+                waited = int(time.monotonic()
+                             - getattr(self, "_startup_started_at",
+                                       time.monotonic()))
+                reason = f"認知中枢を起動しています（{waited}秒経過）"
             self.statusBar().showMessage(reason, 3500)
             return False
         if name != "snapshot":
@@ -1124,6 +1157,7 @@ class Window(QMainWindow):
         layout.addStretch(1)
 
     def _ready(self, data):
+        self._bridge_ready = True
         if self._apply_snapshot(data, initial=True):
             self.statusBar().showMessage("EVAを起動しました", 4000)
 
@@ -1259,6 +1293,20 @@ class Window(QMainWindow):
         if self.really_closing or self.startup_failed:
             return
         now = time.monotonic()
+        if not getattr(self, "_bridge_ready", True) and not self.synced:
+            # Startup used to be a bare "起動中" with no elapsed time,
+            # and the refresh timer queued snapshots against an app
+            # that had not finished starting.  Name the wait instead.
+            waited = int(now - getattr(self, "_startup_started_at", now))
+            if waited >= 5:
+                message = f"EVAを起動しています（{waited}秒経過）"
+                if waited >= 90:
+                    message += "。長引いています。再起動を検討してください"
+                self.indicator.setText("● 起動中")
+                self.statusBar().showMessage(message, 4000)
+                if self.desktop_mascot is not None:
+                    self.desktop_mascot.show_error(message)
+            return
         if self.refreshing:
             # A slow snapshot must not pile up queued snapshots behind
             # it, and the wait must say what is happening.  The bridge
@@ -1299,8 +1347,10 @@ class Window(QMainWindow):
             self.snapshot_started_at = now
 
     def _result(self, name, value):
-        if name == "desktop_listen":
-            self.desktop_mascot.listened(value)
+        if name == "desktop_listen" or name.startswith("desktop_listen:"):
+            if self.desktop_mascot is not None:
+                self.desktop_mascot.listened(
+                    value, token=name.split(":", 1)[1] if ":" in name else None)
             self._next_speech()
             return
         if name.startswith("archive_inspection:"):
@@ -1377,8 +1427,11 @@ class Window(QMainWindow):
         self._refresh()
 
     def _failure(self, name, error):
-        if name == "desktop_listen":
-            self.desktop_mascot.listened(None, error)
+        if name == "desktop_listen" or name.startswith("desktop_listen:"):
+            if self.desktop_mascot is not None:
+                self.desktop_mascot.listened(
+                    None, error,
+                    token=name.split(":", 1)[1] if ":" in name else None)
             self._next_speech()
             return
         if name.startswith("archive_inspection:"):
@@ -1459,12 +1512,19 @@ class Window(QMainWindow):
         self.current.setText(f"{overview}  ／  {cognition}")
         if getattr(self, "daily", None) is not None:
             sensors = data.get("sensors", {})
+            # Synthesis can take tens of seconds; showing "休止" or
+            # "思考中" through it made a working voice look dead, and
+            # recognition after capture was invisible too.
             phase = ("listening" if sensors.get("microphone") == "対話を録音中" else
+                     "recognising" if sensors.get("microphone") == "認識中" else
                      "speaking" if sensors.get("speech") == "speaking" else
+                     "preparing" if sensors.get("speech") == "preparing" else
                      "thinking" if thought or self.chat_inflight or data.get("daily_status", {}).get("activity") == "cognition_session"
                      else "rest")
             self.mascot.set_phase(phase)
-            phase_label = {"rest": "休止", "listening": "聴取中", "thinking": "思考中", "speaking": "発話中"}[phase]
+            phase_label = {"rest": "休止", "listening": "聴取中",
+                           "recognising": "認識中", "thinking": "思考中",
+                           "preparing": "発話準備中", "speaking": "発話中"}[phase]
             self.mascot_status.setText(phase_label)
             desk = getattr(self, "desktop_mascot", None)
             if desk is not None:
@@ -1507,10 +1567,22 @@ class Window(QMainWindow):
                 problems.append(str(recovery["message"]))
             if problems:
                 self.chat_models.setToolTip("\n".join(problems))
-                self.statusBar().showMessage(" / ".join(problems)[:300], 10000)
+                # Announce once per change: re-showing the same
+                # problems on every 1.7s snapshot buried every other
+                # status message (processing, errors, completions).
+                signature = tuple(problems)
+                if signature != getattr(self, "_problems_signature", None):
+                    self._problems_signature = signature
+                    self.statusBar().showMessage(
+                        " / ".join(problems)[:300], 10000)
+            else:
+                self._problems_signature = None
             voice_last = as_mapping(daily.get("voice_last"))
             if voice_last:
-                signature = (voice_last.get("text"), voice_last.get("event"),
+                signature = (voice_last.get("at"), voice_last.get("text"),
+                             voice_last.get("event"),
+                             tuple(voice_last.get("events") or ()),
+                             voice_last.get("truncated"),
                              voice_last.get("message"))
                 if signature != self._voice_last_signature:
                     self._voice_last_signature = signature
@@ -1887,6 +1959,8 @@ class Window(QMainWindow):
         revision = self._memory_revision
         if not revision or self._speech_playing or self.chat_inflight or self.really_closing:
             return
+        if time.monotonic() < getattr(self, "_speech_retry_after", 0.):
+            return
         if self._speech_queue:
             desk = getattr(self, "desktop_mascot", None)
             if desk is not None and desk.capture is not None:
@@ -1895,10 +1969,18 @@ class Window(QMainWindow):
             episode, text_hash = self._speech_queue.pop(0)
             self._speech_playing = self.bridge.call("daily_speak",
                 lambda app: _speak_gui_memory(app, episode, text_hash, revision))
+            if not self._speech_playing:
+                # A refused call used to drop the readback silently.
+                self._speech_queue.insert(0, (episode, text_hash))
+                self._speech_retry_after = time.monotonic() + 5.
+                self.statusBar().showMessage(
+                    "読み上げを開始できませんでした。少し待って再試行します。", 4500)
         elif (self.data.get("settings", {}).get("voice_auto") and not self._speech_reading
                 and (self._speech_cursor or 0) < self.data.get("speech_sequence", 0)):
             self._speech_reading = self.bridge.call("speech_events", _speech_events, self._speech_cursor or 0,
                                                    revision, self._speech_generation)
+            if not self._speech_reading:
+                self._speech_retry_after = time.monotonic() + 5.
 
     def _import_file(self):
         patterns = " ".join("*" + ext for ext in sorted(TEXT_EXT))
@@ -2260,14 +2342,39 @@ class Window(QMainWindow):
         if self.really_closing or self.startup_failed:
             self.tray.hide()
             QApplication.instance().quit()
+            return
+        # The bridge thread died on its own: the window used to keep
+        # showing the last snapshot as if EVA were still running.
+        self.bridge_dead = True
+        self.refresh_timer.stop()
+        self.indicator.setText("● EVAが停止しました")
+        self.identity.setText("停止しました")
+        for widget in (getattr(self, "entry", None),
+                       getattr(self, "chat_button", None),
+                       getattr(self, "voice_button", None)):
+            if widget is not None:
+                widget.setEnabled(False)
+        message = "EVA内部の処理が停止しました。終了して再起動してください。"
+        self.statusBar().showMessage(message, 15000)
+        if self.desktop_mascot is not None:
+            self.desktop_mascot.show_error(message)
 
     def _close_wait_message(self):
-        waited = int(time.monotonic()
-                     - getattr(self, "_close_started_at", time.monotonic()))
+        now = time.monotonic()
+        waited = int(now - getattr(self, "_close_started_at", now))
         phase = getattr(self.bridge, "close_phase", "終了処理")
-        self.statusBar().showMessage(
-            f"EVAを終了しています: {phase}（{waited}秒経過。"
-            "もう一度閉じると待たずに終了）")
+        tick = getattr(self.bridge, "loop_tick_at", None)
+        if tick is not None and now - tick > 5:
+            # The phase name itself is stale when the loop no longer
+            # turns; say so instead of presenting it as current.
+            phase += f"（内部の応答が{int(now - tick)}秒ありません）"
+        message = (f"EVAを終了しています: {phase}（{waited}秒経過。"
+                   "もう一度閉じると待たずに終了）")
+        if waited >= 30:
+            message += "。保存が長引いています"
+        self.statusBar().showMessage(message)
+        if self.desktop_mascot is not None:
+            self.desktop_mascot.show_error(message)
 
     def closeEvent(self, event: QCloseEvent):
         if not self.really_closing and self.desktop_mascot is not None:

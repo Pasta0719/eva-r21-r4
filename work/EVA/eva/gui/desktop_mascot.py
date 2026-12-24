@@ -28,6 +28,10 @@ class DesktopMascot(QWidget):
         self.mic = False
         self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
         self.capture = None
+        self.capture_token = None
+        self.capture_started_at = 0.
+        self.listen_backoff_until = 0.
+        self._idle_notes = 0
         self.phase = "rest"
         self.reply = None
         self.caption = ""
@@ -63,11 +67,17 @@ class DesktopMascot(QWidget):
         painter.drawImage(0, 0, QImage(pixels.data, 840, 840, pixels.strides[0], QImage.Format.Format_ARGB32))
         painter.restore()
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#52d9a4" if self.mic else "#777777"))
+        # MIC ON must mean audio is actually being captured.  While a
+        # reply is being made or speech is playing the microphone is
+        # only armed, and the old label claimed otherwise.
+        capturing = self.capture is not None
+        painter.setBrush(QColor("#52d9a4" if capturing else
+                                "#d9b452" if self.mic else "#777777"))
         painter.drawEllipse(width - 22, 12, 10, 10)
         painter.setPen(QColor("#eeeeee"))
         painter.setFont(QFont("Yu Gothic UI", 9))
-        label = ("MIC ON" if self.mic else "MIC OFF") + " / EVA"
+        label = ("MIC ON" if capturing else
+                 "MIC 待機" if self.mic else "MIC OFF") + " / EVA"
         if self.voice_diagnostics:
             label += " / 録音診断"
         painter.drawText(8, 22, label)
@@ -99,6 +109,12 @@ class DesktopMascot(QWidget):
         self.update()
 
     def set_caption(self, text):
+        text = str(text)
+        # The caption box holds roughly four wrapped lines; a longer
+        # reply was silently clipped mid-sentence with no sign that
+        # more existed (the full text is in the management window).
+        if len(text) > 150:
+            text = text[:149] + "…"
         self.caption = text
         self.caption_until = monotonic() + 8
         self.update()
@@ -110,12 +126,12 @@ class DesktopMascot(QWidget):
                 self.set_caption(text)
 
     def show_error(self, message):
-        self.set_caption(str(message)[:180])
+        self.set_caption(str(message))
 
     def show_voice_result(self, note):
         # Heard text / discard reason (voice-last) stays visible instead
         # of vanishing into the next turn.
-        self.set_caption(str(note)[:180])
+        self.set_caption(str(note))
 
     def set_ready(self, enabled):
         self.ready = enabled
@@ -201,10 +217,14 @@ class DesktopMascot(QWidget):
         menu.addAction("対話を中断", self.owner._cancel_chat).setEnabled(
             bool(getattr(self.owner, "chat_inflight", None)))
         menu.addAction("発話停止", self.owner._stop_speech)
+        menu.addAction("マイク停止" if self.mic else "マイク開始",
+                       self.toggle_mic).setEnabled(self.ready)
         if getattr(self.owner, "_last_reply_has_sources", False):
             menu.addAction("出典", self.owner._show_dialogue_sources)
-        menu.addAction("拡大", lambda: self.resize(min(900, self.width()+40), min(1010, self.height()+40)))
-        menu.addAction("縮小", lambda: self.resize(max(200, self.width()-40), max(310, self.height()-40)))
+        menu.addAction("拡大", lambda: (self.resize(min(900, self.width()+40), min(1010, self.height()+40)),
+                                        self._clamp_to_screen()))
+        menu.addAction("縮小", lambda: (self.resize(max(200, self.width()-40), max(310, self.height()-40)),
+                                        self._clamp_to_screen()))
         menu.addAction("画面中央へ移動", self.relocate)
         menu.addAction("管理画面", self.owner._show_management)
         menu.addAction("終了", self.owner._quit)
@@ -212,6 +232,8 @@ class DesktopMascot(QWidget):
 
     def stop_listening(self):
         self.mic = False
+        self.listen_backoff_until = 0.
+        self._idle_notes = 0
         if self.capture:
             self.capture.set()
         self.update()
@@ -228,28 +250,58 @@ class DesktopMascot(QWidget):
 
     def maybe_listen(self):
         owner = self.owner
+        if self.capture is not None and \
+                monotonic() - self.capture_started_at > 150:
+            # Capture is bounded (45s) and recognition is bounded
+            # (90s); past that the turn is wedged.  Without this the
+            # mascot showed MIC ON forever and never listened again.
+            self.capture.set()
+            self.capture = None
+            self.capture_token = None
+            self.listen_backoff_until = monotonic() + 5.
+            self.show_error("音声の聞き取りが終わらなかったため中断しました。"
+                            "少し待って再開します。")
         if (not self.mic or not self.ready or not self.isVisible() or self.capture is not None or
+                monotonic() < self.listen_backoff_until or
                 owner.really_closing or owner.chat_inflight or owner._desktop_voice_turn or
                 owner._speech_playing or owner._speech_queue):
             return
         cancel = Event()
-        if owner.bridge.call("desktop_listen", lambda app: app.perception.voice_input(cancel=cancel, conversation=True)):
+        token = str(id(cancel))
+        if owner.bridge.call("desktop_listen:" + token, lambda app: app.perception.voice_input(cancel=cancel, conversation=True)):
             self.capture = cancel
+            self.capture_token = token
+            self.capture_started_at = monotonic()
 
-    def listened(self, text, error=None):
+    def listened(self, text, error=None, token=None):
+        if token is not None and token != self.capture_token:
+            # A late result from a capture the watchdog already gave
+            # up on must not clear the capture that replaced it.
+            return
         cancel, self.capture = self.capture, None
+        self.capture_token = None
         if cancel is None or cancel.is_set() or not self.mic:
             return
         if error:
-            self.stop_listening()
-            self.show_error(error)
+            # One transient device/recognition error used to switch
+            # the microphone off for good.  Stay armed, back off so a
+            # persistent error does not spin, and say when it retries.
+            self.listen_backoff_until = monotonic() + 5.
+            self._idle_notes = 0
+            self.show_error(f"{error}（マイクは入れたまま、少し待って再開します）")
+            self.update()
         elif text:
+            self._idle_notes = 0
             self.show_voice_result(f"聞き取り: {text}")
             if not self.owner._submit_chat(text, desktop_readback=True, from_microphone=True):
                 self.pending_text = text
                 self.show_error(f"聞き取り「{text}」を送信できませんでした。チャットに保持しています。")
         else:
-            self.show_voice_result("声が聞こえませんでした")
+            # Idle timeouts repeat every capture window; announcing
+            # every one buried the reply caption while nobody spoke.
+            self._idle_notes += 1
+            if self._idle_notes == 1:
+                self.show_voice_result("声が聞こえませんでした")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
