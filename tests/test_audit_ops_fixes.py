@@ -395,7 +395,7 @@ def test_gui_startup_snapshot_and_hidden_guards():
     gui = read("work/EVA/eva/gui/__init__.py")
     assert "startup_failed" in gui
     assert "snapshot_backoff_until" in gui
-    assert "画面更新が止まっています" in gui
+    assert "EVA内部の処理が止まっています" in gui
     assert "_last_hidden_refresh" in gui
     assert "モデル未接続（再接続試行中）" in gui
     assert "settings_dirty" in gui

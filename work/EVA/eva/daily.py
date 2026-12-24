@@ -567,11 +567,18 @@ class Daily:
                     app.store.put("operational", "daily-evaluation-ingress",
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             from .cognition.independent_material import request_page
+            requests = None
             try:
                 requests, self.request_cursor = request_page(app.store, REQUEST, getattr(self,"request_cursor",""))
+                self.loop_errors.pop("request_page", None)
             except Exception as exc:
-                requests = []
+                # Keep the previous evaluation-requests.json: publishing
+                # an empty set would look like the requests vanished.
+                cycle_ok = False
                 self.loop_errors["request_page"] = f"{type(exc).__name__}: {exc}"[:300]
+            requests_ok = requests is not None
+            if requests is None:
+                requests = []
             if self.protected_training is not None:
                 try:
                     await self.protected_training.poll(app, self.directory / "evaluation-nominations")
@@ -635,21 +642,26 @@ class Daily:
                             "operational", "daily-evaluation-ingress",
                             {"at": now(), "status": "available",
                              "reason": None})
-                try:
-                    publish(self.directory / "evaluation-exposure.json",
-                            exposure or {"status": "incomplete",
-                                         "reason": exposure_reason})
-                except Exception as exc:
-                    self.loop_errors["exposure_publish"] = f"{type(exc).__name__}: {exc}"[:300]
+                if requests_ok:
+                    try:
+                        publish(self.directory / "evaluation-exposure.json",
+                                exposure or {"status": "incomplete",
+                                             "reason": exposure_reason})
+                        self.loop_errors.pop("exposure_publish", None)
+                    except Exception as exc:
+                        self.loop_errors["exposure_publish"] = f"{type(exc).__name__}: {exc}"[:300]
             # Always publish, including the empty set: a stale file with
             # old requests would keep the supply resident working on
-            # requests EVA no longer holds.
-            try:
-                publish(self.directory / "evaluation-requests.json", {"format": "eva-evaluation-requests/1",
-                    "requests": requests})
-                self.loop_errors.pop("requests_publish", None)
-            except Exception as exc:
-                self.loop_errors["requests_publish"] = f"{type(exc).__name__}: {exc}"[:300]
+            # requests EVA no longer holds.  The one exception is a
+            # request_page failure above, where the empty set is not
+            # evidence that the requests are gone.
+            if requests_ok:
+                try:
+                    publish(self.directory / "evaluation-requests.json", {"format": "eva-evaluation-requests/1",
+                        "requests": requests})
+                    self.loop_errors.pop("requests_publish", None)
+                except Exception as exc:
+                    self.loop_errors["requests_publish"] = f"{type(exc).__name__}: {exc}"[:300]
             await asyncio.sleep(10)
 
     async def close(self, app):

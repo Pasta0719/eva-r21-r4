@@ -829,8 +829,9 @@ def _pc_finish(app,row,capability,receipt):
     # (Reason calls still bound the loop.)
     if receipt.status in {"presented","done"}:
         row=save(store,row,action_calls=row["action_calls"]+1)
-        if capability in {"present_search","open_url","reveal_path",
-                          "open_file_readonly","launch_app"}:
+        if capability in {"pc.present_search","pc.open_url",
+                          "pc.reveal_path","pc.open_file_readonly",
+                          "pc.launch_app"}:
             shown=receipt.url or receipt.detail or capability
             _pc_notice(app,f"これだよ: {shown}（{capability}）")
     return row

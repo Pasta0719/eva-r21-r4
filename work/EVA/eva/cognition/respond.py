@@ -276,7 +276,15 @@ async def synthesize(app, bundle, turn_id, trace):
     if not bundle.public_research_status:
         if getattr(app, "daily", None) is not None:
             from .dialogue_web import respond
-            found = await respond(app, bundle, turn_id, trace)
+            try:
+                found = await respond(app, bundle, turn_id, trace)
+            except Exception as error:
+                # A public-lookup failure (model, search, parsing)
+                # leaves the ordinary dialogue route in place; it
+                # must not take the whole turn down with it.
+                trace.stage("reasoning", "dialogue_web_failed",
+                            error_type=type(error).__name__)
+                found = None
             if found is not None:
                 return found
         return await _synthesize_content(app,bundle,turn_id,trace)

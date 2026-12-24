@@ -31,7 +31,7 @@ def test_wait_message_busy_loop_is_not_stuck_and_never_advises_restart():
 def test_wait_message_stale_heartbeat_names_activity_and_elapsed():
     message, stuck = snapshot_wait_message(42, 40, "評価資料の露出確認")
     assert stuck is True
-    assert "40秒止まっています" in message
+    assert "42秒止まっています" in message
     assert "評価資料の露出確認" in message
     # Short stalls recover on their own; restart advice waits.
     assert "再起動" not in message
@@ -172,3 +172,12 @@ def test_projection_reads_policy_once_per_snapshot(tmp_path, monkeypatch):
     rows = projection.visible("episodes", 30)
     assert len(rows) == 30
     assert len(calls) == 1
+
+
+def test_wait_message_elapsed_does_not_rewind_at_heartbeat_boundary():
+    # Audit 2026-12-24: a 100s refresh wait with a 2.1s-old heartbeat
+    # displayed "2秒止まっています" and dropped the restart advice.
+    message, stuck = snapshot_wait_message(100, 2.1, "処理")
+    assert stuck is True
+    assert "100秒" in message
+    assert "再起動を検討" in message

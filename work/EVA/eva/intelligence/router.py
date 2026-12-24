@@ -60,7 +60,10 @@ class Router:
         # Modes B/C prefer Glimmer but must not stall when it is
         # swapped out of VRAM; their Qwen fallback applies even to
         # preference requests.  Other preferences stay pinned.
-        fallback=settings.get("fallback") or None
+        fallbacks=settings.get("fallbacks") or {}
+        fallback=(fallbacks.get(request.task_type)
+                  if isinstance(fallbacks, dict) else None) \
+            or settings.get("fallback") or None
         if request.model_preference and settings.get("multi") not in ("B", "C"):
             fallback=None
         # An invalid toggle must not silently enable Auto.
