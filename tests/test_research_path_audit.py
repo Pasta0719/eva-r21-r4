@@ -154,8 +154,9 @@ def test_atom_feed_and_dc_date_parse():
 
 def test_keyword_feed_query_is_topic_only():
     urls = news_feed.feed_urls("野球 ニュース 見出し 2026年12月24日")
-    assert "q=%E9%87%8E%E7%90%83" in urls[0]
-    assert "%E8%A6%8B%E5%87%BA%E3%81%97" not in urls[0]
+    keyword = [url for url in urls if "news.google.com" in url]
+    assert "q=%E9%87%8E%E7%90%83" in keyword[0]
+    assert "%E8%A6%8B%E5%87%BA%E3%81%97" not in keyword[0]
 
 
 def test_headlines_merge_publishers_within_grace():
@@ -216,7 +217,7 @@ def test_fx_malformed_and_stale_payloads_fall_back():
             if "frankfurter" in url:
                 return '["not", "an", "object"]'
             stamp = int(datetime.now(timezone.utc).timestamp())
-            return ('{"base_code": "USD", "rates": {"JPY": 161.5}, '
+            return ('{"result": "success", "base_code": "USD", "rates": {"JPY": 161.5}, '
                     f'"time_last_update_unix": {stamp}}}')
 
     async def run():

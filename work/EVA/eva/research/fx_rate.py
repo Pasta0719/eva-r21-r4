@@ -176,8 +176,14 @@ async def _frankfurter(reader, base, quote):
     rate = _rates(data).get(quote)
     _check_base(data, "base", base)
     day = _check_day(date.fromisoformat(str(data.get("date"))))
-    if not _valid_rate(rate):
+    # The measured live payload is {"amount": 1.0, "base": "USD",
+    # "date": ..., "rates": {...}}: the rate is per `amount` units
+    # of base, so a payload denominated per 100 units must be
+    # divided down, not read as the per-unit rate.
+    amount = data.get("amount", 1.0) if isinstance(data, dict) else None
+    if not _valid_rate(rate) or not _valid_rate(amount):
         raise ValueError("fx_rate_missing")
+    rate = rate / amount
     return {
         "base": base, "quote": quote, "rate": float(rate), "date": day,
         "source_name": "Frankfurter（ECBの基準レート）",
@@ -189,6 +195,10 @@ async def _frankfurter(reader, base, quote):
 async def _er_api(reader, base, quote):
     body = await reader.api(ER_API + base)
     data = json.loads(body)
+    # The measured live payload carries "result": "success"; an
+    # error payload must not be read for rates it may still carry.
+    if not isinstance(data, dict) or data.get("result") != "success":
+        raise ValueError("fx_rate_missing")
     rate = _rates(data).get(quote)
     _check_base(data, "base_code", base)
     stamp = data.get("time_last_update_unix")

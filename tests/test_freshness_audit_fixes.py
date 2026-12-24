@@ -171,7 +171,9 @@ def test_topical_headlines_keep_older_but_drop_future_items():
     future_only = _feed([
         ("未来の野球の記事", "https://example.com/future",
          now + timedelta(days=1))])
-    feeds = {urls[0]: future_only, urls[1]: older}
+    keyword = [url for url in urls if "news.google.com" in url]
+    feeds = {url: future_only for url in urls}
+    feeds[keyword[1]] = older
     _pages, items, failures = _headlines(
         "野球 ニュース 見出し", feeds, now)
     assert [item["title"] for item in items] == ["先週の野球の記事"]

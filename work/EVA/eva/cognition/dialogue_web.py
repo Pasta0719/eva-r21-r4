@@ -2022,8 +2022,15 @@ def _filter_relevant(pages, headline_items, terms, candidate_failures):
     if not pages:
         return pages, headline_items
     if headline_items and len(headline_items) == len(pages):
+        # A category feed's items are topical by the publisher's
+        # own classification: a sports headline about 巨人 need not
+        # contain the word 野球, and requiring it dropped exactly
+        # the headlines the category route exists to return.
+        category = news_feed.category_for_terms(terms)
         pairs = [(page, item) for page, item in zip(pages, headline_items)
-                 if _relevant_pages([page], terms)]
+                 if (category is not None
+                     and item.get("category") == category)
+                 or _relevant_pages([page], terms)]
         filtered = [page for page, _item in pairs]
         items = [item for _page, item in pairs]
     else:

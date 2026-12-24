@@ -257,6 +257,45 @@ def forecast_on(data, place, day: date, instant: datetime):
     temps = None
     if not isinstance(data, list):
         return None
+    # Temperature series are published per observation point, not
+    # per forecast district, and the point name rarely equals the
+    # municipality asked about: the measured Tokyo payload
+    # (2026-12-24) carries districts 東京地方/伊豆諸島北部/
+    # 伊豆諸島南部/小笠原諸島 and temperature points 東京/大島/
+    # 八丈島/父島 in the same order.  Matching by name alone
+    # dropped every temperature for 練馬区.  Pair district and
+    # point by their order in the payload, falling back to a
+    # name match when the orders cannot be paired.
+    district_order = []
+    temp_order = []
+    for bulletin in data:
+        if not isinstance(bulletin, dict):
+            continue
+        for series in bulletin.get("timeSeries") or []:
+            if not isinstance(series, dict):
+                continue
+            for area in series.get("areas") or []:
+                if not isinstance(area, dict) \
+                        or not isinstance(area.get("area"), dict):
+                    continue
+                if "weathers" in area and not district_order:
+                    district_order = [
+                        row["area"].get("code")
+                        for row in series["areas"]
+                        if isinstance(row, dict)
+                        and isinstance(row.get("area"), dict)]
+                if ("temps" in area or "tempsMin" in area) \
+                        and not temp_order:
+                    temp_order = [
+                        row["area"].get("name")
+                        for row in series["areas"]
+                        if isinstance(row, dict)
+                        and isinstance(row.get("area"), dict)]
+    temp_point = None
+    if place.district in district_order:
+        index = district_order.index(place.district)
+        if index < len(temp_order):
+            temp_point = temp_order[index]
     for bulletin_index, bulletin in enumerate(data):
         # One malformed bulletin/series/area must not kill the
         # whole forecast: skip the broken part, keep the rest.
@@ -282,7 +321,8 @@ def forecast_on(data, place, day: date, instant: datetime):
                 # matches the place or its district alongside the district.
                 same_district = area["area"].get("code") == place.district
                 if not same_district and area["area"].get("name") not in {
-                        place.name, place.name.rstrip("市町村区")}:
+                        place.name, place.name.rstrip("市町村区"),
+                        temp_point}:
                     continue
                 for key in ("weathers", "pops", "winds",
                             "temps", "tempsMin", "tempsMax"):
