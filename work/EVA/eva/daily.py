@@ -67,6 +67,58 @@ def dialogue_sources(store, query):
                     claim_ids=[claim for _, _, ids in selected for claim in ids], limit=3)
 
 
+
+def evaluation_status_messages(evaluation):
+    """Plain-language problems for the evaluation supply state.
+
+    Says what is stopped and what still proceeds, instead of a bare
+    reason code.  Available/absent records produce no message, so a
+    recovered state disappears from the screen.
+    """
+    if not isinstance(evaluation, dict):
+        return []
+    messages = []
+    exposure = evaluation.get("exposure")
+    if isinstance(exposure, dict) and exposure.get("status") == "unavailable":
+        reason = str(exposure.get("reason") or "")
+        detail = reason.removeprefix("evaluation_exposure_incomplete:")
+        if detail == "wire_no_calls_in_epoch":
+            why = "新しい記録期間が始まったばかりで、次のモデル呼び出しで自動で回復します"
+        elif detail.startswith("wire_capture_gap"):
+            why = "モデル入力の記録漏れがあったため、次のモデル呼び出しから新しい記録期間で自動で回復します"
+        elif detail.startswith("evaluation_exposure_inventory_incomplete"):
+            why = "読めない文書記録が1件あり、見ていないことの確認が終わりません"
+        elif detail in {"wire_unavailable", "wire_identity_mismatch",
+                        "wire_db_unopenable", "wire_path_symlink",
+                        "wire_exists_for_fresh_profile"}:
+            why = "モデル入力の記録を開けていません"
+        else:
+            why = "見ていないことの確認が終わっていません"
+        pending = exposure.get("pending")
+        count = f"{pending}件の" if isinstance(pending, int) and pending else ""
+        messages.append(
+            f"新しい評価資料の作成が止まっています（{count}依頼待ち）。"
+            f"{why}。会話と既にある資料での学習は進みます（{detail}）")
+    ingress = evaluation.get("ingress")
+    if isinstance(ingress, dict) and ingress.get("status") in {
+            "unavailable", "rejected_or_unavailable"}:
+        reason = str(ingress.get("reason") or "")
+        if reason == "evaluation_exposure_incomplete":
+            # Legacy record from before exposure had its own key; the
+            # exposure message above (or its absence) is the current
+            # state, so never show this stale form.
+            pass
+        elif reason in {"documents_incomplete", "document_mismatch"}:
+            messages.append(
+                "届いた評価資料の取り込みが終わっていません。"
+                "自動で再試行します。会話と学習は進みます"
+                f"（{reason}）")
+        else:
+            messages.append(
+                "評価資料の受領で失敗があり、自動で再試行します。"
+                f"会話と学習は進みます（{reason}）")
+    return messages
+
 def profile(directory):
     marker = directory / "daily-profile.json"
     if read(marker) == {"format": "eva-daily/1"}:
@@ -233,7 +285,9 @@ class Daily:
                                     or store.get("operational", "recovery-notice")),
                 "voice_last": store.get("operational", "voice-last"),
                 "evaluation": {"inbox_enabled": self.inbox is not None,
-                    "ingress": store.get("operational", "daily-evaluation-ingress", {})},
+                    "ingress": store.get("operational", "daily-evaluation-ingress", {}),
+                    "exposure": store.get("operational",
+                                          "daily-evaluation-exposure", {})},
                 "self_rewrite_pending": sum(
                     1 for key, row in store.rows("operational", 200)
                     if key.startswith("self_rewrite_proposal:")
@@ -446,6 +500,7 @@ class Daily:
     async def material_inbox(self, app):
         from .cognition.independent_material import REQUEST, hold_expired, refresh, rejudge_held, visible_examples
         while not app.closed:
+            cycle_ok = True
             # Waiting past the limit becomes held, never an unbounded wait;
             # the request stays pending so late supply can still revive it.
             try:
@@ -454,6 +509,7 @@ class Daily:
                 rejudge_held(app.store)
                 hold_expired(app)
             except Exception as exc:
+                cycle_ok = False
                 app.store.put("operational", "daily-evaluation-ingress",
                               {"at": now(), "status": "unavailable",
                                "reason": type(exc).__name__})
@@ -462,6 +518,7 @@ class Daily:
                     await self.inbox.poll(app, self.directory / "evaluation-material")
                     refresh(app)
                 except Exception as exc:  # never let the inbox loop die silently
+                    cycle_ok = False
                     app.store.put("operational", "daily-evaluation-ingress",
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             from .cognition.independent_material import request_page
@@ -474,11 +531,16 @@ class Daily:
                 try:
                     await self.protected_training.poll(app, self.directory / "evaluation-nominations")
                 except Exception as exc:  # record and keep cycling
+                    cycle_ok = False
                     app.store.put("operational", "daily-evaluation-ingress",
                                   {"at": now(), "status": "unavailable", "reason": type(exc).__name__})
             if self.inbox is not None or self.protected_training is not None:
                 exposure = None
-                exposure_reason = "wire_unavailable"
+                pending = [row for row in requests
+                           if row.get("status")
+                           == "pending_independent_material"]
+                exposure_reason = ("wire_unavailable" if pending
+                                   else "no_pending_requests")
                 if self.wire is not None and requests:
                     try:
                         seen = visible_examples(app.store)
@@ -493,13 +555,40 @@ class Daily:
                         exposure_reason = code if re.fullmatch(
                             r"[a-z0-9_:=./-]{1,160}", code) \
                             else type(exc).__name__
-                if exposure is None and requests:
-                    # Record the specific reason under its own key so it
-                    # does not overwrite inbox ingestion failures.
+                # Record the current state every cycle, available or
+                # not.  Writing only failures left a stale
+                # "unavailable" record (including the legacy
+                # evaluation_exposure_incomplete ingress record from
+                # before exposure got its own key) on screen forever
+                # after supply had already recovered.
+                if exposure is not None:
+                    app.store.put("operational", "daily-evaluation-exposure",
+                                  {"at": now(), "status": "available",
+                                   "reason": None,
+                                   "pending": len(pending)})
+                elif pending:
                     app.store.put("operational", "daily-evaluation-exposure",
                                   {"at": now(), "status": "unavailable",
                                    "reason": "evaluation_exposure_incomplete:"
-                                             + str(exposure_reason)})
+                                             + str(exposure_reason),
+                                   "pending": len(pending)})
+                else:
+                    app.store.put("operational", "daily-evaluation-exposure",
+                                  {"at": now(), "status": "available",
+                                   "reason": None, "pending": 0})
+                if cycle_ok:
+                    ingress = app.store.get(
+                        "operational", "daily-evaluation-ingress", {})
+                    if isinstance(ingress, dict) \
+                            and ingress.get("status") == "unavailable":
+                        # A full clean cycle supersedes the previous
+                        # cycle's failure record; per-file rejections
+                        # (rejected_or_unavailable) are cleared by the
+                        # inbox itself once no file is failing.
+                        app.store.put(
+                            "operational", "daily-evaluation-ingress",
+                            {"at": now(), "status": "available",
+                             "reason": None})
                 try:
                     publish(self.directory / "evaluation-exposure.json",
                             exposure or {"status": "incomplete",

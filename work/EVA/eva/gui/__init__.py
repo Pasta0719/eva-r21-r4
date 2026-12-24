@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from ..app import EVA
 from ..conversation import ordered
+from ..daily import evaluation_status_messages
 from ..distributed import Peer, Replica, serve_job
 from ..intelligence.benchmark import benchmark
 from ..kernel import digest, uid
@@ -1432,9 +1433,8 @@ class Window(QMainWindow):
                     f"（{daily.get('backup_error') or daily.get('backup')}）")
             elif daily.get("backup") == "budget_wait":
                 problems.append("バックアップが容量待ちです")
-            ingress = as_mapping(as_mapping(daily.get("evaluation")).get("ingress"))
-            if ingress.get("status") == "unavailable":
-                problems.append(f"評価資料の受領が止まっています（{ingress.get('reason')}）")
+            problems.extend(evaluation_status_messages(
+                as_mapping(daily.get("evaluation"))))
             for loop, reason in as_mapping(daily.get("loop_errors")).items():
                 problems.append(f"{loop}でエラー: {reason}")
             if daily.get("self_rewrite_pending"):

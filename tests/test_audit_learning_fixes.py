@@ -623,15 +623,21 @@ def test_reviewed_envelope_between_120k_and_135k_still_readable(tmp_path):
 
 
 def test_visible_examples_names_blocking_document(monkeypatch):
-    # Fail-closed stays, but the reason code identifies the document
-    # and the defect instead of stopping registration anonymously.
+    # Fail-closed stays for content that cannot be scanned, and the
+    # reason code identifies the document and the defect.  Stale or
+    # missing characters metadata alone no longer blocks: the actual
+    # chunks are scanned instead of trusting the metadata.
     import pytest
 
     from eva.cognition import independent_material
     monkeypatch.setattr(independent_material, "evaluation_only",
                         lambda store, row: False)
-    monkeypatch.setattr(independent_material, "chunks",
-                        lambda store, row: [])
+    texts = {}
+
+    def fake_chunks(store, row):
+        return [{"text": text} for text in texts.get(row["id"], [])]
+
+    monkeypatch.setattr(independent_material, "chunks", fake_chunks)
 
     def store_with(document_id, body):
         db = sqlite3.connect(":memory:")
@@ -646,17 +652,25 @@ def test_visible_examples_names_blocking_document(monkeypatch):
         store.db = db
         return store
 
-    base = {"ext": ".json", "status": "complete"}
-    with pytest.raises(ValueError, match=(
-            "evaluation_exposure_inventory_incomplete"
-            ":document=doc-missing:characters_missing")):
-        independent_material.visible_examples(
-            store_with("doc-missing", dict(base)))
+    base = {"ext": ".json", "status": "complete", "chunk_count": 1}
+    texts["doc-missing"] = ["hello"]
+    assert independent_material.visible_examples(store_with(
+        "doc-missing", {**base, "id": "doc-missing"})) == set()
+    texts["doc-huge-meta"] = ["hello"]
+    assert independent_material.visible_examples(store_with(
+        "doc-huge-meta",
+        {**base, "id": "doc-huge-meta", "characters": 2_000_001})) == set()
+    texts["doc-huge"] = ["x" * 2_000_001]
     with pytest.raises(ValueError, match=(
             "evaluation_exposure_inventory_incomplete"
             ":document=doc-huge:characters_too_large")):
-        independent_material.visible_examples(
-            store_with("doc-huge", {**base, "characters": 2_000_001}))
-    with pytest.raises(ValueError, match="characters_invalid"):
-        independent_material.visible_examples(
-            store_with("doc-bad", {**base, "characters": "many"}))
+        independent_material.visible_examples(store_with(
+            "doc-huge", {**base, "id": "doc-huge", "characters": 5}))
+    with pytest.raises(ValueError, match="chunk_count_invalid"):
+        independent_material.visible_examples(store_with(
+            "doc-bad", {"ext": ".json", "status": "complete",
+                        "id": "doc-bad", "characters": "many"}))
+    texts["doc-gap"] = []
+    with pytest.raises(ValueError, match="chunks_incomplete"):
+        independent_material.visible_examples(store_with(
+            "doc-gap", {**base, "id": "doc-gap"}))
