@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from ..dsl import validate
 from ..kernel import canonical, digest, now
-from ..learning import Task, input_signature, reusable_recipes, select_method, synthesize
+from ..learning import Task, input_signature, record_method, reusable_recipes, select_method, synthesize
 from ..perception.example_manifest import parse_table, unique
 from ..research.public_lane import publish
 from .independent_material import HELD_REASON, PENDING_REASON, REQUEST, hold_expired
@@ -202,7 +202,13 @@ class TrainingInbox:
             stages = []
             candidate = None
             strategy = method_spec["stages"][0]
-            for strategy in method_spec["stages"]:
+            # select_method already drops an empty reuse stage when no
+            # compatible capability exists; keep the guard here too so
+            # an empty stage never spends or records attempts.
+            skipped_stages = [stage for stage in method_spec["stages"]
+                              if stage == "reuse" and not compatible]
+            for strategy in [stage for stage in method_spec["stages"]
+                             if stage not in skipped_stages] or ["compose"]:
                 candidates, attempts = await asyncio.to_thread(
                     synthesize, visible, search_skills, strategy, budget,
                     recipes,
@@ -240,6 +246,7 @@ class TrainingInbox:
                                                     "directives": (method_spec.get("directives")
                                                                    if method_id.startswith("method:") else None),
                                                     "stagnant": stagnant,
+                                                    "skipped_stages": skipped_stages,
                                                     "training": digest(visible.training), "available_in_order": list(search_skills),
                                                     "milliseconds": round((time.monotonic() - began) * 1000)},
                               "status": "training_no_fit", "at": now(), "_local_experience": True}
@@ -258,6 +265,24 @@ class TrainingInbox:
                             training_offer_sha256=sha256(raw).hexdigest())
                     s.put("operational", record_id, record)
                     if candidate is None:
+                        # training_no_fit is a real trial of the chosen
+                        # method: one trial, no success. Quality was
+                        # never measured (no candidate reached
+                        # evaluation), so it is marked unmeasured and
+                        # does not dilute the quality average. This
+                        # runs once, inside the same transaction that
+                        # creates the record; replays of an existing
+                        # training_no_fit record do not re-record.
+                        with s.local_experience():
+                            record_method(
+                                s, visible, method_id, False,
+                                record["attempts"],
+                                {"outcome_kind": "training_no_fit",
+                                 "evaluation_scope": "training_only_no_fit",
+                                 "holdout_score": None,
+                                 "quality_measured": False,
+                                 "used_skills": []},
+                                admit_recipe=False)
                         self._resume(s, row, record)
             except (ValueError, TypeError, KeyError, InvalidSignature):
                 return

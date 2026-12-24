@@ -244,7 +244,7 @@ class Admission(unittest.TestCase):
 
     def test_aging_prevents_starvation(self):
         pending = [self._candidate("failure", "new", score=3.5, days_old=0),
-                   self._candidate("failure", "old", score=3.0, days_old=30)]
+                   self._candidate("failure", "old", score=3.0, days_old=20)]
         chosen, _ = sa.choose_next(pending, {}, NOW)
         self.assertEqual(chosen["cluster_key"], "old")
 

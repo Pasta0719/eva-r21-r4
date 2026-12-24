@@ -829,8 +829,10 @@ def _pc_finish(app,row,capability,receipt):
     # (Reason calls still bound the loop.)
     if receipt.status in {"presented","done"}:
         row=save(store,row,action_calls=row["action_calls"]+1)
-        shown=receipt.url or receipt.detail or capability
-        _pc_notice(app,f"これだよ: {shown}（{capability}）")
+        if capability in {"present_search","open_url","reveal_path",
+                          "open_file_readonly","launch_app"}:
+            shown=receipt.url or receipt.detail or capability
+            _pc_notice(app,f"これだよ: {shown}（{capability}）")
     return row
 
 
@@ -2645,7 +2647,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                 core.add("calculation_mode")
             pkt={k:v for k,v in pkt.items() if k in core}
             context=pkt.get("self_rewrite_context") or {}
-            if not context.get("recent_proposals") and not context.get("source_read"):
+            if not context.get("recent_proposals") and not (context.get("source_read") or context.get("latest_source_read")):
                 # Catalogue-only context yields to evidence under deep
                 # pressure; actual results/read excerpts stay (A2/A4).
                 pkt.pop("self_rewrite_context",None)
@@ -3281,9 +3283,9 @@ async def _reason(app,row):
                 "args":{"type":"array","maxItems":20,"items":STR(1000)},
                 "text":STR(20000),"name":STR(1000),"content":STR(20000),
                 "offset":{"type":"integer","minimum":0},
-                "max_chars":{"type":"integer","minimum":1,
-                             "maximum":pc_operation.MAX_READ_CHARS},
-                "method":{"enum":["POST","PUT","PATCH","DELETE"]},
+                "max_chars":{"type":"integer","minimum":1},
+                "method":{"enum":["POST","PUT","PATCH","DELETE",
+                                  "post","put","patch","delete"]},
                 "body":STR(20000),"content_type":STR(100)}}
     latest_search=next((e for e in reversed(row["journal"]) if e["kind"] in {"retrieval","retrieval_assessment"}),None)
     comparing=bool(latest_search and latest_search["kind"]=="retrieval" and

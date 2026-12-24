@@ -91,7 +91,7 @@ def test_import_time_infinite_loop_times_out(tmp_path):
     runner = self_rewrite.regression_test_runner(timeout=2)
     evaluated = g.evaluate(record["id"], test_runner=runner,
                            independent_evaluator=passing_evaluator)
-    assert evaluated["status"] == "rejected"
+    assert evaluated["status"] == "evaluation_inconclusive"
     assert evaluated["test_result"]["reason"] == "timeout"
     assert_not_adopted(root, g, record)
 
@@ -161,7 +161,7 @@ def test_probe_infinite_loop_times_out(tmp_path):
         probes=PROBES[:1], timeout=2)
     evaluated = g.evaluate(record["id"], test_runner=runner,
                            independent_evaluator=passing_evaluator)
-    assert evaluated["status"] == "rejected"
+    assert evaluated["status"] == "evaluation_inconclusive"
     assert evaluated["test_result"]["reason"] == "timeout"
     assert_not_adopted(root, g, record)
 
@@ -183,14 +183,14 @@ def test_good_rewrite_passes_probes_and_adopts(tmp_path):
         encoding="utf-8") == WORKER
 
 
-def test_existing_test_command_timeout_is_rejection_not_crash(tmp_path):
+def test_existing_test_command_timeout_is_inconclusive_not_crash(tmp_path):
     root, g = gate(tmp_path)
     record = propose_worker(g, "    return a + b\n", "    return b + a\n")
     runner = self_rewrite.command_test_runner(
         ["{python}", "-c", "while True: pass"], timeout=2)
     evaluated = g.evaluate(record["id"], test_runner=runner,
                            independent_evaluator=passing_evaluator)
-    assert evaluated["status"] == "rejected"
+    assert evaluated["status"] == "evaluation_inconclusive"
     assert evaluated["test_result"]["reason"] == "timeout"
     assert_not_adopted(root, g, record)
 
@@ -418,7 +418,7 @@ def test_verdict_must_name_evaluator_and_match_proposal(tmp_path):
         record["id"],
         independent_evaluator=lambda r: {
             "adopt": True, "evidence_ref": "independent-eval:1"})
-    assert anonymous["status"] == "rejected"
+    assert anonymous["status"] == "evaluation_inconclusive"
 
     root2, g2 = gate(tmp_path / "second")
     record2 = propose_worker(g2, "    return a + b\n", "    return b + a\n")
@@ -428,7 +428,7 @@ def test_verdict_must_name_evaluator_and_match_proposal(tmp_path):
             "adopt": True, "evidence_ref": "independent-eval:other",
             "evaluator": "external-reviewer",
             "proposal_id": "0" * 32})
-    assert stale["status"] == "rejected"
+    assert stale["status"] == "evaluation_inconclusive"
     assert_not_adopted(root2, g2, record2)
 
 
@@ -474,12 +474,14 @@ def test_archive_proposal_accepts_declaration_rejects_extra(tmp_path):
         {**base, "declared_symbols": ["add"], "declared_effects": []},
         root=root)
     assert key and key.startswith(self_rewrite.PREFIX)
-    assert self_rewrite.archive_proposal(
-        Store(), {"id": "s1"}, {**base, "apply_now": True},
-        root=root) is None
-    assert self_rewrite.archive_proposal(
+    # Extra/invalid fields are refused with feedback, not silently dropped.
+    bad = self_rewrite.archive_proposal(
+        Store(), {"id": "s1"}, {**base, "apply_now": True}, root=root)
+    assert bad and "invalid" in bad
+    bad2 = self_rewrite.archive_proposal(
         Store(), {"id": "s1"}, {**base, "declared_effects": "network"},
-        root=root) is None
+        root=root)
+    assert bad2 and "invalid" in bad2
     # Archiving never applies anything.
     assert (root / "cognition" / "worker.py").read_text(
         encoding="utf-8") == WORKER

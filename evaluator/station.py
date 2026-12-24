@@ -16,7 +16,7 @@ from eva.evolution import Evolution
 from eva.memory import Store
 from daily_material_author import HEX,exact
 from daily_evaluation_supply import bounded_json,reviewed_material
-from daily_training_supply import supply,screened,propose
+from daily_training_supply import supply,screened,propose,formal_triple
 from daily_assessment_reservation import FORMAT,DOMAIN
 from daily_protected_assessment import AssessmentBinding,retention_commitment
 from daily_retention_vault import Vault,_guard
@@ -65,16 +65,37 @@ def approved(root,g,row,exposure,tmp):
     seen_references=set()
     records=root/"records"
     private(records)
+    # Bind by the formal triple re-derived independent-side from the
+    # original wording, not by the proposal's exact wording/types: a
+    # paraphrase, authored spec, or general/research task whose kind
+    # re-derives is the same kind the material serves.  Policy
+    # authorization (paraphrase/spec/research/general standing scope)
+    # is still checked by matching_reference on the derivation row,
+    # whose criterion is the re-derived reference and whose original
+    # wording is preserved for that re-derivation.
+    formal=formal_triple(row)
+    if formal is None:raise ValueError("no_unique_authorized_method")
+    triple,reference_id=formal
+    task=row["task"]
+    original=task.get("criterion_original") or task.get("criterion")
+    derivation={**row,"task":{**task,"criterion":reference_id,
+        "input_type":triple[1],"output_type":triple[2],
+        **({"criterion_original":original}
+           if original and original!=reference_id else {})}}
+    if "criterion_original" not in derivation["task"]:
+        derivation["task"].pop("criterion_original",None)
     for ref in g["policies"]:
         policy,pin=exact(records,ref)
         generated=policy["format"]=="eva-generated-domain/1"
         if generated:
             from daily_evaluation_supply import generate_domain,matching_reference
-            reference=matching_reference(policy,row)
+            reference=matching_reference(policy,derivation)
             if reference is None or reference in seen_references:continue
-            policy=generate_domain(policy,row,records,tmp)
+            policy=generate_domain(policy,derivation,records,tmp)
             if policy is None:continue
-        if any(policy[k]!=row["task"][k] for k in ("dataset","criterion","input_type","output_type")):continue
+        if policy["dataset"]!=task["dataset"] or (
+                policy["criterion"],policy["input_type"],
+                policy["output_type"])!=triple:continue
         if sorted(set(policy["research_sources"]))!=row["sources"]:continue
         if policy.get("reference") is not None and policy["reference"] in seen_references:continue
         if results:raise ValueError("no_unique_authorized_method")
@@ -166,7 +187,8 @@ def handle(root,packet,live):
         from lineage import synchronize
         synchronize(root,g,packet,ledger,current)
         item,receipt,policy=approved(root,g,row,exposure,tmp)
-        check(screened(row,exposure,(None,item,item["material"]["training"]["schema"],None)))
+        if not screened(row,exposure,(None,item,item["material"]["training"]["schema"],None)):
+            raise ValueError("screening_failed")
         ledger.executescript("""
         CREATE TABLE IF NOT EXISTS contrasts(ref TEXT PRIMARY KEY,assignment TEXT,report TEXT);
         CREATE TABLE IF NOT EXISTS proof(id TEXT PRIMARY KEY,ref TEXT UNIQUE,nomination BLOB);
@@ -194,24 +216,30 @@ def handle(root,packet,live):
                             [(digest(input_signature(v)),) for v,_ in receipt["comparison"]])
                     with review_file.open("xb") as f:
                         f.write(encode(dict(draft=item,approval=approval,signature=reviewer.sign(encode(approval)).hex())))
-            else:check(prior==scope)
+            elif prior!=scope:raise ValueError("review_or_exposure_changed")
             reviewed=reviewed_material(review,reviewer.public_key(),row)
-            check(reviewed and reviewed[0]==digest(item) and current())
+            if not (reviewed and reviewed[0]==digest(item)):raise ValueError("review_or_exposure_changed")
+            check(current())
             requests=tmp/"requests.json"
             requests.write_bytes(encode(dict(format="eva-evaluation-requests/1",requests=[row])))
             (tmp/"evaluation-exposure.json").write_bytes(encode(exposure))
             inbox=tmp/"inbox"
             inbox.mkdir()
             result=supply(requests,review,inbox,ledger,issuer,reviewer.public_key())
-            check(result.get(ident)=="delivered" and current())
+            if result.get(ident)!="delivered":
+                _code=result.get(ident)
+                raise ValueError(_code if isinstance(_code,str) and _code.replace("_","").isalnum() else "insufficient_evidence")
+            check(current())
             return json.loads((inbox/(ident+".training.json")).read_bytes())
 
-        check(prior==scope and current())
+        if prior!=scope:raise ValueError("unknown_delivery")
+        check(current())
         raw=packet["nomination"].encode()
         claim=decode(raw)
-        check(claim["request"]==ident and claim["parent"]==packet["parent"] and claim["owner"]==g["owner"])
+        if not (claim["request"]==ident and claim["parent"]==packet["parent"] and claim["owner"]==g["owner"]):
+            raise ValueError("training_binding_changed")
         reviewed=reviewed_material(review,reviewer.public_key(),row)
-        check(reviewed and reviewed[0]==digest(item))
+        if not (reviewed and reviewed[0]==digest(item)):raise ValueError("review_or_exposure_changed")
         recorded=json.loads(ledger.execute("SELECT receipt FROM admission WHERE id=?",(ident,)).fetchone()[0])
         check(recorded.get("comparison")==receipt.get("comparison"))
         task=bound_task(row,Nomination(**claim["nomination"]),review,reviewer.public_key(),
@@ -278,6 +306,44 @@ def handle(root,packet,live):
         check(current())
         return reply
 
+# Supply-side reason codes that may cross back to the learner.  Only
+# the code crosses: no material, inputs, or answers.  Anything else
+# (authority/identity/binding failures) stays a bare pending, so a
+# refusal oracle cannot be used to probe the protected side.
+SUPPLY_REASON_CODES={"no_unique_authorized_method","input_overlap_or_exposure",
+    "bank_separation","method_input_type","unknown_delivery",
+    "training_binding_changed","review_or_exposure_changed",
+    "input_generation_exhausted","screening_failed",
+    "insufficient_evidence","review_required","invalid_request",
+    "reserved_or_changed","destination_conflict",
+    "expired_requires_new_review_and_request",
+    "criterion_triple_outside_approved_references",
+    "request_outside_approved_scope","unsupported_reference",
+    "training_offer_wrong_task","training_offer_unbound",
+    "training_offer_invalid"}
+
+def _signed_supply_notice(root,packet,reason):
+    """Issuer-signed held notice for one request, or None."""
+    try:
+        row=packet["row"]
+        if not HEX.fullmatch(row["id"]) or not isinstance(row["identity"],str) \
+                or not 1<=len(row["identity"])<=128:
+            return None
+        g=authority(root)
+        if packet.get("issuer")!=g["issuer"] or row["identity"]!=g["owner"]:
+            return None
+        issuer=secret(root,"issuer")
+        if issuer.public_key().public_bytes_raw().hex()!=g["issuer"]:
+            return None
+        notice={"format":"eva-independent-supply-notice/1",
+                "request":row["id"],"identity":row["identity"],
+                "state":"held","reason":reason,
+                "at":time.strftime("%Y-%m-%dT%H:%M:%S+00:00",time.gmtime())}
+        return {"notice":notice,
+                "signature":issuer.sign(encode(notice)).hex()}
+    except Exception:
+        return None
+
 def main(root):
     os.umask(0o077)
     if len(sys.argv)>1:
@@ -298,6 +364,8 @@ def main(root):
             print("lease",flush=True)
             return sys.stdin.buffer.readline(16)==b"held\n"
         result={"pending":True}
+        packet=None
+        line=b""
         try:
             line=sys.stdin.buffer.readline(1000002)
             check(line.endswith(b"\n"))
@@ -308,11 +376,12 @@ def main(root):
             import traceback
             frame=traceback.extract_tb(err.__traceback__)[-1]
             stage=type(err).__name__+"@"+Path(frame.filename).name+"#"+str(frame.lineno)
-            if type(err)==ValueError and str(err) in {"no_unique_authorized_method","input_overlap_or_exposure",
-                    "bank_separation","method_input_type","unknown_delivery","training_binding_changed",
-                    "review_or_exposure_changed","input_generation_exhausted"}:
+            if type(err)==ValueError and str(err) in SUPPLY_REASON_CODES:
                 stage=str(err)
-            if stage=="no_unique_authorized_method":result={"pending":True,"reason":stage}
+                result={"pending":True,"reason":stage}
+                notice=_signed_supply_notice(root,packet,stage) \
+                    if isinstance(packet,dict) else None
+                if notice is not None:result["notice"]=notice
         with (root/"events.jsonl").open("a") as log:
             print(canonical(dict(time=int(time.time()),stage=stage,packet_sha256=sha256(line).hexdigest())),file=log)
         sys.stdout.buffer.write(encode(result)+b"\n")

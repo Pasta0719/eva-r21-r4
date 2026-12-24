@@ -395,14 +395,15 @@ def test_signal_curiosity_label_and_refire_bucket():
     assert later[0]["id"] != first[0]["id"]
 
 
-def test_signal_pending_never_silently_expires():
+def test_signal_pending_stale_not_chosen_but_record_kept():
     pending = [{"id": "signal-candidate:old", "kind": "signal_candidate",
                 "signal_type": "failure", "cluster_key": "old",
                 "score": 3.0, "threshold": 1.0, "evidence": {},
                 "label": "old", "experience": "", "state": "pending",
                 "created_at": (NOW - timedelta(days=90)).isoformat()}]
     chosen, _ = signal_adapter.choose_next(pending, {}, NOW)
-    assert chosen is not None and chosen["cluster_key"] == "old"
+    # Stale aggregates are not fired, but the record is not deleted.
+    assert chosen is None and pending[0]["state"] == "pending"
     assert signal_adapter.Config().admission_cooldown_hours <= 2
 
 

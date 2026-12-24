@@ -87,7 +87,7 @@ def test_guide_presents_channels_as_choices_with_meanings():
         assert session_prompt.INPUT_CHANNEL_MEANINGS[name] in guide
     # Choice, separation and the root principle travel with the freedom.
     assert "選択肢" in guide and "自分で選び" in guide
-    assert "会話や非公開資料は外部へ送られない" in guide
+    assert "公開資料レーンの検索語は公開資料由来のみ" in guide and "pc_operate経由の検索は対象外" in guide
     assert "人を助け、ともに歩む" in guide
     narrowed = session_prompt.input_channels_guide(["Crossref"])
     assert "Crossref" in narrowed and "arXiv" not in narrowed
@@ -120,7 +120,7 @@ def test_default_selection_reaches_every_provider(tmp_path, monkeypatch):
             host = request.url.host
             if host == "api.crossref.org":
                 return response(SAMPLE[:1])
-            if host == "en.wikipedia.org":
+            if host in ("en.wikipedia.org", "ja.wikipedia.org"):
                 return httpx.Response(200, json={"query": {"pages": [
                     {"pageid": 123, "title": "River sediment",
                      "extract": "River sediment is material carried by "

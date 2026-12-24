@@ -395,65 +395,85 @@ class Daily:
             self.backup_error = f"{type(exc).__name__}: {exc}"[:300]
 
     def ingest(self, app, state):
+        batches = state.get("batches", []) if isinstance(state, dict) else []
+        for group in (batches[-32:] if isinstance(batches, list) else []):
+            try:
+                self._ingest_batch(app, group)
+            except Exception as exc:
+                # One bad batch must not stall the rest; it stays
+                # unreceipted, so a transient failure can retry.
+                errors = getattr(self, "loop_errors", None)
+                if isinstance(errors, dict):
+                    errors["ingest_batch"] = \
+                        f"{type(exc).__name__}: {exc}"[:300]
+
+    def _ingest_batch(self, app, group):
         store = app.store
-        for group in state.get("batches", [])[-32:]:
-            if not isinstance(group, dict) or group.get("epoch") != self.epoch or not self.epoch:
-                continue
-            body = {key: val for key, val in group.items() if key != "id"}
-            if digest(body) != group.get("id"):
-                continue
-            receipt = "daily-research:" + group["id"]
-            if store.get("operational", receipt):
-                continue
-            sources, claims = [], []
-            with store.local_experience(), store.transaction():
-                for row in group.get("sources", [])[:5]:
-                    if not isinstance(row, dict):
-                        continue
-                    title, abstract = row.get("title"), row.get("body")
-                    provider = row.get("provider")
-                    item = row.get("doi") if provider == "Crossref" else row.get("reference")
-                    url = source_url(provider, item)
-                    if (provider not in self.public_providers or not url or not isinstance(title, str)
-                            or not 0 < len(title) <= 250 or not isinstance(abstract, str)
-                            or not 0 < len(abstract) <= 4600 or not isinstance(row.get("retrieved_at"), str)
-                            or row.get("coverage") not in {"abstract", "metadata", "extract"}
-                            or row.get("url") != url):
-                        continue
-                    key = digest([row["url"], abstract])
-                    existing = store.get("research_sources", key)
-                    if not existing:
-                        provenance = {"source_id": key, "url": row["url"], "provider": provider,
-                                      "retrieved_at": row["retrieved_at"], "scope": row["coverage"]}
-                        citations = []
-                        if row["coverage"] in {"abstract", "extract"}:
-                            passages = [s.strip() for s in SENTENCE.split(abstract) if 20 <= len(s.strip()) <= 420]
-                            if not passages:
-                                passages = [abstract[:400]]
-                            for passage in passages[:2]:
-                                citations.append(app.research.knowledge.claim(
-                                    title[:100], "資料の記述", passage, kind="inference", confidence=.42,
-                                    provenance=provenance, evidence=passage, scope=provider + "の引用", compare=False))
-                        store.put("research_sources", key, {**row, **provenance, "claim_ids": citations,
-                                                           "query": group["query"], "daily_public": True,
-                                                           "public_material": material_id(row)})
-                        store.episode("research_source", title + "\n" + abstract[:2800], provenance, key=key)
-                        sources.append(key)
-                        claims.extend(citations)
-                if sources:
-                    query = group["query"].strip()
-                    question = f"{query} の資料どうしは、条件や結論がどこで一致するか？" if query else (
-                        "取得した公開資料には、どんな共通点や未確認の条件があるか？")
-                    store.emit(CognitiveEvent("research", "research_followup", {"question": question,
-                        "source_ids": sources, "claim_ids": claims,
-                        "public_search_witness": {"scope": group.get("question_scope"),
-                                                  "evidence": group.get("query_evidence", [])}},
-                        related_memory_ids=sources,
-                        provenance={"provider": store.get("research_sources", sources[0])["provider"],
-                                    "public_batch": group["id"]}))
-                    store.put("operational", receipt, {"sources": sources, "at": now()})
+        if not isinstance(group, dict) or group.get("epoch") != self.epoch or not self.epoch:
+            return
+        body = {key: val for key, val in group.items() if key != "id"}
+        if digest(body) != group.get("id"):
+            return
+        receipt = "daily-research:" + group["id"]
+        if store.get("operational", receipt):
+            return
+        sources, claims = [], []
+        with store.local_experience(), store.transaction():
+            for row in (group.get("sources") if isinstance(group.get("sources"), list) else [])[:5]:
+                if not isinstance(row, dict):
+                    continue
+                title, abstract = row.get("title"), row.get("body")
+                provider = row.get("provider")
+                item = row.get("doi") if provider == "Crossref" else row.get("reference")
+                url = source_url(provider, item)
+                if (provider not in self.public_providers or not url or not isinstance(title, str)
+                        or not 0 < len(title) <= 250 or not isinstance(abstract, str)
+                        or not 0 < len(abstract) <= 4600 or not isinstance(row.get("retrieved_at"), str)
+                        or row.get("coverage") not in {"abstract", "metadata", "extract"}
+                        or row.get("url") != url):
+                    continue
+                key = digest([row["url"], abstract])
+                existing = store.get("research_sources", key)
+                if not existing:
+                    provenance = {"source_id": key, "url": row["url"], "provider": provider,
+                                  "retrieved_at": row["retrieved_at"], "scope": row["coverage"]}
+                    citations = []
+                    if row["coverage"] in {"abstract", "extract"}:
+                        passages = [s.strip() for s in SENTENCE.split(abstract) if 20 <= len(s.strip()) <= 420]
+                        if not passages:
+                            passages = [abstract[:400]]
+                        for passage in passages[:2]:
+                            citations.append(app.research.knowledge.claim(
+                                title[:100], "資料の記述", passage, kind="inference", confidence=.42,
+                                provenance=provenance, evidence=passage, scope=provider + "の引用", compare=False))
+                    store.put("research_sources", key, {**row, **provenance, "claim_ids": citations,
+                                                       "query": group.get("query") if isinstance(group.get("query"), str) else "", "daily_public": True,
+                                                       "public_material": material_id(row)})
+                    store.episode("research_source", title + "\n" + abstract[:2800], provenance, key=key)
+                    sources.append(key)
+                    claims.extend(citations)
             if sources:
-                app.activity_sleep.set()
+                raw_query = group.get("query")
+                query = raw_query.strip() if isinstance(raw_query, str) else ""
+                question = f"{query} の資料どうしは、条件や結論がどこで一致するか？" if query else (
+                    "取得した公開資料には、どんな共通点や未確認の条件があるか？")
+                store.emit(CognitiveEvent("research", "research_followup", {"question": question,
+                    "source_ids": sources, "claim_ids": claims,
+                    "public_search_witness": {"scope": group.get("question_scope"),
+                                              "evidence": group.get("query_evidence", [])}},
+                    related_memory_ids=sources,
+                    provenance={"provider": store.get("research_sources", sources[0])["provider"],
+                                "public_batch": group["id"]}))
+                store.put("operational", receipt, {"sources": sources, "at": now()})
+            else:
+                # Every source was already known or invalid: still
+                # record receipt, or this batch is rescanned (and
+                # revalidated row by row) every cycle forever.
+                store.put("operational", receipt,
+                          {"sources": [], "at": now(),
+                           "status": "no_new_sources"})
+        if sources:
+            app.activity_sleep.set()
 
     async def _warm_forecast(self, app):
         """Prefetch the JMA area table once, only while public lookup is

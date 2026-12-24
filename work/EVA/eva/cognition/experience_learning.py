@@ -313,7 +313,7 @@ class ExperienceLearning:
                 if not choices and getattr(getattr(getattr(self,"app",None),"daily",None),"protected_training",None):
                     from .session import LEARNING_BRIEF
                     contract=object_schema(**DECISION["properties"],learning_task=LEARNING_BRIEF)
-                    guidance=("対応資料がない能力不足はlearning_taskに操作、型、採点条件、取得計画を記す。"
+                    guidance=("対応資料がない能力不足はlearning_taskに操作、型、採点条件、取得計画を記す。上限dataset64・operation160・criterion160・collection1000・method4000字。新しい学習方式はmethodに書けば候補として保持される（余分な欄があっても落ちない）。"
                               "正解や評価例は作らない。課題がなければ文字欄は空欄。")
                 plan, model = await self.deliberation.infer("経験からの学習課題",
                     "結果が伸びない理由を区別：information=別資料や追加観測が必要、"
@@ -346,9 +346,14 @@ class ExperienceLearning:
         if (not choices and not label and getattr(getattr(getattr(self,"app",None),"daily",None),
                                                   "protected_training",None) is not None):
             from .independent_material import experience_request
-            ident=experience_request(self.app,row,origin,plan.get("learning_task"),plan["task"])
+            brief_errors={}
+            ident=experience_request(self.app,row,origin,plan.get("learning_task"),plan["task"],errors=brief_errors)
             return self._save(row,"deferred_independent",independent_request=ident,
-                              reason="pending_independent_material" if ident else "insufficient_public_evidence_or_task")
+                              brief_errors=brief_errors or None,
+                              reason="pending_independent_material" if ident else
+                              "experience_brief_invalid:" + ",".join(
+                                  f"{field}={code}" for field,code in sorted(brief_errors.items()))
+                              if brief_errors else "insufficient_public_evidence_or_task")
         if label not in choices or not plan["task"].strip():
             return self._save(row,"rejected", reason="no_grounded_compatible_dataset")
         _, group = choices[label]

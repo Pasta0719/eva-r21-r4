@@ -32,40 +32,195 @@ PENDING_REASON = "pending_independent_material"
 HELD_REASON = "independent_material_held"
 WAIT_LIMIT_SECONDS = 3 * 24 * 3600
 SUPPLY_NOTICE_FORMAT = "eva-independent-supply-notice/1"
+# Reason codes the independent supply side may report back to the
+# learner.  A notice carries only the code (plus request/identity/time):
+# never material, inputs, or answers.  The protected station/training
+# supply codes are included so a protected request that cannot be
+# supplied is held with its reason instead of waiting in silence; the
+# request stays pending either way, so late material still revives it.
 NOTICE_REASONS = {"criterion_triple_outside_approved_references",
     "supply_authorization_missing_spec", "supply_authorization_missing_research",
     "supply_authorization_missing_general",
     "supply_authorization_missing_paraphrase",
-    "supply_authorization_missing_references"}
+    "supply_authorization_missing_references",
+    "no_unique_authorized_method", "request_outside_approved_scope",
+    "input_overlap_or_exposure", "bank_separation", "method_input_type",
+    "unknown_delivery", "training_binding_changed",
+    "review_or_exposure_changed", "input_generation_exhausted",
+    "screening_failed", "insufficient_evidence", "review_required",
+    "invalid_request", "reserved_or_changed", "destination_conflict",
+    "expired_requires_new_review_and_request",
+    "training_offer_wrong_task", "training_offer_unbound",
+    "training_offer_invalid", "unsupported_reference",
+    "evaluator_policy_digest_mismatch", "no_approved_match",
+    "matching_reference_unavailable", "generated_domain_unavailable"}
 
 
-def experience_request(app,diagnosis,origin,brief,missing):
-    """Re-use a grounded public seed and the same waiting state as prepare_learning."""
-    from . import session, research_origin, session_search
+def formal_protected_task(task):
+    """(task, acceptance) with a protected task bound by formal triple.
+
+    A paraphrase, an authored spec, or a general/research wording is
+    re-derived to its formal semantic kind here, and the request then
+    carries the formal (criterion, input_type, output_type) triple --
+    the same triple the independent material schema carries -- with the
+    original wording preserved in ``criterion_original`` (and the
+    operation wording untouched) so the independent side re-derives the
+    mapping itself before supplying anything.  The proposal's exact
+    wording and declared types therefore no longer have to match the
+    material field-for-field, while acceptance itself is unchanged: a
+    wording that maps to nothing (taste-only) is returned as-is.
+    """
+    acceptance = criterion_acceptance(task)
+    canonical = acceptance.get("canonical_criterion")
+    if acceptance.get("status") != "criterion_triple_authorized" \
+            or not canonical:
+        return task, acceptance
+    from .criterion_general import general_triple, is_general
+    from .criterion_research import is_research, research_triple
+    from .criterion_spec import is_spec, spec_triple
+    triple = None
+    if is_general(canonical):
+        triple = general_triple(canonical)
+    elif is_research(canonical):
+        triple = research_triple(canonical)
+    elif is_spec(canonical):
+        triple = spec_triple(canonical)
+    if triple is not None:
+        criterion, source_type, target_type = triple
+    else:
+        # Paraphrase/composition: the canonical wording is the formal
+        # criterion and the declared types are already the kind's types.
+        criterion = canonical
+        source_type = task.get("input_type")
+        target_type = task.get("output_type")
+    formal = {**task, "criterion": criterion,
+              "input_type": source_type, "output_type": target_type,
+              "criterion_original": task.get("criterion_original")
+              or task.get("criterion"),
+              "canonical_reference": canonical,
+              "paraphrase_mapped_from": acceptance.get("mapped_from"),
+              "paraphrase_mapper": acceptance.get("mapper")}
+    return formal, acceptance
+
+
+# Limits match the prepare_learning guide/schema exactly
+# (dataset64 / operation160 / criterion160 / collection1000 /
+# method4000), so a brief the guide invites is never refused here for a
+# smaller hidden cap.
+EXPERIENCE_BRIEF_LIMITS = dict(dataset=64, criterion=160, operation=160,
+                               collection=1000, method=4000)
+
+
+def normalize_experience_brief(brief):
+    """(task_or_None, field_errors) for an experience-derived brief.
+
+    ``method`` is kept as a learning-method candidate and extra fields
+    are ignored (their names recorded), instead of the whole brief
+    silently falling for one extra key.  Omitted dataset/operation/
+    collection are filled from the criterion, exactly as the
+    prepare_learning executor fills them; collection/method over the
+    limit are trimmed to the limit (they are plans, not the task
+    identity).  What cannot be repaired is reported per field in
+    ``field_errors`` ({field: code}) instead of a silent None.
+    """
     from ..dsl import TYPES
+    errors = {}
+    if not isinstance(brief, dict):
+        return None, {"brief": "not_an_object"}
+    known = set(EXPERIENCE_BRIEF_LIMITS) | {"input_type", "output_type"}
+    extra = sorted(str(k) for k in brief if k not in known)
+    task = {}
+    for field, limit in EXPERIENCE_BRIEF_LIMITS.items():
+        value = brief.get(field)
+        if value is None:
+            task[field] = ""
+            continue
+        if not isinstance(value, str):
+            errors[field] = "not_a_string"
+            continue
+        value = value.strip()
+        if field in ("collection", "method"):
+            value = value[:limit]
+        elif len(value) > limit:
+            errors[field] = f"too_long:{len(value)}>{limit}"
+            continue
+        task[field] = value
+    for field in ("input_type", "output_type"):
+        value = brief.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            task[field] = "texts"
+        elif not isinstance(value, str) or value.strip() not in TYPES:
+            errors[field] = "unknown_type"
+        else:
+            task[field] = value.strip()
+    if not task.get("criterion") and task.get("operation"):
+        task["criterion"] = task["operation"]
+    if not task.get("operation") and task.get("criterion"):
+        task["operation"] = task["criterion"]
+    if not task.get("dataset") and task.get("criterion"):
+        task["dataset"] = task["criterion"][:EXPERIENCE_BRIEF_LIMITS["dataset"]]
+    if not task.get("collection"):
+        task["collection"] = "独立評価側の供給を待つ"
+    if not task.get("criterion"):
+        errors.setdefault("criterion", "empty")
+    if extra:
+        task["brief_extra_fields"] = extra[:16]
+    if errors:
+        return None, errors
+    return task, {}
+
+
+def experience_request(app,diagnosis,origin,brief,missing,errors=None):
+    """Re-use a grounded public seed and the same waiting state as prepare_learning.
+
+    Returns the request id or None; when ``errors`` (a dict) is passed,
+    the per-field reason for a refusal is recorded into it instead of
+    the attempt falling silently.
+    """
+    from . import session, research_origin, session_search
     store=app.store
-    if (getattr(getattr(app,"daily",None),"protected_training",None) is None
-            or not store.get("operational","daily-protected-training-profile")
-            or not isinstance(brief,dict) or not isinstance(missing,str) or not missing.strip()):
+    def refuse(field_errors):
+        if isinstance(errors, dict):
+            errors.update(field_errors)
         return None
-    limits=dict(dataset=64,criterion=160,operation=160,collection=220,input_type=8,output_type=8)
-    if (brief.keys()!=limits.keys() or not all(type(brief[k]) is str and brief[k].strip()
-            and len(brief[k])<=limit for k,limit in limits.items())
-            or brief["input_type"] not in TYPES or brief["output_type"] not in TYPES):return None
-    task={**brief,"dataset":session_search.normalized(brief["dataset"])}
-    if not task["dataset"]:return None
+    if getattr(getattr(app,"daily",None),"protected_training",None) is None \
+            or not store.get("operational","daily-protected-training-profile"):
+        return refuse({"protected_training": "unavailable"})
+    task, field_errors = normalize_experience_brief(brief)
+    if task is None:
+        return refuse(field_errors)
+    if not isinstance(missing,str) or not missing.strip():
+        missing = task["criterion"]
+    task={**task,"dataset":session_search.normalized(task["dataset"])}
+    if not task["dataset"]:
+        return refuse({"dataset": "empty_after_normalization"})
+    if task.get("method"):
+        # A written-in learning method is kept as a candidate compared
+        # on evidence, exactly as on the prepare_learning path; it is
+        # not adopted by claim and never a reason to drop the brief.
+        try:
+            from ..learning.method_evidence import register_proposed_method
+            candidate = register_proposed_method(
+                store, task["method"],
+                f"{task['input_type']}>{task['output_type']}")
+            if candidate:
+                task["method_candidate"] = candidate
+        except Exception:
+            pass  # the method text itself stays on the task either way
     with store.transaction(),store.local_experience():
         # References must still exist in the original activity. Model-supplied IDs are never used.
         actual=next((item for table,key,item in app.experience_learning._contexts()
                      if table==diagnosis["origin_table"] and key==diagnosis["origin_id"] and item==origin),None)
-        if not actual:return None
+        if not actual:return refuse({"origin": "context_changed"})
         ids=[x for x in actual["refs"] if isinstance(x,str) and source(store,x)]
         seed=research_origin.event_seed(store,diagnosis["id"],{"content":{
             "question":actual["aim"],"source_ids":ids}})
-        if not seed or not seed["refs"]:return None
+        if not seed or not seed["refs"]:
+            return refuse({"origin": "insufficient_public_evidence"})
         seed["origin_source_ids"]=sorted({x["document_id"] for x in seed["refs"]})
         ident="cognition-session:"+digest([seed["table"],seed["record"],seed["content"]])
-        if store.get("operational",ident):return None
+        if store.get("operational",ident):
+            return refuse({"session": "already_exists"})
         row=session.new(app,seed)
         row=session.save(store,row,reasoning={"question":actual["aim"]},learning_preparation=task)
         key=request(store,row,task,missing,protected=True)
@@ -97,11 +252,16 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
     # form, with the original wording preserved for the independent side
     # to re-derive the mapping.  Unmapped wording is requested as-is and
     # held with its reason, exactly as before.
-    # Protected training is exempt: it serves the task as nominated
-    # (typed operation, training-only offer matched field-for-field),
-    # so rewriting the criterion to a general/research family and
-    # changing the declared types would make every genuine training
-    # offer mismatch the request it answers.
+    # Protected training binds by the formal triple instead of the
+    # proposal's exact wording: the request carries the formal
+    # criterion and the family's types (the same triple the training
+    # material schema carries), with the original wording preserved for
+    # independent re-derivation.  Serving the task "as nominated"
+    # field-for-field discarded every paraphrase/spec/general proposal
+    # at the station, the screening, and the training-offer decode,
+    # even though the independent side could derive the kind.
+    if protected:
+        task, _acceptance = formal_protected_task(task)
     _result = {} if protected else criterion_acceptance(task)
     if _result.get("canonical_criterion"):
         task = {**task, "criterion": _result["canonical_criterion"],
@@ -127,7 +287,7 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
                         else [row["id"], task, cited, anchor])
     key = REQUEST + ":" + identifier
     existing = store.get("operational", key)
-    if existing and existing.get("supply_state") == "held" and not protected:
+    if existing and existing.get("supply_state") == "held":
         # Acceptance may have widened since the request was held; the
         # request identity stays, the held state is re-judged.
         if criterion_acceptance(task)["status"] == "criterion_triple_authorized":
@@ -187,6 +347,12 @@ def hold_request(store, wants, reason, *, at=None, rejection=None):
     from . import session
     if wants.get("status") != PENDING_REASON:
         return False
+    if wants.get("supply_state") == "held" \
+            and wants.get("held_reason") == reason \
+            and (rejection is None
+                 or (wants.get("supply_rejection") or {}).get("reason")
+                 == rejection.get("reason")):
+        return False  # already held for this reason; do not churn held_at
     stamp = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).isoformat()
     updated = {**wants, "supply_state": "held", "held_reason": reason, "held_at": stamp}
     if rejection is not None:
@@ -239,6 +405,73 @@ def hold_expired(app, *, at=None):
     return held
 
 
+def migrate_protected_requests(store):
+    """Supersede legacy protected requests stated in free wording.
+
+    Requests created before formal-triple binding carry the proposal's
+    exact wording/types, which the station, screening, and training
+    offer decode match field-for-field -- so a paraphrase/spec/general
+    request could never be supplied, however long it waited (held
+    included).  The stored task cannot simply be rewritten: the
+    request id digests it.  Instead a new request under the formal
+    triple supersedes the old one and the waiting session is pointed
+    at it; the original wording stays on the new task for independent
+    re-derivation.  A request with a nomination already recorded is
+    left alone -- its evaluation is already bound to the old identity.
+    """
+    from . import session
+    cursor = getattr(store, "_protected_migrate_cursor", "")
+    rows = store.db.execute("""SELECT id,body FROM operational
+        WHERE id>? AND json_extract(body,'$.kind')=?
+        AND json_extract(body,'$.status')='pending_independent_material'
+        AND json_extract(body,'$.resume_when')='protected_assessment'
+        ORDER BY id LIMIT 49""", (cursor, REQUEST)).fetchall()
+    store._protected_migrate_cursor = rows[47][0] if len(rows) > 48 else ""
+    migrated = 0
+    for key, body in rows[:48]:
+        wants = json.loads(body)
+        task = wants.get("task") or {}
+        formal, acceptance = formal_protected_task(task)
+        if formal == task \
+                or acceptance.get("status") != "criterion_triple_authorized":
+            continue
+        if store.get("operational",
+                     "daily-protected-nomination:" + wants["id"]):
+            continue
+        identifier = digest([wants["session"], formal, wants["sources"],
+                             "protected_training/1"])
+        if identifier == wants["id"]:
+            continue
+        with store.transaction():
+            if store.get("operational", key) != wants:
+                continue
+            if not store.get("operational", REQUEST + ":" + identifier):
+                store.put("operational", REQUEST + ":" + identifier, {
+                    **{k: v for k, v in wants.items()
+                       if k not in {"supply_state", "held_reason",
+                                    "held_at", "supply_rejection"}},
+                    "id": identifier, "task": formal,
+                    "status": "pending_independent_material",
+                    "at": now(), "supersedes": wants["id"],
+                    "original_at": wants.get("at")})
+            store.put("operational", key, {
+                **wants, "status": "superseded_by_canonical_triple",
+                "superseded_by": identifier, "superseded_at": now()})
+            current = store.get("operational", wants.get("session") or "", {})
+            if current.get("independent_request") == wants["id"] \
+                    and current.get("state") == "waiting":
+                current = session.record(
+                    store, current, "learning_task_acceptance",
+                    status=acceptance["status"], acceptance=acceptance,
+                    request=identifier, supersedes=wants["id"])
+                session.save(store, current, state="waiting",
+                             reason=PENDING_REASON,
+                             independent_request=identifier,
+                             learning_task_acceptance=acceptance)
+            migrated += 1
+    return migrated
+
+
 def rejudge_held(store):
     """Re-judge held requests against current acceptance, every cycle.
 
@@ -250,6 +483,7 @@ def rejudge_held(store):
     actually draft/issue (its stale notice is withdrawn then).
     """
     from . import session
+    migrated = migrate_protected_requests(store)
     cursor = getattr(store, "_rejudge_cursor", "")
     rows = store.db.execute("""SELECT id,body FROM operational
         WHERE id>? AND json_extract(body,'$.kind')=?
@@ -309,7 +543,7 @@ def rejudge_held(store):
                     current = session.save(
                         store, current, learning_task_acceptance=acceptance)
             cleared += 1
-    return cleared
+    return cleared + migrated
 
 
 def request_page(store, kind, cursor):
@@ -669,6 +903,56 @@ def refresh(app):
         app.activity_sleep.set()
 
 
+def accept_supply_notice(store, raw, signer, stem):
+    """Record a signed supply-side non-acceptance and hold the request.
+
+    The notice carries only a reason code -- no material, inputs, or
+    answers -- and the request stays pending, so material arriving
+    later still revives the session.  Shared by the evaluation inbox
+    and the protected training inbox, whose signer is the training
+    issuer.  Returns the reason code recorded, or None for a stale
+    notice that must not re-hold a now-authorized task.
+    """
+    envelope = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(envelope, dict) \
+            or set(envelope) != {"notice", "signature"}:
+        raise ValueError("supply_notice_format")
+    notice = envelope["notice"]
+    if (not isinstance(notice, dict)
+            or notice.get("format") != SUPPLY_NOTICE_FORMAT
+            or notice.get("request") != stem
+            or notice.get("state") != "held"
+            or notice.get("reason") not in NOTICE_REASONS
+            or notice.get("identity") != store.identity()["id"]
+            or not isinstance(envelope["signature"], str)
+            or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
+        raise ValueError("supply_notice_unbound")
+    key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer))
+    try:
+        key.verify(bytes.fromhex(envelope["signature"]),
+                   canonical(notice).encode())
+    except InvalidSignature:
+        raise ValueError("supply_notice_signature_invalid") from None
+    wants = store.get("operational", REQUEST + ":" + stem, {})
+    if not wants or wants.get("identity") != notice["identity"]:
+        raise ValueError("supply_notice_unbound")
+    if criterion_acceptance(wants.get("task") or {})["status"] \
+            == "criterion_triple_authorized" and (
+            notice["reason"] == "criterion_triple_outside_approved_references"
+            or (wants.get("supply_rejection") or {}).get("reason")
+            == notice["reason"]):
+        # A notice for a now-authorized task must not (re-)hold it:
+        # acceptance/policy widening postdates the notice, and the
+        # supply side withdraws it once it can draft.  Re-holding on
+        # every restart sealed supplyable requests forever.  The
+        # request stays pending either way, so supply still sees it.
+        return None
+    hold_request(store, wants, notice["reason"],
+                 rejection={"reason": notice["reason"],
+                            "at": notice.get("at")})
+    return notice["reason"]
+
+
 class Inbox:
     def __init__(self, directory, signer):
         self.directory = Path(directory).absolute()
@@ -678,39 +962,7 @@ class Inbox:
         self.seen = {}
 
     def _accept_notice(self, app, raw, stem):
-        """Record a signed supply-side non-acceptance and hold the request."""
-        envelope = json.loads(raw, object_pairs_hook=unique)
-        if set(envelope) != {"notice", "signature"}:
-            raise ValueError("supply_notice_format")
-        notice = envelope["notice"]
-        if (notice.get("format") != SUPPLY_NOTICE_FORMAT
-                or notice.get("request") != stem
-                or notice.get("state") != "held"
-                or notice.get("reason") not in NOTICE_REASONS
-                or notice.get("identity") != app.store.identity()["id"]
-                or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
-            raise ValueError("supply_notice_unbound")
-        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.signer))
-        try:
-            key.verify(bytes.fromhex(envelope["signature"]), canonical(notice).encode())
-        except InvalidSignature:
-            raise ValueError("supply_notice_signature_invalid") from None
-        wants = app.store.get("operational", REQUEST + ":" + stem, {})
-        if not wants or wants.get("identity") != notice["identity"]:
-            raise ValueError("supply_notice_unbound")
-        if criterion_acceptance(wants.get("task") or {})["status"] \
-                == "criterion_triple_authorized" and (
-                notice["reason"] == "criterion_triple_outside_approved_references"
-                or (wants.get("supply_rejection") or {}).get("reason")
-                == notice["reason"]):
-            # A notice for a now-authorized task must not (re-)hold it:
-            # acceptance/policy widening postdates the notice, and the
-            # supply side withdraws it once it can draft.  Re-holding on
-            # every restart sealed supplyable requests forever.  The
-            # request stays pending either way, so supply still sees it.
-            return
-        hold_request(app.store, wants, notice["reason"],
-                     rejection={"reason": notice["reason"], "at": notice.get("at")})
+        return accept_supply_notice(app.store, raw, self.signer, stem)
 
     async def poll(self, app, staging):
         policy = file_access.policy(app.store)

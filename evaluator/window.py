@@ -7,7 +7,7 @@ sys.path[:0]=[str(ROOT/"work/EVA")]
 from eva.kernel import canonical,digest
 from eva.memory import Store
 from eva.cognition.daily_training_nomination import KIND,decode as training
-from eva.cognition.independent_material import REQUEST,visible_examples
+from eva.cognition.independent_material import REQUEST,visible_examples,HELD_REASON,PENDING_REASON,hold_request,formal_protected_task
 from eva.cognition.research_origin import source
 from eva.cognition.daily_wire_exposure import WireExposure
 from eva.learning.daily_profile_lease import stopped_profile,_require_clean,_stamp
@@ -51,7 +51,11 @@ def snapshot(db,wire,owner,issuer,offset):
             if (ident!=digest([r["session"],r["task"],r["sources"],"protected_training/1"])
                 or not r["sources"] or not all(source(s,k) for k in r["sources"])
                 or session.get("state")!="waiting" or session.get("independent_request")!=ident
-                or session.get("reason")!="pending_independent_material"):continue
+                # A held session (wait limit exceeded, or a supply
+                # reason recorded) is still a pending request: picking
+                # it up is how late material revives it.  Only the
+                # waiting reason differs; every binding check is same.
+                or session.get("reason") not in (PENDING_REASON,HELD_REASON)):continue
             pending=s.get("operational",KIND+":"+ident,{})
             if pending and pending.get("status")!="pending_evaluation":continue
             # Exclude question, notes and conversation from the operator projection.
@@ -113,6 +117,47 @@ def exchange(cmd,packet,live,seconds):
         proc.stdin.close()
         proc.stdout.close()
 
+def _reason_code(exc):
+    """Stable reason code for a failure, never material or answers."""
+    code=str(exc) if type(exc) in (ValueError,PermissionError) else ""
+    return code if re.fullmatch(r"[a-z0-9_:/-]{1,80}",code or "") \
+        else type(exc).__name__
+
+def _writeback_supply_reasons(db,notices):
+    """Record supply reason codes on the EVA-side request state.
+
+    Runs inside the stopped-profile lease, after every transport has
+    finished and the clean stamps were re-verified, so the exposure
+    snapshot the station judged is untouched.  Only the reason code
+    (and held state) is written -- the task, sources, and session
+    binding are verified unchanged first.  Best effort: the signed
+    notice file in the training inbox is the durable fallback.
+    Returns [(ident, error_code)] for writebacks that failed.
+    """
+    failures=[]
+    if not notices:return failures
+    store=Store(db)
+    try:
+        for row,reason,at in notices:
+            ident=row["id"]
+            try:
+                wants=store.get("operational",REQUEST+":"+ident,{})
+                if (wants.get("session")!=row["session"]
+                        or wants.get("identity")!=row["identity"]
+                        or wants.get("task")!=row["task"]
+                        or wants.get("sources")!=row["sources"]
+                        or wants.get("status")!=PENDING_REASON):
+                    failures.append([ident,"supply_reason_writeback_unbound"])
+                    continue
+                hold_request(store,wants,reason,
+                             rejection={"reason":reason,"at":at})
+            except Exception as exc:
+                failures.append([ident,"supply_reason_writeback_failed:"
+                                 +_reason_code(exc)])
+    finally:
+        store.close()
+    return failures
+
 def process(run,cfg,window,transport):
     db=run/"profile/eva.db"
     wire=db.with_name("evaluation-wire.sqlite")
@@ -136,6 +181,7 @@ def process(run,cfg,window,transport):
             require(live() and answer=={"synced":parent})
             summary.append([parent,"synchronized"])
         if window.get("sync_only"):return summary
+        notices=[]
         for row,candidate,trace in sorted(rows,key=lambda x:not x[1]):
             if deadline-time.time()<6:break
             ident=row["id"]
@@ -146,8 +192,32 @@ def process(run,cfg,window,transport):
                             issuer=cfg["training_pin"],verdict=cfg["verdict_pin"])
                 answer=transport(packet,live,min(180,deadline-time.time()-2))
                 require(live())
-                if answer in ({"pending":True},{"pending":True,"reason":"no_unique_authorized_method"}):
-                    summary.append([ident,answer.get("reason","pending")])
+                if isinstance(answer,dict) and answer.get("pending") is True \
+                        and set(answer)<={"pending","reason","notice"}:
+                    reason=answer.get("reason","pending")
+                    if not (isinstance(reason,str) and re.fullmatch(
+                            r"[a-z0-9_:/-]{1,80}",reason)):
+                        reason="pending"
+                    notice=answer.get("notice")
+                    at=None
+                    if isinstance(notice,dict) and set(notice)=={"notice","signature"}:
+                        body=notice.get("notice") or {}
+                        if (body.get("request")==ident
+                                and body.get("identity")==row["identity"]
+                                and body.get("reason")==reason
+                                and body.get("state")=="held"
+                                and isinstance(notice.get("signature"),str)
+                                and re.fullmatch(r"[0-9a-f]{128}",notice["signature"])):
+                            at=body.get("at")
+                            dest=run/"training"/(ident+".supply.json")
+                            require(dest.parent.resolve()==dest.parent
+                                    and not dest.is_symlink())
+                            if not dest.exists() or \
+                                    json.loads(dest.read_bytes())!=notice:
+                                publish(dest,notice)
+                    if reason!="pending":
+                        notices.append((row,reason,at))
+                    summary.append([ident,reason])
                     continue
                 if candidate:
                     claim=json.loads(raw)
@@ -159,8 +229,12 @@ def process(run,cfg,window,transport):
                            pinned_public_key=bytes.fromhex(cfg["verdict_pin"]),now=int(time.time()))
                     dest=run/"verdicts"/(ident+".verdict.json")
                 else:
+                    # The offer schema carries the formal triple; a
+                    # legacy free-wording row is bound by that triple,
+                    # re-derived here, not by exact proposal wording.
+                    decode_row={**row,"task":formal_protected_task(row["task"])[0]}
                     training(canonical(answer).encode(),Ed25519PublicKey.from_public_bytes(
-                        bytes.fromhex(cfg["training_pin"])),row,int(time.time()))
+                        bytes.fromhex(cfg["training_pin"])),decode_row,int(time.time()))
                     dest=run/"training"/(ident+".training.json")
                 require(live() and dest.parent.resolve()==dest.parent and not dest.is_symlink())
                 if dest.exists():require(json.loads(dest.read_bytes())==answer)
@@ -168,9 +242,13 @@ def process(run,cfg,window,transport):
                 summary.append([ident,"verdict" if candidate else "training"])
                 if candidate:break
             except Exception as exc:
-                summary.append([ident,type(exc).__name__])
+                # Verdict/training application failures keep their
+                # reason code in the summary (published to
+                # window-result.json), not just the exception type.
+                summary.append([ident,_reason_code(exc)])
                 if not live():raise
         require(live())
+        summary.extend(_writeback_supply_reasons(db,notices))
     return summary
 
 def main():

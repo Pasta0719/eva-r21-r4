@@ -161,7 +161,20 @@ def archived_proposals(profile):
             continue
         if isinstance(record, dict) and record.get("kind") == self_rewrite.KIND:
             rows.append(record)
-    rows.sort(key=lambda record: str(record.get("id")))
+    # Proposal-time order (adoption order): oldest proposal first.
+    # Records from before proposed_at existed sort first by id, as
+    # they were proposed before any timestamped record.
+    def proposal_time(record):
+        stamp = record.get("proposed_at") or record.get("at")
+        if isinstance(stamp, (int, float)):
+            return (1, float(stamp), str(record.get("id")))
+        history = record.get("history") or []
+        times = [h.get("at") for h in history if isinstance(h, dict)
+                 and isinstance(h.get("at"), (int, float))]
+        if times:
+            return (1, float(min(times)), str(record.get("id")))
+        return (0, 0.0, str(record.get("id")))
+    rows.sort(key=proposal_time)
     return rows
 
 
@@ -419,9 +432,15 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
     # A proposal held only because too few independent probes ran is
     # re-evaluated from scratch (its stored test result is not replayed)
     # once probes are provisioned; a signed verdict is never discarded.
-    held_for_probes = bool(prior) \
-        and prior.get("status") == "held_no_probes" \
-        and not prior.get("verdict")
+    held_for_probes = bool(prior) and not prior.get("verdict") and (
+        prior.get("status") in ("held_no_probes", "held",
+                                "held_exhausted",
+                                self_rewrite.INCONCLUSIVE_STATUS)
+        or (prior.get("status") == "rejected" and (
+            self_rewrite.is_environmental_test_result(
+                prior.get("test_result"))
+            or prior.get("reason")
+            == "independent_evaluation_unavailable")))
     gate, record, state = _reconstruct(
         root, profile, source_root, archived, replay=not held_for_probes)
     if record["status"] != "proposed":
@@ -449,6 +468,8 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
         "probe_ids": [probe["id"] for probe in selected],
         "probes_sha256": probes_module.probes_sha256(root),
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "held_count": (prior or {}).get("held_count", 0),
+        "error_count": (prior or {}).get("error_count", 0),
         "verdict": (state or {}).get("verdict"),
         "generation": (state or {}).get("generation"),
     }
@@ -563,6 +584,172 @@ def _provision_if_needed(root, profile, source_root):
     return provision(root, profile, source_root)
 
 
+# A proposal that stays held (no probes, base moved, payload missing,
+# repeated environmental failure) ends after this many held cycles
+# instead of being retried forever: terminal held_exhausted with the
+# last reason recorded and written back.  The same change can be
+# re-proposed after that (archive_proposal revives it).
+MAX_HELD_CYCLES = 20
+_TERMINAL_STATUSES = {"adopted", "rolled_back", "rejected", "refused",
+                      "held_exhausted"}
+
+
+def _is_environmental(state, archived):
+    for record in (state or {}, archived or {}):
+        if record.get("status") == self_rewrite.INCONCLUSIVE_STATUS:
+            return True
+        if record.get("status") == "rejected" and (
+                self_rewrite.is_environmental_test_result(
+                    record.get("test_result"))
+                or record.get("reason")
+                == "independent_evaluation_unavailable"):
+            return True
+    return False
+
+
+def _record_held(root, profile, archived, state, status, reason, extra=None):
+    """Save/write back a held outcome, exhausting after MAX cycles."""
+    proposal_id = archived["id"]
+    count = int((state or {}).get("held_count") or 0) + 1
+    feedback = None
+    if count >= MAX_HELD_CYCLES:
+        status = "held_exhausted"
+        reason = f"held_exhausted after {count} held cycles: {reason}"
+        feedback = {"retryable": True,
+                    "hint": "保持が続いたため終了した。同じ変更を再提案すれば再評価できる。"}
+    held = {**(state or {}), **(extra or {}),
+            "proposal_id": proposal_id,
+            "target": archived.get("target"),
+            "status": status, "reason": reason, "held_count": count}
+    _save_state(root, held)
+    _writeback(profile, {**archived, "status": status, "reason": reason,
+                         **({"feedback": feedback} if feedback else {})},
+               held)
+    return {"id": proposal_id, "status": status, "reason": reason,
+            "held_count": count}
+
+
+def _auto_one(root, profile, source_root, archived, *, timeout=60):
+    """One proposal through evaluate -> verdict -> adopt.
+
+    Returns a result dict, or None when the proposal is terminal and
+    skipped.  Proposals are processed in proposal-time order by the
+    caller, so adoption order is proposal order.
+    """
+    proposal_id = archived.get("id")
+    if not HEX32.fullmatch(str(proposal_id or "")):
+        return None
+    state = _load_state(root, proposal_id)
+    # A re-proposal after held exhaustion / environmental failure
+    # revives the archived record to proposed; the stale terminal
+    # operator state must not seal it again.
+    revived = archived.get("status") == "proposed" and bool(state) and (
+        state.get("status") in ("held_exhausted",
+                                self_rewrite.INCONCLUSIVE_STATUS)
+        or _is_environmental(state, None))
+    if revived:
+        state = {**state, "status": "proposed", "held_count": 0,
+                 "error_count": 0, "test_result": None, "verdict": None}
+        _save_state(root, state)
+    if state and state.get("status") in _TERMINAL_STATUSES \
+            and not _is_environmental(state, archived):
+        return None
+    if archived.get("status") in _TERMINAL_STATUSES \
+            and not _is_environmental(state, archived):
+        return None
+    try:
+        if state and state.get("status") == "held_no_probes" \
+                and not state.get("verdict"):
+            # Held only for lack of probes: return to re-evaluation
+            # automatically once enough probes are provisioned,
+            # instead of replaying the probe-less test result
+            # forever.  While probes are still short, stay held
+            # without re-running the isolated evaluation each cycle.
+            probe_data = probes_module.load_probes(root)
+            changed = state.get("changed_symbols") or (
+                archived.get("declaration") or {}).get(
+                    "changed_symbols") or ()
+            selected = probes_module.select_probes(
+                probe_data, archived.get("target"), changed) \
+                if probe_data else []
+            if len(selected) < MIN_PROBES:
+                return _record_held(
+                    root, profile, archived, state, "held_no_probes",
+                    "independent probes insufficient "
+                    f"({len(selected)} available, {MIN_PROBES} "
+                    "required); holding instead of adopting",
+                    extra={"probes_available": len(selected),
+                           "probes_sha256":
+                               probes_module.probes_sha256(root)})
+            record = evaluate_proposal(
+                root, profile, source_root, proposal_id, timeout=timeout)
+            state = _load_state(root, proposal_id)
+        elif not state or state.get("status") == "proposed" \
+                or _is_environmental(state, archived) \
+                or archived.get("status") in (
+                    "held", self_rewrite.INCONCLUSIVE_STATUS):
+            # Environmental failures (timeout/baseline/runner) are
+            # re-evaluated from scratch, never replayed as a rejection.
+            record = evaluate_proposal(
+                root, profile, source_root, proposal_id, timeout=timeout)
+            state = _load_state(root, proposal_id)
+        else:
+            _, record, state = _reconstruct(
+                root, profile, source_root, archived)
+    except SystemExit as exc:
+        # Base moved / payload missing: hold with the reason recorded
+        # and returned to EVA, never crash the cycle.
+        return _record_held(root, profile, archived, state, "held",
+                            str(exc)[:300])
+    if record["status"] == self_rewrite.INCONCLUSIVE_STATUS:
+        return _record_held(
+            root, profile, archived, state,
+            self_rewrite.INCONCLUSIVE_STATUS,
+            record.get("reason") or "evaluation_inconclusive",
+            extra={"test_result": _sanitize_test_result(
+                record.get("test_result"))})
+    if record["status"] == "pending_external_review":
+        test = (state or {}).get("test_result") or {}
+        probes_run = (state or {}).get("probes_run") or 0
+        if test.get("passed") is True and probes_run >= MIN_PROBES:
+            evidence = canonical({
+                "proposal_id": record["id"],
+                "test_result": test,
+                "probes_run": probes_run,
+                "probes_sha256": (state or {}).get("probes_sha256")})
+            envelope = _sign_envelope(
+                root, record, adopt=True, evaluator=AUTO_EVALUATOR,
+                evidence_ref="self-rewrite-probes:" + hashlib.sha256(
+                    evidence.encode()).hexdigest(),
+                note="isolated compile-all + startup import + "
+                     "held-out probes vs baseline passed")
+            gate, record, state = _reconstruct(
+                root, profile, source_root, archived)
+            record = gate.submit_verdict(
+                record["id"], envelope["verdict"])
+            state = {**(state or {}), "proposal_id": record["id"],
+                     "target": record["target"],
+                     "status": record["status"],
+                     "reason": record.get("reason", ""),
+                     "verdict": envelope}
+            _save_state(root, state)
+            _writeback(profile, record, state)
+        else:
+            return _record_held(
+                root, profile, archived, state, "held_no_probes",
+                "independent probes insufficient "
+                f"({probes_run} run, {MIN_PROBES} required); "
+                "holding instead of adopting")
+    if record["status"] == "ready_to_adopt":
+        if eva_running(profile):
+            return {"id": proposal_id, "status": "ready_to_adopt",
+                    "reason": "waiting_for_eva_stop_pre_start_adoption"}
+        record = adopt_proposal(root, profile, source_root, proposal_id)
+    return {"id": proposal_id, "status": record["status"],
+            "reason": record.get("reason", ""),
+            "generation": record.get("generation")}
+
+
 def auto_cycle(root, profile, source_root, *, timeout=60):
     """One resident cycle: evaluate -> independent verdict -> adopt.
 
@@ -571,133 +758,63 @@ def auto_cycle(root, profile, source_root, *, timeout=60):
     startup import, and the held-out probes compared with the
     pre-change baseline.  Fewer than MIN_PROBES probes means hold, not
     adopt; a held proposal is re-evaluated automatically in a later
-    cycle once enough probes are provisioned.
-    Adoption lands only while EVA is stopped (pre-start); while EVA
-    runs, a passing proposal waits at ready_to_adopt.  Every outcome
-    is written back to EVA's profile record.
+    cycle once enough probes are provisioned, and ends as
+    held_exhausted after MAX_HELD_CYCLES held cycles.
+    Adoption lands only while EVA is stopped (pre-start), in
+    proposal-time order; while EVA runs, a passing proposal waits at
+    ready_to_adopt.  Every outcome is written back to EVA's profile
+    record.  One proposal's failure never stops the next proposal.
     """
     root = _check_root(root, profile, source_root)
     provisioned = _provision_if_needed(root, profile, source_root)
     results = []
     for archived in archived_proposals(profile):
         proposal_id = archived.get("id")
-        if not HEX32.fullmatch(str(proposal_id or "")):
-            continue
-        state = _load_state(root, proposal_id)
-        if state and state.get("status") in {
-                "adopted", "rolled_back", "rejected", "refused"}:
-            continue
-        if archived.get("status") in {
-                "adopted", "rolled_back", "rejected", "refused"}:
-            continue
         try:
-            if state and state.get("status") == "held_no_probes" \
-                    and not state.get("verdict"):
-                # Held only for lack of probes: return to re-evaluation
-                # automatically once enough probes are provisioned,
-                # instead of replaying the probe-less test result
-                # forever.  While probes are still short, stay held
-                # without re-running the isolated evaluation each cycle.
-                probe_data = probes_module.load_probes(root)
-                changed = state.get("changed_symbols") or (
-                    archived.get("declaration") or {}).get(
-                        "changed_symbols") or ()
-                selected = probes_module.select_probes(
-                    probe_data, archived.get("target"), changed) \
-                    if probe_data else []
-                if len(selected) < MIN_PROBES:
-                    held = {**state, "status": "held_no_probes",
-                            "probes_available": len(selected),
-                            "probes_sha256":
-                                probes_module.probes_sha256(root),
-                            "reason": "independent probes insufficient "
-                                      f"({len(selected)} available, "
-                                      f"{MIN_PROBES} required); holding "
-                                      "instead of adopting"}
-                    _save_state(root, held)
-                    _writeback(profile,
-                               {**archived, "reason": held["reason"]}, held)
-                    results.append({"id": proposal_id,
-                                    "status": "held_no_probes",
-                                    "reason": held["reason"]})
-                    continue
-                record = evaluate_proposal(
-                    root, profile, source_root, proposal_id,
-                    timeout=timeout)
-                state = _load_state(root, proposal_id)
-            elif not state or state.get("status") == "proposed":
-                record = evaluate_proposal(
-                    root, profile, source_root, proposal_id,
-                    timeout=timeout)
-                state = _load_state(root, proposal_id)
-            else:
-                _, record, state = _reconstruct(
-                    root, profile, source_root, archived)
+            result = _auto_one(root, profile, source_root, archived,
+                               timeout=timeout)
         except SystemExit as exc:
-            # Base moved / payload missing: hold with the reason
-            # recorded and returned to EVA, never crash the cycle.
-            held = {**(state or {}), "proposal_id": proposal_id,
-                    "target": archived.get("target"),
-                    "status": "held", "reason": str(exc)[:300]}
-            _save_state(root, held)
-            _writeback(profile, {**archived, "status": "held",
-                                 "reason": held["reason"]}, held)
-            results.append({"id": proposal_id, "status": "held",
-                            "reason": held["reason"]})
-            continue
-        if record["status"] == "pending_external_review":
-            test = (state or {}).get("test_result") or {}
-            probes_run = (state or {}).get("probes_run") or 0
-            if test.get("passed") is True and probes_run >= MIN_PROBES:
-                evidence = canonical({
-                    "proposal_id": record["id"],
-                    "test_result": test,
-                    "probes_run": probes_run,
-                    "probes_sha256": (state or {}).get("probes_sha256")})
-                envelope = _sign_envelope(
-                    root, record, adopt=True, evaluator=AUTO_EVALUATOR,
-                    evidence_ref="self-rewrite-probes:" + hashlib.sha256(
-                        evidence.encode()).hexdigest(),
-                    note="isolated compile-all + startup import + "
-                         "held-out probes vs baseline passed")
-                gate, record, state = _reconstruct(
-                    root, profile, source_root, archived)
-                record = gate.submit_verdict(
-                    record["id"], envelope["verdict"])
-                state = {**(state or {}), "proposal_id": record["id"],
-                         "target": record["target"],
-                         "status": record["status"],
-                         "reason": record.get("reason", ""),
-                         "verdict": envelope}
-                _save_state(root, state)
-                _writeback(profile, record, state)
-            else:
-                held = {**(state or {}), "status": "held_no_probes",
-                        "reason": "independent probes insufficient "
-                                  f"({probes_run} run, {MIN_PROBES} "
-                                  "required); holding instead of "
-                                  "adopting"}
-                _save_state(root, held)
-                _writeback(profile, {**record, "reason": held["reason"]},
-                           held)
-                results.append({"id": proposal_id,
-                                "status": "held_no_probes",
-                                "reason": held["reason"]})
-                continue
-        if record["status"] == "ready_to_adopt":
-            if eva_running(profile):
-                results.append({"id": proposal_id,
-                                "status": "ready_to_adopt",
-                                "reason": "waiting_for_eva_stop_pre_start_adoption"})
-                continue
-            record = adopt_proposal(root, profile, source_root,
-                                    proposal_id)
-        results.append({"id": proposal_id, "status": record["status"],
-                        "reason": record.get("reason", ""),
-                        "generation": record.get("generation")})
+            # e.g. adoption refused because EVA is running, or the
+            # verdict key is missing: hold this proposal, continue.
+            try:
+                state = _load_state(root, proposal_id) \
+                    if HEX32.fullmatch(str(proposal_id or "")) else None
+                result = _record_held(root, profile, archived, state,
+                                      "held", str(exc)[:300])
+            except Exception:
+                result = {"id": proposal_id, "status": "held",
+                          "reason": str(exc)[:300]}
+        except Exception as exc:
+            # Per-proposal isolation: record the failure on this
+            # proposal (bounded, then held_exhausted) and move on.
+            reason = (str(exc)[:200] if type(exc) is ValueError
+                      and re.fullmatch(r"[a-z0-9_:/-]{1,80}",
+                                       str(exc) or "")
+                      else type(exc).__name__)
+            result = {"id": proposal_id, "status": "error",
+                      "reason": reason}
+            try:
+                if HEX32.fullmatch(str(proposal_id or "")):
+                    state = _load_state(root, proposal_id) or {}
+                    count = int(state.get("error_count") or 0) + 1
+                    if count >= MAX_HELD_CYCLES:
+                        result = _record_held(
+                            root, profile, archived,
+                            {**state, "error_count": count}, "held",
+                            f"repeated operator error: {reason}")
+                    else:
+                        _save_state(root, {
+                            **state, "proposal_id": proposal_id,
+                            "target": archived.get("target"),
+                            "error_count": count, "last_error": reason,
+                            "last_error_at": datetime.now(
+                                timezone.utc).isoformat()})
+            except Exception:
+                pass
+        if result is not None:
+            results.append(result)
     return {"provisioned": provisioned, "results": results,
             "eva_running": eva_running(profile)}
-
 
 def watch(root, profile, source_root, *, interval=30, timeout=60,
           max_cycles=None, sleep=time.sleep, out=print):

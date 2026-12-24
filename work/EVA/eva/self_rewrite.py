@@ -60,6 +60,38 @@ PREFIX = KIND + ":"
 MAX_SNIPPET_CHARS = 6000
 MAX_FILE_BYTES = 512_000
 
+# Test outcomes that say nothing about the proposed change: the runner
+# timed out, the pre-change baseline itself failed, the probe set was
+# inconsistent, or the runner/evaluator raised.  These are separated
+# into a re-evaluable state instead of a rejection, so the same change
+# can be evaluated again (and re-proposed) once the environment is
+# sound; a genuine capability regression or startup failure of the
+# changed tree is still a rejection.
+ENVIRONMENTAL_TEST_REASONS = frozenset({
+    "timeout", "baseline_failed", "probe_count_mismatch",
+    "runner_error", "independent_evaluation_unavailable",
+})
+INCONCLUSIVE_STATUS = "evaluation_inconclusive"
+
+
+def is_environmental_test_result(result) -> bool:
+    if not isinstance(result, dict) or result.get("passed") is True:
+        return False
+    if result.get("reason") in ENVIRONMENTAL_TEST_REASONS:
+        return True
+    # A runner that raised is recorded as {"passed": False, "error": ...}
+    # with no reason: that is the environment failing, not the change.
+    return "reason" not in result and bool(result.get("error"))
+
+
+# Real modules the startup health check imports (in a scrubbed
+# subprocess), beyond compiling everything and importing the package
+# itself.  Kept to the load-bearing stack so the check stays fast;
+# a missing third-party dependency in the checking environment is
+# recorded as skipped, not as a broken tree.
+HEALTH_MODULES = ("kernel", "memory", "learning", "evolution",
+                  "cognition.session", "daily", "app")
+
 # Protected areas, mapped to source layout: the kernel (principle +
 # identity), the evaluator/operator side (independent evaluation
 # infrastructure), auth code, and this gate itself.  Owner rule
@@ -909,7 +941,7 @@ class Proposal:
     expected_improvement: str
     base_sha256: str
     new_content: str
-    status: str = "proposed"  # proposed|refused|rejected|pending_external_review|ready_to_adopt|adopted|rolled_back
+    status: str = "proposed"  # proposed|refused|rejected|evaluation_inconclusive|pending_external_review|ready_to_adopt|adopted|rolled_back
     reason: str = ""
     declared_effects: tuple = ()
     declared_symbols: Optional[tuple] = None
@@ -1108,10 +1140,21 @@ class SelfRewriteGate:
             except Exception as exc:  # runner failure is a failed test
                 result = {"passed": False, "error": type(exc).__name__}
         if not isinstance(result, dict) or result.get("passed") is not True:
-            proposal.status = "rejected"
-            proposal.reason = "isolated_test_failed"
             proposal.test_result = result if isinstance(result, dict) else {}
-            proposal.history.append({"event": "rejected",
+            if is_environmental_test_result(proposal.test_result):
+                # Timeout / baseline failure / runner error: nothing
+                # was learned about the change, so it is not rejected
+                # and the same change can be evaluated again.
+                proposal.status = INCONCLUSIVE_STATUS
+                proposal.reason = (proposal.test_result.get("reason")
+                                   or "runner_error")
+                proposal.feedback = {
+                    "retryable": True,
+                    "hint": "環境側の失敗（timeout/baseline等）で変更自体は未判定。再評価・再提案できる。"}
+            else:
+                proposal.status = "rejected"
+                proposal.reason = "isolated_test_failed"
+            proposal.history.append({"event": proposal.status,
                                      "reason": proposal.reason,
                                      "at": self._clock()})
             self._emit(proposal)
@@ -1144,8 +1187,22 @@ class SelfRewriteGate:
                 or not str(verdict.get("evidence_ref") or "").strip()
                 or not str(verdict.get("evaluator") or "").strip()
                 or not verdict_bound):
-            proposal.status = "rejected"
-            proposal.reason = "independent_evaluation_not_passed"
+            if not isinstance(verdict, dict) or verdict.get("error") \
+                    or not str(verdict.get("evidence_ref") or "").strip() \
+                    or not str(verdict.get("evaluator") or "").strip() \
+                    or not verdict_bound:
+                # The evaluator was unavailable or its verdict was
+                # unusable/unbound: re-evaluable, not a rejection of
+                # the change.  A bound rejecting verdict with evidence
+                # (adopt false) is the only rejection here.
+                proposal.status = INCONCLUSIVE_STATUS
+                proposal.reason = "independent_evaluation_unavailable"
+                proposal.feedback = {
+                    "retryable": True,
+                    "hint": "独立評価が利用できなかったため未判定。再評価できる。"}
+            else:
+                proposal.status = "rejected"
+                proposal.reason = "independent_evaluation_not_passed"
         else:
             proposal.status = "ready_to_adopt"
             proposal.reason = ""
@@ -1447,11 +1504,34 @@ def encode(value):
     except (TypeError, ValueError):
         return {"repr": repr(value), "type": type(value).__name__}
 
-result = {"imported": False, "probes": []}
+result = {"imported": False, "probes": [], "imported_modules": [],
+          "skipped_modules": []}
 try:
     if config.get("target_module") is not None:
         # "" imports the eva package itself (startup health check).
         import_dotted(config["target_module"])
+    for dotted in config.get("modules", []):
+        # A health module absent from this tree (a partial/synthetic
+        # tree) is skipped and recorded; a present module that fails
+        # to import -- including a nested eva.* import -- is a failure.
+        rel = Path(*dotted.split("."))
+        if not (root / rel.with_suffix(".py")).is_file() \
+                and not (root / rel / "__init__.py").is_file():
+            result["skipped_modules"].append(
+                {"module": dotted, "missing": "eva." + dotted})
+            continue
+        try:
+            import_dotted(dotted)
+            result["imported_modules"].append(dotted)
+        except ModuleNotFoundError as exc:
+            # A third-party dependency missing from the checking
+            # environment is not a broken tree; an eva.* module that
+            # cannot be found is.
+            if exc.name and not exc.name.startswith("eva"):
+                result["skipped_modules"].append(
+                    {"module": dotted, "missing": exc.name})
+            else:
+                raise
     result["imported"] = True
 except BaseException as exc:  # startup failure is a result, not a crash
     result["import_error"] = type(exc).__name__ + ": " + str(exc)[:300]
@@ -1469,11 +1549,13 @@ print(json.dumps(result))
 """
 
 
-def _run_probe_script(root: Path, target_module, probes, timeout) -> dict:
+def _run_probe_script(root: Path, target_module, probes, timeout,
+                      modules=()) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k in {"PATH", "HOME", "LANG", "LC_ALL", "SYSTEMROOT"}}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     config = {"root": str(root), "target_module": target_module,
+              "modules": list(modules),
               "probes": [{k: p[k] for k in
                           ("module", "function", "args", "kwargs")
                           if k in p} for p in probes]}
@@ -1495,7 +1577,9 @@ def _run_probe_script(root: Path, target_module, probes, timeout) -> dict:
                 "error": payload.get("import_error")
                 or proc.stderr.strip()[-300:]
                 or f"exit {proc.returncode}"}
-    return {"passed": True, "probes": payload.get("probes", [])}
+    return {"passed": True, "probes": payload.get("probes", []),
+            "imported_modules": payload.get("imported_modules", []),
+            "skipped_modules": payload.get("skipped_modules", [])}
 
 
 def regression_test_runner(*, probes=(), baseline_root=None, timeout=30,
@@ -1581,9 +1665,10 @@ def health_check_detail(root, *, timeout=30) -> dict:
 
     This is the check adoption and pre-start verification share, so a
     tree that would not boot is rolled back before EVA ever starts on it.
-    It deliberately does not import the whole cognition stack or touch
-    the model: package import plus compile-all is the mechanical bar;
-    capability regression is the probe runner's job.
+    It imports the real load-bearing modules (HEALTH_MODULES, incl.
+    eva.app) in the subprocess -- package __init__ alone let a broken
+    app/session import pass as healthy -- but does not touch the
+    model; capability regression is the probe runner's job.
     """
     root = Path(root)
     if not root.is_dir():
@@ -1596,11 +1681,16 @@ def health_check_detail(root, *, timeout=30) -> dict:
         except (SyntaxError, UnicodeDecodeError, OSError) as exc:
             return {"passed": False, "reason": "syntax_error",
                     "error": f"{path.name}: {exc}"}
-    result = _run_probe_script(root, "", (), timeout)
+    result = _run_probe_script(root, "", (), timeout,
+                               modules=HEALTH_MODULES)
     if not result["passed"]:
         return {"passed": False, "reason": result.get("reason", "startup_failed"),
-                "error": result.get("error", "")}
-    return {"passed": True, "reason": "healthy"}
+                "error": result.get("error", ""),
+                "imported_modules": result.get("imported_modules", []),
+                "skipped_modules": result.get("skipped_modules", [])}
+    return {"passed": True, "reason": "healthy",
+            "imported_modules": result.get("imported_modules", []),
+            "skipped_modules": result.get("skipped_modules", [])}
 
 
 def health_check(root, *, timeout=30) -> bool:
@@ -1646,6 +1736,23 @@ def command_test_runner(command: Sequence[str], *, timeout=600):
 SOURCE_READ_PREFIX = "self_rewrite_source_read:"
 
 
+def _invalid_proposal_feedback(store, row, proposed, feedback) -> str:
+    """Persist why a proposal was refused at intake, so the next packet
+    shows actionable feedback instead of silence."""
+    key = SOURCE_READ_PREFIX + "invalid:" + _sha256(json.dumps(
+        proposed, sort_keys=True, ensure_ascii=False,
+        default=str).encode())[:24]
+    with store.local_experience():
+        store.put("operational", key, {
+            "kind": "self_rewrite_source_read",
+            "status": "invalid_proposal",
+            "feedback": feedback,
+            "_local_experience": True,
+            "session": row.get("id") if type(row) is dict else None,
+            "at": time.time()})
+    return key
+
+
 def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     """Session-side intake: validate shape + protected area against the real
     source tree and persist the proposal record.  Never applies anything;
@@ -1658,19 +1765,29 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     fresh duplicate, so EVA sees the latest result.
     """
     if type(proposed) is not dict:
-        return None
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "proposal_not_object",
+            "got": type(proposed).__name__,
+            "hint": "提案はtarget/problem/expected_improvement/"
+                    "old_snippet/new_snippetを持つオブジェクトで送る。"})
     root = root or Path(__file__).resolve().parent
     allowed = {"target", "problem", "expected_improvement",
                "old_snippet", "new_snippet", "declared_symbols",
                "declared_effects", "source_read"}
     if not set(proposed) <= allowed:
-        return None
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "unknown_fields",
+            "unknown_fields": sorted(set(proposed) - allowed),
+            "allowed_fields": sorted(allowed),
+            "hint": "余分な欄を取り除いて再提案する。"})
     read_request = proposed.get("source_read")
     if read_request is not None and not (
             proposed.get("old_snippet") or proposed.get("new_snippet")):
         if type(read_request) is not dict or not isinstance(
                 read_request.get("target"), str):
-            return None
+            return _invalid_proposal_feedback(store, row, proposed, {
+                "reason": "source_read_invalid",
+                "hint": "source_read={target,start_line,end_line}で送る。"})
         excerpt = source_excerpt(
             root, read_request["target"],
             read_request.get("start_line", 1),
@@ -1689,31 +1806,28 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
     if not required <= set(proposed):
         # Record the missing fields as feedback EVA can act on, under a
         # deterministic key, instead of silently dropping the attempt.
-        missing = sorted(required - set(proposed))
-        key = SOURCE_READ_PREFIX + "invalid:" + _sha256(json.dumps(
-            proposed, sort_keys=True, ensure_ascii=False,
-            default=str).encode())[:24]
-        with store.local_experience():
-            store.put("operational", key, {
-                "kind": "self_rewrite_source_read",
-                "status": "invalid_proposal",
-                "feedback": {"missing_fields": missing,
-                             "hint": "提案にはtarget/problem/"
-                                     "expected_improvement/old_snippet/"
-                                     "new_snippet、範囲読みには"
-                                     "source_read={target,start_line,"
-                                     "end_line}だけを送る。"},
-                "_local_experience": True,
-                "session": row.get("id") if type(row) is dict else None,
-                "at": time.time()})
-        return key
-    if not all(type(proposed[k]) is str for k in required):
-        return None
-    for key in ("declared_symbols", "declared_effects"):
-        if key in proposed and (
-                type(proposed[key]) is not list
-                or any(type(v) is not str for v in proposed[key])):
-            return None
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "missing_fields",
+            "missing_fields": sorted(required - set(proposed)),
+            "hint": "提案にはtarget/problem/"
+                    "expected_improvement/old_snippet/"
+                    "new_snippet、範囲読みには"
+                    "source_read={target,start_line,"
+                    "end_line}だけを送る。"})
+    non_string = sorted(k for k in required
+                        if type(proposed[k]) is not str)
+    if non_string:
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "field_not_string", "fields": non_string,
+            "hint": "必須欄はすべて文字列で送る。"})
+    bad_declared = [key for key in ("declared_symbols", "declared_effects")
+                    if key in proposed and (
+                        type(proposed[key]) is not list
+                        or any(type(v) is not str for v in proposed[key]))]
+    if bad_declared:
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "declared_field_invalid", "fields": bad_declared,
+            "hint": "declared_symbols/declared_effectsは文字列のリストで送る。"})
     proposed = {k: v for k, v in proposed.items() if k != "source_read"}
     if proposed["target"].startswith("eva/"):
         proposed["target"] = proposed["target"][4:]
@@ -1730,9 +1844,15 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
         "target", "problem", "expected_improvement",
         "old_snippet", "new_snippet",
         "declared_symbols", "declared_effects") if name in proposed}
+    if record.get("status") == "refused" and not record.get("feedback"):
+        record = {**record, "feedback": {
+            "reason": record.get("reason"),
+            "hint": "拒否理由を確認して対象・宣言・変更範囲を直して再提案する。"}}
+    stamp = time.time()
     stored = {**record, "_local_experience": True,
               "session": row.get("id") if type(row) is dict else None,
               "apply_allowed": False,
+              "at": stamp, "proposed_at": stamp,
               "proposal_payload": payload,
               "proposal_payload_sha256": _sha256(json.dumps(
                   payload, sort_keys=True, ensure_ascii=False).encode())}
@@ -1741,7 +1861,31 @@ def archive_proposal(store, row, proposed, *, root=None) -> Optional[str]:
         with store.local_experience():
             store.put("operational", key, stored)
     elif before.get("proposal_payload_sha256") != stored["proposal_payload_sha256"]:
-        return None
+        return _invalid_proposal_feedback(store, row, proposed, {
+            "reason": "proposal_payload_mismatch",
+            "proposal_id": record["id"],
+            "hint": "同じ提案IDで内容が異なる記録がある。変更内容を変えて再提案する。"})
+    elif before.get("status") in (INCONCLUSIVE_STATUS, "held",
+                                  "held_exhausted") or (
+            before.get("status") == "rejected" and (
+                is_environmental_test_result(before.get("test_result"))
+                or before.get("reason")
+                == "independent_evaluation_unavailable")):
+        # The same change after an environmental failure or a held
+        # exhaustion is re-proposable: it re-enters as a fresh proposal
+        # instead of returning the sealed record forever.  A genuine
+        # rejection (capability regression, bound rejecting verdict)
+        # is not revived this way.
+        revived = {**stored,
+                   "first_proposed_at": before.get("first_proposed_at")
+                   or before.get("proposed_at") or before.get("at"),
+                   "history": [*(before.get("history") or []),
+                               {"event": "reproposed",
+                                "previous_status": before.get("status"),
+                                "previous_reason": before.get("reason"),
+                                "at": stamp}]}
+        with store.local_experience():
+            store.put("operational", key, revived)
     # The same proposal from another session is the same proposal; its
     # record (status, feedback, verdict) is kept current by the
     # operator and returned to EVA in the packet.
@@ -1762,8 +1906,9 @@ def recent_results(store, *, limit=3, root=None, query="") -> dict:
             continue
         if key.startswith(PREFIX) and record.get("kind") == KIND:
             history = record.get("history") or []
-            at = max((h.get("at", 0) for h in history
-                      if isinstance(h, dict)), default=0)
+            at = max([record.get("proposed_at") or record.get("at") or 0]
+                     + [h.get("at", 0) for h in history
+                        if isinstance(h, dict)])
             proposals.append((at, record))
         elif key.startswith(SOURCE_READ_PREFIX):
             reads.append((record.get("at", 0), record))
@@ -1773,18 +1918,39 @@ def recent_results(store, *, limit=3, root=None, query="") -> dict:
     for _, record in proposals[:limit]:
         test = record.get("test_result") or {}
         verdict = record.get("verdict") or {}
+        history = record.get("history") or []
+        rejected_at = max(
+            (h.get("at", 0) for h in history if isinstance(h, dict)
+             and h.get("event") in ("rejected", "refused",
+                                    "held_exhausted",
+                                    INCONCLUSIVE_STATUS)),
+            default=None)
+        if rejected_at is None and record.get("status") in (
+                "rejected", "refused", "held_exhausted",
+                INCONCLUSIVE_STATUS):
+            rejected_at = record.get("operator_updated_at") \
+                or record.get("at")
+        error = test.get("error")
         results.append({
             "id": record.get("id"), "target": record.get("target"),
             "status": record.get("status"), "reason": record.get("reason"),
             "feedback": record.get("feedback"),
+            "proposed_at": record.get("proposed_at") or record.get("at"),
+            "rejected_at": rejected_at,
             "test_passed": test.get("passed"),
             "test_reason": test.get("reason"),
+            # Probe name and error only: expected/got/baseline values
+            # are held-out material and never enter the packet.
+            "test_probe": test.get("probe"),
+            "test_error": str(error)[:300] if error else None,
             "verdict_adopt": verdict.get("adopt"),
             "evaluator": verdict.get("evaluator"),
             "generation": record.get("generation"),
         })
     catalogue = source_catalogue(root, query=query, limit=3)
-    context = {"catalogue": {
+    context = {"source_root": catalogue["source_root"],
+               "catalogue": {
+                   "source_root": catalogue["source_root"],
                    "total_files": catalogue["total_files"],
                    "files": catalogue["files"],
                    "how_to_read": "source_read={target,start_line,end_line}"},

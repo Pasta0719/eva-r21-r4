@@ -125,8 +125,11 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
             result["attempts"] = attempts
             result["strategy"] = strategy
             result["method"] = method_id
+            # One record for the whole task, with the used skills of
+            # the very candidate the verdict measured.
             method = record_method(store, task, method_id, verdict["decision"] == "passed", attempts,
                 {"evaluation_scope": "protected_signed_verdict", "receipt_sha256": result["receipt_sha256"],
+                 "outcome_kind": "protected_verdict", "quality_measured": True,
                  "used_skills": dependencies(nomination.program["ast"])}, admit_recipe=False)
         if verdict["decision"] == "passed":
             ref = verdict["receipt_sha256"]
