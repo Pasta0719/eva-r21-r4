@@ -51,7 +51,10 @@ class Mascot(QLabel):
         self.frames = QTimer(self)
         self.frames.timeout.connect(self._render)
         if self.src is not None:
-            self.frames.start(85)
+            # ~30fps like the desktop mascot; 85ms looked choppy in
+            # the management window.  _render slows the timer while
+            # hidden so the faster rate costs nothing off-screen.
+            self.frames.start(33)
         self._render()
 
     def _load_rgba(self, art):
@@ -88,10 +91,16 @@ class Mascot(QLabel):
         if getattr(self, "src", None) is None:
             return
         if not self.isVisible() and self.pixmap() is not None and not self.pixmap().isNull():
+            if self.frames.interval() != 500:
+                self.frames.start(500)
             return
+        if self.frames.interval() != 33:
+            self.frames.start(33)
         elapsed = monotonic() - self.started
         x, y = self.x.copy(), self.y.copy()
-        motion = {"rest": .4, "listening": .65, "thinking": .8, "speaking": 1.0}[self.phase]
+        motion = {"rest": .4, "listening": .65, "recognising": .65,
+                  "thinking": .8, "preparing": .8,
+                  "speaking": 1.0}.get(self.phase, .4)
         for i, (weight, dx, dy) in enumerate(self.fields):
             angle = math.sin(elapsed * (1.1 + i % 3 * .22) + i * .71) * (.045 if i in (1, 2) else .025)
             x += dx * angle * motion

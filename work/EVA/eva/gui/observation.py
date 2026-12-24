@@ -5,6 +5,7 @@ from collections import deque
 from datetime import datetime
 import json
 import math
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -723,6 +724,7 @@ class ObservationWindow(QMainWindow):
         self.path = Path(path).resolve()
         self.feed = None
         self.pending = False
+        self.pending_since = None
         self.cursor = 0
         self.missed = 0
         self.records = deque(maxlen=512)
@@ -836,11 +838,21 @@ class ObservationWindow(QMainWindow):
     def _request(self):
         if self.isMinimized():
             return
+        if self.pending and self.pending_since is not None:
+            waited = int(time.monotonic() - self.pending_since)
+            if waited >= 10:
+                # A wedged sample used to leave the last frame
+                # labelled ライブ indefinitely.
+                self.status.setText(
+                    f"観測取得を{waited}秒待っています（表示は前回の状態）")
+            return
         if self.feed is not None and not self.pending:
             self.pending = self.bridge.call("observation_frame", sample)
+            self.pending_since = time.monotonic() if self.pending else None
 
     def failed(self, error):
         self.pending = False
+        self.pending_since = None
         if self.feed:
             self.status.setText(f"観測取得エラー: {error}")
 
@@ -877,6 +889,7 @@ class ObservationWindow(QMainWindow):
 
     def accept(self, frame):
         self.pending = False
+        self.pending_since = None
         if self.feed is None or not isinstance(frame, dict):
             return
         if not self.update_memory_scope(frame.get("gui_memory_revision")):

@@ -52,6 +52,11 @@ def detector():
     get_vad_model()
 
     def voiced(audio):
+        # Near-silence amplified by normalized() is how room noise
+        # became a "voice" and then a hallucinated closing line.
+        # Below this peak there is no usable speech to detect.
+        if float(np.max(np.abs(audio))) < .008:
+            return False
         window = normalized(audio)
         return any(span["end"] > len(window) - FRAME//2
                    for span in get_speech_timestamps(window, vad_options=options))
@@ -79,6 +84,7 @@ def capture(stream, stop, voiced, on_event=None):
                 on_event("overflow_idle")
             before.clear()
             context.clear()
+            streak = 0
             continue
         before.append(raw)
         context.append(raw)

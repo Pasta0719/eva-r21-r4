@@ -185,14 +185,19 @@ class Voice:
         while not self.closed.is_set() and not stop.is_set():
             try:
                 return self.speakers(client)
-            except httpx.ConnectError:
+            except (httpx.ConnectError, httpx.TimeoutException):
+                # A half-started engine can accept the connection and
+                # then not answer; that used to escape as a raw
+                # timeout instead of waiting out the startup bound.
                 if not launched:
                     self._start()
                     launched = True
                 if self.process is not None and self.process.poll() is not None:
                     raise OSError("AivisSpeech Engineが起動直後に終了しました。") from None
                 if time.monotonic() >= deadline:
-                    raise OSError("AivisSpeech Engineの起動がタイムアウトしました。") from None
+                    raise OSError(
+                        "AivisSpeech Engineの起動が75秒以内に"
+                        "終わりませんでした。") from None
                 stop.wait(.25)
         return None
 
@@ -294,6 +299,10 @@ class Voice:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    try:
+                        process.wait(timeout=3)
+                    except Exception:
+                        pass
                 except ProcessLookupError:
                     pass
 

@@ -16,13 +16,31 @@ from __future__ import annotations
 # Restart advice for inference waits until this limit passes; the
 # inference itself times out and returns before then.
 INFERENCE_WAIT_LIMIT_SECONDS = 300
+# A status refresh that has not returned for this long is not merely
+# "busy" even when the heartbeat still turns: the snapshot coroutine
+# itself is waiting on something that is not finishing (a lock, a
+# wedged call), so the display must stop reassuring and say so.
+SNAPSHOT_WAIT_LIMIT_SECONDS = 90
 _INFERENCE_ACTIVITIES = {"モデル推論", "対話への応答"}
+_VOICE_ACTIVITIES = {
+    "対話を録音中": "音声の聞き取り",
+    "認識中": "音声の認識",
+    "preparing": "発話の準備",
+    "speaking": "発話",
+}
 
 
-def activity_label(section, chat_pending, inference_running):
-    """What EVA is doing now, in owner-facing words."""
+def activity_label(section, chat_pending, inference_running, voice=None):
+    """What EVA is doing now, in owner-facing words.
+
+    Voice work is named as voice work: a long speech synthesis or a
+    microphone capture used to be reported as inference (or as
+    nothing), so the wait message described the wrong activity.
+    """
     if section:
         return section[0]
+    if voice in _VOICE_ACTIVITIES:
+        return _VOICE_ACTIVITIES[voice]
     if chat_pending:
         return "対話への応答"
     return "モデル推論" if inference_running else "待機中"
@@ -36,6 +54,12 @@ def snapshot_wait_message(waited, tick_age, activity):
     """
     activity = activity or "処理"
     if tick_age is not None and tick_age <= 2:
+        if waited >= SNAPSHOT_WAIT_LIMIT_SECONDS:
+            return (f"状態の集計が{int(waited)}秒返っていません"
+                    f"（{activity}）。EVA自体は動いていますが、"
+                    "集計の待ちが終わっていません。長引く場合は"
+                    "再起動を検討してください。"
+                    "画面は前回の状態を表示しています。", True)
         return (f"状態の集計に時間がかかっています（{int(waited)}秒）。"
                 f"EVA自体は動いています（{activity}）。"
                 "画面は前回の状態を表示しています。", False)
@@ -43,7 +67,8 @@ def snapshot_wait_message(waited, tick_age, activity):
     if activity in _INFERENCE_ACTIVITIES \
             and stale < INFERENCE_WAIT_LIMIT_SECONDS:
         return (f"{activity}中です（{stale}秒経過）。"
-                "推論には上限時間があり、超えれば時間切れで戻ります。"
+                f"推論には上限時間（約{INFERENCE_WAIT_LIMIT_SECONDS}秒）があり、"
+                "超えれば時間切れで戻ります。"
                 "画面は前回の状態を表示しています。", False)
     message = f"EVA内部の処理が{stale}秒止まっています（{activity}の最中）。"
     if stale >= 90:
