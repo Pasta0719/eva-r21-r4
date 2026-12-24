@@ -1287,9 +1287,16 @@ class Window(QMainWindow):
     def _snapshot_wait_message(self, waited, now):
         """(message, stuck) for a status refresh that is taking long."""
         tick = getattr(self.bridge, "loop_tick_at", None)
+        # A synchronous section holds the event loop, so the heartbeat
+        # cannot publish its name while it runs; read the plain
+        # attribute the section itself writes, or the display says
+        # "待機中" and advises a restart during named work.
+        section = getattr(getattr(self.bridge, "app", None),
+                          "sync_activity", None)
+        activity = (section[0] if section else
+                    getattr(self.bridge, "loop_activity", None))
         return snapshot_wait_message(
-            waited, None if tick is None else now - tick,
-            getattr(self.bridge, "loop_activity", None))
+            waited, None if tick is None else now - tick, activity)
 
     def _refresh(self, *, immediate=False):
         if self.really_closing or self.startup_failed:
