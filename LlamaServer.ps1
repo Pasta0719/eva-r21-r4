@@ -55,17 +55,18 @@ function Get-LlamaCppRelease {
             $assets = @($release.assets)
         }
     } catch {
-        Write-Warning ("llama.cppの最新版を確認できませんでした（$($_.Exception.Message)）。" +
-            "確認済みの $script:LlamaServerFallbackTag を使います。")
+        Write-Warning ("Could not check the newest llama.cpp release " +
+            "($($_.Exception.Message)). Using the verified " +
+            "$script:LlamaServerFallbackTag instead.")
     }
     if (-not $tag) { $tag = $script:LlamaServerFallbackTag }
     if ($tag -notmatch '^b(\d+)$') {
-        throw "llama.cppの版を判別できませんでした: $tag"
+        throw "Could not parse the llama.cpp release tag: $tag"
     }
     $build = [int]$Matches[1]
     if ($build -lt $script:LlamaServerMinBuild) {
-        throw ("llama.cpp $tag は古く、Muse Glimmer 1.5に対応していません" +
-            "（対応は b$script:LlamaServerMinBuild 以降）。")
+        throw ("llama.cpp $tag is too old for Muse Glimmer 1.5 " +
+            "(needs b$script:LlamaServerMinBuild or newer).")
     }
     $serverName = "llama-$tag-bin-win-cuda-12.4-x64.zip"
     $runtimeName = "cudart-llama-bin-win-cuda-12.4-x64.zip"
@@ -80,8 +81,8 @@ function Get-LlamaCppRelease {
         $runtimeAsset = $assets | Where-Object { $_.name -eq $runtimeName } |
             Select-Object -First 1
         if (-not $serverAsset -or -not $runtimeAsset) {
-            throw ("llama.cpp $tag にWindows CUDA 12.4版" +
-                "（$serverName / $runtimeName）が見つかりませんでした。")
+            throw ("llama.cpp $tag has no Windows CUDA 12.4 assets " +
+                "($serverName / $runtimeName).")
         }
         $serverUrl = [string]$serverAsset.browser_download_url
         $runtimeUrl = [string]$runtimeAsset.browser_download_url
@@ -103,20 +104,22 @@ function Install-LlamaServer {
     )
     $existing = Find-LlamaServer -ModelDir $ModelDir -RepoRoot $RepoRoot
     if ($existing) {
-        Write-Host "llama-serverは既にあります: $existing"
+        Write-Host "llama-server already exists: $existing"
         return $existing
     }
     $installDir = Join-Path $ModelDir "llama.cpp"
-    $manual = ("手動で入れる場合は https://github.com/ggml-org/llama.cpp/releases から" +
-        "Windows x64 (CUDA 12) と CUDA 12.4 DLLs の2つのzipを入手し、" +
-        "両方を $installDir へ展開してから再実行してください。")
+    $manual = ("To install manually, get the Windows x64 (CUDA 12) " +
+        "and CUDA 12.4 DLLs zips from " +
+        "https://github.com/ggml-org/llama.cpp/releases, extract both " +
+        "into $installDir, then re-run.")
     try {
         $release = Get-LlamaCppRelease
     } catch {
-        throw "llama-serverを入手できませんでした: $($_.Exception.Message) $manual"
+        throw "Could not obtain llama-server: $($_.Exception.Message) $manual"
     }
-    Write-Host ("llama-serverが無いので、公式llama.cpp $($release.Tag) " +
-        "（Windows CUDA 12.4版とCUDA DLL、合計約800MB）を入手します。")
+    Write-Host ("llama-server not found; downloading official " +
+        "llama.cpp $($release.Tag) (Windows CUDA 12.4 build plus CUDA " +
+        "DLLs, about 800 MB total).")
     if (-not (Test-Path -LiteralPath $installDir)) {
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
     }
@@ -129,13 +132,13 @@ function Install-LlamaServer {
         # curl.exe resumes an interrupted download with -C -.
         & curl.exe -L -C - --fail --output $zip $item.Url
         if ($LASTEXITCODE -ne 0) {
-            throw ("llama.cppのダウンロードに失敗しました（curl exit $LASTEXITCODE）。" +
-                "再実行すると続きから再開します。$manual")
+            throw ("llama.cpp download failed (curl exit $LASTEXITCODE). " +
+                "Re-running resumes the download. $manual")
         }
         try {
             Expand-Archive -LiteralPath $zip -DestinationPath $installDir -Force
         } catch {
-            throw ("llama.cppの展開に失敗しました: $($_.Exception.Message) $manual")
+            throw ("Could not extract llama.cpp: $($_.Exception.Message) $manual")
         }
     }
     $installed = Join-Path $installDir "llama-server.exe"
@@ -148,10 +151,10 @@ function Install-LlamaServer {
         if ($nested) { $installed = $nested.FullName }
     }
     if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) {
-        throw ("展開後にllama-server.exeが見つかりませんでした: $installDir $manual")
+        throw ("llama-server.exe not found after extraction: $installDir $manual")
     }
     Set-Content -LiteralPath (Join-Path $installDir "eva-llama-version.txt") `
         -Value $release.Tag -Encoding UTF8
-    Write-Host "llama-serverを入れました: $installed ($($release.Tag))"
+    Write-Host "Installed llama-server: $installed ($($release.Tag))"
     return $installed
 }

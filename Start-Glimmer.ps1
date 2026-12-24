@@ -36,12 +36,12 @@ if (-not $LlamaServer -and -not $NoInstall) {
     $LlamaServer = Install-LlamaServer -ModelDir $ModelDir -RepoRoot $PSScriptRoot
 }
 if (-not $LlamaServer -or -not (Test-Path -LiteralPath $LlamaServer)) {
-    throw ("llama-server.exeが見つかりません。自動入手を止めている場合は" +
-        "-NoInstallを外して再実行するか、" +
-        "https://github.com/ggml-org/llama.cpp/releases からWindows x64 " +
-        "(CUDA 12) とCUDA 12.4 DLLsを入手して展開し、" +
-        "-LlamaServer <path> で場所を指定してください" +
-        "（Muse Glimmer 1.5対応はb10353以降）。")
+    throw ("llama-server.exe not found. Re-run without -NoInstall to " +
+        "download it automatically, or get the Windows x64 (CUDA 12) " +
+        "and CUDA 12.4 DLLs zips from " +
+        "https://github.com/ggml-org/llama.cpp/releases, extract them, " +
+        "and pass -LlamaServer <path> " +
+        "(Muse Glimmer 1.5 support needs b10353 or newer).")
 }
 try {
     $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/models" -TimeoutSec 3
