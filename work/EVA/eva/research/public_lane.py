@@ -57,9 +57,11 @@ INTERVAL = 60
 WINDOW = 32
 FRONTIER_HISTORY = 2048
 QUIET_INTERVAL = 6 * 3600
-# No provider wait exceeds one hour: a 429's Retry-After is honoured
-# (capped), exponential failure backoff is capped, and a single Web
-# stop parks briefly instead of silencing the channel for six hours.
+# Our own waits never exceed one hour: exponential failure backoff is
+# capped, and a single Web stop parks briefly instead of silencing the
+# channel for six hours.  A server's Retry-After is the exception: it
+# is the provider's own instruction and is honoured as given, even
+# past one hour.
 MAX_BACKOFF = 3600
 WEB_PARK_SECONDS = 900
 WEB_ROBOTS_PARK_SECONDS = 3600
@@ -229,7 +231,9 @@ def retry_after(response, clock):
             else parsedate_to_datetime(value).timestamp() - clock()
     except (OverflowError, TypeError, ValueError):
         return 300
-    return max(30, min(MAX_BACKOFF, seconds))
+    # Honour the provider's wait as given; only a floor applies, so a
+    # Retry-After past one hour is not silently shortened.
+    return max(30, int(seconds))
 
 
 def material_id(row):
@@ -281,7 +285,8 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
         return grant.get("epoch") == epoch and provider in grant.get("providers", ["Crossref"])
 
     saved = provider_state(root, provider)
-    state = read(saved)
+    stored = read(saved)
+    state = stored
     if state.get("epoch") not in (None, epoch):
         # New grant after a restart: old backoff/park must not silence
         # the channel, and fetched batches carry over (below).
@@ -295,15 +300,26 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
         parked_until = min(state.get("next", 0) or 0,
                            clock() + MAX_BACKOFF)
     next_at = min(state.get("next", 0) or 0, clock() + MAX_BACKOFF)
+    # A provider-specified Retry-After is not capped by MAX_BACKOFF and
+    # must not be rewritten shorter on a later step.
+    retry_until = state.get("retry_after_until") or 0
+    if not isinstance(retry_until, (int, float)):
+        retry_until = 0
+    next_at = max(next_at, retry_until)
     if not permitted():
         return
     if next_at > clock() or parked_until > clock():
         # Persist the carried/pruned batches even while waiting, so
-        # ingestion can take them without another fetch cycle.
-        publish(saved, {**state, "next": next_at,
-                        "parked_until": parked_until})
+        # ingestion can take them without another fetch cycle -- but
+        # only when something actually changed.  Rewriting the same
+        # state every two seconds for the whole wait is pure churn.
+        waiting = {**state, "next": next_at,
+                   "parked_until": parked_until}
+        if waiting != stored:
+            publish(saved, waiting)
         return
-    state = {**state, "next": clock() + interval, "status": "requesting", "at": now(), "error": None}
+    state = {**state, "next": clock() + interval, "status": "requesting", "at": now(), "error": None,
+             "retry_after_until": 0}
     publish(saved, state)
     try:
         frontier = state.get("frontier", [])
@@ -401,8 +417,9 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
                 error = f"HTTP {status}"
                 if status in (429, 503):
                     # The server's Retry-After wins over our exponential
-                    # guess (capped at one hour either way).
+                    # guess and is honoured as given, past one hour too.
                     state["next"] = clock() + retry_after(exc.response, clock)
+                    state["retry_after_until"] = state["next"]
                     publish(saved, {**state, "status": "waiting_provider",
                                     "error": error})
                     return

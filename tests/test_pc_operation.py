@@ -315,3 +315,240 @@ class ExpandedBrokerTest(unittest.TestCase):
         args, kwargs = popen.call_args
         self.assertEqual(args[0], ["msedge", "--new-window", "u"])
         self.assertIs(kwargs["shell"], False)
+
+
+class ReadBackPagingAndCredentialTest(unittest.TestCase):
+    """Regression: delivered-char paging, large-file tail reach,
+    credential-name refusal breadth, clipboard withholding."""
+
+    def make(self, tmp, **kwargs):
+        import os
+        from eva.pc_operation import Broker
+        os.makedirs(os.path.join(tmp, "out"), exist_ok=True)
+        return Broker(
+            dedicated_profile_dir=os.path.join(tmp, "profile"),
+            output_dir=os.path.join(tmp, "out"),
+            allowed_roots=(tmp,), launcher=lambda argv: None, **kwargs)
+
+    def test_read_slice_never_exceeds_delivered_cap_and_pages_without_gap(self):
+        import os, tempfile
+        from eva import pc_operation
+        from eva.pc_operation import ReadFileRequest
+        text = "".join(str(i % 10) for i in range(10000))
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp)
+            path = os.path.join(tmp, "out", "big.txt")
+            with open(path, "w") as f:
+                f.write(text)
+            # Even an explicit oversized request is clamped to what
+            # the packet delivers, and next_offset counts that.
+            page = broker.read_file(ReadFileRequest(
+                "big.txt", offset=0, max_chars=20000))
+            self.assertEqual(len(page.content),
+                             pc_operation.MAX_READ_CHARS)
+            self.assertEqual(page.content, text[:4000])
+            self.assertIn("chars[0:4000]", page.detail)
+            self.assertIn("next_offset=4000", page.detail)
+            page2 = broker.read_file(ReadFileRequest(
+                "big.txt", offset=4000))
+            self.assertEqual(page2.content, text[4000:8000])
+            self.assertIn("next_offset=8000", page2.detail)
+            page3 = broker.read_file(ReadFileRequest(
+                "big.txt", offset=8000))
+            self.assertEqual(page3.content, text[8000:])
+            self.assertIn("of 10000", page3.detail)
+            self.assertNotIn("next_offset", page3.detail)
+
+    def test_read_file_tail_beyond_two_megabytes_reachable(self):
+        import os, tempfile
+        from eva.pc_operation import ReadFileRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp)
+            path = os.path.join(tmp, "out", "huge.txt")
+            with open(path, "w", encoding="utf8") as f:
+                f.write("あ" * 1_100_000 + "末尾マーカー")
+            self.assertGreater(os.path.getsize(path), 2_000_000)
+            page = broker.read_file(ReadFileRequest(
+                "huge.txt", offset=1_100_000))
+            self.assertEqual(page.content, "末尾マーカー")
+            self.assertIn("of 1100006", page.detail)
+            beyond = broker.read_file(ReadFileRequest(
+                "huge.txt", offset=2_000_000))
+            self.assertEqual(beyond.content, "")
+            self.assertIn("of 1100006", beyond.detail)
+
+    def test_fetch_tail_beyond_one_megabyte_reachable(self):
+        import tempfile
+        from eva.pc_operation import FetchUrlRequest
+        body = b"x" * 1_200_000 + b"TAILMARKER"
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(
+                tmp, public_fetcher=lambda url: (
+                    200, url, "text/plain; charset=utf-8", body))
+            page = broker.fetch_url(FetchUrlRequest(
+                "http://localhost:9/big.txt", offset=1_200_000))
+            self.assertEqual(page.content, "TAILMARKER")
+            self.assertIn("of 1200010", page.detail)
+
+    def test_fetch_truncated_window_detail_is_lower_bound(self):
+        import tempfile
+        from eva.pc_operation import FetchUrlRequest
+        body = b"y" * 2_000_000
+
+        def fetcher(url, retain_bytes=0):
+            return 200, url, "text/plain", body[:retain_bytes + 1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp, public_fetcher=fetcher)
+            page = broker.fetch_url(FetchUrlRequest(
+                "https://example.org/big.txt"))
+            self.assertEqual(len(page.content), 4000)
+            self.assertIn("of at least", page.detail)
+            self.assertIn("total chars unknown", page.detail)
+            self.assertIn("next_offset=4000", page.detail)
+
+    def test_credential_file_names_refused_innocuous_names_readable(self):
+        import os, tempfile
+        from eva.pc_operation import ReadFileRequest
+        refused = [".netrc", ".git-credentials", "auth.json",
+                   "api_token.txt", "client_secret.json", "passwords.csv",
+                   "Login Data", "cookies.sqlite", "wallet.dat",
+                   "id_ed25519", "server.pem", ".env", "token",
+                   "private_key.txt", "service-account-key.json",
+                   "recovery_codes.txt", "mnemonic.txt", "key4.db",
+                   "logins.json", ".npmrc", "secret_backup.zip",
+                   "access-token.yaml", "credentials.json", "secrets.py"]
+        allowed = ["token_counter.py", "tokenizer_notes.md",
+                   "secret_santa_list.md", "password_strength_guide.md",
+                   "auth_notes.md", "credentials_guide.md",
+                   "secretary.txt", "wallet_notes.md",
+                   "meeting_notes.txt", "token_design.rst"]
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp)
+            for name in refused + allowed:
+                with open(os.path.join(tmp, "out", name), "w") as f:
+                    f.write("body")
+            for name in refused:
+                receipt = broker.read_file(ReadFileRequest(name))
+                self.assertEqual(receipt.status, "refused", name)
+                self.assertEqual(receipt.reason,
+                                 "credential_path_refused", name)
+            for name in allowed:
+                receipt = broker.read_file(ReadFileRequest(name))
+                self.assertEqual(receipt.status, "done", name)
+                self.assertEqual(receipt.content, "body", name)
+
+    def test_clipboard_credential_like_content_withheld(self):
+        import tempfile
+        from eva.pc_operation import ClipboardReadRequest
+        for text in ("password: hunter2hunter2",
+                     "ghp_" + "a1" * 20,
+                     "-----BEGIN PRIVATE KEY-----\nabc",
+                     "aB3dEf7hI9kLmNoPqRsTuVwXyZ012345"):
+            with tempfile.TemporaryDirectory() as tmp:
+                broker = self.make(tmp, clipboard_reader=lambda t=text: t)
+                receipt = broker.clipboard_read(ClipboardReadRequest())
+                self.assertEqual(receipt.status, "refused", text[:20])
+                self.assertEqual(receipt.content, "")
+                self.assertNotIn(text, receipt.detail)
+        for text in ("from clip", "明日の会議は10時からです",
+                     "https://example.org/some/long/path/page",
+                     "report_20261224_final_version2.txt"):
+            with tempfile.TemporaryDirectory() as tmp:
+                broker = self.make(tmp, clipboard_reader=lambda t=text: t)
+                receipt = broker.clipboard_read(ClipboardReadRequest())
+                self.assertEqual(receipt.status, "done", text)
+                self.assertEqual(receipt.content, text)
+
+    def test_clipboard_long_content_truncation_is_explicit(self):
+        import tempfile
+        from eva.pc_operation import ClipboardReadRequest
+        text = "word " * 2000
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp, clipboard_reader=lambda: text)
+            receipt = broker.clipboard_read(ClipboardReadRequest())
+            self.assertEqual(len(receipt.content), 4000)
+            self.assertIn("truncated", receipt.detail)
+
+    def test_list_dir_offset_pages_past_entry_cap(self):
+        import os, tempfile
+        from eva.pc_operation import ListDirRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp)
+            for i in range(250):
+                with open(os.path.join(
+                        tmp, "out", f"f{i:03d}.txt"), "w") as f:
+                    f.write("x")
+            page = broker.list_dir(ListDirRequest(""))
+            self.assertIn("f000.txt", page.content)
+            self.assertIn("next_offset=200", page.detail)
+            page2 = broker.list_dir(ListDirRequest("", offset=200))
+            self.assertIn("f249.txt", page2.content)
+            self.assertNotIn("f000.txt", page2.content)
+            self.assertNotIn("next_offset", page2.detail)
+            self.assertLessEqual(len(page.content), 4000)
+            self.assertLessEqual(len(page2.content), 4000)
+
+    def test_list_dir_long_names_page_by_delivered_chars(self):
+        import os, tempfile
+        from eva.pc_operation import ListDirRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self.make(tmp)
+            names = [f"{i:03d}" + "n" * 100 + ".txt" for i in range(100)]
+            for name in names:
+                with open(os.path.join(tmp, "out", name), "w") as f:
+                    f.write("x")
+            page = broker.list_dir(ListDirRequest(""))
+            self.assertLessEqual(len(page.content), 4000)
+            shown = page.content.count(".txt")
+            self.assertLess(shown, 100)
+            self.assertIn(f"next_offset={shown}", page.detail)
+            page2 = broker.list_dir(ListDirRequest("", offset=shown))
+            self.assertIn(names[shown], page2.content)
+            self.assertNotIn(names[0], page2.content)
+
+    def test_fetch_and_purchase_contracts_match_any_host_reality(self):
+        from eva.pc_operation import CAPABILITY_CONTRACTS
+        for capability in ("pc.fetch_url", "pc.purchase"):
+            scope = CAPABILITY_CONTRACTS[capability].scope
+            self.assertIn("localhost/LAN", scope, capability)
+            self.assertNotIn("public", scope, capability)
+            self.assertIn("401/403", scope, capability)
+
+
+class DefaultFetcherPagingTest(unittest.TestCase):
+    def test_default_fetcher_reaches_tail_past_one_megabyte(self):
+        import http.server
+        import tempfile
+        import threading
+        from eva.pc_operation import Broker, FetchUrlRequest
+        body = b"x" * 1_200_000 + b"TAILMARKER"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                broker = Broker(launcher=lambda argv: None,
+                                output_dir=tmp)
+                page = broker.fetch_url(FetchUrlRequest(
+                    f"http://127.0.0.1:{server.server_port}/big.txt",
+                    offset=1_200_000))
+                self.assertEqual(page.content, "TAILMARKER")
+                self.assertIn("of 1200010", page.detail)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

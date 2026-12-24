@@ -83,9 +83,12 @@ INFRA_STATUSES = {
     "inference_unavailable", "action_not_offered",
 }
 SUCCESS_KINDS = {"skill_result", "measured_result", "public_result"}
+# Only outcomes that actually happened count as success: a proposal
+# that was merely made (proposed_not_evaluated, self-rewrite
+# proposed/pending) or a page merely shown (pc presented) is neutral,
+# not a success, and must not inflate progress/failure-rate stats.
 SUCCESS_STATUSES = {"records_retrieved", "criterion_witnessed_provisional",
-                    "quote_bound_interpretation_provisional", "reproduced",
-                    "proposed_not_evaluated"}
+                    "quote_bound_interpretation_provisional", "reproduced"}
 # A session counts as "resolved" for a family when any of these appear
 # after the failures in the same session.
 RESOLUTION_KINDS = SUCCESS_KINDS | {"learning_preparation", "related_activity"}
@@ -171,17 +174,26 @@ def _family(session: dict, entry: dict) -> str:
 # channel exists to surface, and successes count as resolutions.
 PC_FAILURE_STATUSES = {"refused", "launch_failed",
                        "pc_operation_not_offered"}
+# "presented" only put something on screen; it is not evidence the
+# operation achieved anything.  Unknown statuses are neutral too --
+# never success by default.
+PC_SUCCESS_STATUSES = {"done"}
 SELF_REWRITE_FAILURE_STATUSES = {"refused", "rejected", "invalid_proposal",
                                 "archive_failed"}
-SELF_REWRITE_SUCCESS_STATUSES = {"proposed", "pending_external_review",
-                                 "ready_to_adopt", "adopted"}
+# proposed / pending_external_review / ready_to_adopt have not been
+# adopted yet; only an actual adoption is a success.
+SELF_REWRITE_SUCCESS_STATUSES = {"adopted"}
 
 
 def classify_entry(entry: dict) -> str:
     """failure | infra_failure | success | neutral (deterministic)."""
     kind, status = entry.get("kind"), entry.get("status")
     if kind == "pc_operation":
-        return "failure" if status in PC_FAILURE_STATUSES else "success"
+        if status in PC_FAILURE_STATUSES:
+            return "failure"
+        if status in PC_SUCCESS_STATUSES:
+            return "success"
+        return "neutral"
     if kind == "self_rewrite_proposal":
         if status in SELF_REWRITE_FAILURE_STATUSES:
             return "failure"
@@ -735,6 +747,45 @@ def seed_for(candidate: dict) -> dict:
     }
 
 
+def _evidence_bucket(candidate) -> float:
+    bucket = (candidate.get("evidence") or {}).get("evidence_bucket")
+    return bucket if isinstance(bucket, (int, float)) else 0
+
+
+def _candidate_recency(candidate):
+    return (_evidence_bucket(candidate),
+            candidate.get("created_at") or "",
+            candidate.get("id") or "")
+
+
+def superseded_pending(candidates) -> list[dict]:
+    """Pending candidates made stale by a newer bucket of the same
+    cluster.
+
+    Evidence buckets advance (weekly for curiosity, per new evidence
+    otherwise) while pending never expires, so an old and a new
+    bucket of one cluster could both sit pending and fire back to
+    back.  Only the newest bucket per cluster stays choosable; older
+    pending buckets -- including ones older than an already
+    admitted/finished newer bucket -- are superseded.  A pending
+    bucket newer than everything fired before is kept, so legitimate
+    re-firing on new evidence still works."""
+    by_cluster: dict[str, list[dict]] = defaultdict(list)
+    for candidate in candidates or []:
+        if not isinstance(candidate, dict):
+            continue
+        cluster = candidate.get("cluster_key") or candidate.get("id")
+        if cluster:
+            by_cluster[cluster].append(candidate)
+    stale = []
+    for rows in by_cluster.values():
+        newest = max(rows, key=_candidate_recency)
+        for row in rows:
+            if row.get("state") == "pending" and row is not newest:
+                stale.append(row)
+    return stale
+
+
 def choose_next(pending, state, moment, config: Config = Config()):
     """Pick at most one pending candidate to admit, honouring cooldown,
     the curiosity quota, and a same-family repeat penalty. Returns
@@ -744,6 +795,10 @@ def choose_next(pending, state, moment, config: Config = Config()):
     # fires or is superseded by a newer bucket; aging (below) keeps
     # old candidates from starving behind fresh ones.
     pending = [c for c in pending if c.get("state") == "pending"]
+    # An older bucket of a cluster that also has a newer pending
+    # bucket is never choosable (admit_next persists the closure).
+    stale_ids = {id(c) for c in superseded_pending(pending)}
+    pending = [c for c in pending if id(c) not in stale_ids]
     if not pending:
         return None, state
     last = _parse_time(state.get("last_admission_at"))
@@ -938,13 +993,38 @@ def admit_next(store, create_session, *, moment=None,
     if MODE != "live":
         return None
     moment = moment or datetime.now(timezone.utc)
+    # Close stale buckets first, even when nothing may fire now
+    # (cooldown / ready session): an old pending bucket of a cluster
+    # with a newer bucket must not fire later back-to-back with it.
+    candidates = [row for _, row in store.rows(
+        "operational", 1000, kind=CANDIDATE_KIND)
+        if isinstance(row, dict)]
+    stale = superseded_pending(candidates)
+    if stale:
+        newest_by_cluster = {}
+        for row in candidates:
+            cluster = row.get("cluster_key") or row.get("id")
+            if cluster and (cluster not in newest_by_cluster
+                            or _candidate_recency(row)
+                            > _candidate_recency(
+                                newest_by_cluster[cluster])):
+                newest_by_cluster[cluster] = row
+        with _store_context(store, "local_experience"), \
+                _store_context(store, "transaction"):
+            for row in stale:
+                cluster = row.get("cluster_key") or row.get("id")
+                store.put("operational", row["id"], {
+                    **row, "mode": MODE, "state": "superseded",
+                    "superseded_at": moment.isoformat(),
+                    "superseded_by": newest_by_cluster[cluster]["id"]})
     if ready_signal_session(store) is not None:
         return None
     state = _load_state(store)
     config = config or Config(multipliers=state.get("multipliers") or {})
-    pending = [row for _, row in store.rows(
-        "operational", 1000, kind=CANDIDATE_KIND)
-        if isinstance(row, dict) and row.get("state") == "pending"]
+    stale_ids = {row["id"] for row in stale}
+    pending = [row for row in candidates
+               if row.get("state") == "pending"
+               and row.get("id") not in stale_ids]
     while pending:
         chosen, new_state = choose_next(pending, state, moment, config)
         if chosen is None:

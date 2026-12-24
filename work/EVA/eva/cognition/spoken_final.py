@@ -24,6 +24,11 @@ MICROPHONE = (
     "解釈を短く示して本題に答えるか調べ直してください。手元にある情報だけを理由に調べることを放棄しません。"
     "確認が必要なのは、解釈によって行動が大きく変わり、確かめる手段もない場合だけです。"
 )
+MICROPHONE_TRUNCATED = (
+    "\nこの発言は録音が途中で切れており、続きは聞こえていません。"
+    "聞き取れた部分を完全な指示として断定せず、不足している部分が"
+    "答えを左右する場合は、切れたことを伝えて続きを聞いてください。"
+)
 # Check model-authored meta discussion outside quotations and code. Never trim
 # individual draft paragraphs or guess which of several answers is the final one.
 _QUOTED = re.compile(r"```[\s\S]*?```|`[^`\n]+`|「[^」\n]+」|『[^』\n]+』")

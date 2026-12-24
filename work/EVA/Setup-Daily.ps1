@@ -5,6 +5,12 @@
 param([string]$Python = "", [switch]$WebBrowser, [switch]$NoWebBrowser)
 
 $ErrorActionPreference = "Stop"
+# One relative-path rule for every EVA entry point: relative paths
+# resolve against the repository root, never the caller's cwd.
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if ($Python -and -not [IO.Path]::IsPathRooted($Python)) {
+    $Python = [IO.Path]::GetFullPath((Join-Path $repoRoot $Python))
+}
 if (-not $Python) {
     $launcher = Get-Command py -ErrorAction SilentlyContinue
     if ($launcher) { $Python = & $launcher.Source -3.12 -c "import sys; print(sys.executable)" }
@@ -14,6 +20,7 @@ $Python = $Python.Trim()
 & $Python -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.12 is required." }
 $dailyVenv = Join-Path $PSScriptRoot ".venv"
+Write-Output "=== setup target: repo=$repoRoot python=$Python venv=$dailyVenv =="
 $dailyPython = Join-Path $dailyVenv "Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $dailyPython -PathType Leaf)) {
     & $Python -m venv $dailyVenv

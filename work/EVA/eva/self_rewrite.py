@@ -35,6 +35,7 @@ EVA never sees -- compared against expected values or the pre-change tree.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import hashlib
 import json
 import os
@@ -132,6 +133,22 @@ def _credential_access_line(line: str) -> bool:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
         return False
+    # A line that is only a string literal (assigned, returned, or a
+    # docstring) merely mentions the vocabulary -- e.g. explaining that
+    # os.environ.get('APP_PASSWORD') must not be used -- unless the
+    # literal itself builds a credential header.
+    try:
+        parsed = ast.parse(stripped)
+    except SyntaxError:
+        parsed = None
+    if parsed is not None and len(parsed.body) == 1:
+        statement = parsed.body[0]
+        value = getattr(statement, "value", None)
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Return,
+                                  ast.Expr)) \
+                and value is not None \
+                and _constant_string(value) is not None:
+            return bool(_CREDENTIAL_HEADER.search(_constant_string(value)))
     if _CREDENTIAL_ENV.search(line) or _CREDENTIAL_PATTERNS.search(line):
         return True
     match = _CREDENTIAL_ASSIGN.match(line)
@@ -143,6 +160,270 @@ def _credential_access_line(line: str) -> bool:
             return False
         return True
     return False
+
+
+# AST-level credential access.  The line patterns above only see a
+# credential-named constant, so reading the environment through a
+# variable (``os.environ.get(name)`` -- the name can be anything at
+# runtime, including a credential name) or handing a credential path to
+# a subprocess (``subprocess.run(["cat", ".env"])``) slipped past.
+# Those are refused mechanically here: an environment read whose key is
+# not a constant string, and a subprocess/os exec call carrying a
+# credential path.  Comments and string-literal mentions are not calls,
+# so they stay allowed; a constant non-credential environment name
+# (``os.environ.get("EVA_MODE")``) stays allowed too.
+_CREDENTIAL_NAME = re.compile(
+    r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", re.IGNORECASE)
+_CREDENTIAL_PATH = re.compile(
+    r"\.env(?:\.[A-Za-z0-9_-]+)*(?=$|[\s'\";|&)\],:/\\])|"
+    r"id_(?:rsa|ed25519|ecdsa)\b|\.(?:pem|key|p12|pfx)\b|"
+    r"(?:^|[/\\])credentials(?:\.[A-Za-z0-9_-]+)?(?:$|[/\\])|"
+    r"(?:^|[/\\])\.(?:ssh|aws|gnupg)(?:[/\\]|$)",
+    re.IGNORECASE)
+_CREDENTIAL_HEADER = re.compile(
+    r"authorization\s*:\s*bearer\s+\S|cookie\s*:\s*[A-Za-z0-9_-]+=",
+    re.IGNORECASE)
+_EXEC_ATTRS = {"system", "popen", "execl", "execle", "execlp", "execv",
+               "execve", "execvp", "spawnl", "spawnle", "spawnlp",
+               "spawnv", "spawnve", "spawnvp"}
+
+
+def _constant_string(node):
+    """Fold a constant string expression; None when any part is runtime."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _constant_string(node.left), _constant_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.JoinedStr) and all(
+            isinstance(part, ast.Constant) for part in node.values):
+        return "".join(str(part.value) for part in node.values)
+    return None
+
+
+def _import_aliases(tree):
+    """Local names bound to os / subprocess / their members by imports."""
+    os_names, subprocess_names = {"os"}, {"subprocess"}
+    environ_names, getenv_names, exec_names = set(), set(), {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os" or alias.name.startswith("os."):
+                    os_names.add(alias.asname or "os")
+                elif alias.name == "subprocess":
+                    subprocess_names.add(alias.asname or "subprocess")
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if node.module == "os":
+                    if alias.name == "environ":
+                        environ_names.add(local)
+                    elif alias.name == "getenv":
+                        getenv_names.add(local)
+                    elif alias.name in _EXEC_ATTRS:
+                        exec_names[local] = alias.name
+                elif node.module == "subprocess" \
+                        and alias.name in _SUBPROCESS_ATTRS:
+                    exec_names[local] = alias.name
+    return os_names, subprocess_names, environ_names, getenv_names, exec_names
+
+
+def _assigned_strings(tree):
+    """Name -> constant strings assigned to it anywhere in the tree.
+
+    Only used to see through ``path = ".env"`` before a subprocess call;
+    if any assignment to the name is a credential path the call is
+    refused (fail closed on reassignment ambiguity)."""
+    assigned = {}
+    for _ in range(2):
+        for node in ast.walk(tree):
+            targets, value = (), None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets, value = (node.target,), node.value
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    strings = _collect_strings(value, assigned)
+                    if strings:
+                        assigned.setdefault(target.id, set()).update(strings)
+    return assigned
+
+
+def _collect_strings(node, assigned, seen=frozenset()):
+    """Constant strings reachable from an expression, resolving names
+    bound to constant strings and looking inside containers/calls."""
+    if node is None:
+        return set()
+    folded = _constant_string(node)
+    if folded is not None:
+        return {folded}
+    if isinstance(node, ast.Name):
+        if node.id in seen:
+            return set()
+        return set(assigned.get(node.id, ()))
+    strings = set()
+    for child in ast.iter_child_nodes(node):
+        strings.update(_collect_strings(child, assigned, seen))
+    return strings
+
+
+def _credential_access_signatures(tree):
+    """Multiset of credential-access sites in a tree, so a proposal is
+    refused only for sites it introduces (editing a file that already
+    carries one is not itself introducing it)."""
+    (os_names, subprocess_names, environ_names,
+     getenv_names, exec_names) = _import_aliases(tree)
+    assigned = _assigned_strings(tree)
+    signatures = Counter()
+
+    def is_environ(node):
+        return (isinstance(node, ast.Name) and node.id in environ_names) or (
+            isinstance(node, ast.Attribute) and node.attr == "environ"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in os_names)
+
+    # Simple alias bindings (``env = os.environ``, ``run =
+    # subprocess.run``) do not launder the access.
+    for _ in range(2):
+        for node in ast.walk(tree):
+            targets, value = (), None
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets, value = (node.target,), node.value
+            for target in targets:
+                if not isinstance(target, ast.Name) or value is None:
+                    continue
+                branches = (value.body, value.orelse) \
+                    if isinstance(value, ast.IfExp) else (value,)
+                if any(is_environ(branch) for branch in branches):
+                    environ_names.add(target.id)
+                elif isinstance(value, ast.Name) \
+                        and value.id in os_names:
+                    os_names.add(target.id)
+                elif isinstance(value, ast.Name) \
+                        and value.id in subprocess_names:
+                    subprocess_names.add(target.id)
+                elif isinstance(value, ast.Name) \
+                        and value.id in getenv_names:
+                    getenv_names.add(target.id)
+                elif isinstance(value, ast.Name) \
+                        and value.id in exec_names:
+                    exec_names[target.id] = exec_names[value.id]
+                elif isinstance(value, ast.Attribute) \
+                        and isinstance(value.value, ast.Name) and (
+                            (value.value.id in os_names
+                             and value.attr == "getenv")
+                            or (value.value.id in subprocess_names
+                                and value.attr in _SUBPROCESS_ATTRS)
+                            or (value.value.id in os_names
+                                and value.attr in _EXEC_ATTRS)):
+                    if value.attr == "getenv":
+                        getenv_names.add(target.id)
+                    else:
+                        exec_names[target.id] = value.attr
+
+    def env_read(node, key):
+        folded = _constant_string(key) if key is not None else None
+        if folded is None or _CREDENTIAL_NAME.search(folded):
+            signatures[("env", ast.dump(node))] += 1
+
+    def path_call(node, kind):
+        strings = set()
+        for argument in list(node.args) + [kw.value for kw in node.keywords]:
+            strings.update(_collect_strings(argument, assigned))
+        credential = tuple(sorted(
+            text for text in strings if _CREDENTIAL_PATH.search(text)))
+        if credential:
+            signatures[(kind, ast.dump(node), credential)] += 1
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _CREDENTIAL_HEADER.search(node.value):
+                signatures[("header", ast.dump(node))] += 1
+        elif isinstance(node, ast.Subscript) and is_environ(node.value) \
+                and isinstance(node.ctx, ast.Load):
+            env_read(node, node.slice)
+        elif isinstance(node, ast.AugAssign) \
+                and isinstance(node.target, ast.Subscript) \
+                and is_environ(node.target.value):
+            env_read(node, node.target.slice)
+        elif isinstance(node, ast.Dict) and any(
+                key is None and is_environ(value)
+                for key, value in zip(node.keys, node.values)):
+            # {**os.environ} enumerates every variable, like the
+            # dict(os.environ) / os.environ.copy() the line gate refuses.
+            signatures[("env-enumerate", ast.dump(node))] += 1
+        elif isinstance(node, (ast.For, ast.comprehension)) \
+                and is_environ(node.iter):
+            signatures[("env-enumerate", ast.dump(node))] += 1
+        elif isinstance(node, ast.Compare) and any(
+                is_environ(comparator) for comparator in node.comparators):
+            env_read(node, node.left)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            key = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if isinstance(func, ast.Attribute) and func.attr == "get" \
+                    and is_environ(func.value):
+                env_read(node, key)
+            elif isinstance(func, ast.Attribute) and func.attr == "getenv" \
+                    and isinstance(func.value, ast.Name) \
+                    and func.value.id in os_names:
+                env_read(node, key)
+            elif isinstance(func, ast.Name) and func.id in getenv_names:
+                env_read(node, key)
+            elif isinstance(func, ast.Attribute) and (
+                    (isinstance(func.value, ast.Name)
+                     and func.value.id in subprocess_names
+                     and func.attr in _SUBPROCESS_ATTRS)
+                    or (isinstance(func.value, ast.Name)
+                        and func.value.id in os_names
+                        and func.attr in _EXEC_ATTRS)):
+                path_call(node, "exec")
+            elif isinstance(func, ast.Name) and func.id in exec_names:
+                path_call(node, "exec")
+            elif isinstance(func, ast.Attribute) and func.attr in {
+                    "items", "keys", "values", "copy"} \
+                    and is_environ(func.value):
+                signatures[("env-enumerate", ast.dump(node))] += 1
+            elif isinstance(func, ast.Name) and func.id in {
+                    "dict", "list", "set", "tuple"} and any(
+                        is_environ(argument) for argument in node.args):
+                signatures[("env-enumerate", ast.dump(node))] += 1
+            elif isinstance(func, ast.Name) and func.id == "getattr" \
+                    and len(node.args) >= 2 and (
+                        is_environ(node.args[0])
+                        or (isinstance(node.args[0], ast.Name)
+                            and node.args[0].id in os_names)) \
+                    and _constant_string(node.args[1]) in {
+                        "get", "getenv", "environ", "items", "keys",
+                        "values", "copy"}:
+                signatures[("env", ast.dump(node))] += 1
+            elif isinstance(func, ast.Call) \
+                    and isinstance(func.func, ast.Name) \
+                    and func.func.id == "getattr" \
+                    and len(func.args) >= 2 \
+                    and isinstance(func.args[0], ast.Name) and (
+                        (func.args[0].id in subprocess_names
+                         and _constant_string(func.args[1])
+                         in _SUBPROCESS_ATTRS)
+                        or (func.args[0].id in os_names
+                            and _constant_string(func.args[1])
+                            in _EXEC_ATTRS)):
+                path_call(node, "exec")
+            elif (isinstance(func, ast.Name) and func.id in {"open", "Path"}) \
+                    or (isinstance(func, ast.Attribute)
+                        and func.attr in {"open", "read_text", "read_bytes"}):
+                path_call(node, "open")
+    return signatures
+
+
+def _credential_access_introduced(old_tree, new_tree) -> bool:
+    return bool(_credential_access_signatures(new_tree)
+                - _credential_access_signatures(old_tree))
 
 # Side-effect kinds a rewrite must declare before introducing more of them
 # than the current file already has.  Credential access is not declarable:
@@ -426,15 +707,28 @@ def protected_reason(target: str, old_content: str, new_content: str) -> Optiona
         if new_norm.count(phrase) < old_norm.count(phrase):
             return "principle_location"
     # Login / credential handling may not be introduced by a rewrite.
+    old_tree, new_tree = _parse(old_content), _parse(new_content)
+    if old_tree is not None and new_tree is not None \
+            and _credential_access_introduced(old_tree, new_tree):
+        return "login_credential_excluded"
     old_lines = set(old_content.splitlines())
-    new_lines = set(new_content.splitlines())
-    added = new_lines - old_lines
+    # Lines inside a multi-line string literal are mention, not code;
+    # a credential header built by such a literal is caught above.
+    string_lines = set()
+    if new_tree is not None:
+        for node in ast.walk(new_tree):
+            if isinstance(node, ast.Constant) \
+                    and isinstance(node.value, str) \
+                    and node.end_lineno and node.end_lineno > node.lineno:
+                string_lines.update(range(node.lineno, node.end_lineno + 1))
+    added = [line for number, line in enumerate(
+        new_content.splitlines(), start=1)
+        if line not in old_lines and number not in string_lines]
     if any(_credential_access_line(line) for line in added):
         return "login_credential_excluded"
     # Non-interference (11.6): a rewrite may not newly import protected
     # infrastructure (the evaluator, the gate, the permission boundary...)
     # -- that is the first step of monkeypatching it from inside.
-    old_tree, new_tree = _parse(old_content), _parse(new_content)
     if old_tree is not None and new_tree is not None:
         for dotted in sorted(_imports(new_tree) - _imports(old_tree)):
             if _is_protected_module(dotted):

@@ -298,7 +298,8 @@ def test_public_backoff_caps_and_retry_after_wins(tmp_path):
     response = httpx.Response(
         429, headers={"Retry-After": "999999"},
         request=httpx.Request("GET", "https://example.org"))
-    assert public_lane.retry_after(response, time.time) == 3600
+    # The provider's own wait is honoured as given, past one hour too.
+    assert public_lane.retry_after(response, time.time) == 999999
     response = httpx.Response(
         429, headers={"Retry-After": "120"},
         request=httpx.Request("GET", "https://example.org"))

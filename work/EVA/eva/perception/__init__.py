@@ -25,6 +25,29 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 AUDIO_EXT = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aac"}
 VIDEO_EXT = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 
+# Capture events the owner must be able to see: a device switch or a
+# cut-off utterance is never silent.  The message rides the existing
+# voice-last display route next to the heard text.
+VOICE_EVENT_MESSAGES = {
+    "device_fallback": "設定されたマイクが使えなかったため、既定のマイクに切り替えて聞きました。",
+    "overflow": "音声が途中で切れたため、聞き取れた部分だけです。続きがあればもう一度話してください。",
+    "overflow_idle": "マイクの音声が途切れました。",
+    "too_long": "20秒で録音を切ったため、続きは聞き取れていません。",
+    "idle_timeout": "声が聞こえませんでした。",
+    "empty_transcript": "発話を認識できませんでした。",
+    "capture_timeout": "マイクから音声が届きませんでした。",
+}
+
+
+def voice_event_message(events):
+    """Plain-language notes for capture events, in the order they happened."""
+    notes = []
+    for event in events:
+        note = VOICE_EVENT_MESSAGES.get(event)
+        if note and note not in notes:
+            notes.append(note)
+    return "".join(notes)
+
 
 def local_voice_model(config, profile, environ=None, home=None):
     """Discover already installed model files; never fetch an unknown model."""
@@ -90,6 +113,8 @@ class Perception:
         self.voice_diagnostics = os.environ.get("EVA_VOICE_DIAGNOSTICS") == "1"
         self.last_voice_transcript = ""
         self.last_voice_event = ""
+        self.last_voice_events = []
+        self.last_voice_truncated = ""
         self.capture_timeout = 45.0
 
     def allowed(self, sensor):
@@ -317,6 +342,28 @@ class Perception:
             conversation=conversation, segmented=segmented,
             speech_bounds=speech_bounds, hint=hint), timeout=90)
 
+    def _record_voice_last(self, text, event=None):
+        """Publish what was heard plus any capture event for the GUI.
+
+        The message (device switch, cut-off utterance) travels with the
+        transcript so the display can show both, and ``truncated`` lets
+        the chat turn tell the model the utterance was cut off instead
+        of treating it as a complete instruction.
+        """
+        events = list(self.last_voice_events)
+        if event and event not in events:
+            events.append(event)
+        payload = {"text": text,
+                   "event": event or self.last_voice_event,
+                   "events": events,
+                   "truncated": self.last_voice_truncated,
+                   "message": voice_event_message(events)}
+        try:
+            self.store.put("operational", "voice-last", payload)
+        except Exception:
+            pass
+        return payload
+
     async def voice_input(self, *, cancel=None, conversation=False):
         # Microphone access starts only after a click; no persistent permission changes.
         if cancel is not None and cancel.is_set():
@@ -340,12 +387,25 @@ class Perception:
             if model is None:
                 raise ValueError("ローカル音声認識モデルが見つかりません。文字では会話できます。")
             self.active["microphone"] = "対話を録音中"
+            # A new recording starts with no event: last turn's
+            # device switch / cut-off must not stick to this one.
+            self.last_voice_event = ""
+            self.last_voice_events = []
+            self.last_voice_truncated = ""
             if conversation:
                 self.dialogue_capture = stop
             try:
                 device = self.store.get("permissions", "microphone", {}).get("device")
                 if conversation:
-                    worker = asyncio.create_task(asyncio.to_thread(self._microphone_utterance, device, stop))
+                    def on_event(event):
+                        # Runs on the capture thread; device fallback,
+                        # overflow and the 20 s cut all land here and
+                        # are surfaced via voice-last below.
+                        self.last_voice_events.append(event)
+                        self.last_voice_event = event
+
+                    worker = asyncio.create_task(asyncio.to_thread(
+                        self._microphone_utterance, device, stop, on_event))
                     try:
                         # Watchdog: a dead device must not hang the turn
                         # forever; capture itself is frame-bounded, so
@@ -355,6 +415,7 @@ class Perception:
                     except TimeoutError:
                         stop.set()
                         self.last_voice_event = "capture_timeout"
+                        self.last_voice_events.append("capture_timeout")
                         raise OSError(
                             "マイクから音声が届きませんでした。"
                             "デバイスの接続を確認してください。") from None
@@ -369,15 +430,13 @@ class Perception:
                         # surface it, instead of vanishing silently.
                         self.last_voice_event = "idle_timeout"
                         self.last_voice_transcript = ""
-                        try:
-                            self.store.put("operational", "voice-last", {
-                                "text": "", "event": "idle_timeout",
-                                "message": "声が聞こえませんでした。"})
-                        except Exception:
-                            pass
+                        self._record_voice_last("", "idle_timeout")
                         return ""
                     if getattr(captured, "truncated", ""):
+                        self.last_voice_truncated = captured.truncated
                         self.last_voice_event = captured.truncated
+                        if captured.truncated not in self.last_voice_events:
+                            self.last_voice_events.append(captured.truncated)
                     audio = captured.recognizer_audio()
                 else:
                     audio = await asyncio.to_thread(self._microphone, device)
@@ -406,23 +465,15 @@ class Perception:
                     self.last_voice_event = "empty_transcript"
                     self.last_voice_transcript = ""
                     if conversation:
-                        try:
-                            self.store.put("operational", "voice-last", {
-                                "text": "", "event": "empty_transcript",
-                                "message": "発話を認識できませんでした。"})
-                        except Exception:
-                            pass
+                        self._record_voice_last("", "empty_transcript")
                         return ""
                     raise ValueError("発話を認識できませんでした")
                 # What was heard stays visible/inspectable instead of
-                # disappearing into the next turn.
+                # disappearing into the next turn.  A device switch or
+                # a cut-off utterance is shown next to it, not hidden.
                 self.last_voice_transcript = text
                 if conversation:
-                    try:
-                        self.store.put("operational", "voice-last", {
-                            "text": text, "event": self.last_voice_event})
-                    except Exception:
-                        pass
+                    self._record_voice_last(text)
                 return text
             finally:
                 if self.dialogue_capture is stop:
@@ -452,15 +503,20 @@ class Perception:
             worker = asyncio.create_task(task)
             try:
                 await asyncio.shield(worker)
-            except OSError:
+            except OSError as exc:
                 if stop.is_set() or os.environ.get("EVA_DESKTOP_SPEECH") != "aivis":
                     raise
                 # Aivis failure is not silent: fall back to the OS voice
                 # once; if that also fails, surface the Aivis reason.
+                # Chunks already played are not read again from the top:
+                # only the unheard remainder goes to the OS voice.
+                fallback = getattr(exc, "remaining_text", None) or text
+                if not fallback.strip():
+                    return
                 try:
-                    await asyncio.to_thread(_sapi, text, stop, on_play)
+                    await asyncio.to_thread(_sapi, fallback, stop, on_play)
                 except Exception:
-                    raise
+                    raise exc from None
             except asyncio.CancelledError:
                 stop.set()
                 await asyncio.gather(worker, return_exceptions=True)

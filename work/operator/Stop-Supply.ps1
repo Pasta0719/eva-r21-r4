@@ -7,13 +7,32 @@ param(
     [string]$ReviewerTaskName = 'EVA-Evaluation-Reviewer',
     [string]$SelfRewriteRoot = '',
     [string]$SelfRewriteTaskName = 'EVA-SelfRewrite-Watch',
-    [string]$Root = 'C:\EVA-Eval'
+    [string]$Root = 'C:\EVA-Eval',
+    [string]$Repo = ''
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not [IO.Path]::IsPathRooted($Root)) { $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Root)) }
+# One relative-path rule for every EVA entry point: relative paths
+# resolve against the repository root, never the caller's cwd and
+# never the script's own folder (this script used to resolve against
+# work\operator, unlike every other operator entry point).
+# Absolute paths are untouched.
+$repoBase = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if (-not $Repo) { $Repo = $repoBase }
+elseif (-not [IO.Path]::IsPathRooted($Repo)) { $Repo = [IO.Path]::GetFullPath((Join-Path $repoBase $Repo)) }
+$rootRelativeArg = if (-not [IO.Path]::IsPathRooted($Root)) { $Root } else { '' }
+if ($rootRelativeArg) { $Root = [IO.Path]::GetFullPath((Join-Path $Repo $Root)) }
 if (-not $SelfRewriteRoot) { $SelfRewriteRoot = Join-Path $Root 'self-rewrite' }
-elseif (-not [IO.Path]::IsPathRooted($SelfRewriteRoot)) { $SelfRewriteRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $SelfRewriteRoot)) }
+elseif (-not [IO.Path]::IsPathRooted($SelfRewriteRoot)) { $SelfRewriteRoot = [IO.Path]::GetFullPath((Join-Path $Repo $SelfRewriteRoot)) }
+Write-Output "=== Supply stop target: repo=$Repo root=$Root selfRewriteRoot=$SelfRewriteRoot ==="
+if ($rootRelativeArg -and -not (Test-Path -LiteralPath $Root -PathType Container)) {
+    $legacyRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $rootRelativeArg))
+    if (Test-Path -LiteralPath $legacyRoot -PathType Container) {
+        Write-Warning ("Relative -Root now resolves against the repository root: $Root " +
+            "(not found). A folder exists at the old script-folder location: " +
+            "$legacyRoot. Pass that absolute path if that is the deployment to stop.")
+    }
+}
 function Stop-SupplyOrphan {
     param(
         [string]$Root,

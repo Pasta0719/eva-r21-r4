@@ -12,8 +12,9 @@ from eva.cognition import dialogue_recall, dialogue_web as lookup
 from eva.cognition.respond import _rejection_reason
 from eva.cognition.spoken_final import (
     failure_message, final_text, final_text_reason, salvage_sentences)
+import eva.perception as perception
 from eva.perception import aivis, live_audio
-from eva.research import browser_web as web
+from eva.research import browser_web as web, public_lane
 from eva.research.jma_dialogue import JST, Place, forecast_on
 
 
@@ -44,20 +45,37 @@ PAGE = {1: {"url": "https://example.jp/", "title": "例",
             "text": "Another page with entirely different content here."}}
 
 
-def test_support_salvages_bad_items_short_quotes_and_long_answers():
+def test_support_salvages_bad_items_but_never_pads_evidence():
     draft = {"answer": "地球の音と画像です。",
              "evidence": [{"source": 1, "quote": "存在しない引用文ですこれは"},
                           {"source": 2, "quote": "Golden Record"}]}
     answer, sources, disposition = lookup._support(draft, PAGE, "中身は？")
     assert answer and disposition == "supported"
     assert sources[0]["url"] == "https://example.jp/"  # re-bound to its page
-    assert len(sources[0]["excerpt"]) >= 12  # extended from the page itself
+    # The excerpt is exactly the cited quote, never extended with
+    # page text the model did not cite.
+    assert sources[0]["excerpt"] == "Golden Record"
+    # A quote under 12 chars fails instead of being padded to 12.
+    answer, _, disposition = lookup._support(
+        {"answer": "地球の音です。",
+         "evidence": [{"source": 1, "quote": "Golden"}]},
+        PAGE, "中身は？")
+    assert not answer and disposition == "quote_too_short"
+    # Numbers must be inside the cited quote, not merely nearby.
+    answer, _, disposition = lookup._support(
+        {"answer": "1977年に打ち上げられました。",
+         "evidence": [{"source": 1,
+                       "quote": "The Golden Record includes sounds"}]},
+        PAGE, "いつ？")
+    assert not answer and disposition == "unsupported_number"
+    # An over-long answer fails for rephrasing; it is not cut at a
+    # sentence boundary where a later caveat could be dropped.
     long_answer = "地球の音と画像が収められています。" * 20
     answer, _, disposition = lookup._support(
         {"answer": long_answer,
          "evidence": [{"source": 1, "quote": "The Golden Record includes sounds"}]},
         PAGE, "中身は？")
-    assert answer and len(answer) <= 260 and disposition == "supported"
+    assert not answer and disposition == "answer_too_long"
     # Validation itself is not relaxed: fabricated quotes still fail.
     answer, _, disposition = lookup._support(
         {"answer": "何かです。",
@@ -175,8 +193,19 @@ def test_recall_render_drops_whole_exchanges_and_clips_head_tail():
                                     "provenance": {}})] for i in range(6)}
     out = dialogue_recall._render(chosen, replies)
     assert out[0]["role"] == "user"
-    assert sum(len(row["text"]) for row in out) <= dialogue_recall.MAX_HISTORY_CHARS + 1600
+    assert sum(len(row["text"]) for row in out) <= dialogue_recall.MAX_HISTORY_CHARS
     assert "中略" in out[0]["text"] or len(out[0]["text"]) <= 800
+    # The cap also covers an older exchange prepended to the window,
+    # and a single oversized exchange is clipped, not passed through.
+    older = [{"role": "user", "text": "古い質問" + "あ" * 2000},
+             {"role": "assistant", "text": "古い回答" + "い" * 2000}]
+    combined = dialogue_recall._bound_history(older + out, keep_first=True)
+    assert sum(len(row["text"]) for row in combined) \
+        <= dialogue_recall.MAX_HISTORY_CHARS
+    assert combined[0]["text"].startswith("古い質問")
+    single = dialogue_recall._bound_history(older)
+    assert sum(len(row["text"]) for row in single) \
+        <= dialogue_recall.MAX_HISTORY_CHARS
 
 
 # --- browser discovery -----------------------------------------------------
@@ -334,3 +363,260 @@ def test_final_apology_carries_reason_even_for_unknown_codes():
     assert "検証を通りませんでした" in failure_message("totally_unknown")
     assert _rejection_reason("totally_unknown") == "回答の検証を通りませんでした"
     assert _rejection_reason("") == ""
+
+
+# --- degradation fixes: dates / place / relations ---------------------------
+
+def test_weather_weekend_weekday_and_next_period_dates():
+    sunday = date(2026, 12, 27)
+    assert sunday.weekday() == 6
+    assert lookup._when("今週末の天気", sunday) == sunday
+    assert lookup._when("週末の天気", sunday) == sunday
+    assert lookup._when("日曜日の天気", sunday) == sunday
+    assert lookup._when("来週末の天気", sunday) == date(2027, 1, 2)
+    assert lookup._when("来週の天気", sunday) == date(2026, 12, 28)
+    saturday = date(2026, 12, 26)
+    assert lookup._when("今週末の天気", saturday) == saturday
+    assert lookup._when("土曜日の天気", saturday) == saturday
+    assert lookup._when("来月の天気", date(2026, 12, 30)) == date(2027, 1, 1)
+    assert lookup._when("来月の天気", date(2026, 12, 24)) == date(2027, 1, 1)
+
+
+def test_greeting_or_thanks_keeps_pending_place_question():
+    state = {"need_place": True, "day": "2026-12-25",
+             "at": "2026-12-24T09:00:00+09:00"}
+    puts = []
+
+    class Store(FakeStore):
+        def put(self, _kind, _key, value):
+            puts.append(value)
+
+    app = SimpleNamespace(store=Store(state))
+    instant = datetime(2026, 12, 24, 9, 5, tzinfo=JST)
+
+    async def run():
+        for text in ("こんにちは", "ありがとうございます",
+                     "こんにちは、ありがとう"):
+            assert await lookup._weather(
+                app, text, "t", SimpleNamespace(stage=lambda *a, **k: None),
+                lambda: True, {}, instant) is None
+    asyncio.run(run())
+    assert puts == []  # need_place was not cleared
+    # A real topic change still ends it.
+    async def change():
+        assert await lookup._weather(
+            app, "おすすめの映画を教えてください", "t",
+            SimpleNamespace(stage=lambda *a, **k: None),
+            lambda: True, {}, instant) is None
+    asyncio.run(change())
+    assert puts and puts[-1]["need_place"] is False
+
+
+def test_long_place_reply_with_region_name_is_accepted():
+    state = {"need_place": True, "day": "2026-12-25",
+             "at": "2026-12-24T09:00:00+09:00"}
+    app = _weather_app(state)
+    instant = datetime(2026, 12, 24, 9, 5, tzinfo=JST)
+    text = "すみません、聞き取りが悪かったみたいで、私は東京都練馬区に住んでいます"
+    assert len(text) > 24
+    request = lookup.weather_request(app, text, "t", date(2026, 12, 24), instant)
+    assert request is not None
+    assert any("練馬区" in name for name in request[0])
+
+
+def test_search_terms_drop_relationship_words_and_named_clauses():
+    # Bare public name stays searchable.
+    assert "田中" in lookup.search_terms("田中さんの最新ニュースを調べて")
+    # Name + relationship in one clause: the clause is dropped.
+    assert lookup.search_terms("私の友達の田中さんの最新ニュースを調べて") is None
+    assert lookup.search_terms("同僚の佐藤さんの最新ニュースを調べて") is None
+    terms = lookup.search_terms(
+        "友達の田中さんの最新ニュースを調べて。Pythonの最新バージョンを調べて")
+    assert terms and "Python" in terms and "田中" not in terms
+    # Relationship words themselves never reach the terms.
+    for text in ("家族で旅行する京都の営業時間を調べて",
+                 "家族と登る富士山の高さは？",
+                 "同僚と行く東京駅の時刻表を調べて"):
+        terms = lookup.search_terms(text)
+        assert terms, text
+        for word in ("私", "家族", "同僚", "友達"):
+            assert word not in terms, (text, terms)
+
+
+# --- degradation fixes: voice events ----------------------------------------
+
+class _VoiceStore:
+    def __init__(self):
+        self.values = {}
+        self.path = SimpleNamespace(parent=None)
+
+    def get(self, _kind, key, default=None):
+        return self.values.get(key, {} if default is None else default)
+
+    def put(self, _kind, key, value):
+        self.values[key] = value
+
+    def rows(self, *_args, **_kwargs):
+        return []
+
+
+def _voice_perception(monkeypatch, captured, events=()):
+    store = _VoiceStore()
+    resources = SimpleNamespace(storage_available=lambda: True)
+    tool = perception.Perception(store, None, None, resources)
+    monkeypatch.setattr(tool, "_local_voice_model",
+                        lambda config: SimpleNamespace(name="model"))
+
+    def utterance(device, stop, on_event=None):
+        for event in events:
+            on_event(event)
+        return captured
+    monkeypatch.setattr(tool, "_microphone_utterance", utterance)
+
+    async def transcribe(audio, **_kwargs):
+        return "[0.0-1.0 秒] 明日の天気を教えて"
+    monkeypatch.setattr(tool, "transcribe", transcribe)
+    return tool, store
+
+
+def test_voice_input_wires_events_and_resets_them(monkeypatch):
+    clip = live_audio.Utterance(
+        np.zeros(16000, dtype=np.float32), 0, 8000, truncated="too_long")
+    tool, store = _voice_perception(
+        monkeypatch, clip, events=("device_fallback", "too_long"))
+    tool.last_voice_event = "stale_event"
+    text = asyncio.run(tool.voice_input(conversation=True))
+    assert text == "明日の天気を教えて"
+    heard = store.values["voice-last"]
+    assert heard["event"] == "too_long"
+    assert heard["events"] == ["device_fallback", "too_long"]
+    assert heard["truncated"] == "too_long"
+    assert "既定のマイクに切り替え" in heard["message"]
+    assert "20秒で録音を切った" in heard["message"]
+    # The next, clean recording does not inherit the old events.
+    clean = live_audio.Utterance(np.zeros(16000, dtype=np.float32), 0, 8000)
+    tool2_events = []
+
+    def utterance(device, stop, on_event=None):
+        tool2_events.append(tool.last_voice_event)
+        return clean
+    monkeypatch.setattr(tool, "_microphone_utterance", utterance)
+    asyncio.run(tool.voice_input(conversation=True))
+    assert tool2_events == [""]
+    assert store.values["voice-last"]["message"] == ""
+    assert store.values["voice-last"]["truncated"] == ""
+
+
+def test_aivis_partial_failure_reads_only_the_remainder(monkeypatch, tmp_path):
+    monkeypatch.setenv("EVA_DESKTOP_SPEECH", "aivis")
+    monkeypatch.setattr(perception.Path, "home", lambda: tmp_path)
+    played = []
+
+    def handle(req):
+        if req.url.path == "/engine_manifest":
+            return httpx.Response(200, json={"name": "AivisSpeech Engine"})
+        if req.url.path == "/speakers":
+            return httpx.Response(200, json=[{"styles": [{"id": 1}]}])
+        if req.url.path == "/audio_query":
+            return httpx.Response(200, json={})
+        if len(played) >= 1:
+            raise httpx.ReadTimeout("boom", request=req)
+        return httpx.Response(200, content=b"wav")
+    voice = aivis.Voice(httpx.MockTransport(handle))
+    monkeypatch.setattr(aivis, "VOICE", voice)
+    monkeypatch.setattr(perception, "_play_wave",
+                        lambda path, stop, on_play: played.append(path))
+    spoken = []
+    monkeypatch.setattr(perception, "_sapi",
+                        lambda text, stop, on_play: spoken.append(text))
+    first = "今日は晴れです。" * 30
+    second = "明日は雨です。" * 30
+    text = first + "\n\n" + second
+    chunks = aivis.split_speech_text(text)
+    assert len(chunks) > 1 and "\n\n" in "".join(chunks)
+    tool = perception.Perception(None, None, None, None)
+    asyncio.run(tool.say(text))
+    assert len(played) == 1
+    assert spoken and first.strip() not in spoken[0]
+    assert "明日は雨です" in spoken[0]
+
+
+def test_aivis_split_keeps_paragraph_breaks():
+    text = "一段落目です。\n\n二段落目です。\n三行目です。"
+    chunks = aivis.split_speech_text(text)
+    assert "".join(chunks) == text
+    assert aivis.split_speech_text("\n\n") == []
+
+
+# --- degradation fixes: web fetch / public lane ------------------------------
+
+def test_redirect_body_is_not_read(monkeypatch):
+    read = []
+
+    class TrackingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            read.append(True)
+            yield b"x" * 100000
+
+        async def aclose(self):
+            pass
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        async def resolve(host, *_args, **_kwargs):
+            return [(2, 1, 6, "", ("93.184.216.34", 443))]
+        monkeypatch.setattr(loop, "getaddrinfo", resolve)
+
+        def transport(request):
+            if request.url.path == "/old":
+                return httpx.Response(
+                    302, headers={"Location": "/new"},
+                    stream=TrackingStream())
+            return httpx.Response(200, stream=httpx.ByteStream(b"ok"),
+                                  headers={"content-type": "text/html"})
+        reader = web.Reader(lambda: True)
+        await reader.http.aclose()
+        reader.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(transport))
+        async with reader.http:
+            assert await reader.get("https://www.iana.org/old",
+                                    {"text/html"}) == "ok"
+    asyncio.run(run())
+    assert read == []
+
+
+def test_public_lane_waiting_step_writes_only_on_change(tmp_path, monkeypatch):
+    root = tmp_path / "public"
+    root.mkdir()
+    public_lane.publish(root / "permission.json",
+                        {"epoch": "e1", "providers": ["Crossref"]})
+    now = 1_000_000.0
+    state = {"epoch": "e1", "batches": [], "next": now + 999999,
+             "retry_after_until": now + 999999, "parked_until": 0}
+    public_lane.publish(root / "state.json", state)
+    writes = []
+    monkeypatch.setattr(public_lane, "publish",
+                        lambda path, value: writes.append(value))
+    for _ in range(3):
+        asyncio.run(public_lane.step(
+            root, None, "e1", clock=lambda: now))
+    # The provider's long Retry-After is neither shortened nor
+    # rewritten every step.
+    assert writes == []
+    # A state that needs carrying/pruning is written once, then quiet.
+    monkeypatch.undo()
+    public_lane.publish(root / "state.json",
+                        {**state, "batches": [{"bogus": True}]})
+    writes = []
+    real_publish = public_lane.publish
+    monkeypatch.setattr(
+        public_lane, "publish",
+        lambda path, value: (writes.append(value), real_publish(path, value)))
+    for _ in range(3):
+        asyncio.run(public_lane.step(
+            root, None, "e1", clock=lambda: now))
+    assert len(writes) == 1
+    saved = public_lane.read(root / "state.json")
+    assert saved["next"] == now + 999999
+    assert saved["batches"] == []

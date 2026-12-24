@@ -453,3 +453,210 @@ def test_typed_search_deterministic_and_compiled_skill_matches_execute():
             except Exception:
                 got = None
             assert got == expected, (program, value)
+
+
+def test_legacy_long_expiry_training_offer_reissued_immediately(
+        tmp_path, monkeypatch):
+    # Compatibility: an unspent offer issued before the one-day bound
+    # (seven-day expiry) is rejected by the receiver outright, so the
+    # supply side re-issues it immediately -- same material, single-use
+    # reservations untouched -- instead of waiting for it to expire.
+    # A different live one-day offer is still a conflict, not replaced.
+    import daily_training_supply as supply_module
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey)
+    from eva.cognition.daily_training_nomination import DOMAIN, decode
+    task = {"dataset": "study", "criterion": "絶対値",
+            "input_type": "num", "output_type": "num"}
+    sources = [digest("source")]
+    ident = digest(["session-1", task, sources, "protected_training/1"])
+    row = {"id": ident, "identity": "owner-1", "session": "session-1",
+           "task": task, "sources": sources,
+           "status": "pending_independent_material",
+           "resume_when": "protected_assessment", "required": ["training"]}
+    requests = tmp_path / "evaluation-requests.json"
+    requests.write_text(canonical(
+        {"format": "eva-evaluation-requests/1", "requests": [row]}),
+        encoding="utf8")
+    training = {"format": "eva-observed-examples/1", "split": "training",
+                "schema": {"dataset": "study", "context": "ctx",
+                           "criterion": "絶対値", "input_type": "num",
+                           "output_type": "num"},
+                "rows": [[value, abs(value)] for value in
+                         (12345, -23456, 34567, -45678,
+                          56789, -67890, 78901, -89012)]}
+    item = {"material": {"training": training}}
+    spec = {key: task[key] for key in
+            ("dataset", "criterion", "input_type", "output_type")}
+    monkeypatch.setattr(
+        supply_module, "reviewed_material",
+        lambda reviewed, reviewer, request: (
+            digest("material"), item, spec,
+            [digest(["input", index]) for index in range(8)]))
+    monkeypatch.setattr(supply_module, "screened", lambda *args: True)
+    db = sqlite3.connect(":memory:")
+    issuer = Ed25519PrivateKey.generate()
+    reviewer = Ed25519PrivateKey.generate().public_key()
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    reviewed = tmp_path / "reviewed"
+    reviewed.mkdir()
+    clock = {"now": 1_700_000_000}
+    monkeypatch.setattr(supply_module.time, "time", lambda: clock["now"])
+    assert supply_module.supply(
+        requests, reviewed, inbox, db, issuer, reviewer) == {
+            ident: "delivered"}
+    used = db.execute("SELECT COUNT(*) FROM used_input").fetchone()[0]
+
+    def legacy_payload():
+        body = dict(format="eva-daily-training-offer/1", request=ident,
+                    owner=row["identity"], sources=sources,
+                    issued=clock["now"] - 3600,
+                    expires=clock["now"] - 3600 + 7 * 86400,
+                    training=training)
+        return {"offer": body, "signature": issuer.sign(
+            DOMAIN + canonical(body).encode()).hex()}
+
+    # Stored delivery and inbox file both carry the legacy offer.
+    legacy = legacy_payload()
+    with db:
+        db.execute("UPDATE delivery SET body=? WHERE id=?",
+                   (canonical(legacy), ident))
+    path = inbox / (ident + ".training.json")
+    path.write_text(canonical(legacy), encoding="utf8")
+    assert supply_module.supply(
+        requests, reviewed, inbox, db, issuer, reviewer) == {
+            ident: "delivered"}
+    offer = json.loads(path.read_bytes())["offer"]
+    assert offer["issued"] == clock["now"]
+    assert offer["expires"] - offer["issued"] == 86400
+    decode(path.read_bytes(), issuer.public_key(), row, clock["now"])
+    assert db.execute(
+        "SELECT COUNT(*) FROM used_input").fetchone()[0] == used
+
+    # Inbox file alone reverted to a legacy offer: replaced with the
+    # stored current offer.
+    path.write_text(canonical(legacy_payload()), encoding="utf8")
+    assert supply_module.supply(
+        requests, reviewed, inbox, db, issuer, reviewer) == {
+            ident: "delivered"}
+    assert json.loads(path.read_bytes())["offer"]["expires"] \
+        - clock["now"] == 86400
+
+    # A different live one-day offer is not silently replaced.
+    body = dict(format="eva-daily-training-offer/1", request=ident,
+                owner=row["identity"], sources=sources,
+                issued=clock["now"] - 60,
+                expires=clock["now"] - 60 + 86400, training=training)
+    live = {"offer": body, "signature": issuer.sign(
+        DOMAIN + canonical(body).encode()).hex()}
+    path.write_text(canonical(live), encoding="utf8")
+    result = supply_module.supply(
+        requests, reviewed, inbox, db, issuer, reviewer)
+    assert result == {ident: "destination_conflict"}, result
+    assert json.loads(path.read_bytes()) == live
+
+
+def test_reviewed_envelope_between_120k_and_135k_still_readable(tmp_path):
+    # Compatibility: reviewed envelopes issued under the old 135,000
+    # byte read limit stay readable; above it they are still refused.
+    # (The learner-side bundle limit remains 120,000 at issuance.)
+    import hashlib
+
+    import pytest
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey)
+    from daily_evaluation_supply import reviewed_material_status
+    from eva.cognition.daily_wire_exposure import CHECK
+
+    def split(name, values):
+        rows = [[value, abs(value)] for value in values]
+        if name == "replay":
+            rows = [[value] for value in values]
+        return {"format": "eva-observed-examples/1", "split": name,
+                "schema": {"dataset": "study", "context": "ctx",
+                           "criterion": "絶対値", "input_type": "num",
+                           "output_type": "num"},
+                "rows": rows}
+
+    row = {"id": digest("request"), "identity": "owner-1",
+           "sources": [digest("source")]}
+    reviewer = Ed25519PrivateKey.generate()
+    draft = {
+        "non_exposure_attested": False, "exposure_check": CHECK,
+        "research_anchors": row["sources"],
+        "material": {
+            "training": split("training", (12345, -23456, 34567, -45678,
+                                           56789, -67890, 78901, -89012)),
+            "holdout": split("holdout", (11111, -22222, 33333, -44444)),
+            "replay": split("replay", (55555, -66666, 77777, -88888))},
+        "review_note": ""}
+
+    def write_envelope(target_bytes):
+        draft["review_note"] = ""
+        approval = {"format": "eva-daily-reviewed-material/1",
+                    "request": row["id"], "identity": row["identity"],
+                    "candidate_sha256": hashlib.sha256(
+                        canonical(draft).encode()).hexdigest(),
+                    "decision": "approve_independent_material"}
+        envelope = {"approval": approval, "draft": draft,
+                    "signature": reviewer.sign(
+                        canonical(approval).encode()).hex()}
+        draft["review_note"] = "x" * (
+            target_bytes - len(canonical(envelope).encode()))
+        approval["candidate_sha256"] = hashlib.sha256(
+            canonical(draft).encode()).hexdigest()
+        envelope["signature"] = reviewer.sign(
+            canonical(approval).encode()).hex()
+        raw = canonical(envelope).encode()
+        assert len(raw) == target_bytes
+        (tmp_path / (row["id"] + ".review.json")).write_bytes(raw)
+
+    write_envelope(130_000)
+    material, reason = reviewed_material_status(
+        tmp_path, reviewer.public_key(), row)
+    assert reason is None and material is not None
+    write_envelope(135_001)
+    material, reason = reviewed_material_status(
+        tmp_path, reviewer.public_key(), row)
+    assert material is None and reason == "reviewed_invalid:unreadable"
+
+
+def test_visible_examples_names_blocking_document(monkeypatch):
+    # Fail-closed stays, but the reason code identifies the document
+    # and the defect instead of stopping registration anonymously.
+    import pytest
+
+    from eva.cognition import independent_material
+    monkeypatch.setattr(independent_material, "evaluation_only",
+                        lambda store, row: False)
+    monkeypatch.setattr(independent_material, "chunks",
+                        lambda store, row: [])
+
+    def store_with(document_id, body):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE observed_documents"
+                   "(id TEXT PRIMARY KEY, body TEXT)")
+        db.execute("INSERT INTO observed_documents VALUES (?, ?)",
+                   (document_id, canonical(body)))
+
+        class Store:
+            pass
+        store = Store()
+        store.db = db
+        return store
+
+    base = {"ext": ".json", "status": "complete"}
+    with pytest.raises(ValueError, match=(
+            "evaluation_exposure_inventory_incomplete"
+            ":document=doc-missing:characters_missing")):
+        independent_material.visible_examples(
+            store_with("doc-missing", dict(base)))
+    with pytest.raises(ValueError, match=(
+            "evaluation_exposure_inventory_incomplete"
+            ":document=doc-huge:characters_too_large")):
+        independent_material.visible_examples(
+            store_with("doc-huge", {**base, "characters": 2_000_001}))
+    with pytest.raises(ValueError, match="characters_invalid"):
+        independent_material.visible_examples(
+            store_with("doc-bad", {**base, "characters": "many"}))

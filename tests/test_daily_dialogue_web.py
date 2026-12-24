@@ -34,8 +34,9 @@ def test_search_packet_and_grounding_reject_prose_and_unverified_claims():
     assert lookup._support(draft,page,"中身は？")[2]=="quote_not_in_page"
     page[1]["text"] += " The archive contains 20 sounds."
     draft = {"answer":"地球の音が20種類あります。","evidence":[{"source":1,"quote":QUOTE}]}
+    # A number near the quote but outside it is not evidence.
     _, sources, reason = lookup._support(draft,page,"中身は？")
-    assert reason == "supported_with_context" and "contains 20" in sources[0]["excerpt"]
+    assert reason == "unsupported_number"
     draft["answer"] = "地球の音が2種類あります。"
     assert lookup._support(draft,page,"中身は？")[2]=="unsupported_number"
 

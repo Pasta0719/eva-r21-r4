@@ -357,6 +357,58 @@ def test_login_credential_variants_refused(tmp_path, line):
     assert_not_adopted(root, g, record)
 
 
+@pytest.mark.parametrize("line", [
+    # Environment read through a variable: the name is only known at
+    # runtime, so it can be a credential name.
+    "    value = os.environ.get(name)\n",
+    "    value = os.getenv(name)\n",
+    "    value = os.environ[name]\n",
+    "    value = os.environ.get('EVA_' + suffix)\n",
+    # Credential path handed to a subprocess, directly or via a
+    # constant-bound variable / shell string.
+    "    subprocess.run(['cat', '.env'])\n",
+    "    subprocess.run('cat .env', shell=True)\n",
+    "    subprocess.run(['cat', 'config/.env.local'])\n",
+    "    path = '.env'\n    subprocess.run(['cat', path])\n",
+    "    os.system('cat ~/.ssh/id_rsa')\n",
+    # Alias binding / getattr / enumeration do not launder the access.
+    "    env = os.environ\n    value = env.get(name)\n",
+    "    runner = subprocess.run\n    runner(['cat', '.env'])\n",
+    "    value = getattr(os.environ, 'get')(name)\n",
+    "    value = list(os.environ.items())\n",
+])
+def test_credential_gate_variable_and_subprocess_bypasses_refused(
+        tmp_path, line):
+    root, g = gate(tmp_path)
+    record = propose_worker(
+        g, "def add(a, b):\n    return a + b\n",
+        "import os, subprocess\ndef add(a, b, name='', suffix=''):\n"
+        + line + "    return a + b\n")
+    assert record["status"] == "refused", record
+    assert record["reason"] == "login_credential_excluded"
+    assert_not_adopted(root, g, record)
+
+
+@pytest.mark.parametrize("line", [
+    # Constant non-credential environment name and ordinary subprocess.
+    "    value = os.environ.get('EVA_MODE')\n",
+    "    subprocess.run(['ls', 'docs'])\n",
+    # Word mention only: comment and string literals are not access.
+    "    # os.environ.get(name) や cat .env は使わない\n",
+    "    label = \"os.environ.get('APP_PASSWORD')の話\"\n",
+    "    label = 'subprocess.run([\"cat\", \".env\"])は不可'\n",
+    "    return 'login画面とsecretaryの話'\n",
+])
+def test_credential_gate_mentions_and_constant_names_allowed(tmp_path, line):
+    root, g = gate(tmp_path)
+    record = propose_worker(
+        g, "def add(a, b):\n    return a + b\n",
+        "import os, subprocess\ndef add(a, b):\n" + line
+        + "    return a + b\n")
+    assert record["status"] == "proposed", record
+    assert_not_adopted(root, g, record)
+
+
 # -- verdict binding / rollback tampering -----------------------------------
 
 def test_verdict_must_name_evaluator_and_match_proposal(tmp_path):

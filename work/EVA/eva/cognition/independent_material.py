@@ -369,13 +369,30 @@ def visible_examples(store):
             if not rows:
                 break
             cursor = rows[-1][0]
-            for _key, body in rows:
+            for key, body in rows:
                 answer = json.loads(body)
                 if (answer.get("status") not in {"read", "processing", "complete"}
                         or evaluation_only(store, answer)):
                     continue
-                if not 0 < answer.get("characters", 0) <= 2_000_000:
-                    raise ValueError("evaluation_exposure_inventory_incomplete")
+                characters = answer.get("characters")
+                if type(characters) is not int or not 0 < characters <= 2_000_000:
+                    # Fail closed (an unscannable document must not be
+                    # treated as unseen), but name the document and the
+                    # defect so the one blocking record can be found
+                    # instead of every registration stopping silently.
+                    if "characters" not in answer:
+                        defect = "characters_missing"
+                    elif type(characters) is not int or characters <= 0:
+                        defect = "characters_invalid"
+                    else:
+                        defect = "characters_too_large"
+                    document = str(key)
+                    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", document):
+                        document = hashlib.sha256(
+                            document.encode()).hexdigest()
+                    raise ValueError(
+                        "evaluation_exposure_inventory_incomplete"
+                        f":document={document}:{defect}")
                 try:
                     parts = list(chunks(store, answer))
                     if any(part is None for part in parts):

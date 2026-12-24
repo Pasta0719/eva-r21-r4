@@ -2,13 +2,26 @@
 param([string]$Profile = "")
 
 $ErrorActionPreference = "Stop"
+# One relative-path rule for every EVA entry point: relative paths
+# resolve against the repository root, never the caller's cwd and
+# never the script's own folder.  Absolute paths are untouched.
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$profileRelativeArg = if ($Profile -and -not [IO.Path]::IsPathRooted($Profile)) { $Profile } else { "" }
 if (-not $Profile) {
     $Profile = Join-Path $PSScriptRoot "daily-profile"
     Write-Warning "No -Profile given; using default profile $Profile."
 } elseif (-not [IO.Path]::IsPathRooted($Profile)) {
-    # Same rule as Start-Daily.ps1: relative resolves against the script
-    # folder, never the caller's cwd.
-    $Profile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Profile))
+    $Profile = [IO.Path]::GetFullPath((Join-Path $repoRoot $Profile))
+}
+Write-Output "=== EVA target: repo=$repoRoot profile=$Profile ==="
+if ($profileRelativeArg -and
+        -not (Test-Path -LiteralPath (Join-Path $Profile "daily-profile.json") -PathType Leaf)) {
+    $legacyProfile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $profileRelativeArg))
+    if (Test-Path -LiteralPath (Join-Path $legacyProfile "daily-profile.json") -PathType Leaf) {
+        Write-Warning ("Relative -Profile now resolves against the repository root: $Profile " +
+            "(no daily profile there). A daily profile exists at the old script-folder " +
+            "location: $legacyProfile. Pass that absolute path to keep using it.")
+    }
 }
 $markerFile = Join-Path $Profile "daily-profile.json"
 if (-not (Test-Path -LiteralPath $markerFile -PathType Leaf)) {

@@ -66,12 +66,14 @@ def _other_day(text, today):
     if "昨日" in text or "きのう" in text:
         return today - timedelta(days=1)
     if "週末" in text:
-        # 今週末 is this week's Saturday (today if already the weekend);
-        # 来週末 / bare 週末 is the coming Saturday.
-        saturday = today + timedelta(days=(5 - today.weekday()) % 7)
-        if "来週末" in text or (saturday == today and "今週末" not in text):
-            saturday += timedelta(days=7 if "来週末" in text else 0)
-        return saturday
+        # This week's Saturday, or today when the weekend is already
+        # under way (Saturday/Sunday): on Sunday 今週末 is today, not
+        # six days later.  来週末 is next week's Saturday.
+        monday = today - timedelta(days=today.weekday())
+        if "来週末" in text:
+            return monday + timedelta(days=12)
+        saturday = monday + timedelta(days=5)
+        return today if today >= saturday else saturday
     if match := re.search(r"(来週|今週)?の?([月火水木金土日])曜", text):
         target = "月火水木金土日".index(match[2])
         if match[1] == "来週":
@@ -79,13 +81,20 @@ def _other_day(text, today):
             return monday + timedelta(days=target)
         if match[1] == "今週":
             return today - timedelta(days=today.weekday()) + timedelta(days=target)
-        delta = (target - today.weekday()) % 7
-        return today + timedelta(days=delta or 7)
+        # A bare weekday naming today means today, not a week later.
+        return today + timedelta(days=(target - today.weekday()) % 7)
     if "来週" in text:
-        return today + timedelta(days=7)
+        # The nearest day of next week (its Monday), not the same
+        # weekday a week out: asked on Sunday, 来週 starts tomorrow.
+        # A day beyond the forecast range is reported as such by the
+        # caller, with the date named.
+        return today - timedelta(days=today.weekday()) + timedelta(days=7)
     if "来月" in text:
+        # The nearest day of next month (its first), for the same
+        # reason; the caller names the date and says when it is still
+        # beyond the forecast range.
         year, month = (today.year + (today.month == 12), today.month % 12 + 1)
-        return date(year, month, min(today.day, 28))
+        return date(year, month, 1)
     return None
 FOLLOW_DAY = re.compile(r"(?:(?:じゃあ|それなら|では|あと)[、 ]*)?(?:は|も|なら|って|どう|どうですか|はどう|はどうですか)?")
 CONTEXT_REF = re.compile(r"その日|その地域|その場所|同じ場所|同じ地域|そこ|ここ")
@@ -165,6 +174,37 @@ _NON_PLACE_REPLIES = {normalize_kana(word) for word in (
     "こんにちは", "こんばんは", "おはよう", "おはようございます", "ありがとう",
     "ありがとうございます", "はい", "いいえ", "うん", "そうですね", "わかりました",
     "分かりました", "すみません", "ごめんなさい", "お疲れ様", "おつかれさま")}
+_GREETING_THANKS = sorted({normalize_kana(word) for word in (
+    "こんにちは", "こんばんは", "おはよう", "おはようございます", "ありがとう",
+    "ありがとうございます", "ありがとうございました", "どうもありがとう",
+    "どうもありがとうございます", "どうも", "お疲れ様", "お疲れ様です",
+    "おつかれさま", "おつかれさまです", "すみません", "ごめんなさい")},
+    key=len, reverse=True)
+
+
+def _greeting_or_thanks_only(text):
+    """True when the turn is only a greeting / thanks, nothing else.
+
+    Such a turn answers the conversation, not the pending region
+    question, so it must not cancel that question.
+    """
+    rest = re.sub(r"[\s、,。.!?！？・…]+", "", normalize_kana(text.strip()))
+    if not rest:
+        return False
+    while rest:
+        for phrase in _GREETING_THANKS:
+            if rest.startswith(phrase):
+                rest = rest[len(phrase):]
+                break
+        else:
+            return False
+    return True
+
+
+def _place_like(name):
+    """A word shaped like a region name (suffix or prefecture head)."""
+    return bool(re.search(r"(?:都|道|府|県|市|区|町|村|郡)$", name)
+                or split_prefecture(name)[0])
 WEB_SCHEMA = {"type":"object","additionalProperties":False,"required":["answer","evidence"],
               "properties":{"answer":{"type":"string","maxLength":700},
                             "evidence":{"type":"array","maxItems":4,"items":{
@@ -255,7 +295,45 @@ def _general_terms(text):
     return terms if TERMS.fullmatch(terms) else None
 
 
+# Relationship words are private context, never search terms.  A clause
+# naming a person together with their relationship to the owner
+# ("私の友達の田中さん") is dropped whole; a bare public name
+# ("田中さんの最新ニュース") stays searchable.  Single-kanji forms
+# only count when a particle follows, so 私立 / 丈夫 / うちわ survive.
+_RELATION = re.compile(
+    r"私たち|私自身|わたし|僕たち|自分自身|"
+    r"家族|同僚|友達|友人|彼氏|彼女|お母さん|お父さん|母親|父親|"
+    r"お兄さん|お姉さん|子供|子ども|息子|娘|上司|部下|先輩|後輩|"
+    r"祖母|祖父|親戚|知人|隣人|あなた|"
+    r"(?:私|僕|ぼく|自分|うち|兄|姉|弟|妹|夫|妻)(?=[のはがとにもへで、]|$)")
+_PERSON_NAME = re.compile(
+    r"[一-龯々]{2,5}(?:さん|くん|ちゃん|先生)|[ァ-ヶー]{2,}(?:さん|くん|ちゃん|先生)")
+_RELATION_STRIP = re.compile(r"(?:" + _RELATION.pattern + r")[のはがとにもへで]?")
+
+
 def search_terms(question):
+    text = unicodedata.normalize("NFKC", question).strip()
+    clauses = [part.strip() for part in re.split(r"[。\n;；？?]", text)
+               if part.strip()]
+    kept = []
+    for part in clauses:
+        if _RELATION.search(part) and _PERSON_NAME.search(part):
+            continue  # name + relationship in one clause: drop the clause
+        kept.append(_RELATION_STRIP.sub("", part))
+    if not kept:
+        return None
+    rebuilt = "。".join(kept) + ("？" if re.search(r"[？?]", text) else "")
+    terms = _search_terms_extracted(rebuilt)
+    if terms:
+        # Belt and braces: no relationship word reaches the search,
+        # whichever extraction path produced the terms.
+        terms = " ".join(_RELATION_STRIP.sub("", word)
+                         for word in terms.split()).strip()
+        terms = " ".join(terms.split())
+    return terms or None
+
+
+def _search_terms_extracted(question):
     text = unicodedata.normalize("NFKC", question).strip()
     # Length and a private clause are not all-or-nothing vetoes: keep the
     # clauses that carry a public request and drop the rest.  A turn that
@@ -400,14 +478,19 @@ def weather_request(app, text, turn, today, instant=None):
                    if not _JUNK_PLACE.match(name) and len(name) > 1)
     # A greeting after the region question is conversation, not a place
     # name, even though a hiragana place reading is now accepted.
-    greeting = normalize_kana(text.strip(" 、。?!！？")) in _NON_PLACE_REPLIES
-    # A pending region question only absorbs a short place-shaped reply.
-    # A longer turn, or a question about something else, is a topic
-    # change: it must not be swallowed as a place name.
+    greeting = (normalize_kana(text.strip(" 、。?!！？")) in _NON_PLACE_REPLIES
+                or _greeting_or_thanks_only(text))
+    # A pending region question absorbs a short place-shaped reply, and
+    # also a longer reply that actually names a region ("すみません、
+    # 私は東京都練馬区に住んでいます"): length alone must not reject
+    # it.  A question about something else is still a topic change and
+    # must not be swallowed as a place name.
     place_reply_shape = bool(
         len(text) <= 24 and not re.search(
             r"[?？]|ですか|ますか|教えて|知りたい|おすすめ|どう思|ありがとう|"
             r"こんにちは|こんばんは|おはよう", text)
+        or any(_place_like(name) for name in places) and not re.search(
+            r"おすすめ|どう思|教えて|知りたい", text)
         or _weather_intent(text))
     is_place = bool(state.get("need_place") and places and not greeting
                     and place_reply_shape
@@ -590,7 +673,9 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     if request is None:
         # A topic change ends a pending region question (without
         # refreshing its deadline); an answered forecast stays referable.
-        if state.get("need_place"):
+        # A greeting / thanks alone is not a topic change: the region
+        # question stays open for the next turn.
+        if state.get("need_place") and not _greeting_or_thanks_only(text):
             app.store.put("operational", "dialogue-weather",
                           {**state, "need_place": False})
         return None
@@ -787,14 +872,16 @@ def _passage(body, terms):
 def _support(result, excerpts, question):
     """Validate a draft against exact page text, salvaging what verifies.
 
-    One bad evidence item, a short quote, a wrong source number or an
-    over-long answer no longer discards the whole draft: verified items
-    are kept, short quotes are extended from the page itself, a quote
-    found on another supplied page is re-bound to that page, and the
-    answer is cut at a sentence boundary.  What is published still
-    meets the same limits (exact quote >= 12 chars, answer <= 260,
-    numbers only from the cited text); the disposition names what
-    failed so the repair generation and the user can see the reason.
+    One bad evidence item or a wrong source number does not discard
+    the whole draft: verified items are kept and a quote found on
+    another supplied page is re-bound to that page.  The evidence
+    itself is never padded or widened, though: a quote under 12 chars
+    fails instead of being extended with text the model did not cite,
+    numbers must appear inside the cited quote (not merely nearby on
+    the page), and an answer over 260 chars fails for rephrasing
+    instead of being cut at a sentence boundary, which could drop a
+    later negation or caveat.  The disposition names what failed so
+    the repair generation and the user can see the reason.
     """
     if not isinstance(result, dict):
         return "", [], "unknown_result"
@@ -806,12 +893,8 @@ def _support(result, excerpts, question):
     if re.search(r"https?://|www\.|\x60{3}", answer, re.I):
         return "", [], "non_spoken_answer"
     if len(answer) > 260:
-        cut = max(answer.rfind(mark, 0, 261) for mark in "。！？!?")
-        answer = answer[:cut + 1].strip() if cut >= 40 else ""
-        if not answer:
-            return "", [], "answer_too_long"
+        return "", [], "answer_too_long"
     sources = []
-    extended = []
     failures = []
     for item in evidence:
         if not isinstance(item, dict):
@@ -820,6 +903,9 @@ def _support(result, excerpts, question):
         quote = " ".join(str(item.get("quote", "")).split())
         if not quote:
             failures.append("quote_not_in_page")
+            continue
+        if len(quote) < 12:
+            failures.append("quote_too_short")
             continue
         # Try the cited page first, then any other supplied page.
         order = [item.get("source")] + [key for key in excerpts
@@ -837,19 +923,9 @@ def _support(result, excerpts, question):
         if not match:
             failures.append("quote_not_in_page")
             continue
-        start, end = match.start(), match.end()
-        if end - start < 12:
-            # Extend from the page itself; never invent the padding.
-            end = min(len(row["text"]), start + 12)
-            start = max(0, end - 12)
-        excerpt = row["text"][start:end]
-        if len(excerpt.strip()) < 12:
-            failures.append("quote_too_short")
-            continue
+        excerpt = row["text"][match.start():match.end()]
         sources.append({"url": row["url"], "title": row["title"],
                         "retrieved_at": now(), "excerpt": excerpt})
-        nearby = row["text"][max(0, start - 255):end + 255].strip()
-        extended.append({**sources[-1], "excerpt": nearby})
     if not sources:
         return "", [], failures[0] if failures else "quote_not_in_page"
 
@@ -860,9 +936,7 @@ def _support(result, excerpts, question):
     needed = numbers([answer]) - numbers([question])
     if needed <= numbers([s["excerpt"] for s in sources]):
         return answer, sources, "supported"
-    if not needed <= numbers([s["excerpt"] for s in extended]):
-        return "", sources, "unsupported_number"
-    return answer, extended, "supported_with_context"
+    return "", sources, "unsupported_number"
 
 async def _rephrase(app, terms, sources, turn, allowed):
     # This retry receives only quotes whose exact presence in the page was

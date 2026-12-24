@@ -902,7 +902,14 @@ def reviewed_material_status(root, reviewer, row):
     try:
         if path.is_symlink() or path.resolve().parent != root:
             return None, "reviewed_invalid:symlink_or_outside_root"
-        envelope, _ = bounded_json(path, 120_000)
+        # 135_000, not the learner inbox's 120_000: the reviewed
+        # envelope wraps the draft with approval + signature, and
+        # envelopes issued before the read limit was shrunk to 120_000
+        # must stay readable.  This does not relax the receiver side --
+        # the bundle built from the draft is still refused above
+        # 120_000 bytes before it is issued (see emit), and the
+        # signature/approval/material checks below are unchanged.
+        envelope, _ = bounded_json(path, 135_000)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, "reviewed_invalid:unreadable"
     try:

@@ -86,14 +86,41 @@ def style(speakers, config):
     return selected
 
 
+class PartialSpeechError(OSError):
+    """Speech failed after some chunks already played.
+
+    ``remaining_text`` is only the part that was not heard yet, so a
+    fallback voice reads that instead of starting the whole text over.
+    """
+
+    def __init__(self, message, remaining_text):
+        super().__init__(message)
+        self.remaining_text = remaining_text
+
+
 def split_speech_text(text, limit=180):
     """Sentence-sized chunks: nothing is silently cut at 1000 chars,
-    and the first chunk can play while later ones are synthesised."""
+    and the first chunk can play while later ones are synthesised.
+
+    Paragraph breaks survive chunking: a newline run is its own piece,
+    so joining the chunks reproduces the paragraph structure instead
+    of flattening the text into one block.
+    """
     import re
-    pieces = [part.strip() for part in
-              re.findall(r"[^。！？!?\n]+[。！？!?]?", text) if part.strip()]
+    pieces = []
+    for part in re.split(r"(\n+)", text):
+        if not part:
+            continue
+        if part.startswith("\n"):
+            pieces.append(part)
+        else:
+            pieces.extend(sentence.strip() for sentence in
+                          re.findall(r"[^。！？!?\n]+[。！？!?]?", part)
+                          if sentence.strip())
+    if not any(piece.strip() for piece in pieces):
+        return []
     chunks, current = [], ""
-    for piece in pieces or [text.strip()]:
+    for piece in pieces:
         while len(piece) > limit:
             if current:
                 chunks.append(current); current = ""
@@ -179,6 +206,12 @@ class Voice:
 
     def render(self, text, stop, on_play, play):
         stage = "接続確認"
+        chunks = []
+        played = 0
+
+        def remaining():
+            return "".join(chunks[played:])
+
         try:
             with self.client() as client:
                 speakers = self.ready(client, stop)
@@ -191,6 +224,9 @@ class Voice:
                 for index, chunk in enumerate(chunks):
                     if stop.is_set():
                         return
+                    if not chunk.strip():
+                        played = index + 1
+                        continue
                     payload = self._query(client, "/audio_query",
                                           params={"text": chunk, "speaker": speaker})
                     if not isinstance(payload, dict):
@@ -221,6 +257,12 @@ class Voice:
                             # owner hears the start instead of silence
                             # until the whole text is synthesised.
                             play(path, stop, on_play)
+                            if stop.is_set():
+                                return
+                            # Only a chunk that finished playing counts
+                            # as heard; a failure inside play() leaves
+                            # this chunk in the remaining text.
+                            played = index + 1
         except httpx.HTTPError as exc:
             if stop.is_set() or self.closed.is_set():
                 return
@@ -233,7 +275,14 @@ class Voice:
                 detail = "通信がタイムアウトしました"
             else:
                 detail = "ローカルエンジンと通信できませんでした"
-            raise OSError(f"AivisSpeechの{stage}に失敗しました（{detail}）。") from None
+            message = f"AivisSpeechの{stage}に失敗しました（{detail}）。"
+            if played and remaining().strip():
+                raise PartialSpeechError(message, remaining()) from None
+            raise OSError(message) from None
+        except (OSError, ValueError) as exc:
+            if played and remaining().strip() and not stop.is_set():
+                raise PartialSpeechError(str(exc), remaining()) from None
+            raise
 
     def close(self):
         self.closed.set()

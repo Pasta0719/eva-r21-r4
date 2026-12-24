@@ -75,7 +75,14 @@ function Stop-SupplyOrphan {
         throw "Orphaned $Label process $holderPid is still running."
     }
 }
-if (-not $Repo) { $Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
+# One relative-path rule for every EVA entry point: relative paths
+# resolve against the repository root, never the caller's cwd and
+# never the script's own folder.  A relative -Repo resolves against
+# this script's own repository root; other relative paths then
+# resolve against $Repo.  Absolute paths are untouched.
+$repoBase = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if (-not $Repo) { $Repo = $repoBase }
+elseif (-not [IO.Path]::IsPathRooted($Repo)) { $Repo = [IO.Path]::GetFullPath((Join-Path $repoBase $Repo)) }
 # Default matches Start-Daily.ps1's default profile; pass -Profile explicitly for any other profile.
 if (-not $Profile) { $Profile = Join-Path $Repo 'work\EVA\daily-profile' }
 elseif (-not [IO.Path]::IsPathRooted($Profile)) { $Profile = [IO.Path]::GetFullPath((Join-Path $Repo $Profile)) }
@@ -131,7 +138,7 @@ try {
 } catch {
     throw "evaluation-requests.json unreadable: $requestFile ($($_.Exception.Message))"
 }
-Write-Output "=== Supply target: profile=$Profile root=$Root requests=$requestCount selfRewriteRoot=$SelfRewriteRoot (provisioned: $selfRewriteProvisioned) ==="
+Write-Output "=== Supply target: repo=$Repo profile=$Profile root=$Root requests=$requestCount selfRewriteRoot=$SelfRewriteRoot (provisioned: $selfRewriteProvisioned) ==="
 $argument = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Profile "{1}" -Root "{2}" -Repo "{3}"' -f `
     $startScript, $Profile, $Root, $Repo
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argument
@@ -139,8 +146,14 @@ $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 # Parallel, not the IgnoreNew default: a replacement start while the old
 # wrapper is still shutting down must not be silently discarded.  The
 # ledger lock and takeover protocol arbitrate between instances.
-$settings = New-ScheduledTaskSettingsSet -RestartCount 20 `
-    -RestartInterval (New-TimeSpan -Minutes 2) `
+# RestartCount is the task-level backstop only: the Start-*.ps1
+# wrappers restart the resident themselves, forever, with a growing
+# delay, so a crashing resident never stays dead for good.  The old
+# 20 restarts / 2 minutes gave up after ~40 minutes of crash-looping
+# and supply stopped silently; 999 (the Task Scheduler maximum) at
+# 5 minutes covers the wrapper itself dying, for days.
+$settings = New-ScheduledTaskSettingsSet -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 5) `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
     -MultipleInstances Parallel `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

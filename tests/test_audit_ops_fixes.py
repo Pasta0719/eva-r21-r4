@@ -48,7 +48,7 @@ def test_desktop_opt_out_beats_leftover_environment():
 
 def test_start_daily_resolves_relative_profile_and_checks_models():
     start = read("work/EVA/Start-Daily.ps1")
-    assert "Resolve-FromScript" in start
+    assert "Resolve-FromRepo" in start
     assert "NEW individual" in start
     assert "daily-models.json" in start
     assert "18081" in start and "qwen4-35b-a3b" in start
@@ -86,7 +86,10 @@ def test_register_validates_before_registering_and_adds_self_rewrite():
         register.index("Register-ScheduledTask -TaskName $TaskName")
     assert "Start-SelfRewrite.ps1" in register
     assert "EVA-SelfRewrite-Watch" in register
-    assert "-RestartCount 999" not in register
+    # The wrappers restart forever with backoff; the task-level count
+    # is a backstop and must not expire after ~40 minutes.
+    assert "-RestartCount 999" in register
+    assert "-RestartCount 20" not in register
     start_self = read("work/operator/Start-SelfRewrite.ps1")
     assert "self_rewrite_operator.py" in start_self and "'watch'" in start_self
     for rel in ("work/operator/Start-Supply.ps1",
@@ -212,7 +215,10 @@ def test_daily_close_isolates_failures_and_writes_stopped(tmp_path):
     daily.backup = lambda app: backed.append(True)
     daily.status = lambda app, stage: {"format": "eva-daily/1", "stage": stage}
     asyncio.run(daily.close(SimpleNamespace()))
-    assert backed == [True]
+    # No backup here: EVA.close() takes the single final backup after
+    # daily.close() returns.  Backing up in both rotated the backup
+    # generations twice per shutdown and destroyed the .1 copy.
+    assert backed == []
     stopped = json.loads((tmp_path / "daily-status.json").read_text())
     assert stopped["stage"] == "stopped"
     assert stopped["close_errors"]
@@ -404,3 +410,322 @@ def test_gui_startup_snapshot_and_hidden_guards():
     observation = read("work/EVA/eva/gui/observation.py")
     assert "sample_error" in observation
     assert "reasoning_unobserved" in observation
+
+
+# --- degradation fixes: lock / backup / GUI / entry points --------------
+
+def test_stale_lock_only_removable_for_dead_pid_on_this_host():
+    from eva.__main__ import stale_lock_removable
+    dead = lambda pid: False
+    alive = lambda pid: True
+    assert stale_lock_removable(4242, "MYPC", local_hostname="mypc",
+                                 pid_exists=dead)
+    # FQDN vs short form of the same host still matches.
+    assert stale_lock_removable(4242, "mypc.local", local_hostname="MYPC",
+                                 pid_exists=dead)
+    # Another host's lock (shared profile folder): never remove, even
+    # though the pid means nothing locally.
+    assert not stale_lock_removable(4242, "OTHERPC",
+                                     local_hostname="mypc", pid_exists=dead)
+    assert not stale_lock_removable(4242, "mypc", local_hostname="mypc",
+                                     pid_exists=alive)
+    assert not stale_lock_removable(4242, "", local_hostname="mypc",
+                                     pid_exists=dead)
+    main = read("work/EVA/eva/__main__.py")
+    # Qt's timed stale detection stays off; removal is the explicit
+    # dead-pid + same-host check above.
+    assert "lock.setStaleLockTime(0)" in main
+    assert "setStaleLockTime(30_000)" not in main
+    assert "stale_lock_removable(pid, hostname)" in main
+
+
+def test_shutdown_backup_happens_exactly_once_in_app_close():
+    app = read("work/EVA/eva/app.py")
+    daily = read("work/EVA/eva/daily.py")
+    # The single final backup lives in EVA.close(), unconditional on
+    # the daily step's success, after the checkpoint.
+    assert app.count('sync_step("daily_backup"') == 1
+    assert app.index('sync_step("checkpoint"') < \
+        app.index('sync_step("daily_backup"')
+    close_body = daily[daily.index("async def close"):]
+    assert "self.backup(app)" not in close_body
+
+
+def _qt_app():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def test_mascot_plain_show_restarts_frame_timer():
+    _qt_app()
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QWidget
+    from eva.gui.desktop_mascot import DesktopMascot
+    mascot = DesktopMascot.__new__(DesktopMascot)
+    QWidget.__init__(mascot)
+    mascot.frames = QTimer(mascot)
+    mascot.frames.timeout.connect(mascot.update)
+    try:
+        mascot.show()  # plain show(), not show_desktop()
+        assert mascot.frames.isActive()
+        assert mascot.frames.interval() == 33
+        mascot.hide()
+        assert not mascot.frames.isActive()
+        mascot.show()
+        assert mascot.frames.isActive()
+    finally:
+        mascot.hide()
+        mascot.deleteLater()
+
+
+def _bare_window():
+    _qt_app()
+    from PySide6.QtWidgets import QMainWindow
+    from eva.gui import Window
+    window = Window.__new__(Window)
+    QMainWindow.__init__(window)
+    return window
+
+
+def test_snapshot_success_reenables_mascot_even_if_entry_enabled():
+    window = _bare_window()
+    ready = []
+    window.really_closing = False
+    window.startup_failed = False
+    window.data = {}
+    window.synced = True
+    window._memory_revision = None
+    window._last_known_memory_revision = None
+    window._memory_dialogs = {}
+    window.observer = None
+    window._paint_error_signature = None
+    window.snapshot_failures = 0
+    window.snapshot_hung = False
+    window.refreshing = True
+    window.daily = object()
+    window.entry = SimpleNamespace(isEnabled=lambda: True)
+    window.desktop_mascot = SimpleNamespace(
+        set_ready=lambda enabled: ready.append(enabled))
+    window.chat_inflight = set()
+    window._speech_cursor = 0
+    window._paint = lambda data: None
+    window._invalidate_memory_caches = lambda: None
+    window._stop_speech = lambda: None
+    data = {"identity": {"id": "x"}, "genome": {"generation": 1},
+            "settings": {"voice_auto": False}, "speech_sequence": 0}
+    assert window._apply_snapshot(data) is True
+    # The hang guard had disabled the mascot; the late snapshot must
+    # bring it back even though the entry never toggled.
+    assert ready == [True]
+    window.deleteLater()
+
+
+def _settings_window():
+    window = _bare_window()
+    window.settings_dirty = False
+    window._settings_loaded = False
+    window._settings_programmatic = False
+
+    def control():
+        state = {"checked": False}
+        def set_checked(value):
+            if state["checked"] != value:
+                state["checked"] = value
+                window._mark_settings_dirty()  # simulate toggled signal
+        return SimpleNamespace(isChecked=lambda: state["checked"],
+                               setChecked=set_checked)
+    window.settings_checks = {"background_enabled": control(),
+                              "tray": control()}
+    window.forecast_record = control()
+    window.forecast_review = SimpleNamespace(
+        setEnabled=lambda value: None, setChecked=lambda value: None)
+    window.notice_interval = SimpleNamespace(setValue=lambda value: None)
+    window.notice_style = SimpleNamespace(
+        findData=lambda value: 0, setCurrentIndex=lambda value: None)
+    window.web_arxiv = control()
+    window.web_contact = SimpleNamespace(setText=lambda value: None)
+    window.data = {
+        "settings": {"background_enabled": True, "tray": False,
+                     "notification_interval": 60,
+                     "notification_style": "chat"},
+        "permissions": {"web": {"enabled": False, "arxiv": False,
+                                "wikimedia_contact": ""}}}
+    return window
+
+
+def test_settings_first_load_runs_even_when_dirty():
+    window = _settings_window()
+    window.settings_dirty = True  # raised before the first snapshot
+    window._load_settings()
+    assert window.settings_checks["background_enabled"].isChecked()
+    assert window.settings_dirty is False
+    assert window._settings_loaded is True
+    # Later loads still respect unsaved edits.
+    window.settings_dirty = True
+    window.data["settings"]["background_enabled"] = False
+    window._load_settings()
+    assert window.settings_checks["background_enabled"].isChecked()
+    window.deleteLater()
+
+
+def test_pause_button_programmatic_change_does_not_dirty_settings():
+    window = _settings_window()
+    window.synced = True
+    sent = []
+    window._send = lambda name, fn: sent.append(name)
+    window._pause()
+    assert sent == ["pause"]
+    assert window.settings_checks["background_enabled"].isChecked() is False
+    assert window.settings_dirty is False
+    # A genuine user edit still dirties.
+    window._mark_settings_dirty()
+    assert window.settings_dirty is True
+    window.deleteLater()
+
+
+def test_notice_refresh_bypasses_hidden_gate():
+    import time as time_module
+    window = _bare_window()
+    window.really_closing = False
+    window.startup_failed = False
+    window.refreshing = False
+    window.snapshot_started_at = None
+    window.snapshot_hung = False
+    # Both gates closed: backoff running and hidden heartbeat fresh.
+    window.snapshot_backoff_until = time_module.monotonic() + 60
+    window._last_hidden_refresh = time_module.monotonic()
+    window.desktop_mascot = None
+    window.observer = None
+    calls = []
+    window.bridge = SimpleNamespace(
+        _snapshot=lambda app: None,
+        call=lambda name, fn: calls.append(name) or True)
+    window._refresh()
+    assert calls == []
+    window.chat_inflight = set()
+    window.data = {"settings": {"notification_style": "silent"}}
+    window._notice(None)
+    assert calls == ["snapshot"]
+    assert window.refreshing is True
+    window.deleteLater()
+
+
+# --- PowerShell entry points (string + balance checks; no PS runtime) ---
+
+PS_ENTRIES = (
+    "Start-Desktop-EVA.ps1",
+    "work/EVA/Setup-Daily.ps1",
+    "work/EVA/Setup.ps1",
+    "work/EVA/Start-Daily.ps1",
+    "work/EVA/Status-Daily.ps1",
+    "work/EVA/Stop-Daily.ps1",
+    "work/operator/Register-Supply.ps1",
+    "work/operator/Review-Supply.ps1",
+    "work/operator/Start-Reviewer.ps1",
+    "work/operator/Start-SelfRewrite.ps1",
+    "work/operator/Start-Supply.ps1",
+    "work/operator/Status-Supply.ps1",
+    "work/operator/Stop-Supply.ps1",
+)
+
+
+def _ps_balance_ok(text):
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "#":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            while i < len(text):
+                if quote == '"' and text[i] == "`":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    if quote == "'" and text[i + 1:i + 2] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+            i += 1
+            continue
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in pairs:
+            if not stack or stack[-1] != pairs[ch]:
+                return False
+            stack.pop()
+        i += 1
+    return not stack
+
+
+def test_powershell_entries_balance_and_repo_relative_rule():
+    for rel in PS_ENTRIES:
+        text = read(rel)
+        assert _ps_balance_ok(text), rel
+        # One rule everywhere, stated in each script.
+        assert "repository root" in text, rel
+        # No entry point resolves a user path against its own folder.
+        for var in ("$Profile", "$Root", "$SelfRewriteRoot", "$Python"):
+            assert f"Join-Path $PSScriptRoot {var}" not in text, (rel, var)
+        # Resolved absolute paths are displayed.
+        assert "target:" in text, rel
+    start = read("work/EVA/Start-Daily.ps1")
+    assert "Resolve-FromRepo" in start and "Resolve-FromScript" not in start
+    # Default profile keeps its historical absolute location.
+    assert 'Join-Path $PSScriptRoot "daily-profile"' in start
+    stop_supply = read("work/operator/Stop-Supply.ps1")
+    assert "[string]$Repo" in stop_supply
+
+
+def test_model_wait_only_waits_for_mode_models_and_desktop_passes_it():
+    start = read("work/EVA/Start-Daily.ps1")
+    assert "'A' { @($dailyModels.qwen) }" in start
+    assert "'B' { @($dailyModels.glimmer) }" in start
+    assert "'C' { @($dailyModels.qwen, $dailyModels.glimmer) }" in start
+    assert "'D' { @($dailyModels.qwen, $dailyModels.glimmer) }" in start
+    assert "Ids = @($dailyModels.qwen, $dailyModels.glimmer)" not in start
+    desktop = read("Start-Desktop-EVA.ps1")
+    assert "[int]$ModelWaitSeconds = 60" in desktop
+    assert "ModelWaitSeconds = $ModelWaitSeconds" in desktop
+
+
+def test_missing_edge_warns_and_starts_anyway():
+    start = read("work/EVA/Start-Daily.ps1")
+    assert 'throw "Microsoft Edge' not in start
+    assert 'Write-Warning "Microsoft Edge (msedge.exe) not found; EVA starts anyway' in start
+    assert "waiting_provider" in start
+    assert 'throw "Web provider dependency' not in start
+
+
+def test_resident_wrappers_restart_forever_with_backoff():
+    for rel in ("work/operator/Start-Supply.ps1",
+                "work/operator/Start-Reviewer.ps1",
+                "work/operator/Start-SelfRewrite.ps1"):
+        text = read(rel)
+        assert "while ($true)" in text, rel
+        assert "wrapper: resident exited" in text, rel
+        assert "[Math]::Min(900" in text, rel  # delay cap 15 minutes
+        assert "if ($Once -or $code -eq 0) { exit $code }" in text, rel
+    register = read("work/operator/Register-Supply.ps1")
+    assert "-RestartCount 999" in register
+    assert "New-TimeSpan -Minutes 5" in register
+
+
+def test_status_supply_distinguishes_restart_waiting_from_fail():
+    status = read("work/operator/Status-Supply.ps1")
+    assert "WAITING:" in status
+    assert "RESULT: WAITING" in status
+    assert "restartScheduled" in status
+    assert "Test-WrapperRestartWaiting" in status
+    # Genuine failures still fail.
+    assert "RESULT: FAIL" in status
+    assert "supply resident process is dead" in status

@@ -292,12 +292,16 @@ def _gate(root, source_root):
         source_root, generations_dir=root / "generations")
 
 
-def _reconstruct(root, profile, source_root, archived):
+def _reconstruct(root, profile, source_root, archived, *, replay=True):
     """Re-propose the archived payload and replay operator state.
 
     Returns (gate, record, state).  The re-proposal must reproduce the
     archived id; a moved base or a missing payload is reported, never
-    worked around.
+    worked around.  ``replay=False`` returns the fresh ``proposed``
+    record without replaying the stored test result, which is how a
+    proposal held for lack of probes is re-evaluated from scratch once
+    probes exist; a stored verdict is never discarded this way (the
+    caller checks for one first).
     """
     payload = archived.get("proposal_payload")
     if not isinstance(payload, dict):
@@ -319,11 +323,11 @@ def _reconstruct(root, profile, source_root, archived):
     if record["status"] != "proposed":
         return gate, record, _load_state(root, record["id"])
     state = _load_state(root, record["id"])
-    if state and state.get("test_result") is not None:
+    if replay and state and state.get("test_result") is not None:
         stored = state["test_result"]
         record = gate.evaluate(
             record["id"], test_runner=lambda isolated, target: stored)
-    if state and state.get("verdict") and \
+    if replay and state and state.get("verdict") and \
             record["status"] == "pending_external_review":
         verdict = _verified_verdict(root, state["verdict"])
         record = gate.submit_verdict(record["id"], verdict)
@@ -410,7 +414,16 @@ def show_proposal(root, profile, source_root, proposal_id):
 
 def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
     archived = _find_archived(profile, proposal_id)
-    gate, record, state = _reconstruct(root, profile, source_root, archived)
+    prior = _load_state(root, archived["id"]) \
+        if HEX32.fullmatch(str(archived.get("id", ""))) else None
+    # A proposal held only because too few independent probes ran is
+    # re-evaluated from scratch (its stored test result is not replayed)
+    # once probes are provisioned; a signed verdict is never discarded.
+    held_for_probes = bool(prior) \
+        and prior.get("status") == "held_no_probes" \
+        and not prior.get("verdict")
+    gate, record, state = _reconstruct(
+        root, profile, source_root, archived, replay=not held_for_probes)
     if record["status"] != "proposed":
         return {**record, "operator_note": "already evaluated or refused"}
     probe_data = probes_module.load_probes(root)
@@ -432,6 +445,7 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
         "reason": record.get("reason", ""),
         "test_result": _sanitize_test_result(record.get("test_result")),
         "probes_run": len(selected),
+        "changed_symbols": record["declaration"]["changed_symbols"],
         "probe_ids": [probe["id"] for probe in selected],
         "probes_sha256": probes_module.probes_sha256(root),
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
@@ -532,6 +546,14 @@ def adopt_proposal(root, profile, source_root, proposal_id):
 
 
 AUTO_EVALUATOR = "independent-probe-evaluator"
+# Minimum held-out probes for an automatic verdict.  The catalogue is
+# 9 functions x 3 probes = 27, selection caps at 24 and excludes only
+# changed symbols in the target module (at most 3 functions x 3), so a
+# provisioned set normally selects 18-24.  A floor of 8 therefore never
+# blocks a healthy set, but a token handful of probes (a truncated or
+# mostly-dropped set) cannot carry an adoption; such a proposal holds
+# and is re-evaluated automatically once enough probes exist.
+MIN_PROBES = 8
 
 
 def _provision_if_needed(root, profile, source_root):
@@ -547,7 +569,9 @@ def auto_cycle(root, profile, source_root, *, timeout=60):
     The verdict is automatic but not EVA's claim: it is signed with
     the evaluator key only when the isolated copy passes compile-all,
     startup import, and the held-out probes compared with the
-    pre-change baseline.  No probes selected means hold, not adopt.
+    pre-change baseline.  Fewer than MIN_PROBES probes means hold, not
+    adopt; a held proposal is re-evaluated automatically in a later
+    cycle once enough probes are provisioned.
     Adoption lands only while EVA is stopped (pre-start); while EVA
     runs, a passing proposal waits at ready_to_adopt.  Every outcome
     is written back to EVA's profile record.
@@ -567,7 +591,41 @@ def auto_cycle(root, profile, source_root, *, timeout=60):
                 "adopted", "rolled_back", "rejected", "refused"}:
             continue
         try:
-            if not state or state.get("status") == "proposed":
+            if state and state.get("status") == "held_no_probes" \
+                    and not state.get("verdict"):
+                # Held only for lack of probes: return to re-evaluation
+                # automatically once enough probes are provisioned,
+                # instead of replaying the probe-less test result
+                # forever.  While probes are still short, stay held
+                # without re-running the isolated evaluation each cycle.
+                probe_data = probes_module.load_probes(root)
+                changed = state.get("changed_symbols") or (
+                    archived.get("declaration") or {}).get(
+                        "changed_symbols") or ()
+                selected = probes_module.select_probes(
+                    probe_data, archived.get("target"), changed) \
+                    if probe_data else []
+                if len(selected) < MIN_PROBES:
+                    held = {**state, "status": "held_no_probes",
+                            "probes_available": len(selected),
+                            "probes_sha256":
+                                probes_module.probes_sha256(root),
+                            "reason": "independent probes insufficient "
+                                      f"({len(selected)} available, "
+                                      f"{MIN_PROBES} required); holding "
+                                      "instead of adopting"}
+                    _save_state(root, held)
+                    _writeback(profile,
+                               {**archived, "reason": held["reason"]}, held)
+                    results.append({"id": proposal_id,
+                                    "status": "held_no_probes",
+                                    "reason": held["reason"]})
+                    continue
+                record = evaluate_proposal(
+                    root, profile, source_root, proposal_id,
+                    timeout=timeout)
+                state = _load_state(root, proposal_id)
+            elif not state or state.get("status") == "proposed":
                 record = evaluate_proposal(
                     root, profile, source_root, proposal_id,
                     timeout=timeout)
@@ -590,7 +648,7 @@ def auto_cycle(root, profile, source_root, *, timeout=60):
         if record["status"] == "pending_external_review":
             test = (state or {}).get("test_result") or {}
             probes_run = (state or {}).get("probes_run") or 0
-            if test.get("passed") is True and probes_run >= 1:
+            if test.get("passed") is True and probes_run >= MIN_PROBES:
                 evidence = canonical({
                     "proposal_id": record["id"],
                     "test_result": test,
@@ -615,13 +673,16 @@ def auto_cycle(root, profile, source_root, *, timeout=60):
                 _writeback(profile, record, state)
             else:
                 held = {**(state or {}), "status": "held_no_probes",
-                        "reason": "independent probes did not run; "
-                                  "holding instead of adopting"}
+                        "reason": "independent probes insufficient "
+                                  f"({probes_run} run, {MIN_PROBES} "
+                                  "required); holding instead of "
+                                  "adopting"}
                 _save_state(root, held)
                 _writeback(profile, {**record, "reason": held["reason"]},
                            held)
                 results.append({"id": proposal_id,
-                                "status": "held_no_probes"})
+                                "status": "held_no_probes",
+                                "reason": held["reason"]})
                 continue
         if record["status"] == "ready_to_adopt":
             if eva_running(profile):

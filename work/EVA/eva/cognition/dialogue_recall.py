@@ -129,8 +129,65 @@ def _clip(text, limit):
     """Head+tail clip: the end of a long turn often carries its point."""
     if len(text) <= limit:
         return text
+    if limit <= 6:
+        return text[:max(0, limit)]
     head = limit * 5 // 8
     return text[:head] + "…（中略）…" + text[-(limit - head - 6):]
+
+
+def _history_groups(rows):
+    """Split flat history rows into exchanges (user + its replies)."""
+    groups = []
+    for row in rows:
+        if row.get("role") == "user" or not groups:
+            groups.append([row])
+        else:
+            groups[-1].append(row)
+    return groups
+
+
+def _clip_group(group, limit):
+    """Clip one exchange to ``limit`` chars, shrinking rows in proportion."""
+    total = sum(len(row["text"]) for row in group)
+    if total <= limit:
+        return group
+    budgets = [max(0, limit * len(row["text"]) // total) for row in group]
+    # Hand the rounding remainder to the longest rows first.
+    order = sorted(range(len(group)), key=lambda i: -len(group[i]["text"]))
+    for index in order:
+        if sum(budgets) >= limit:
+            break
+        budgets[index] += 1
+    return [{**row, "text": _clip(row["text"], budget)}
+            for row, budget in zip(group, budgets)]
+
+
+def _bound_history(rows, limit=MAX_HISTORY_CHARS, keep_first=False):
+    """Enforce the total history cap on flat rows.
+
+    Whole oldest exchanges are dropped first, never half a pair.  With
+    ``keep_first`` (an explicitly recalled older exchange prepended to
+    the recent window) the window's oldest exchanges go before the
+    recalled one.  A single remaining exchange that still exceeds the
+    cap is clipped instead of being passed through over budget.
+    """
+    groups = _history_groups(rows)
+    total = lambda: sum(len(row["text"]) for group in groups for row in group)
+    while len(groups) > (2 if keep_first else 1) and total() > limit:
+        groups.pop(1 if keep_first else 0)
+    if groups and total() > limit:
+        if keep_first and len(groups) == 2:
+            # Recalled exchange + latest exchange: clip both in
+            # proportion rather than dropping either outright.
+            sizes = [sum(len(row["text"]) for row in group) for group in groups]
+            # A small exchange keeps its full text; the large one
+            # absorbs the clipping.
+            first = min(sizes[0], max(limit - sizes[1], limit // 2))
+            groups = [_clip_group(groups[0], first),
+                      _clip_group(groups[1], limit - first)]
+        else:
+            groups = [_clip_group(groups[0], limit)]
+    return [row for group in groups for row in group]
 
 
 def _relative_day(day, reference):
@@ -176,11 +233,9 @@ def _render(chosen, replies, reference=None):
                     label += f"対象は{location}。"
                 out.append({"role": "source", "text": (label + excerpt)[:700]})
     # Bound the window by dropping whole oldest exchanges, never half a
-    # pair (a lone assistant reply without its question, or vice versa).
-    while len(groups) > 1 and sum(len(row["text"]) for group in groups
-                                  for row in group) > MAX_HISTORY_CHARS:
-        groups.pop(0)
-    return [row for group in groups for row in group]
+    # pair (a lone assistant reply without its question, or vice versa);
+    # a single oversized exchange is clipped to the cap.
+    return _bound_history([row for group in groups for row in group])
 
 
 def recent(store, before_turn, *, max_turns=MAX_TURNS):
@@ -250,7 +305,10 @@ def recall(store, text, before_turn):
                         row["text"] == _clip(best_row["text"], 800)
                         for row in window_turns if row["role"] == "user"):
                     older = _render([(best_key, best_row)], replies)
-                    return older + window_turns, "matched"
+                    # The cap covers the combined history, not each
+                    # part separately.
+                    return _bound_history(older + window_turns,
+                                          keep_first=True), "matched"
             return window_turns, "matched" if reference or topical else "recent"
 
     # Topic matching includes actual answers. Recency breaks ties for topical

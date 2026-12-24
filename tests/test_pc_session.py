@@ -157,3 +157,95 @@ class PcSessionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PcReadBackDeliveryTest(PcSessionTest):
+    """Read-back content must reach the packet without a silent gap:
+    journal cap, packet cap and detail next_offset all count the
+    chars actually delivered to the model."""
+
+    def setUp(self):
+        super().setUp()
+        self.row = {**self.row,
+                    "seed": {**self.row["seed"], "experience": "y"}}
+
+    def _write_big(self, text):
+        out = Path(self.tmp.name) / "out"
+        out.mkdir(exist_ok=True)
+        (out / "big.txt").write_text(text, encoding="utf8")
+
+    def test_over_4000_char_body_pages_through_packet_without_gap(self):
+        text = "".join(str(i % 10) for i in range(10000))
+        self._write_big(text)
+        row = session.execute_pc_action(
+            self.app, self.row,
+            self.plan(capability="pc.read_file", path="big.txt",
+                      max_chars=20000),
+            ["pc_operate"])
+        entry = row["journal"][-1]
+        self.assertEqual(entry["content"], text[:4000])
+        self.assertIn("next_offset=4000", entry["detail"])
+        packet, _ = session.packet_for(self.app, row, {})
+        delivered = packet["pc_last_result"]
+        self.assertEqual(delivered["content"], text[:4000])
+        self.assertIn("next_offset=4000", delivered["detail"])
+        row = session.execute_pc_action(
+            self.app, row,
+            self.plan(capability="pc.read_file", path="big.txt",
+                      offset=4000),
+            ["pc_operate"])
+        packet, _ = session.packet_for(self.app, row, {})
+        self.assertEqual(packet["pc_last_result"]["content"],
+                         text[4000:8000])
+
+    def test_legacy_long_journal_entry_truncation_is_explicit(self):
+        row = dict(self.row)
+        row["journal"] = [{
+            "kind": "pc_operation", "at": "2026-12-24T00:00:00+00:00",
+            "capability": "pc.read_file",
+            "status": "done", "reason": "ok",
+            "detail": "big.txt chars[0:8000] of 10000 next_offset=8000",
+            "content": "x" * 8000}]
+        packet, _ = session.packet_for(self.app, row, {})
+        delivered = packet["pc_last_result"]
+        self.assertEqual(len(delivered["content"]), 4000)
+        self.assertIn("chars[0:4000]", delivered["detail"])
+        self.assertIn("next_offset=4000", delivered["detail"])
+        self.assertIn("truncated", delivered["detail"])
+
+    def test_list_dir_offset_through_session(self):
+        out = Path(self.tmp.name) / "out"
+        out.mkdir(exist_ok=True)
+        for i in range(210):
+            (out / f"f{i:03d}.txt").write_text("x", encoding="utf8")
+        typed = session._pc_typed_request(
+            "pc.list_dir", {"path": "", "offset": 200})
+        self.assertEqual(typed.offset, 200)
+        row = session.execute_pc_action(
+            self.app, self.row,
+            self.plan(capability="pc.list_dir", path="", offset=200),
+            ["pc_operate"])
+        entry = row["journal"][-1]
+        self.assertIn("f209.txt", entry["content"])
+        self.assertNotIn("f000.txt", entry["content"])
+
+    def test_credential_like_clipboard_never_reaches_journal(self):
+        secret = "password: hunter2hunter2"
+        self.app.pc_operation._clipboard_reader = lambda: secret
+        row = session.execute_pc_action(
+            self.app, self.row,
+            self.plan(capability="pc.clipboard_read"),
+            ["pc_operate"])
+        entry = row["journal"][-1]
+        self.assertEqual(entry["status"], "refused")
+        self.assertNotIn("hunter2hunter2", str(row["journal"]))
+        packet, _ = session.packet_for(self.app, row, {})
+        self.assertNotIn("hunter2hunter2", str(packet))
+
+    def test_guide_matches_any_host_and_paging_reality(self):
+        guide = session_prompt.PC_OPERATION_GUIDE
+        self.assertIn("localhost/LAN", guide)
+        self.assertIn("401/403", guide)
+        self.assertIn("pc.list_dir(path,offset)", guide)
+        self.assertIn("next_offset", guide)
+        self.assertIn("4000字", guide)

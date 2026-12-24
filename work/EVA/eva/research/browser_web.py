@@ -132,7 +132,9 @@ class Reader:
                 if (target is None or _redirects >= 3
                         or urlsplit(target).hostname != host):
                     raise ValueError("web_redirect_not_followed")
-                await response.aread()
+                # The redirect body is never read: reading it would
+                # pull an unbounded response just to discard it.  The
+                # stream context closes it unread.
                 raise _SameHostRedirect(target)
             if status in (401, 403, 407, 429, 451):
                 raise WebStopped("web_access_restricted")
