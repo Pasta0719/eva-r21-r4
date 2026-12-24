@@ -28,6 +28,19 @@ _VOICE_ACTIVITIES = {
     "preparing": "発話の準備",
     "speaking": "発話",
 }
+# Voice work is also normal waiting, not a stall: capture is bounded
+# at 45s (+ cleanup), recognition and one synthesis chunk at 90s
+# each, and reading a long answer aloud legitimately takes minutes.
+# The real machine showed "処理が14秒止まっています（発話の最中）"
+# while EVA was audibly speaking (2026-12-24 16:39): the inference
+# exemption existed, the voice one did not.  Past these bounds the
+# stuck display (and its restart advice) returns.
+_VOICE_WAIT_LIMITS = {
+    "音声の聞き取り": 60,
+    "音声の認識": 105,
+    "発話の準備": 105,
+    "発話": 300,
+}
 
 
 def activity_label(section, chat_pending, inference_running, voice=None):
@@ -69,6 +82,11 @@ def snapshot_wait_message(waited, tick_age, activity):
         return (f"{activity}中です（{stale}秒経過）。"
                 f"推論には上限時間（約{INFERENCE_WAIT_LIMIT_SECONDS}秒）があり、"
                 "超えれば時間切れで戻ります。"
+                "画面は前回の状態を表示しています。", False)
+    if activity in _VOICE_WAIT_LIMITS \
+            and stale < _VOICE_WAIT_LIMITS[activity]:
+        return (f"{activity}中です（{stale}秒経過）。"
+                "終われば自動で画面が更新されます。"
                 "画面は前回の状態を表示しています。", False)
     message = f"EVA内部の処理が{stale}秒止まっています（{activity}の最中）。"
     if stale >= 90:
