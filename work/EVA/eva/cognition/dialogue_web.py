@@ -192,6 +192,17 @@ _FETCH_FAILURE_REASONS = {
     "ReadTimeout": "候補のサイトからの応答が時間切れになりました",
     "TimeoutException": "候補のサイトからの応答が時間切れになりました",
     "TimeoutError": "調べるのに時間がかかりすぎて時間切れになりました",
+    "web_rate_limited": "候補のサイトに短時間のアクセスを制限されました",
+    "web_http_error": "候補のサイトがエラーを返しました",
+    "HTTPStatusError": "候補のサイトがエラーを返しました",
+    "web_pdf_unreadable": "候補がPDFで、本文を読めませんでした",
+    "web_document_nesting": "候補のページの構造が複雑すぎて読めませんでした",
+    "web_browser_navigation_refused": "候補のページの移動先を確認できませんでした",
+    "web_encoding_refused": "候補のページの圧縮形式を読めませんでした",
+    "fx_rate_missing": "為替の基準レートを取得できませんでした",
+    "fx_rate_stale": "為替の基準レートが古かったため使いませんでした",
+    "ReadError": "候補のサイトとの通信が途中で切れました",
+    "RemoteProtocolError": "候補のサイトとの通信が途中で切れました",
 }
 
 
@@ -211,6 +222,11 @@ _FEED_FAILURE_REASONS = {
     "ConnectError": "ニュース配信元に接続できませんでした",
     "ConnectTimeout": "ニュース配信元への接続が時間切れになりました",
     "ReadTimeout": "ニュース配信元からの応答が時間切れになりました",
+    "web_rate_limited": "ニュース配信元に短時間のアクセスを制限されました",
+    "web_site_error": "ニュース配信元側でエラーが起きていました",
+    "web_media_refused": "ニュース配信の形式を読めませんでした",
+    "web_charset_unsupported": "ニュース配信の文字コードを読めませんでした",
+    "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
 }
 
 
@@ -864,8 +880,10 @@ def _current_terms(text, today):
             core = [*words, "新製品", "発売"]
         else:
             core = [*words, "ニュース", "見出し"]
-        terms = " ".join(dict.fromkeys(
-            [*core, f"{day.year}年{day.month}月{day.day}日"]))[:64].strip()
+        date_word = f"{day.year}年{day.month}月{day.day}日"
+        terms = _truncate_terms(
+            " ".join(dict.fromkeys(core)),
+            limit=64 - len(date_word) - 1) + " " + date_word
         if terms and TERMS.fullmatch(terms):
             return terms
     return None
@@ -896,7 +914,7 @@ def _general_terms(text):
         if facility and _LOCAL_ATTRIBUTE.search(text):
             return facility
         return None
-    terms = " ".join(words)[:64].strip()
+    terms = _truncate_terms(" ".join(words))
     return terms if TERMS.fullmatch(terms) else None
 
 
@@ -914,6 +932,24 @@ _RELATION = re.compile(
 _PERSON_NAME = re.compile(
     r"[一-龯々]{2,5}(?:さん|くん|ちゃん|先生)|[ァ-ヶー]{2,}(?:さん|くん|ちゃん|先生)")
 _RELATION_STRIP = re.compile(r"(?:" + _RELATION.pattern + r")[のはがとにもへで]?")
+
+
+def _truncate_terms(terms, limit=64):
+    """Cut search terms at a word boundary, never mid-word.
+
+    A 64-char slice could halve the last word (or the date), and a
+    halved word searches for a fragment no page contains.
+    """
+    terms = " ".join(str(terms).split())
+    if len(terms) <= limit:
+        return terms
+    kept = []
+    for word in terms.split():
+        if len(" ".join([*kept, word])) > limit:
+            break
+        kept.append(word)
+    return " ".join(kept) or terms[:limit].strip()
+
 
 
 def search_terms(question, today=None):
@@ -991,9 +1027,9 @@ def _search_terms_extracted(question, today=None):
             # 練馬区 図書館 開館時間 reaches the official page.
             topic = " ".join(topic.replace("の", " ").split())
             if request in {"営業時間","開館時間","開催日","発売日","公開日","入場料","時刻表","運行状況","ニュース"}:
-                return (topic + " " + request)[:64].strip()
+                return _truncate_terms(topic + " " + request)
             if "最新" in request:
-                return (topic + " 最新")[:64].strip()
+                return _truncate_terms(topic + " 最新")
             return topic
     # Long turns contribute their content words (numbers included),
     # bounded to the same term budget instead of being refused whole.
@@ -1452,8 +1488,20 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
             browser_web.check(allowed)
     except (httpx.HTTPError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
         trace.stage("retrieval", "public_lookup_unavailable", provider="jma", error_type=type(error).__name__)
-        stored = await stored_answer() if names[0] == state.get("place") else None
-        return stored or ("気象庁の予報を確認できませんでした。", "public_lookup_unavailable")
+        stored = await stored_answer() if names and names[0] == state.get("place") else None
+        if stored:
+            return stored
+        code = browser_web.failure_reason(error)
+        reason = {
+            "web_candidate_timeout": "気象庁からの応答が時間切れになりました",
+            "TimeoutError": "気象庁からの応答が時間切れになりました",
+            "web_access_restricted": "気象庁にアクセスを制限されました",
+            "web_rate_limited": "気象庁に短時間のアクセスを制限されました",
+            "web_site_error": "気象庁側でエラーが起きていました",
+            "web_candidate_connection_failed": "気象庁に接続できませんでした",
+            "web_candidate_dns_failed": "気象庁の接続先が見つかりませんでした",
+        }.get(code, "気象庁の予報を確認できませんでした")
+        return reason + "。", "public_lookup_unavailable"
     if forecast is None:
         trace.stage("retrieval", "no_matching_forecast", provider="jma", date=day.isoformat())
         stored = await stored_answer() if names[0] == state.get("place") else None
@@ -1501,6 +1549,13 @@ _GENERIC_TERMS = {
     "試合結果", "新製品", "発売", "営業時間", "開館時間", "料金", "いくら",
     "時刻表", "運行状況", "開催日", "発売日", "公開日", "入場料",
     "バージョン", "latest", "version",
+    # Attribute words name what is asked about the topic, not the
+    # topic: a page titled 富士山 whose body says 標高は3776メートル
+    # answers 富士山 高さ without ever containing the word 高さ.
+    "高さ", "重さ", "大きさ", "広さ", "深さ", "長さ", "速さ", "人口",
+    "面積", "標高", "値段", "価格", "容量", "重量", "寸法", "サイズ",
+    "仕様", "スペック", "意味", "読み方", "作り方", "使い方", "違い",
+    "理由", "方法", "手順", "条件", "期間", "日程", "場所", "住所",
 }
 
 
@@ -1532,19 +1587,27 @@ def _relevant_pages(pages, terms):
                 distinctive.append(part)
     if not distinctive:
         return pages
+
+    def fold(text):
+        # Full/half width, case, kana reading and spacing/hyphen
+        # variants are the same mention: ＲＴＸ５０６０Ｔｉ on the
+        # page must match RTX 5060 Ti in the terms, or the official
+        # product page is filtered out as irrelevant.
+        folded = normalize_kana(
+            unicodedata.normalize("NFKC", str(text)).casefold())
+        return re.sub(r"[\s\-・_]+", "", folded)
+
     kept = []
     for url, title, body in pages:
-        folded_title = normalize_kana(title.casefold())
-        folded_body = normalize_kana(body.casefold())
-        folded_url = normalize_kana(url.casefold())
+        folded_title = fold(title)
+        folded_body = fold(body)
+        folded_url = fold(url)
 
         def in_title(word):
-            return normalize_kana(word.casefold()) in folded_title \
-                or word.casefold() in title.casefold()
+            return fold(word) in folded_title
 
         def in_body(word):
-            return normalize_kana(word.casefold()) in folded_body \
-                or word.casefold() in body.casefold()
+            return fold(word) in folded_body
 
         title_hits = [word for word in distinctive if in_title(word)]
         body_hits = [word for word in distinctive if in_body(word)]
@@ -1558,14 +1621,10 @@ def _relevant_pages(pages, terms):
         # the title or host, or returning to it across the body
         # together with the asked attribute, is aboutness.
         first = distinctive[0]
-        first_in_title = in_title(first) \
-            or normalize_kana(first.casefold()) in folded_url
-        first_count = max(
-            folded_body.count(normalize_kana(first.casefold())),
-            body.casefold().count(first.casefold()))
+        first_in_title = in_title(first) or fold(first) in folded_url
+        first_count = folded_body.count(fold(first))
         attribute_hit = any(
-            normalize_kana(word.casefold()) in folded_title + folded_body
-            or word.casefold() in (title + body).casefold()
+            fold(word) in folded_title + folded_body
             for word in attributes)
         if (first_in_title and len(set(title_hits + body_hits)) >= 2) \
                 or (len(body_hits) == len(distinctive)
@@ -1592,17 +1651,35 @@ def _filter_relevant(pages, headline_items, terms, candidate_failures):
 
 
 def _passage(body, terms):
-    """Select an intact passage around matching terms, away from page furniture."""
-    tokens = set(re.findall(r"[a-zA-Z]{3,}|[一-龯々ぁ-んァ-ヶー]{2,}", terms.casefold()))
-    anchors = list(re.finditer(r"[.。!?]\s+",body))
-    starts = [0, *(match.end() for match in anchors)]
-    starts = [start for start in starts if start < len(body)-100]
+    """Select an intact passage around matching terms, away from page furniture.
+
+    Sentence-boundary starts alone miss table/list pages (hours,
+    timetables) that contain no 。 at all: the only passage was the
+    first 1800 chars, however far down the answer sat.  Windows
+    around each term occurrence and plain sliding windows compete
+    with the sentence starts on the same relevance score.
+    """
+    folded_terms = unicodedata.normalize("NFKC", terms).casefold()
+    tokens = set(re.findall(
+        r"[a-z0-9]{2,}|[一-龯々ぁ-んァ-ヶー]{2,}", folded_terms))
+    folded_body = unicodedata.normalize("NFKC", body).casefold()
+    starts = {0}
+    starts.update(match.end()
+                  for match in re.finditer(r"[.。!?]\s+", body))
+    for token in tokens:
+        for match in re.finditer(re.escape(token), folded_body):
+            starts.add(max(0, match.start() - 400))
+            if len(starts) > 400:
+                break
+    starts.update(range(0, max(0, len(body) - 100), 900))
+    starts = [start for start in starts if start < len(body)]
 
     def relevance(passage):
-        words = passage.casefold()
-        return sum(word in words for word in tokens), sum(words.count(word) for word in tokens)
+        words = unicodedata.normalize("NFKC", passage).casefold()
+        return (sum(word in words for word in tokens),
+                sum(words.count(word) for word in tokens))
 
-    passages = [body[start:start+1800] for start in starts]
+    passages = [body[start:start + 1800] for start in starts]
     return max(passages, key=relevance, default=body[:1800])
 
 
@@ -1648,11 +1725,18 @@ def _support(result, excerpts, question):
         order = [item.get("source")] + [key for key in excerpts
                                          if key != item.get("source")]
         match = row = None
+        # Whitespace in the page (line breaks in a table, runs of
+        # spaces) is not part of the claim: a quote the model
+        # copied with single spaces must still verify against the
+        # page text it came from.  The words themselves must match
+        # exactly and in order.
+        pattern = r"\s*".join(re.escape(part)
+                               for part in quote.split(" ") if part)
         for key in order:
             candidate = excerpts.get(key)
             if not candidate:
                 continue
-            found = re.search(re.escape(quote), candidate["text"],
+            found = re.search(pattern, candidate["text"],
                               re.IGNORECASE)
             if found:
                 match, row = found, candidate
@@ -1705,7 +1789,20 @@ def _headline_fallback(items, provenance):
     model and no grounding repair, so a synthesis failure must not turn
     obtained headlines back into a failure sentence.
     """
-    chosen = items[:3]
+    # The same story from two publishers is one headline, and a
+    # headline's publication time travels with it: presenting a
+    # day-old cached feed as いまの見出し without its date is how
+    # stale news passes as current.
+    chosen = []
+    seen = set()
+    for item in items:
+        key = re.sub(r"\W+", "", item["title"].casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(item)
+        if len(chosen) == 3:
+            break
     if not chosen:
         return None
     parts = []
@@ -1713,7 +1810,14 @@ def _headline_fallback(items, provenance):
     for item in chosen:
         publisher = (item.get("publisher") or item.get("source")
                      or news_feed.publisher_name(item["url"]))
-        credit = f"（{publisher}）" if publisher else ""
+        published = item.get("published")
+        when = ""
+        if published is not None:
+            local = published.astimezone(JST)
+            when = (f"{local.month}月{local.day}日"
+                    f"{local.hour}時{local.minute:02d}分")
+        credit = "、".join(part for part in (publisher, when) if part)
+        credit = f"（{credit}）" if credit else ""
         parts.append(f"「{item['title']}」{credit}")
         published = item.get("published")
         sources.append({"url": item["url"], "title": item["title"],
@@ -1772,6 +1876,13 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures):
     provenance["dialogue_web_sources"] = sources
     answer = (f"調べましたが、{reason}。"
               "本文まで読めた資料は" + "、".join(parts) + "です。")
+    # The obtained passage itself is material the owner can use;
+    # naming only titles throws away what was read.  Quote the
+    # relevant passage of the first source as source text, without
+    # asserting anything beyond it.
+    snippet = " ".join(str(chosen[0].get("text") or "").split())[:220]
+    if len(snippet) >= 25:
+        answer += f"該当箇所は「{snippet}」です。"
     reasons = _failure_reason_texts(candidate_failures)
     if reasons:
         answer += ("ほかの候補は読めませんでした（"
@@ -1806,7 +1917,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         if len(words) > 1:
             variants.append(" ".join(words[:-1]))
         if "公式" not in terms:
-            variants.append((terms + " 公式")[:64].strip())
+            variants.append(_truncate_terms(terms + " 公式"))
     pages = []
     headline_items = []
     last_error = None
@@ -2052,7 +2163,7 @@ def _source_followup_terms(app, turn, text):
         if not title or PRIVATE.search(title) or _HARD_PRIVATE.search(title):
             continue
         words = [word for word in _content_words(text) if word not in title]
-        terms = " ".join([title, *words])[:64].strip()
+        terms = _truncate_terms(" ".join([title, *words]))
         if TERMS.fullmatch(terms):
             return terms
     return None
@@ -2198,15 +2309,27 @@ async def _fx_answer(app, question, turn, trace, allowed, provenance):
         trace.stage("retrieval", "fx_rate_unavailable",
                     error_type=type(error).__name__,
                     candidate_failures=failures[:12])
+        provenance["fx_failures"] = failures[:12] or [
+            (None, browser_web.failure_reason(error))]
         return None
     if found is None:
         trace.stage("retrieval", "fx_rate_unavailable",
                     candidate_failures=failures[:12])
+        # Keep the direct-source failures: if the search fallback
+        # also fails, the reply must still say why the rate itself
+        # could not be read, not only why search failed.
+        provenance["fx_failures"] = failures[:12]
         return None
     names = {code: name for _spoken, code, name in fx_rate.CURRENCIES}
     rate = found["rate"]
-    shown = f"{rate:.2f}" if quote == "JPY" or rate >= 100 else \
-        f"{rate:.4f}".rstrip("0").rstrip(".")
+    # Small rates keep their digits: 1ウォン = 0.105円 shown as
+    # 0.11円 is a 5% error presented as the rate.
+    if rate >= 100:
+        shown = f"{rate:.2f}"
+    elif rate >= 10:
+        shown = f"{rate:.3f}".rstrip("0").rstrip(".")
+    else:
+        shown = f"{rate:.4f}".rstrip("0").rstrip(".")
     day = found["date"]
     answer = (f"1{names[base]}は{shown}{names[quote]}です"
               f"（{day.year}年{day.month}月{day.day}日公表の基準レート、"
@@ -2236,8 +2359,10 @@ async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
     time travel with the answer through provenance.  A failed check
     is reported with its reason, not handed back to the owner.
     """
-    if not re.search(r"現時点|現在値|リアルタイム|今この瞬間|いまこの瞬間",
-                     query):
+    if not re.search(
+            r"現時点|現在値|リアルタイム|今この瞬間|いまこの瞬間|"
+            r"最新のレート|今のレート|現在のレート|今いくら",
+            query):
         return fx_answer
     published = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日公表", fx_answer)
     if published:
@@ -2254,7 +2379,12 @@ async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
         app, f"{label}の現在値と、ページに書かれた時刻を教えて",
         f"{name} 為替 リアルタイム", turn, trace, allowed,
         scratch_provenance, explicit=True, current=False)
-    if checked is not None and checked[1] != "public_lookup_unavailable":
+    if checked is not None and checked[1] not in {
+            "public_lookup_unavailable", "public_lookup_sources",
+            "public_lookup_clarification"}:
+        # Only a grounded answer counts as confirmed: a list of
+        # obtained titles (public_lookup_sources) carries no value,
+        # and calling that 確認しました would be a false claim.
         sources = scratch_provenance.get("dialogue_web_sources") or []
         if sources:
             provenance["dialogue_web_sources"] = [
@@ -2300,7 +2430,7 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         if not region:
             return (f"どこの{facility}ですか？地域名を教えてください。",
                     "public_lookup_clarification")
-        terms = f"{region} {terms}"[:64].strip()
+        terms = _truncate_terms(f"{region} {terms}")
         if not note:
             note = f"{region}の{facility}のこととして調べました。"
     if terms:
@@ -2318,6 +2448,15 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         result = await _web(app, query, terms, turn, trace, allowed,
                             provenance, explicit=explicit,
                             current=current)
+        if result is not None \
+                and result[1] == "public_lookup_unavailable" \
+                and provenance.get("fx_failures"):
+            fx_reasons = _failure_reason_texts(
+                provenance["fx_failures"])
+            if fx_reasons:
+                result = (result[0] + "為替の基準レートも"
+                          + "、".join(fx_reasons[:2]) + "。",
+                          result[1])
         if result is not None and note:
             return note + result[0], result[1]
         return result

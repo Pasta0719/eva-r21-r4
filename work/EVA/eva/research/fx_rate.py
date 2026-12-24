@@ -67,12 +67,23 @@ def currency_pair(text):
     """
     found = []
     rest = text or ""
+    # Words that merely contain a currency name are not a pair:
+    # 元気 / 地元 / 円形 / 円満 must not become 人民元 / 円.
+    _not_currency = {"元": ("気", "々", "来", "旦"),
+                     "円": ("形", "満", "滑", "盤")}
+    _not_before = {"元": ("地", "身", "手", "足")}
     for spoken, code, _name in CURRENCIES:
         start = 0
         while True:
             index = rest.find(spoken, start)
             if index < 0:
                 break
+            after = rest[index + len(spoken):index + len(spoken) + 1]
+            before = rest[index - 1:index] if index else ""
+            if after in _not_currency.get(spoken, ()) \
+                    or before in _not_before.get(spoken, ()):
+                start = index + len(spoken)
+                continue
             found.append((index, code))
             start = index + len(spoken)
             # Blank the matched span so ドル inside 豪ドル is not
@@ -116,12 +127,36 @@ def _valid_rate(value):
             and math.isfinite(value) and value > 0)
 
 
+def _rates(data):
+    if not isinstance(data, dict):
+        raise ValueError("fx_rate_missing")
+    rates = data.get("rates")
+    if not isinstance(rates, dict):
+        raise ValueError("fx_rate_missing")
+    return rates
+
+
+def _check_day(day):
+    """A reference rate weeks old (or from the future) is not a rate.
+
+    Weekends and holidays legitimately leave the last publication
+    a few days old; beyond two weeks the source is stale and the
+    fallback (or a named failure) is more honest than the number.
+    """
+    from datetime import timedelta
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    if day > today + timedelta(days=1) \
+            or day < today - timedelta(days=14):
+        raise ValueError("fx_rate_stale")
+    return day
+
+
 async def _frankfurter(reader, base, quote):
     url = FRANKFURTER + "?" + urlencode({"base": base, "symbols": quote})
     body = await reader.api(url)
     data = json.loads(body)
-    rate = (data.get("rates") or {}).get(quote)
-    day = date.fromisoformat(str(data.get("date")))
+    rate = _rates(data).get(quote)
+    day = _check_day(date.fromisoformat(str(data.get("date"))))
     if not _valid_rate(rate):
         raise ValueError("fx_rate_missing")
     return {
@@ -135,14 +170,21 @@ async def _frankfurter(reader, base, quote):
 async def _er_api(reader, base, quote):
     body = await reader.api(ER_API + base)
     data = json.loads(body)
-    rate = (data.get("rates") or {}).get(quote)
+    rate = _rates(data).get(quote)
     stamp = data.get("time_last_update_unix")
-    if not _valid_rate(rate) or not isinstance(stamp, (int, float)):
+    if not _valid_rate(rate) or not isinstance(stamp, (int, float)) \
+            or isinstance(stamp, bool):
         raise ValueError("fx_rate_missing")
     moment = datetime.fromtimestamp(stamp, tz=timezone.utc)
+    from datetime import timedelta
+    # The publication day is named in JST, the owner's day: a
+    # 00:02 UTC update is already that morning in Japan, and the
+    # UTC date made the rate look a day older than it is.
+    day = _check_day(moment.astimezone(
+        timezone(timedelta(hours=9))).date())
     return {
         "base": base, "quote": quote, "rate": float(rate),
-        "date": moment.date(), "moment": moment,
+        "date": day, "moment": moment,
         # Attribution is a condition of the open endpoint.
         "source_name": "ExchangeRate-API",
         "url": "https://www.exchangerate-api.com/",
@@ -178,7 +220,10 @@ async def rate(base, quote, permitted, *, reader_factory=None,
             except PermissionError:
                 raise
             except (httpx.HTTPError, OSError, ValueError, KeyError,
-                    TypeError) as error:
+                    TypeError, AttributeError, OverflowError) as error:
+                # A malformed payload from one source (a list where
+                # an object belongs, an absurd timestamp) moves to
+                # the fallback instead of crashing the turn.
                 report(url, browser_web.failure_reason(error))
         return None
     finally:
