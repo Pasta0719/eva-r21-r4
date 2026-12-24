@@ -160,10 +160,13 @@ def test_edge_search_reads_candidate_bodies_distinct_hosts():
     results, failures, page, context, profiles = run_search(candidate_pages())
     # Page bodies, not the result snippet; same-host second result
     # skipped; the login candidate skipped with its reason recorded.
+    # Ranked reading order: title-matching pages ahead of a page
+    # whose title never mentions the query (museum), whatever
+    # order Bing listed them in.
     assert [row[0] for row in results] == [
         "https://www.lib.example.jp/hours",
-        "https://museum.example.org/visit",
         "https://city.example.edu/library",
+        "https://museum.example.org/visit",
     ]
     assert all("午前9時" in row[2] for row in results)
     assert all("スニペット" not in row[2] for row in results)
@@ -527,10 +530,12 @@ def test_candidate_challenge_keeps_pages_already_read():
                   "<html><title>人間確認</title>captcha</html>",
                   title, excerpt)
     results, failures, _page, _context, _profiles = run_search(pages)
-    # The library page read before the challenge stays read; the
-    # search stops knocking instead of discarding it.
+    # Pages read before the challenge stay read; the search stops
+    # knocking instead of discarding them.  Ranked order reads the
+    # title-matching city page before the museum challenge page.
     assert [row[0] for row in results] == [
-        "https://www.lib.example.jp/hours"]
+        "https://www.lib.example.jp/hours",
+        "https://city.example.edu/library"]
     assert ("museum.example.org", "web_search_challenge") in failures
 
 

@@ -2381,6 +2381,36 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures,
                    + "、".join(reasons[:3]) + "）。")
     return answer, "public_lookup_sources"
 
+_ATTRIBUTE_TERMS = (
+    "開館時間", "営業時間", "開催日", "発売日", "公開日", "入場料",
+    "料金", "時刻表", "運行状況", "場所", "住所")
+_TIME_VALUE = re.compile(r"\d{1,2}\s*(?:時|:|：)\s*\d{0,2}")
+
+
+def _attribute_satisfied(pages, terms):
+    """Whether read pages carry the attribute the query asks for.
+
+    Relevant is not answered: a Wikipedia page about a branch
+    library mentions the facility but carries no opening hours,
+    and stopping the variant loop there (2026-12-24 library
+    self-check) meant the official-name variant never ran.
+    Queries naming no attribute are satisfied by relevance alone.
+    """
+    wanted = [word for word in terms.split()
+              if word in _ATTRIBUTE_TERMS]
+    if not wanted:
+        return True
+    for _url, title, body in pages:
+        text = f"{title} {body}"
+        for word in wanted:
+            if word in text:
+                return True
+            if word in {"開館時間", "営業時間", "時刻表"} \
+                    and _TIME_VALUE.search(text):
+                return True
+    return False
+
+
 async def _web(app, question, terms, turn, trace, allowed, provenance,
                explicit=True, current=False):
     # An explicit 調べて that cannot be served is reported as such.  An
@@ -2419,7 +2449,13 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         if region and facility:
             rest = [word for word in words
                     if word not in {region, facility}]
-            variants.append(_truncate_terms(
+            # First, not second: the Edge gate's minimum interval
+            # means only the first variant queries Bing, and the
+            # spaced terms alone ranked office-supply shopping
+            # sites first on the real machine (2026-12-24 library
+            # self-check) while the official-name query is the
+            # one the official page titles itself with.
+            variants.insert(0, _truncate_terms(
                 " ".join([f"{region}立{facility}", *rest])))
         if len(words) > 1:
             variants.append(" ".join(words[:-1]))
@@ -2474,7 +2510,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         async with asyncio.timeout(30):
             for variant in variants if not pages else ():
                 try:
-                    pages = await browser_web.discover(
+                    found = await browser_web.discover(
                         app.daily.web_frontend, variant, allowed,
                         edge_profile_dir=edge_profile,
                         on_failure=lambda host, code:
@@ -2483,14 +2519,22 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                     # A transport/access failure will not be fixed by
                     # rewording; paraphrase retries are for empty results.
                     last_error = error
-                    pages = []
                     break
                 browser_web.check(allowed)
-                pages, _items = _filter_relevant(
-                    pages, [], variant, candidate_failures)
-                if pages:
-                    terms = variant
-                    break
+                found, _items = _filter_relevant(
+                    found, [], variant, candidate_failures)
+                if found:
+                    seen = {row[0] for row in pages}
+                    pages.extend(row for row in found
+                                 if row[0] not in seen)
+                    if _attribute_satisfied(pages, terms):
+                        terms = variant
+                        break
+                    # Relevant pages without the asked-for attribute
+                    # (a branch-library encyclopedia page, no hours)
+                    # do not end the search: keep them as material
+                    # and let the next paraphrase look for the page
+                    # that actually carries the attribute.
     except (httpx.HTTPError, TimeoutError, OSError, ValueError) as error:
         trace.stage("retrieval", "public_lookup_unavailable", provider="web",
                     error_type=type(last_error or error).__name__,
@@ -2501,6 +2545,11 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                         candidate_failures or [(None, code)], terms),
                     "public_lookup_unavailable")
         return unavailable
+    # Pages carrying the asked-for attribute lead: material merged
+    # across variants can hold an encyclopedia page first and the
+    # official hours page fourth, outside the excerpt cap.
+    pages = sorted(pages, key=lambda row: not _attribute_satisfied(
+        [row], terms))
     excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
                 for i,(url,title,body) in enumerate(
                     pages[:6 if current else 3],1)}

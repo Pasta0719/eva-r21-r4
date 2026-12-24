@@ -280,9 +280,10 @@ def test_four_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     # relevant by category, with publisher names as sources.
     assert "菅野智之" in by_id["news"]["answer"]
     assert by_id["news"]["sources"]
-    # Library: searched under the known region, the official page
-    # is the source that answers, not the museum beside it.
-    assert "練馬区 図書館 開館時間" in searched
+    # Library: searched under the known region by its official
+    # name first (only the first variant queries Bing), the
+    # official page is the source that answers, not the museum.
+    assert "練馬区立図書館 開館時間" in searched
     assert "午前9時から午後8時" in by_id["library"]["answer"]
     assert by_id["library"]["sources"][0]["url"].endswith("/hours")
     saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))

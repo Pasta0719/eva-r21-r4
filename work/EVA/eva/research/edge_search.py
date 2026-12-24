@@ -61,7 +61,7 @@ MIN_INTERVAL_SECONDS = 12.0
 # After Bing stops us (human check, 429, login), do not knock again
 # for a while; the guarded chain carries the lookup meanwhile.
 STOP_COOLDOWN_SECONDS = 300.0
-MAX_CANDIDATES_TRIED = 8
+MAX_CANDIDATES_TRIED = 10
 MAX_RESULTS = 4
 
 _STOP_REASONS = {"web_search_challenge", "web_edge_rate_limited",
@@ -80,7 +80,8 @@ def bing_search_url(query):
     # facility question.  mkt is the market a Japanese browser
     # sends; setlang/cc alone did not pin it.
     return BING_SEARCH + "?" + urlencode(
-        {"q": query, "setlang": "ja", "cc": "JP", "mkt": "ja-JP"})
+        {"q": query, "setlang": "ja", "cc": "JP", "mkt": "ja-JP",
+         "count": "20"})
 
 
 def candidate_url(value):
@@ -308,7 +309,7 @@ def bing_result_links(markup):
         if url not in seen:
             seen.add(url)
             results.append((url, title))
-    return results[:12]
+    return results[:20]
 
 
 def bing_rss_links(markup):
@@ -352,7 +353,79 @@ def bing_rss_links(markup):
         if url not in seen:
             seen.add(url)
             unique.append((url, title))
-    return unique[:12]
+    return unique[:20]
+
+
+# Japanese public-sector domains: municipalities (.lg.jp), government
+# (.go.jp), universities/schools (.ac.jp/.ed.jp) and prefecture-scoped
+# hosts (lib.nerima.tokyo.jp, city.*.osaka.jp ...).  A facility-hours
+# question is answered by such a page when one is among the results;
+# on 2026-12-24 the library self-check's Bing candidates were office-
+# supply shopping sites (askul.co.jp login, soloel timeouts) tried in
+# raw Bing order, the budget burned on them, and the official
+# lib.nerima.tokyo.jp page was never reached.  Bing order alone is
+# not a reading order: rank candidates by who publishes them and
+# whether the title is about the query, then read in that order.
+_PREFECTURE_JP = (
+    "hokkaido|aomori|iwate|miyagi|akita|yamagata|fukushima|ibaraki|"
+    "tochigi|gunma|saitama|chiba|tokyo|kanagawa|niigata|toyama|"
+    "ishikawa|fukui|yamanashi|nagano|gifu|shizuoka|aichi|mie|shiga|"
+    "kyoto|osaka|hyogo|nara|wakayama|tottori|shimane|okayama|"
+    "hiroshima|yamaguchi|tokushima|kagawa|ehime|kochi|fukuoka|saga|"
+    "nagasaki|kumamoto|oita|miyazaki|kagoshima|okinawa")
+_OFFICIAL_HOST = re.compile(
+    r"(?:\.(?:lg|go|ac|ed)\.jp|\.(?:"
+    + _PREFECTURE_JP + r")\.jp)$")
+_COMMERCE_TITLE = re.compile(
+    r"通販|ショッピング|オンラインストア|オンラインショップ|"
+    r"カタログ|商品一覧|購入|価格|在庫|セール|クーポン|"
+    r"online\s*store|shopping|add\s*to\s*cart", re.I)
+_GENERIC_TERMS = {
+    "開館時間", "営業時間", "公式", "最新", "情報", "料金", "入場料",
+    "場所", "住所", "時刻表", "運行状況", "開催日", "発売日",
+    "公開日", "ニュース", "見出し",
+}
+
+
+def _candidate_score(target, title, terms):
+    host = (urlsplit(target).hostname or "").lower()
+    title = title or ""
+    score = 0
+    if _OFFICIAL_HOST.search(host):
+        score += 6
+    if "公式" in title:
+        score += 2
+    distinctive = [t for t in terms if t not in _GENERIC_TERMS]
+    for term in terms:
+        if term and term in title:
+            score += 2 if term in _GENERIC_TERMS else 3
+    if distinctive and all(t in title for t in distinctive):
+        score += 3
+    glued = "".join(distinctive)
+    if len(glued) >= 4 and glued in title.replace(" ", ""):
+        score += 4  # 練馬区立図書館: the official name itself
+    if _COMMERCE_TITLE.search(title) or re.search(
+            r"(?:^|[.-])(?:shop|store|mall|cart)(?:[.-]|$)", host):
+        score -= 6
+    if host.endswith("wikipedia.org"):
+        score -= 2  # secondary when a primary page is a candidate
+    if _LOGIN_PATH.search(urlsplit(target).path or ""):
+        score -= 10
+    return score
+
+
+def rank_candidates(links, query):
+    """Candidates in reading order, not raw search order.
+
+    Stable: equal scores keep Bing's order, so this only moves
+    official/title-matching pages ahead of commerce/login pages
+    that Bing happened to rank first for a facility query.
+    """
+    terms = [t for t in str(query).split() if len(t) >= 2]
+    return [row for _i, row in sorted(
+        enumerate(links),
+        key=lambda pair: (-_candidate_score(pair[1][0], pair[1][1],
+                                            terms), pair[0]))]
 
 
 _CHALLENGE = re.compile(
@@ -641,8 +714,8 @@ async def _read_candidate(page, url, fallback_title, permitted,
         if on_failure is not None:
             on_failure(urlsplit(url).hostname, "web_candidate_timeout")
         return None
-    goto_timeout = 10000 if remaining is None \
-        else int(min(10.0, remaining) * 1000)
+    goto_timeout = 7000 if remaining is None \
+        else int(min(7.0, remaining) * 1000)
     response = await page.goto(url, wait_until="domcontentloaded",
                                timeout=goto_timeout)
     check(permitted)
@@ -689,8 +762,8 @@ async def _read_candidate(page, url, fallback_title, permitted,
     try:
         await page.wait_for_load_state(
             "networkidle",
-            timeout=2500 if remaining is None
-            else int(min(2.5, remaining) * 1000))
+            timeout=1500 if remaining is None
+            else int(min(1.5, remaining) * 1000))
     except Exception:
         pass  # a page that keeps a connection open is still readable
     check(permitted)
@@ -887,7 +960,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
             first_per_host = []
             extras = []
             seen_hosts = {BING_HOST}
-            for target, title in links:
+            for target, title in rank_candidates(links, query):
                 host = urlsplit(target).hostname
                 if host in seen_hosts:
                     extras.append((target, title))
