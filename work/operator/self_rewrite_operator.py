@@ -439,7 +439,8 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
     # re-evaluated from scratch (its stored test result is not replayed)
     # once probes are provisioned; a signed verdict is never discarded.
     held_for_probes = bool(prior) and not prior.get("verdict") and (
-        prior.get("status") in ("held_no_probes", "held",
+        prior.get("status") in ("held_no_probes",
+                                "held_no_improvement_evidence", "held",
                                 "held_exhausted",
                                 self_rewrite.INCONCLUSIVE_STATUS)
         or (prior.get("status") == "rejected" and (
@@ -461,7 +462,8 @@ def evaluate_proposal(root, profile, source_root, proposal_id, *, timeout=60):
         record["declaration"]["changed_symbols"])
     runner = self_rewrite.regression_test_runner(
         probes=selected, baseline_root=source_root,
-        timeout=timeout, compile_all=True)
+        timeout=timeout, compile_all=True,
+        verification=(record.get("claim") or {}).get("verification"))
     record = gate.evaluate(record["id"], test_runner=runner)
     state = {
         "proposal_id": record["id"],
@@ -717,10 +719,13 @@ def _auto_one(root, profile, source_root, archived, *, timeout=60):
     if record["status"] == "pending_external_review":
         test = (state or {}).get("test_result") or {}
         probes_run = (state or {}).get("probes_run") or 0
-        if test.get("passed") is True and probes_run >= MIN_PROBES:
+        improvement = test.get("improvement") or {}
+        if test.get("passed") is True and probes_run >= MIN_PROBES \
+                and improvement.get("verified") is True:
             evidence = canonical({
                 "proposal_id": record["id"],
                 "test_result": test,
+                "improvement": improvement,
                 "probes_run": probes_run,
                 "probes_sha256": (state or {}).get("probes_sha256")})
             envelope = _sign_envelope(
@@ -728,7 +733,8 @@ def _auto_one(root, profile, source_root, archived, *, timeout=60):
                 evidence_ref="self-rewrite-probes:" + hashlib.sha256(
                     evidence.encode()).hexdigest(),
                 note="isolated compile-all + startup import + "
-                     "held-out probes vs baseline passed")
+                     "held-out probes + target behaviour vs baseline "
+                     "+ measured improvement passed")
             gate, record, state = _reconstruct(
                 root, profile, source_root, archived)
             record = gate.submit_verdict(
@@ -740,12 +746,25 @@ def _auto_one(root, profile, source_root, archived, *, timeout=60):
                      "verdict": envelope}
             _save_state(root, state)
             _writeback(profile, record, state)
-        else:
+        elif probes_run < MIN_PROBES:
             return _record_held(
                 root, profile, archived, state, "held_no_probes",
                 "independent probes insufficient "
                 f"({probes_run} run, {MIN_PROBES} required); "
                 "holding instead of adopting")
+        else:
+            # Probes passed but the claimed improvement was not
+            # measured (no verification declaration, or no baseline
+            # comparison): the claim alone never carries adoption.
+            return _record_held(
+                root, profile, archived, state,
+                "held_no_improvement_evidence",
+                "claimed improvement not measured "
+                f"({improvement.get('reason', 'verification_missing')}); "
+                "re-propose with verification "
+                "(behavior/performance/simplification) instead of "
+                "adopting on the claim",
+                extra={"test_result": _sanitize_test_result(test)})
     if record["status"] == "ready_to_adopt":
         if eva_running(profile):
             return {"id": proposal_id, "status": "ready_to_adopt",

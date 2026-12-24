@@ -28,6 +28,8 @@ PAYLOAD = {
     "new_snippet": "    return 2\n",
     "declared_symbols": ["speed"],
     "declared_effects": [],
+    "verification": {"kind": "behavior", "function": "speed",
+                     "args": [], "expected": 2},
 }
 
 
