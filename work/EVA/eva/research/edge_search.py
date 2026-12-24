@@ -115,6 +115,46 @@ def candidate_url(value):
                        parsed.query, ""))
 
 
+def source_paragraph_html(source):
+    """(paragraph HTML, openable link or None) for one web source.
+
+    Candidate pages may be plain HTTP (official municipal/library
+    pages often are), so the source line uses the same candidate
+    URL rule that let the page be read, not the HTTPS-only rule:
+    an HTTP source used to vanish from the transcript silently.
+    A URL that cannot be linked at all still shows its title and
+    host as text instead of disappearing.
+    """
+    from urllib.parse import urlsplit
+
+    if not isinstance(source, dict):
+        return "", None
+    link = candidate_url(source.get("url"))
+    host = ""
+    raw = source.get("url")
+    if isinstance(raw, str):
+        try:
+            host = urlsplit(raw).hostname or ""
+        except ValueError:
+            host = ""
+    # The source is who published it, not the headline repeated:
+    # publisher name when recorded, else the host.
+    name = (source.get("source_name") or host
+            or source.get("title") or "公開ページ")
+    label = html.escape(str(name))
+    day = html.escape(str(
+        source.get("forecast_date")
+        or str(source.get("published_at") or "")[:10] or ""))
+    if link:
+        href = html.escape(link, quote=True)
+        return (f'<p><a href="{href}" style="color:#a7cbc0">'
+                f"出典 · {label} {day}</a></p>"), link
+    title = html.escape(str(source.get("title") or name))
+    where = html.escape(host)
+    text = " · ".join(part for part in (title, where) if part)
+    return f'<p style="color:#a7cbc0">出典 · {text} {day}</p>', None
+
+
 def _unwrap_bing_href(href):
     """The public target of a Bing result href, or None.
 
@@ -309,13 +349,33 @@ _PASSWORD_FIELD = re.compile(
     r"<input\b[^>]*\btype=[\"']?password\b", re.I)
 
 
-def stop_reason(url, markup, *, has_results=False):
+_WALL_TITLE = re.compile(
+    r"just a moment|attention required|checking your browser|"
+    r"human verification|are you a robot|人間確認|ロボットではない|"
+    r"セキュリティチェック|アクセス確認", re.I)
+_STRONG_CHALLENGE = re.compile(
+    r"verify (?:that )?you are human|are you a robot|"
+    r"checking your browser|complete the security check|"
+    r"enable javascript and cookies to continue|"
+    r"人間であることを確認|ロボットではないことを確認|"
+    r"人間確認を完了|セキュリティチェックを完了", re.I)
+
+
+def stop_reason(url, markup, *, has_results=False, candidate=False):
     """Why this page must not be read further, or None.
 
     A page *about* CAPTCHAs or logins is not a stop: challenge words
     only stop the route when the page carries no readable results,
     the URL itself is a challenge/login endpoint, or a password
     field is presented.  The caller decides per page type.
+
+    A candidate page is judged stricter than a results list: its
+    body becomes source text, so a wall title (Just a moment...),
+    a strong human-check phrase, or a password field on a page
+    calling itself a member/login page stops it even though the
+    page "loaded" -- otherwise the check screen's own wording was
+    quoted as the obtained source.  The bare word captcha does
+    not stop a candidate, so a page about CAPTCHAs stays readable.
     """
     parsed = urlsplit(url or "")
     host = (parsed.hostname or "").lower()
@@ -329,15 +389,21 @@ def stop_reason(url, markup, *, has_results=False):
     title_match = re.search(r"<title[^>]*>(.*?)</title>", body[:50_000],
                             re.I | re.S)
     title = title_match.group(1) if title_match else ""
-    if re.search(r"human verification|are you a robot|人間確認|"
-                 r"ロボットではない", title, re.I):
+    if _WALL_TITLE.search(title):
+        return "web_search_challenge"
+    if candidate and _STRONG_CHALLENGE.search(body[:200_000]):
         return "web_search_challenge"
     # A password field alone is not a login wall (many public pages
     # carry a sign-in form in the header); a password field on a page
-    # that calls itself a login page is.
+    # that calls itself a login or member page is.  会員ページ with
+    # a password field was read as source text before.
     if _PASSWORD_FIELD.search(body[:200_000]) and (
             not has_results
-            or re.search(r"ログイン|sign[ -]?in|log[ -]?in", title, re.I)):
+            or re.search(r"ログイン|会員|マイページ|sign[ -]?in|"
+                         r"log[ -]?in|members?\b", title, re.I)
+            or (candidate and re.search(
+                r"ログインして|サインインして|会員ログイン",
+                body[:200_000]))):
         return "web_login_required"
     if not has_results and _CHALLENGE.search(body[:200_000]):
         return "web_search_challenge"
@@ -614,8 +680,8 @@ async def _read_candidate(page, url, fallback_title, permitted,
         # The markup snapshot is only for the stop check; a page
         # that is mid-navigation can still be read by extraction.
         markup = ""
-    reason = stop_reason(page.url, markup, has_results=True) \
-        if markup else None
+    reason = stop_reason(page.url, markup, has_results=True,
+                         candidate=True) if markup else None
     if reason is not None:
         if on_failure is not None:
             on_failure(urlsplit(final).hostname, reason)

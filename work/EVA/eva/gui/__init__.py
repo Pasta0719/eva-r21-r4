@@ -44,6 +44,8 @@ UNKNOWN = "未測定"
 EMPTY = "—"
 
 
+
+
 def submit_cognition_attachment(window, question, path):
     return window._send("attach:"+question,lambda app: app.attach_cognition_reply(question,path))
 
@@ -733,9 +735,9 @@ class Window(QMainWindow):
         self.navigation.setCurrentRow(0)
 
     def _open_dialogue_source(self, url):
-        from ..research.browser_web import public_url
+        from ..research.edge_search import candidate_url
         value = url.toString()
-        if value == public_url(value) and value in getattr(self, "_dialogue_links", ()):
+        if value == candidate_url(value) and value in getattr(self, "_dialogue_links", ()):
             QDesktopServices.openUrl(url)
 
     def _toggle_dashboard(self):
@@ -1740,28 +1742,13 @@ class Window(QMainWindow):
                 paragraphs.append(f"""<p style="color:{color};margin-top:12px"><b>{person}</b></p>
                     <p style="color:#e9eff0;margin-bottom:14px">{value}</p>""")
                 if message["kind"] == "assistant":
-                    from ..research.browser_web import public_url
                     for source in message.get("provenance", {}).get("dialogue_web_sources", []):
-                        link = source.get("url")
-                        if not link or public_url(link) != link:
-                            continue
-                        self._dialogue_links.add(link)
-                        # The source is who published it, not the
-                        # headline repeated: publisher name when the
-                        # lookup recorded one, else the host.  The
-                        # title stays in the link target's page and
-                        # in the reply text itself.
-                        from urllib.parse import urlsplit
-                        name = (source.get("source_name")
-                                or urlsplit(link).hostname
-                                or source.get("title") or "公開ページ")
-                        label = html.escape(str(name))
-                        day = html.escape(str(
-                            source.get("forecast_date")
-                            or str(source.get("published_at") or "")[:10]
-                            or ""))
-                        href = html.escape(link, quote=True)
-                        paragraphs.append(f'<p><a href="{href}" style="color:#a7cbc0">出典 · {label} {day}</a></p>')
+                        from ..research.edge_search import source_paragraph_html
+                        paragraph, link = source_paragraph_html(source)
+                        if paragraph:
+                            paragraphs.append(paragraph)
+                        if link:
+                            self._dialogue_links.add(link)
             self.transcript.setHtml("".join(paragraphs))
             scrollbar = self.transcript.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
