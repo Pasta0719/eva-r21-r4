@@ -97,7 +97,12 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
     # form, with the original wording preserved for the independent side
     # to re-derive the mapping.  Unmapped wording is requested as-is and
     # held with its reason, exactly as before.
-    _result = criterion_acceptance(task)
+    # Protected training is exempt: it serves the task as nominated
+    # (typed operation, training-only offer matched field-for-field),
+    # so rewriting the criterion to a general/research family and
+    # changing the declared types would make every genuine training
+    # offer mismatch the request it answers.
+    _result = {} if protected else criterion_acceptance(task)
     if _result.get("canonical_criterion"):
         task = {**task, "criterion": _result["canonical_criterion"],
                 "criterion_original": task["criterion"],
@@ -268,7 +273,8 @@ def rejudge_held(store):
         if acceptance["status"] != "criterion_triple_authorized":
             continue
         updated_task = task
-        if acceptance.get("canonical_criterion"):
+        if (acceptance.get("canonical_criterion")
+                and wants.get("resume_when") != "protected_assessment"):
             updated_task = {**task,
                 "criterion": acceptance["canonical_criterion"],
                 "criterion_original": task.get("criterion_original",

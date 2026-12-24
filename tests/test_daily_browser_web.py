@@ -110,9 +110,10 @@ def test_daily_browser_results_return_to_ordinary_cognition(tmp_path, monkeypatc
         app = EVA(path / "eva.db", path / "experiments", daily=daily)
         original = web.discover
         FakeReader.seen = []
-        async def browse(frontend, query, permitted):
+        async def browse(frontend, query, permitted, **_kwargs):
             return await original(frontend, query, permitted,
-                                  reader_factory=FakeReader, browser_factory=FakeBrowser)
+                                  reader_factory=FakeReader, browser_factory=FakeBrowser,
+                                  **_kwargs)
         monkeypatch.setattr(web, "discover", browse)
         try:
             daily.permit(True)
@@ -141,7 +142,7 @@ def test_daily_browser_results_return_to_ordinary_cognition(tmp_path, monkeypatc
 def test_no_public_origin_no_search_and_challenge_parks(tmp_path, monkeypatch):
     async def run():
         calls = []
-        async def challenge(frontend, query, permitted):
+        async def challenge(frontend, query, permitted, **_kwargs):
             calls.append(query)
             raise web.WebStopped("web_challenge")
         monkeypatch.setattr(web, "discover", challenge)

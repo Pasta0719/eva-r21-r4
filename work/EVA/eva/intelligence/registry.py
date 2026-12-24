@@ -6,6 +6,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 import httpx
@@ -28,6 +29,10 @@ class Registry:
         self.refresh_requested = asyncio.Event()
         self.report_local_recovery = False
         self.before_request = None
+        # Per-backend connection state for retry scheduling and for
+        # telling the owner *what* is unreachable and when the next
+        # attempt happens, instead of a bare offline flag.
+        self.connection = {}
         for key, kind, url in [
             ("local-llama", "llama.cpp", "http://127.0.0.1:8080"),
             ("local-ollama", "ollama", "http://127.0.0.1:11434"),
@@ -80,6 +85,60 @@ class Registry:
             return await asyncio.gather(*(self._refresh_one(key, config)
                 for key, config in self.store.rows("intelligence_backends", 30)))
 
+    @staticmethod
+    def _retry_delay(failures):
+        return min(28., 2. * 2 ** min(max(failures - 1, 0), 4))
+
+    def _note_connection(self, key, status, error=None):
+        state = self.connection.setdefault(
+            key, {"failures": 0, "error": None, "checked_at": None,
+                  "next_retry_at": None})
+        state["checked_at"] = time.monotonic()
+        if status == "online":
+            state.update(failures=0, error=None, next_retry_at=None)
+        elif status == "offline":
+            state["failures"] += 1
+            state["error"] = str(error)[:300] if error else None
+            state["next_retry_at"] = (state["checked_at"]
+                                      + self._retry_delay(state["failures"]))
+        else:  # disabled/unknown: no retry schedule to honour
+            state["next_retry_at"] = None
+        return state
+
+    def request_refresh(self):
+        """Ask the discovery loop to retry now (chat/GUI demand)."""
+        self.refresh_requested.set()
+
+    def retry_delay(self):
+        """Seconds until the next scheduled retry (28 when healthy)."""
+        pending = [state["next_retry_at"] for state in
+                   self.connection.values() if state.get("next_retry_at")]
+        if not pending:
+            return 28.
+        return max(0.5, min(28., min(pending) - time.monotonic()))
+
+    def connection_status(self):
+        """Enabled backends with endpoint, error and next retry, so
+        'model not connected' is a state with a next step, not a
+        warning that leaves the owner guessing."""
+        rows = []
+        for key, config in self.store.rows("intelligence_backends", 30):
+            if not config.get("enabled"):
+                continue
+            state = self.connection.get(key, {})
+            next_retry = state.get("next_retry_at")
+            rows.append({
+                "key": key, "kind": config.get("kind"),
+                "url": config.get("url"),
+                "status": config.get("status", "unknown"),
+                "error": state.get("error") or config.get("error"),
+                "failures": state.get("failures", 0),
+                "retry_in_seconds": (round(max(
+                    0., next_retry - time.monotonic()), 1)
+                    if next_retry else None),
+            })
+        return rows
+
     def transport_lost(self, key):
         config = self.store.get("intelligence_backends", key, {})
         if not config.get("enabled") or config.get("status") != "online":
@@ -89,6 +148,7 @@ class Registry:
             for row_id, record in self.store.rows("model_registry", 300, backend_id=key):
                 self.store.put("model_registry", row_id, {**record, "availability": False, "loaded": False})
             self._transition(key, "online", "offline")
+        self._note_connection(key, "offline", "transport_lost")
         self.refresh_requested.set()
 
     def _transition(self, key, previous, status):
@@ -119,6 +179,7 @@ class Registry:
             if old is not None and getattr(old, "fingerprint", None) == fingerprint and old.running and previous == "online":
                 # Some single-worker local servers cannot service /models while
                 # generating; do not evict their active model during inference.
+                self._note_connection(key, "online")
                 return "online"
             if old is None or getattr(old, "fingerprint", None) != fingerprint:
                 if old:
@@ -179,11 +240,13 @@ class Registry:
         except (PermissionError, *DISCOVERY_ERRORS) as exc:
             if (config["enabled"] and backend is not None and backend is old
                     and backend.running and previous == "online"):
+                self._note_connection(key, "online")
                 return "online"  # A request began while the health check was in flight.
             status, error = ("disabled" if not config["enabled"] else "offline"), str(exc)
             for row_id, record in self.store.rows("model_registry", 300, backend_id=key):
                 self.store.put("model_registry", row_id, {**record, "availability": False, "loaded": False})
         self.store.put("intelligence_backends", key, {**config, "status": status, "error": error, "checked": now()})
+        self._note_connection(key, status, error)
         self._transition(key, previous, status)
         return status
 
@@ -256,10 +319,22 @@ class Registry:
                 except (OSError, RuntimeError, ValueError) as exc:
                     self.store.put("intelligence_backends", key, {**config, "status": "offline", "error": str(exc)})
 
-    async def close(self):
-        for backend in self.backends.values():
-            await backend.close()
-        for process in self.processes.values():
+    async def close(self, *, timeout=5.):
+        # Best-effort per backend/process: one stuck close must not
+        # skip the rest or freeze the app's shutdown sequence.
+        for backend in list(self.backends.values()):
+            try:
+                await asyncio.wait_for(backend.close(), timeout)
+            except Exception:
+                pass
+        for process in list(self.processes.values()):
             if process.returncode is None:
-                process.terminate()
-                await process.wait()
+                try:
+                    process.terminate()
+                    await asyncio.wait_for(process.wait(), timeout)
+                except Exception:
+                    try:
+                        process.kill()
+                        await asyncio.wait_for(process.wait(), timeout)
+                    except Exception:
+                        pass

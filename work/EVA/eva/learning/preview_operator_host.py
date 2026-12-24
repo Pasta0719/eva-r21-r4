@@ -29,6 +29,20 @@ def _native_users():
             and Path("/proc/self/gid_map").read_text().split() == _UNMAPPED)
 
 
+def _trusted_parent(parent, evaluator):
+    if parent.st_uid not in {0, evaluator}:
+        return False
+    if not parent.st_mode & 0o022:
+        return True
+    # A sticky-bit directory (the standard /tmp, mode 1777) is writable
+    # by everyone yet only a child's owner, the directory owner, or
+    # root may rename or delete that child, so a candidate cannot
+    # substitute the private leaf this check is pinning.  Rejecting it
+    # made every private path under /tmp unusable; a non-sticky
+    # group/other-writable parent remains untrusted.
+    return bool(parent.st_mode & stat.S_ISVTX)
+
+
 def _private_path(path, *, evaluator, owner):
     """Stat a private leaf via non-symlink parents not writable by candidates."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -36,13 +50,13 @@ def _private_path(path, *, evaluator, owner):
     try:
         for part in path.parts[1:-1]:
             parent = os.fstat(fd)
-            if parent.st_uid not in {0,evaluator} or parent.st_mode & 0o022:
+            if not _trusted_parent(parent, evaluator):
                 raise ValueError("preview_untrusted_parent_directory")
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         parent = os.fstat(fd)
-        if parent.st_uid not in {0,evaluator} or parent.st_mode & 0o022:
+        if not _trusted_parent(parent, evaluator):
             raise ValueError("preview_untrusted_parent_directory")
         leaf = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
         if not stat.S_ISDIR(leaf.st_mode) or leaf.st_uid != owner or stat.S_IMODE(leaf.st_mode)!=0o700:

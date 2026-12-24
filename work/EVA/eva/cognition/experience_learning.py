@@ -12,7 +12,7 @@ from time import monotonic
 from ..intelligence.backends import InferenceUnavailable
 from ..intelligence.prompt_budget import Packet
 from ..kernel import canonical, digest, elapsed, now, uid
-from ..learning import Task, input_signature as input_key
+from ..learning import Task, input_signature as input_key, task_description
 from ..observation_feed import publish
 from ..perception.documents import chunks, indexed_stamp
 from ..perception.file_access import ReadDenied
@@ -362,8 +362,7 @@ class ExperienceLearning:
                 entries, sources = self._examples(group)
             # One experiment per dataset revision, even if multiple overlapping goals suggest it.
             key = task_key(group, entries)
-            task = Task(key, (group["spec"].get("criterion") or "観測された例からの限定操作")
-                        + " [" + str(group["spec"].get("dataset") or "") + "]",
+            task = Task(key, task_description(group["spec"]),
                         group["spec"]["input_type"],
                         group["spec"]["output_type"], entries["training"], entries["holdout"])
             task.validate()

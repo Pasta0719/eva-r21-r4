@@ -144,7 +144,14 @@ def test_matched_learning_reproduces_positive_and_rejects_unused_a(tmp_path):
                            "frontier": [digest(row["program"]) for row in trials[:4]]}]}
     learned = {"task": later, "record": {"executable_representation": b}, "candidate": {"ordinary_search": receipt}}
     proof = asyncio.run(matched(learned, "a", available, blind, tmp_path))
-    assert proof["with_a"]["blind_exact"] and proof["with_a"]["attempts"] < proof["without_a"]["attempts"]
+    # Analytic affine fitting solves both arms in one counted attempt;
+    # A's contribution shows as succeeding in the reuse stage (without
+    # A the search falls through to compose) with a smaller program.
+    assert proof["with_a"]["blind_exact"] and proof["contribution"] == "positive"
+    assert proof["with_a"]["attempts"] <= proof["without_a"]["attempts"]
+    assert proof["with_a"]["success_stage"] == "reuse"
+    assert proof["without_a"]["success_stage"] == "compose"
+    assert proof["with_a"]["program_nodes"] < proof["without_a"]["program_nodes"]
     learned["record"]["executable_representation"] = synthesize(training, {})[0][0]["program"]
     with pytest.raises(Judgment, match="a_not_used"):
         asyncio.run(matched(learned, "a", available, blind, tmp_path))

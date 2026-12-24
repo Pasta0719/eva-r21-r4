@@ -229,6 +229,16 @@ class TrainingInbox:
                     record = {"kind": KIND, "request": ident, "attempts": sum(stage["attempts"] for stage in stages),
                               "ordinary_training": {"stages": stages, "strategy": strategy,
                                                     "method": method_id,
+                                                    # Full search conditions, so a later
+                                                    # matched replay runs both arms under
+                                                    # exactly what acquisition ran: the
+                                                    # whole schedule (recorded stages are
+                                                    # only the prefix that was needed),
+                                                    # recipe seeds, and method directives.
+                                                    "schedule": list(method_spec["stages"]),
+                                                    "recipes": list(recipes),
+                                                    "directives": (method_spec.get("directives")
+                                                                   if method_id.startswith("method:") else None),
                                                     "stagnant": stagnant,
                                                     "training": digest(visible.training), "available_in_order": list(search_skills),
                                                     "milliseconds": round((time.monotonic() - began) * 1000)},

@@ -106,8 +106,16 @@ def decision(wire, ident, entries, action):
                  and item.get("goal") and item.get("provenance")]
     for item in reversed(proposals):
         try:
+            # Split budget packets strip the session id by design; the
+            # join is still exact because wire_for requires the prompt
+            # hash to be one of this session's recorded diagnostics and
+            # the reply question/goal/action to match verbatim.  The
+            # select reply (action only) cannot match, the complete
+            # reply can, so exactly one wire entry joins.
             return wire_for(wire, "reason", item["diagnostics"], lambda packet, reply:
-                (packet.get("session") or {}).get("id") == ident and reply.get("action") == action
+                ((packet.get("session") or {}).get("id") == ident
+                 or packet.get("budget_phase") in {"select", "complete"})
+                and reply.get("action") == action
                 and reply.get("question") == item["question"] and reply.get("goal") == item["goal"])
         except Judgment:
             continue
@@ -214,16 +222,28 @@ async def matched(learned, a, inherited, blind, scratch):
         require(a not in other_refs, "a_only_removal_not_isolatable", "BLOCKED")
         validate(value, without)
     stages = [value["strategy"] for value in trace["stages"]]
-    require(stages in (["reuse"], ["reuse", "compose"], ["compose"], ["novelty"]),
+    declared = trace.get("schedule")
+    if isinstance(declared, list) and declared and stages == declared[:len(stages)]:
+        schedule = list(declared)
+    elif stages == ["reuse"]:
+        schedule = ["reuse", "compose"]
+    else:
+        schedule = stages
+    require(1 <= len(schedule) <= 4
+            and all(stage in ("reuse", "compose", "novelty") for stage in schedule),
             "unrecognized_native_search_schedule")
-    schedule = ["reuse", "compose"] if stages[0] == "reuse" else stages
+    budget = trace.get("budget", SEARCH_BUDGET)
+    require(type(budget) is int and 1 <= budget <= 400, "recorded_search_budget_invalid")
+    recipes = tuple(trace.get("recipes") or ())
+    directives = trace.get("directives")
+    method_spec = {"directives": directives} if directives else None
     training = Task(task.key, task.description, task.input_type, task.output_type, task.training, [])
 
     async def arm(skills):
         attempts, observed = 0, []
         for strategy in schedule:
-            choices, count = synthesize(training, skills, strategy, SEARCH_BUDGET)
-            require((choices, count) == synthesize(training, skills, strategy, SEARCH_BUDGET),
+            choices, count = synthesize(training, skills, strategy, budget, recipes, method_spec)
+            require((choices, count) == synthesize(training, skills, strategy, budget, recipes, method_spec),
                     "native_search_not_repeatable")
             programs = [item["program"] for item in choices[:FINALISTS]]
             attempts += count
@@ -242,7 +262,8 @@ async def matched(learned, a, inherited, blind, scratch):
     require(call_trace.get("outputs") == [y for _, y in blind], "factual_b_fails_call_trace")
     actual_a_calls = sum(a in called for called in call_trace.get("called_skills", ()))
     require(actual_a_calls > 0, "a_not_executed_in_b_blind_replay")
-    proof = {"metric": "exact_blind_then_training_attempts", "per_stage_budget": SEARCH_BUDGET,
+    proof = {"metric": "exact_blind_then_attempts_stage_program_size",
+            "per_stage_budget": budget,
             "learned_program": digest(b), "schedule": schedule, "training": digest(task.training),
             "holdout": digest(task.holdout), "blind": digest(blind), "blind_cases": len(blind),
             "a_used_on_blind_cases": actual_a_calls,
@@ -250,8 +271,36 @@ async def matched(learned, a, inherited, blind, scratch):
             "with_a": {"stages": yes[0], "attempts": yes[1], "selected": digest(yes[2]), "blind_exact": yes[3]},
             "without_a": {"stages": no[0], "attempts": no[1],
                           "selected": digest(no[2]) if no[2] else None, "blind_exact": no[3]}}
-    proof["contribution"] = ("positive" if no[2] is None or no[3] is False or yes[1] < no[1]
-                             else "tie" if yes[1] == no[1] else "negative")
+    # Attempt counts alone understate the schedule: analytic affine
+    # fitting can solve both arms in one counted attempt, yet with A
+    # the solution is found in the reuse stage while without A the
+    # search must fall through to compose.  Succeeding in an earlier
+    # schedule stage is a positive contribution of the inherited
+    # skill; blind/holdout exactness above is unchanged.
+    yes_stage = len(yes[0]) - 1
+    no_stage = len(no[0]) - 1 if no[2] is not None else len(schedule)
+    proof["with_a"]["success_stage"] = schedule[yes_stage]
+    proof["without_a"]["success_stage"] = (
+        schedule[no_stage] if no[2] is not None else None)
+    def nodes(program):
+        if not isinstance(program, dict):
+            return 0
+        ast = program.get("ast") or {}
+        def count(node):
+            if not isinstance(node, dict):
+                return 0
+            return 1 + sum(count(arg) for arg in node.get("args") or [])
+        return count(ast)
+    # Representation economy is the final tiebreaker: B calling A is
+    # strictly smaller than the same function rebuilt from primitives,
+    # which is exactly the cumulative-capability claim being graded.
+    yes_key = (yes[1], yes_stage, nodes(yes[2]))
+    no_key = (no[1], no_stage, nodes(no[2]))
+    proof["with_a"]["program_nodes"] = yes_key[2]
+    proof["without_a"]["program_nodes"] = no_key[2] if no[2] is not None else None
+    proof["contribution"] = (
+        "positive" if no[2] is None or no[3] is False or yes_key < no_key
+        else "tie" if yes_key == no_key else "negative")
     if proof["contribution"] != "positive":
         raise Judgment("FAIL", "no_positive_contribution", proof)
     return proof

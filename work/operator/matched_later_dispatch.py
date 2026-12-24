@@ -13,7 +13,7 @@ from cold_operator import _DIR, _DB, _copy_to_empty_evaluator_with_digest, _priv
 from deployment_material import _authority, _coordinates, _data_json, _expected_scope, _file_bytes
 from eva.cognition.experience_learning import ExperienceLearning
 from eva.kernel import canonical, digest
-from eva.learning import Task, input_signature
+from eva.learning import Task, input_signature, task_description
 from eva.learning.method_lifecycle import _hex
 from later_blind_channel import BlindTicket, protected_broker
 from matched_cold_control import DOMAIN, Match, Precommit, compare_matched_acquisition
@@ -56,7 +56,7 @@ def _policy_task(files, manifest, applicability):
     if (scope != proof["task_scope_sha256"] or digest(entries["training"]) != proof["training_sha256"]
             or manifest["method_id"] != proof["method_id"]):
         raise PermissionError("preview_matched_scope_not_approved")
-    task = Task(key,"観測された例からの限定操作",ins,outs,entries["training"],entries["holdout"])
+    task = Task(key,task_description(group["spec"]),ins,outs,entries["training"],entries["holdout"])
     return task, [x for x, in entries["replay"]], scope
 
 

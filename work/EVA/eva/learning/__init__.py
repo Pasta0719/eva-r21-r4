@@ -34,6 +34,20 @@ def input_signature(value):
     return ("atom",value)
 
 
+def task_description(spec):
+    """Canonical learner-facing description for an observed-example task.
+
+    Every path that reconstructs the same task (ordinary acquisition,
+    matched comparison, research dispatch) must present the identical
+    description; hand-copying a generic string in some paths made the
+    same task_key compare unequal across paths.  The criterion is the
+    declared operation, so it is what the learner is shown.
+    """
+    spec = spec or {}
+    return ((spec.get("criterion") or "観測された例からの限定操作")
+            + " [" + str(spec.get("dataset") or "") + "]")
+
+
 @dataclass(frozen=True)
 class Task:
     key: str

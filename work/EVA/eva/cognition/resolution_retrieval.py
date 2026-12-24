@@ -397,7 +397,17 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
                 and (mode=="lines" or sum(r["sha256"]==ref["sha256"] for r in picked)<2)):
             picked.append(ref)
             covered.update(hits)
-    if direct and mode=="terms" and not picked and partial_candidates:
+    # A named-source term partition is the more specific diagnosis:
+    # the terms are split across the named sources, so the next step
+    # is a scoped replan against one source, not partial excerpts from
+    # both presented as retrieved records.  Partial navigation below
+    # applies only when no such partition was observed.
+    partitioned = (not joint_public_match and not trace["truncated"]
+                   and len(partial_terms) >= 2
+                   and any(left-right and right-left
+                           for left in partial_terms.values()
+                           for right in partial_terms.values()))
+    if direct and mode=="terms" and not picked and partial_candidates and not partitioned:
         for _rank,ref,hits in sorted(partial_candidates,key=lambda item:item[0],reverse=True):
             if len(picked)>=MAX_ADDITIONS:
                 break
@@ -445,8 +455,7 @@ def search(app, question, missing, refs, histories, witnesses, *, newer_than=Non
     trace["matches"]="additional_records_retrieved" if picked or episodes else (
         "known_but_not_retrieved" if trace["known_without_usable_excerpt"] else
         "no_match_in_bounded_catalogue" if trace["truncated"] else "no_match_in_searched_records")
-    if (not picked and not joint_public_match and not trace["truncated"] and len(partial_terms)>=2
-            and any(left-right and right-left for left in partial_terms.values() for right in partial_terms.values())):
+    if not picked and partitioned:
         trace["public_term_partition"]={
             "status":"named_sources_match_different_terms","mode":"terms",
             "matches":[{"file":name,"term_indexes":[i for i,term in enumerate(terms) if term in matches]}

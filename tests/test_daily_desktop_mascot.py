@@ -1,6 +1,10 @@
 """Exercise the production startup, independent view and one Daily cognition."""
 import time
 
+import pytest
+
+pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
+
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QInputDialog, QPushButton
@@ -71,7 +75,7 @@ def test_desktop_startup_same_identity_for_text_microphone_and_readback(tmp_path
         wait(lambda: main.synced and desktop.ready)
         assert calls == []
         identity = main.data["identity"]["id"]
-        monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("文字のテスト", True))
+        monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("文字のテスト", True))
         desktop.chat()
         wait(lambda: calls and calls[-1] == ("speech", identity, "応答：文字のテスト"))
         assert not main.isVisible() and desktop.isVisible()

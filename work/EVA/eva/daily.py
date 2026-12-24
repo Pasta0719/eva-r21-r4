@@ -244,8 +244,11 @@ class Daily:
                     1 for key, row in store.rows("operational", 200)
                     if key.startswith("pc_operation_pending_approval:")
                     and isinstance(row, dict) and row.get("status") == "pending"),
-                "backends": [{"kind": row["kind"], "status": row.get("status")} for _, row in
-                             store.rows("intelligence_backends") if row.get("enabled")],
+                "backends": (app.registry.connection_status()
+                             if getattr(app, "registry", None) is not None else
+                             [{"kind": row["kind"], "status": row.get("status")}
+                              for _, row in store.rows("intelligence_backends")
+                              if row.get("enabled")]),
                 "public": {"enabled": bool(self.epoch), "status": latest.get("status") if self.epoch else "disabled",
                            "error": latest.get("error") if self.epoch else None,
                            "providers": {name: {k: v for k, v in read(provider_state(self.public, name)).items()

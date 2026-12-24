@@ -354,7 +354,8 @@ _REJECTION_REASONS={
 
 def _rejection_reason(failure):
     codes=[code for code in str(failure).split(",") if code]
-    reasons=[_REJECTION_REASONS[code] for code in codes if code in _REJECTION_REASONS]
+    reasons=[_REJECTION_REASONS.get(code,"回答の検証を通りませんでした")
+             for code in codes]
     return "、".join(dict.fromkeys(reasons))
 
 async def _synthesize_content(app, bundle, turn_id, trace):

@@ -9,7 +9,6 @@ from eva.app import EVA
 from eva.cognition.resolution import compile_expression
 from eva.cognition.observation_review import _source
 from eva.cognition import experience_context
-from eva.gui.observation import sample
 from eva.kernel import CognitiveEvent, digest, now
 
 PIN="qwen4-35b-a3b"
@@ -146,6 +145,10 @@ def test_one_file_multiple_variables_compiled_in_isolated_subprocess(tmp_path,dr
             assert row["result"]["outputs"]==[1+drift] and row["result"]["status"]=="reproduced"
             assert row["experience_ids"] and row["methods"]["learn"]["eligible"] is False
             assert row["model"] and row["reference_ids"]==[ref["document_id"]]
+            # Local import: the shared fixtures in this module must stay
+            # importable on headless runners without PySide6.
+            pytest.importorskip("PySide6.QtWidgets", reason="Qt GUI tests need PySide6")
+            from eva.gui.observation import sample
             assert row["id"] in str(sample(app)["activities"])
             assert (app.store.identity(),app.store.genome(),app.store.rows("permissions"),app.store.rows("skills"))==before
             thread=app.store.get("inquiry_threads","inquiry")

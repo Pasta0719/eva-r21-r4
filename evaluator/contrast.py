@@ -6,7 +6,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import station
 from eva.evolution import dependencies
 from eva.learning import Task,input_signature
-from eva.learning.daily_growth import paired
+from eva.learning.daily_growth import STRATEGIES,paired,schedule_for
 from eva.kernel import digest,canonical
 from eva.memory import Store
 
@@ -27,9 +27,11 @@ async def measure(m,scratch,check):
         or not trace.get("stages")):return save(reason="unknown_search_conditions")
     visible={k:before[k] for k in ordered}
     absent={k:v for k,v in visible.items() if k!=a}
-    strategy=trace["stages"][0]["strategy"]
-    if strategy not in ("reuse","compose","novelty"):return save(reason="unknown_strategy")
-    schedule=["reuse","compose"] if strategy=="reuse" else [strategy]
+    if any(stage.get("strategy") not in STRATEGIES for stage in trace["stages"]):
+        return save(reason="unknown_strategy")
+    schedule=schedule_for(trace)
+    if not 1<=len(schedule)<=4 or any(stage not in STRATEGIES for stage in schedule):
+        return save(reason="unknown_strategy")
     blind=m["blind"]
     signatures=[input_signature(x) for x,y in task.training+task.holdout+blind]
     if len(blind)<4 or len(set(signatures))!=len(signatures):return save(reason="comparison_overlap")

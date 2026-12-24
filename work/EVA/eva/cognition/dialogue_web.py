@@ -134,6 +134,33 @@ LEAD = re.compile(r"^(?:(?:ねえ|あの|ちょっと|それと|ところで|え
 CURRENT_VERSION = re.compile(r"(?:最新の(?P<first>.+?)のバージョン|(?P<second>.+?)の最新バージョン)"
                              r"(?:は|って)?(?:何|どれ|いくつ|わかる)?[。?!！？]*")
 FAIL = "公開情報を確認できませんでした。"
+_FETCH_FAILURE_REASONS = {
+    "web_robots_pacing_over_budget": "候補のサイトが指定する待ち時間が長すぎて取得を見送りました",
+    "web_robots_pacing": "候補のサイトが指定する待ち時間を守るため取得を見送りました",
+    "web_robots_pacing_unsupported": "候補のサイトの取得条件を読み取れませんでした",
+    "web_robots_disallowed": "候補のサイトが自動取得を許可していませんでした",
+    "web_redirect_not_followed": "候補のページが別のサイトへ転送されたため取得を止めました",
+    "web_access_restricted": "候補のサイトにアクセスを制限されました",
+    "web_challenge": "候補のサイトが人間確認を求めたため取得を止めました",
+    "web_page_too_short": "候補のページに読める本文がほとんどありませんでした",
+    "web_dns_refused": "候補のサイトの接続先を確認できませんでした",
+    "web_url_refused": "候補のアドレスが公開ページとして使えませんでした",
+    "web_media_refused": "候補のページが読める形式ではありませんでした",
+    "web_document_limit": "候補のページが大きすぎて読み切れませんでした",
+}
+
+
+def _fetch_failure_message(failures):
+    """Plain-language reason for an empty web lookup, from candidate codes."""
+    reasons = []
+    for _host, code in failures:
+        text = _FETCH_FAILURE_REASONS.get(
+            code, "候補のページを取得できませんでした")
+        if text not in reasons:
+            reasons.append(text)
+    if not reasons:
+        return FAIL
+    return "公開情報を確認できませんでした（" + "、".join(reasons[:3]) + "）。"
 _NON_PLACE_REPLIES = {normalize_kana(word) for word in (
     "こんにちは", "こんばんは", "おはよう", "おはようございます", "ありがとう",
     "ありがとうございます", "はい", "いいえ", "うん", "そうですね", "わかりました",
@@ -879,12 +906,15 @@ async def _web(app, question, terms, turn, trace, allowed, provenance, explicit=
         variants.append((terms + " 公式")[:64].strip())
     pages = []
     last_error = None
+    candidate_failures = []
     try:
         async with asyncio.timeout(30):
             for variant in variants:
                 try:
                     pages = await browser_web.discover(
-                        app.daily.web_frontend, variant, allowed)
+                        app.daily.web_frontend, variant, allowed,
+                        on_failure=lambda host, code:
+                            candidate_failures.append((host, code)))
                 except (httpx.HTTPError, OSError, ValueError) as error:
                     # A transport/access failure will not be fixed by
                     # rewording; paraphrase retries are for empty results.
@@ -897,13 +927,26 @@ async def _web(app, question, terms, turn, trace, allowed, provenance, explicit=
                     break
     except (httpx.HTTPError, TimeoutError, OSError, ValueError) as error:
         trace.stage("retrieval", "public_lookup_unavailable", provider="web",
-                    error_type=type(last_error or error).__name__)
+                    error_type=type(last_error or error).__name__,
+                    candidate_failures=candidate_failures[:12])
+        if explicit:
+            code = browser_web.failure_reason(last_error or error)
+            return (_fetch_failure_message(
+                        candidate_failures or [(None, code)]),
+                    "public_lookup_unavailable")
         return unavailable
     excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
                 for i,(url,title,body) in enumerate(pages[:3],1)}
     if not excerpts:
-        trace.stage("retrieval", "no_public_page", provider="web")
+        trace.stage("retrieval", "no_public_page", provider="web",
+                    candidate_failures=candidate_failures[:12])
+        if explicit:
+            return (_fetch_failure_message(candidate_failures),
+                    "public_lookup_unavailable")
         return unavailable
+    if candidate_failures:
+        trace.stage("retrieval", "web_candidate_failures", provider="web",
+                    candidate_failures=candidate_failures[:12])
     trace.stage("retrieval", "public_lookup_read", provider="web", source_count=len(excerpts))
     packet = {"query": question,
               "jst_date": datetime.now(JST).date().isoformat(),

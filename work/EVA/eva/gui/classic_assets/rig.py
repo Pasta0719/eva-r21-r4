@@ -1,6 +1,6 @@
 """Continuous inverse deformation rig. Original pixels, no pose swaps."""
 import numpy as np
-import cv2
+from ..image_ops import decode_bgra, remap
 import math
 from pathlib import Path
 ROOT=Path(__file__).parent
@@ -22,7 +22,7 @@ BONES={
 }
 class Rig:
  def __init__(self):
-  self.src=cv2.imdecode(np.frombuffer((ROOT/'assets'/'normal.webp').read_bytes(), dtype=np.uint8),cv2.IMREAD_UNCHANGED)
+  self.src=decode_bgra((ROOT/'assets'/'normal.webp').read_bytes())
   if self.src.shape[2]!=4: raise ValueError('RGBA required')
   self.y,self.x=np.mgrid[:840,:840].astype(np.float32)
   self.fields={}
@@ -44,4 +44,4 @@ class Rig:
   for mask,cy in zip(self.eyes,(249,239)):
    y+=(self.y-cy)*mask*blink*4.5;x-=mask*gaze*4
   y+=(self.y-282)*self.mouth*(1-mouth*2.2);x-=self.mouth*expression*(self.x-392)*.3
-  return cv2.remap(self.src,x,y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT)
+  return remap(self.src,x,y)

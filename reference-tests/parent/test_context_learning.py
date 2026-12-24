@@ -92,7 +92,7 @@ def test_exact_range_across_chunk_boundary_and_scoped_visibility(tmp_path):
 def csv_data(split,items,dataset="bridge-register"):
     f=io.StringIO(newline="")
     w=csv.writer(f)
-    w.writerow(["eva-observed-examples/1",dataset,split,"text","text","橋の台帳照合","余白除去と小文字化"])
+    w.writerow(["eva-observed-examples/1",dataset,split,"text","text","橋の台帳照合","空白除去と小文字化"])
     w.writerow(["input"] if split=="replay" else ["input","expected"])
     w.writerows([[json.dumps(x) for x in row] for row in items])
     return f.getvalue()
@@ -135,7 +135,10 @@ def test_prepared_learning_resumes_for_admitted_csv_holdout_then_uses_real_dsl(t
             return server(assessment("prepare_learning",source=s["id"],quote="bridge",
                 missing="橋名表記のばらつきを再利用可能な処理で統一したい",
                 learning_task={"dataset":"bridge-register","operation":"橋の台帳名を統一",
-                    "criterion":"別資料の未見名で採点する","input_type":"text","output_type":"text",
+                    # Current prepare_learning contract: criterion is the
+                    # authorized operation triple, not a scoring prose
+                    # description (that lives in collection/missing).
+                    "criterion":"空白除去と小文字化","input_type":"text","output_type":"text",
                     "collection":"既存台帳から訓練用と検証用を分け、独立の担当者が正解を確認する"}))
         app,b=await (setup if high_gpu else app_for)(tmp_path,respond)
         try:

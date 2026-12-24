@@ -548,7 +548,11 @@ def generate_domain(policy,row,root,tmp,epoch=None):
         salts.add(key)
         origins.add(origin)
         def stream():
-            for i in range(4096):
+            # Lazy HMAC stream; the cap must exceed worst-case repair
+            # consumption (512 attempts of list/prose candidates), or a
+            # kind that cannot reach diversity crashes with
+            # StopIteration instead of drafting for manual review.
+            for i in range(1048576):
                 yield int.from_bytes(hmac.digest(key,canonical(["bounded-disjoint/1",ref,row["id"],split,i,epoch]).encode(),"sha256"),"big")
         numbers=stream()
         def token(n):
@@ -769,18 +773,43 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             from daily_material_author import reference as _reference
             def outputs(rows):
                 return [repr(_reference(v,ref)) for v in rows]
-            def diverse(rows):
-                found=outputs(rows)
+            def fraction():
+                # Bounded fraction in the exposure atom scope (see
+                # daily_wire_exposure): mantissa atom, sign from the
+                # bank stream.  Saturating kinds (clip01 and chains
+                # through it) only reach three distinct answers from
+                # interior values, which integer magnitudes cannot
+                # produce; the initial distribution is unchanged and
+                # fractions enter only as diversity-repair candidates.
+                mantissa=10000+next(numbers)%90000
+                if mantissa%10==0:
+                    mantissa+=1
+                # Scale varies so amplification before a saturating
+                # step (e.g. 12x then clip01) still lands inside the
+                # interior at some scale.
+                exponent=next(numbers)%4
+                return mantissa/10**(5+exponent)\
+                    *(-1 if next(numbers)%2 else 1)
+            def make_candidate(i):
+                if i%2==0:
+                    if source=="num":
+                        return fraction()
+                    if source=="nums":
+                        return [fraction() for _ in range(2+i%6)]
+                return make(i)
+            # Cache row answers across attempts: the oracle is
+            # deterministic, and impossible kinds run all 512 attempts.
+            current=outputs(values)
+            def diverse_now():
                 if target=="bool":
-                    return set(found)=={"True","False"}
-                return len(set(found))>=3 and max(
-                    found.count(value) for value in set(found))<=6
+                    return set(current)=={"True","False"}
+                return len(set(current))>=3 and max(
+                    current.count(value) for value in set(current))<=6
             attempts=0
-            while not diverse(values) and attempts<512:
+            while not diverse_now() and attempts<512:
                 attempts+=1
-                candidate=make(8+attempts)
+                candidate=make_candidate(8+attempts)
                 seen=typed_atoms(candidate)
-                current=outputs(values)
                 try:
                     answer=repr(_reference(candidate,ref))
                 except (ValueError,TypeError,KeyError,ArithmeticError):
@@ -799,14 +828,16 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 if kept_atoms&seen:
                     continue
                 values[slot]=candidate
+                current[slot]=answer
                 atoms=kept_atoms|seen
-            if not diverse(values):
+            if not diverse_now():
                 if target=="bool" or (isinstance(ref,str) and ref.startswith(
                         ("spec/1:", "general/1:"))):
                     raise ValueError("input_generation_exhausted")
-                # A non-boolean kind whose answers cannot reach three
-                # distinct values inside the exposure atom scope (e.g.
-                # clip01 on in-scope magnitudes) still drafts for
+                # A non-boolean kind whose answer range inside the
+                # atom scope has fewer than three values (e.g. the
+                # sign of the first element: only -1 or 1, since zero
+                # is not an unseen atom) still drafts for
                 # manual review; auto-review diversity is not weakened
                 # to let it through, and its refusal names the reason.
         record=dict(format="eva-daily-evaluator-records/1",origin=origin,inputs=values,split=split)

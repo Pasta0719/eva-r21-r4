@@ -5,7 +5,8 @@ import json
 from math import ceil
 from dataclasses import dataclass
 
-# Byte-level estimate plus envelope/template guard. Not a provider tokenizer.
+# Envelope/template guard added to every planning estimate. Not a
+# provider tokenizer; measured counters and calibrated usage still win.
 TEMPLATE_GUARD = 256
 
 
@@ -14,7 +15,43 @@ def compact(value):
 
 
 def estimate(text):
+    """UTF-8 byte length. A size measure, not a token count."""
     return len(text.encode("utf-8", errors="replace"))
+
+
+def token_estimate(text):
+    """Conservative planning estimate of token count, by script.
+
+    Planning against raw UTF-8 bytes refused ordinary Japanese prompts
+    before HTTP: a measured LAMQ prompt of 7335 wire bytes was 1939
+    prompt tokens, so the byte count overstated it ~3.8x and every
+    full reasoning contract (choice guides + schema + packet) was
+    split or paused on an 8192 context even though it fits.  Weight
+    each character by a deliberately ungenerous tokens-per-character
+    bound instead: non-ASCII at one token per character (Japanese
+    BPE merges usually do better), ASCII word characters at one per
+    two, other ASCII (JSON punctuation, spaces) at one per two as
+    well, and astral/combining characters above one.  This stays
+    well above observed counts for Japanese/JSON payloads while no
+    longer treating three bytes of one kanji as three tokens.  It is
+    still only an estimate: the template guard rides on top, a real
+    tokenizer count or calibrated usage replaces it when available,
+    and a context rejection disables calibration as before.
+    """
+    total = 0.0
+    for char in text:
+        code = ord(char)
+        if code < 128:
+            total += 0.5
+        elif code < 0x300 or 0x2000 <= code < 0x3000:
+            # Combining marks and general punctuation can tokenize
+            # separately from their neighbours.
+            total += 1.0
+        elif code >= 0x10000:
+            total += 2.0
+        else:
+            total += 1.0
+    return ceil(total)
 
 
 class LocalUsage:
@@ -72,6 +109,13 @@ class LocalUsage:
 
 
 def wire_estimate(messages):
+    """Planning estimate (tokens) for a message list."""
+    return TEMPLATE_GUARD + sum(14 + token_estimate(m["role"]) + token_estimate(m["content"])
+                                for m in messages if isinstance(m.get("content"), str))
+
+
+def wire_bytes(messages):
+    """Actual UTF-8 wire size, kept for calibration and diagnostics."""
     return TEMPLATE_GUARD + sum(14 + estimate(m["role"]) + estimate(m["content"])
                                 for m in messages if isinstance(m.get("content"), str))
 
@@ -82,7 +126,14 @@ def native_schema_bytes(payload):
 
 
 def payload_estimate(payload,reserve_schema=False):
-    return wire_estimate(payload["messages"])+(native_schema_bytes(payload) if reserve_schema else 0)
+    total = wire_estimate(payload["messages"])
+    if reserve_schema and payload.get("response_format"):
+        total += token_estimate(compact(payload["response_format"]))
+    return total
+
+
+def payload_bytes(payload,reserve_schema=False):
+    return wire_bytes(payload["messages"])+(native_schema_bytes(payload) if reserve_schema else 0)
 
 
 @dataclass(frozen=True)
@@ -127,8 +178,15 @@ def pack(req, render, factor=None, *, retain_optional=False):
             messages[-1] = {**messages[-1], "content": compact(data)}
         return render(messages, context)
 
-    def planned(raw):
-        return min(raw, ceil(raw * factor) + TEMPLATE_GUARD) if factor is not None else raw
+    def planned(payload):
+        # The script-aware estimate is the cold-start plan.  Calibrated
+        # usage (a tokens-per-wire-byte factor from real observations)
+        # may only lower it, never raise it past the cold estimate.
+        total = payload_estimate(payload, reserve_schema)
+        if factor is not None:
+            total = min(total, ceil(payload_bytes(payload, reserve_schema) * factor)
+                        + TEMPLATE_GUARD)
+        return total
 
     reserve_schema=bool(req.packet and req.packet.reserve_native_schema)
 
@@ -143,22 +201,24 @@ def pack(req, render, factor=None, *, retain_optional=False):
             role = message["role"]
             if message is working[-1] and original is not None:
                 for key, value in data.items():
-                    parts["packet."+key] = estimate(compact(value))
+                    parts["packet."+key] = token_estimate(compact(value))
             elif content.startswith("以下はEVAの参照データです。"):
                 for key, value in context.items():
                     if key not in {"benchmark", "context_limit"}:
-                        parts["context."+key] = estimate(compact(value))
+                        parts["context."+key] = token_estimate(compact(value))
             else:
                 name = ("schema" if content.startswith("JSONだけを返します。JSON Schema: ") else
                         "instructions" if role == "system" else
                         "question" if message is working[-1] else "history")
-                parts[name] = parts.get(name, 0) + estimate(content)
-        if reserve_schema and native_schema_bytes(payload):
-            parts["native_schema_reserve"]=native_schema_bytes(payload)
-        raw = payload_estimate(payload,reserve_schema)
-        if factor is not None:
-            parts = {k: int(v * factor) for k, v in parts.items()}
-        total = planned(raw)
+                parts[name] = parts.get(name, 0) + token_estimate(content)
+        if reserve_schema and payload.get("response_format"):
+            parts["native_schema_reserve"]=token_estimate(compact(payload["response_format"]))
+        total = planned(payload)
+        named = sum(parts.values())
+        if named > total:
+            # Calibrated planning came in below the cold estimate;
+            # scale the named sections to the planned total.
+            parts = {k: int(v * total / named) for k, v in parts.items()}
         parts["envelope_and_template"] = max(0, total - sum(parts.values()))
         return parts, total
 
@@ -204,7 +264,7 @@ def pack(req, render, factor=None, *, retain_optional=False):
         if not changed:
             break
         path, payload = wire()
-        total = planned(payload_estimate(payload,reserve_schema))
+        total = planned(payload)
     parts, total = costs(payload)
     if req.budget_feedback is not None:
         req.budget_feedback["packet_ids"]=packet_ids(data)
@@ -223,8 +283,8 @@ def pack(req, render, factor=None, *, retain_optional=False):
                        if isinstance(r.get("text"),str) else None}
                   for r in data.get("sources",[]) if isinstance(r,dict) and "id" in r]
     metrics = {"wire_sources":wire_sources,
-               "wire_record_ids":{k:sorted(v) for k,v in packet_ids(data).items() if k in {"memories","evidence","sources","document_catalogue","training_catalogue","datasets","scoped_results"}}, "max_tokens":req.token_budget, "token_estimator":"local_usage_guarded_estimate" if factor is not None else "utf8_bytes_with_template_guard",
-               "input_wire_utf8":payload_estimate(payload,reserve_schema), "calibration_factor":factor,
+               "wire_record_ids":{k:sorted(v) for k,v in packet_ids(data).items() if k in {"memories","evidence","sources","document_catalogue","training_catalogue","datasets","scoped_results"}}, "max_tokens":req.token_budget, "token_estimator":"local_usage_guarded_estimate" if factor is not None else "script_aware_token_estimate_with_template_guard",
+               "input_wire_utf8":payload_bytes(payload,reserve_schema), "calibration_factor":factor,
                "schema_transport":"native" if native_schema_bytes(payload) else "embedded" if req.response_schema else "none",
                "schema_wire_bytes":native_schema_bytes(payload) or sum(estimate(m["content"]) for m in payload["messages"]
                    if isinstance(m.get("content"),str) and m["content"].startswith("JSONだけを返します。JSON Schema: ")),

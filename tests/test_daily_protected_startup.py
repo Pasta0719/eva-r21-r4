@@ -120,6 +120,7 @@ def test_normal_daily_adopts_training_only_nomination_and_reuses_it_after_restar
             from eva.__main__ import main
             from eva.learning.daily_nomination_transfer import decode
             from eva.learning.daily_verdict_transfer import pack
+            pytest.importorskip("PySide6.QtCore", reason="Qt GUI tests need PySide6")
             from PySide6.QtCore import QLockFile
             import sys
 

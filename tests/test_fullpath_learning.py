@@ -153,6 +153,7 @@ def test_operator_scripts_surface_failures():
     # (config-aware: daily-models.json router or legacy LAMQ).
     assert "No -Profile given" in start_daily
     assert "Model server not reachable" in start_daily
-    assert "is not served at" in start_daily
+    assert "not served at" in start_daily
+    assert "Waiting for model server" in start_daily
     # Stop-Daily guides recovery instead of throwing on a dead pid.
     assert "already gone; nothing to stop" in stop_daily

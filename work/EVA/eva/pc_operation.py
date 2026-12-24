@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+from html.parser import HTMLParser
 import os
 import re
 import shutil
@@ -59,6 +60,7 @@ class Effect(Enum):
     LOCAL_FILE_WRITE = "local.file_write"
     LOCAL_FILE_DELETE = "local.file_delete"
     EXTERNAL_WRITE = "external.write"
+    EXTERNAL_READ = "external.read"
     PURCHASE = "purchase"
 
 
@@ -189,6 +191,19 @@ CAPABILITY_CONTRACTS = {
         "credentials; a step needing login or payment credentials "
         "cannot be completed here",
         {"external_requests_min": 1.0}, _NO_APPROVAL),
+    "pc.fetch_url": _contract(
+        "pc.fetch_url", {Effect.EXTERNAL_READ, Effect.EXTERNAL_SEND_QUERY},
+        "fetch one public http/https URL directly (no browser window, "
+        "no credentials or cookies) and return its text to EVA, paged "
+        "by offset/max_chars; credential URLs are refused and a "
+        "401/403 response is the login step and stops there",
+        {"external_requests_min": 1.0}, _NO_APPROVAL),
+    "pc.search_web": _contract(
+        "pc.search_web", {Effect.EXTERNAL_READ, Effect.EXTERNAL_SEND_QUERY},
+        "run a web search for the proposed query and return the "
+        "results text (titles, snippets, links) to EVA directly, "
+        "without presenting a browser window; no credentials",
+        {"external_requests_min": 1.0}, _NO_APPROVAL),
 }
 
 SESSION_ACTION = "pc_operate"
@@ -203,6 +218,8 @@ DEFAULT_APP_COMMANDS: Mapping[str, tuple[str, ...]] = {
 MAX_CLIPBOARD_CHARS = 100000
 MAX_CREATE_BYTES = 16_000_000
 MAX_EXTERNAL_BODY_BYTES = 1_000_000
+MAX_FETCH_BYTES = 1_000_000
+MAX_FETCH_REDIRECTS = 5
 # Read-back bounds: one slice per call, EVA pages with offset.
 MAX_READ_CHARS = 20000
 DEFAULT_READ_CHARS = 8000
@@ -314,6 +331,23 @@ class ExternalWriteRequest:
     method: str = "POST"
     body: str = ""
     content_type: str = "application/json"
+    declared_effects: Optional[frozenset[Effect]] = None
+
+
+@dataclass(frozen=True)
+class FetchUrlRequest:
+    url: str
+    offset: int = 0
+    max_chars: int = DEFAULT_READ_CHARS
+    declared_effects: Optional[frozenset[Effect]] = None
+
+
+@dataclass(frozen=True)
+class SearchWebRequest:
+    query: str
+    provider: str = "bing"
+    offset: int = 0
+    max_chars: int = DEFAULT_READ_CHARS
     declared_effects: Optional[frozenset[Effect]] = None
 
 
@@ -546,6 +580,127 @@ def _default_external_writer(request: ExternalWriteRequest) -> str:
         raise ExternalHttpError(exc.code, body) from None
 
 
+class _TextExtractor(HTMLParser):
+    """HTML -> readable text: script/style dropped, links kept inline
+    so search results carry their destinations back to EVA."""
+
+    _SKIP = {"script", "style", "noscript", "svg", "iframe", "form"}
+    _BLOCK = {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+              "br", "section", "article", "header", "footer", "blockquote"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._skip_depth = 0
+        self._href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._SKIP:
+            self._skip_depth += 1
+        elif tag == "a" and not self._skip_depth:
+            href = dict(attrs).get("href") or ""
+            self._href = href if href.startswith(("http://", "https://")) else None
+        elif tag in self._BLOCK and not self._skip_depth:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self._SKIP and self._skip_depth:
+            self._skip_depth -= 1
+        elif tag == "a" and self._href and not self._skip_depth:
+            self.parts.append(f" ({self._href})")
+            self._href = None
+        elif tag in self._BLOCK and not self._skip_depth:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip_depth and data.strip():
+            self.parts.append(data.strip() + " ")
+
+
+def html_to_text(markup: str) -> str:
+    parser = _TextExtractor()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception:
+        pass  # malformed markup: keep whatever text was collected
+    lines = [re.sub(r"\s+", " ", line).strip()
+             for line in "".join(parser.parts).splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def _decode_body(body: bytes, content_type: str) -> str:
+    charset = None
+    match = re.search(r"charset=([\w.\-]+)", content_type or "", re.I)
+    if match:
+        charset = match.group(1)
+    if not charset:
+        head = body[:2048].decode("ascii", "ignore")
+        match = re.search(r"""charset=["']?([\w.\-]+)""", head, re.I)
+        charset = match.group(1) if match else "utf-8"
+    try:
+        return body.decode(charset, "replace")
+    except (LookupError, ValueError):
+        return body.decode("utf-8", "replace")
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirects are followed only to credential-free http/https URLs,
+    bounded in count; a redirect into login territory stops there."""
+
+    def __init__(self):
+        self.hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.hops += 1
+        if self.hops > MAX_FETCH_REDIRECTS:
+            raise ValueError("too_many_redirects")
+        _parts, reason = _validate_external_url(newurl)
+        if reason:
+            raise ValueError(reason)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _default_public_fetcher(url: str):
+    """GET one public URL without credentials or cookies.
+
+    Returns (status, final_url, content_type, body_bytes).  Non-2xx/3xx
+    raises ExternalHttpError so the caller can treat 401/403 as the
+    login step.  DNS resolution is deadline-bounded like writes.
+    """
+    parts, reason = _validate_external_url(url)
+    if reason:
+        raise ValueError(reason)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        records = _resolve_host(parts.hostname, port)
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError(
+            f"dns_timeout:{parts.hostname}:{DNS_TIMEOUT_SECONDS}s") from None
+    if not records:
+        raise OSError(f"dns_no_records:{parts.hostname}")
+    opener = urllib.request.build_opener(_ValidatingRedirectHandler())
+    request = urllib.request.Request(
+        url.strip(), method="GET",
+        headers={"User-Agent": "EVA-Local/1.2",
+                 "Accept": "text/html,application/xhtml+xml,text/plain,"
+                           "application/json;q=0.9,*/*;q=0.5"})
+    try:
+        with opener.open(request, timeout=EXTERNAL_TIMEOUT_SECONDS) as response:
+            body = response.read(MAX_FETCH_BYTES + 1)
+            return (response.status, response.geturl(),
+                    response.headers.get_content_type() + (
+                        "; charset=" + response.headers.get_content_charset()
+                        if response.headers.get_content_charset() else ""),
+                    body)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(500).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        raise ExternalHttpError(exc.code, body) from None
+
+
 class Broker:
     """Host executor.  EVA proposes; only this class touches the PC."""
 
@@ -562,7 +717,8 @@ class Broker:
                  clipboard_reader: Optional[Callable[[], str]] = None,
                  revealer: Optional[Callable[[str], None]] = None,
                  opener: Optional[Callable[[str], None]] = None,
-                 external_writer: Optional[Callable[[ExternalWriteRequest], str]] = None) -> None:
+                 external_writer: Optional[Callable[[ExternalWriteRequest], str]] = None,
+                 public_fetcher: Optional[Callable[[str], tuple]] = None) -> None:
         if not edge_executable or not dedicated_profile_dir:
             raise ValueError("edge_executable and dedicated_profile_dir "
                              "must be host-supplied non-empty values")
@@ -583,6 +739,7 @@ class Broker:
         self._revealer = revealer or _default_revealer(launcher)
         self._opener = opener or _default_opener(launcher)
         self._external_writer = external_writer or _default_external_writer
+        self._public_fetcher = public_fetcher or _default_public_fetcher
 
     # -- owner-facing control surface (not reachable from EVA) -------------
     def set_grant(self, grant: Optional[Grant]) -> None:
@@ -1018,6 +1175,87 @@ class Broker:
                        url=request.url.strip(), capability=capability_id,
                        detail=detail, error=f"HTTPError:status={status}")
 
+    # -- public information retrieval (direct selection) -------------------
+    def fetch_url(self, request: FetchUrlRequest) -> Receipt:
+        if self._stopped:
+            return self._refuse("pc.fetch_url", "stopped_or_revoked")
+        _parts, reason = _validate_external_url(request.url)
+        if reason:
+            return self._refuse("pc.fetch_url", reason)
+        return self._fetch_public("pc.fetch_url", request.url.strip(),
+                                  request.offset, request.max_chars)
+
+    def search_web(self, request: SearchWebRequest) -> Receipt:
+        if self._stopped:
+            return self._refuse("pc.search_web", "stopped_or_revoked")
+        query = request.query.strip() if isinstance(request.query, str) else ""
+        if not query or len(query) > MAX_QUERY_CHARS or _CONTROL.search(query):
+            return self._refuse("pc.search_web", "query_invalid")
+        try:
+            url = build_search_url(request.provider or "bing", query,
+                                   self._providers)
+        except ValueError:
+            return self._refuse("pc.search_web", "provider_template_invalid")
+        receipt = self._fetch_public("pc.search_web", url,
+                                     request.offset, request.max_chars)
+        return Receipt(receipt.status, receipt.reason, query,
+                       request.provider, url=receipt.url,
+                       capability="pc.search_web", detail=receipt.detail,
+                       content=receipt.content, error=receipt.error)
+
+    def _fetch_public(self, capability_id, url, offset, max_chars) -> Receipt:
+        """Fetch and return text to EVA; 401/403 is the login step."""
+        offset = offset if isinstance(offset, int) and offset > 0 else 0
+        limit = max_chars if isinstance(max_chars, int) and max_chars > 0 \
+            else DEFAULT_READ_CHARS
+        limit = min(limit, MAX_READ_CHARS)
+        try:
+            status, final_url, content_type, body = self._public_fetcher(url)
+        except ExternalHttpError as exc:
+            return self._http_failure(
+                capability_id, ExternalWriteRequest(url=url), exc.status,
+                exc.body)
+        except ValueError as exc:
+            return self._refuse(capability_id, str(exc)[:80],
+                                failure_detail(exc))
+        except Exception as exc:
+            status = getattr(exc, "code", None) or getattr(
+                exc, "status", None)
+            if isinstance(status, int) and 100 <= status < 600:
+                return self._http_failure(
+                    capability_id, ExternalWriteRequest(url=url), status,
+                    str(exc)[:500])
+            return self._fail(capability_id, "fetch_failed", exc, url)
+        if status in (401, 403):
+            return self._http_failure(
+                capability_id, ExternalWriteRequest(url=url), status)
+        truncated = len(body) > MAX_FETCH_BYTES
+        body = body[:MAX_FETCH_BYTES]
+        mime = (content_type or "").split(";")[0].strip().lower()
+        if mime and not (mime.startswith("text/") or mime in {
+                "application/json", "application/xhtml+xml",
+                "application/xml", "application/rss+xml",
+                "application/atom+xml"}):
+            detail = (f"http_{status} {final_url} {mime} "
+                      f"{len(body)} bytes; text read-back not applicable")
+            self._emit_generic(capability_id, "done", "ok", url)
+            return Receipt("done", "ok", url=final_url,
+                           capability=capability_id, detail=detail)
+        text = _decode_body(body, content_type)
+        if "html" in mime or text.lstrip()[:15].lower().startswith(
+                ("<!doctype html", "<html")):
+            text = html_to_text(text)
+        content = text[offset:offset + limit]
+        detail = (f"http_{status} {final_url} chars[{offset}:"
+                  f"{offset + len(content)}] of {len(text)}"
+                  + (" (body larger than fetch cap)" if truncated else "")
+                  + (f" next_offset={offset + len(content)}"
+                     if offset + len(content) < len(text) else ""))
+        self._emit_generic(capability_id, "done", "ok", url)
+        return Receipt("done", "ok", url=final_url,
+                       capability=capability_id, detail=detail,
+                       content=content)
+
     def execute(self, capability_id: str, request) -> Receipt:
         method = {
             "pc.present_search": self.present_search,
@@ -1034,6 +1272,8 @@ class Broker:
             "pc.delete_path": self.delete_path,
             "pc.external_write": self.external_write,
             "pc.purchase": self.purchase,
+            "pc.fetch_url": self.fetch_url,
+            "pc.search_web": self.search_web,
         }.get(capability_id)
         if method is None:
             self._log({"capability": str(capability_id)[:64],
