@@ -213,6 +213,11 @@ def test_whisper_live_dialogue_uses_ja_and_one_segmenter_without_changing_other_
             await p.transcribe([0.1])
             app.store.put("operational", "audio", {"language": "en"})
             await p.voice_input(cancel=Event(), conversation=True)
+            # Conversation recognition is biased toward the staple
+            # current-information words (hotwords) so ドル円相場 is not
+            # heard as トルエンソーバ; other media is unchanged.
+            for call in (calls[0], calls[1], calls[3]):
+                assert "ドル円相場" in call.pop("hotwords")
             assert calls == [
                 {"language": "ja", "beam_size": 5, "vad_filter": False,"temperature":0.0,"condition_on_previous_text": False},
                 {"language": "ja", "beam_size": 5, "vad_filter": False,"temperature":0.0,"condition_on_previous_text": False},

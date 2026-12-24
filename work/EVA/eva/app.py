@@ -1549,12 +1549,20 @@ class EVA:
         if not isinstance(voice_last, dict):
             voice_last = {}
         voice_truncated = voice_last.get("truncated") if voice_last.get("text") == text else ""
+        # Recognition confidence rides on the turn itself, so the
+        # dialogue layer can tell a shaky hearing from a solid one
+        # without depending on the transient voice-last display row.
+        voice_confidence = voice_last.get("confidence") \
+            if voice_last.get("text") == text else None
+        if not isinstance(voice_confidence, dict):
+            voice_confidence = None
         trace = TurnTrace(self.store, turn_id)
         try:
             self.workspace.observe(text[:12000], "human", kind="dialogue",
                 metadata={"private": True, "turn_id": turn_id,
                           **({"voice_transcribed": True} if from_microphone else {}),
                           **({"voice_truncated": voice_truncated} if voice_truncated else {}),
+                          **({"voice_confidence": voice_confidence} if voice_confidence else {}),
                           **private_turn}, key=turn_id)
             async with self.chat_lock:
                 prior_doc = self.store.get("operational", "document_conversation", {})

@@ -15,10 +15,22 @@ products and procedures), then Wiby (a small personal-site index that
 returns nothing for ordinary Japanese queries, kept only as a last
 resort).  Bing, Yahoo! JAPAN, Brave and Mojeek were measured on
 2026-12-24: all four return rich Japanese results, but their robots.txt
-disallows automated reading of the search path, so they are not used.
-Public SearXNG instances mostly answered 429 to automated queries, so
-they are not a default either; an owner-named SearXNG or Wiby frontend
-is still honoured as the single frontend, exactly as configured.
+disallows automated reading of the search path, so this guarded
+client does not fetch them.  Public SearXNG instances mostly
+answered 429 to automated queries, so they are not a default either;
+an owner-named SearXNG or Wiby frontend is still honoured as the
+single frontend, exactly as configured.
+
+Conversation lookup additionally passes the dedicated Edge profile
+directory: then the main route is Bing read in that real browser
+profile (``edge_search``), which deliberately relaxes the robots.txt
+/ reader-user-agent / DNS-pinning conditions above -- see that
+module's docstring for exactly what is and is not relaxed -- and
+this guarded chain's Wikipedia/Wiby steps become the fallback when
+Edge is stopped, paced, or finds nothing readable.  Callers that do
+not pass a profile (the autonomous public lane, whose query rate is
+higher and which has no owner waiting on the answer) keep the
+guarded chain exactly as before.
 """
 from __future__ import annotations
 
@@ -536,26 +548,45 @@ async def _discover_frontend(frontend, query, permitted, reader,
 
 
 async def discover(frontend, query, permitted, *, reader_factory=Reader,
-                   browser_factory=Browser, on_failure=None):
+                   browser_factory=Browser, on_failure=None,
+                   edge_profile_dir=None, edge_searcher=None):
     """Search, returning [(url, title, excerpt)] from readable pages.
 
     With the default frontend the chain is DuckDuckGo HTML, then the
     Japanese Wikipedia API, then Wiby: one step failing or finding
     nothing readable moves to the next, and every step's failure
     reason is reported through on_failure instead of being discarded.
-    An owner-named frontend (SearXNG, Wiby) is the single step, as
-    configured.  Permission revocation always stops the whole search.
+    When ``edge_profile_dir`` is given (conversation lookup only),
+    Bing in the dedicated Edge profile is the main route instead of
+    DuckDuckGo -- which currently answers a bot check even from the
+    owner's home line -- and Wikipedia/Wiby stay as the fallback;
+    see ``edge_search`` for the guard relaxation that involves.  An
+    owner-named frontend (SearXNG, Wiby) is the single step, as
+    configured, profile or not.  Permission revocation always stops
+    the whole search.
     """
     search_url(frontend, query)  # validate before any fetching
-    chain = DEFAULT_SEARCH_CHAIN if public_url(frontend) == DUCKDUCKGO \
-        else (frontend,)
+    if public_url(frontend) != DUCKDUCKGO:
+        chain = (frontend,)
+    elif edge_profile_dir:
+        chain = ("edge-bing", "wikipedia-ja", WIBY)
+    else:
+        chain = DEFAULT_SEARCH_CHAIN
     reader = reader_factory(permitted)
     last_error = None
     try:
         for step in chain:
             check(permitted)
             try:
-                if step == "wikipedia-ja":
+                if step == "edge-bing":
+                    if edge_searcher is None:
+                        from . import edge_search
+                        edge_searcher = edge_search.search
+                    results = await edge_searcher(
+                        query, permitted,
+                        profile_dir=edge_profile_dir,
+                        on_failure=on_failure)
+                elif step == "wikipedia-ja":
                     results = await _wikipedia_ja_pages(
                         reader, query, permitted, on_failure)
                 else:
@@ -567,8 +598,9 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
             except (httpx.HTTPError, ValueError, OSError) as error:
                 last_error = error
                 if on_failure is not None:
-                    host = urlsplit(step).hostname if step != "wikipedia-ja" \
-                        else "ja.wikipedia.org"
+                    host = {"wikipedia-ja": "ja.wikipedia.org",
+                            "edge-bing": "www.bing.com"}.get(
+                                step, urlsplit(step).hostname)
                     on_failure(host, failure_reason(error))
                 continue
             check(permitted)

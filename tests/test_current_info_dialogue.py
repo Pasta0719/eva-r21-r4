@@ -105,7 +105,8 @@ def test_failed_current_lookup_reports_reason_instead_of_refusing(monkeypatch):
 
 def test_dialogue_prompts_say_web_covers_current_information():
     assert "手元に資料がないことを理由に" in spoken_final.INSTRUCTION
-    assert "DuckDuckGo" in spoken_final.INSTRUCTION
+    assert "Bing検索" in spoken_final.INSTRUCTION
+    assert "Edge" in spoken_final.INSTRUCTION
     guide = session_prompt.input_channels_guide(["Web"])
     assert "DuckDuckGo" in guide and "ニュース配信" in guide
 
