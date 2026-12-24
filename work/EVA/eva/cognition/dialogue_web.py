@@ -779,6 +779,189 @@ async def _reinterpret_hearing(app, text, turn, trace, *, confidence=None,
     return guessed, label
 
 
+# Routing by enumerated phrasing alone cannot cover the next phrasing
+# the owner invents ("130通り？131通り目は通用しないってこと？" --
+# 2026-12-24).  The deterministic routes stay first because they are
+# fast and exact when they recognise the turn: weather wording,
+# current-information wording, and clean noun-phrase search terms
+# (富士山 高さ / 練馬区 図書館 開館時間) need no model.  What they
+# cannot recognise is a request in new words -- 外に出たら濡れちゃう
+# 感じ？ (weather), 財布に優しい円の動き (FX), 世間は今何で騒いで
+# るの (news) -- where the terms come out as predicate fragments
+# (出たら 濡れちゃう 感じ) or not at all.  Only that ambiguous
+# remainder is put to EVA's own model, which classifies the intent
+# and rewrites it as a plain investigable question; the rewrite then
+# travels the same guarded routes as any other turn.  A model failure
+# or timeout leaves the deterministic result in place, and ordinary
+# conversation (greetings, opinions, creative requests, follow-ups
+# with no topic) never reaches the classifier, so clear turns pay no
+# extra inference.
+INTENT_SCHEMA = {"type": "object", "additionalProperties": False,
+                 "required": ["route", "query", "topic", "region"],
+                 "properties": {
+                     "route": {"type": "string", "enum": [
+                         "investigate", "current", "weather",
+                         "self", "conversation"]},
+                     "query": {"type": "string", "maxLength": 200},
+                     "topic": {"type": "string", "maxLength": 60},
+                     "region": {"type": "string", "maxLength": 40}}}
+_INTENT_ASK = re.compile(
+    r"[?？]|教えて|知りたい|調べ|検索|どう|何|なに|いつ|どこ|誰|だれ|"
+    r"なぜ|どうして|いくら|どれ|どちら|かな[。！!]?$|か[。！!]?$|"
+    r"の[。！!]?$|たい[。！!]?$|ほしい|欲しい|掴みたい|気になる")
+# Turns that are conversation by their nature, however they are
+# phrased: opinions, preferences, recommendations, creative work on
+# material at hand, and small talk.  A public attribute or an explicit
+# lookup in the same turn overrides this (時刻表を調べて).
+_CONVERSATION_ONLY = re.compile(
+    r"どう思|好き|嫌い|おすすめ|アドバイス|相談に乗|作って|書いて|"
+    r"歌って|翻訳|言い換え|ありがとう|こんにちは|こんばんは|おはよう|"
+    r"さようなら|お疲れ|元気(?:ですか|？|\?|$)|調子はどう|今何時|何曜日")
+_CLEAN_TERM = re.compile(
+    r"^[一-龯々ァ-ヶーA-Za-z0-9・.\-]+$"
+    r"|^[一-龯々ァ-ヶー]+[ぁ-ん]$"
+    r"|^[A-Za-z0-9]+の[一-龯々ァ-ヶー]+$")
+_TERM_FILLER = {"今", "今の", "今日", "今日の", "すか", "ですか", "ますか",
+                "どう", "かな", "の", "は", "って"}
+
+
+def _intent_ambiguous(text):
+    """True when deterministic routing cannot confidently place a turn.
+
+    Confident placements -- weather wording, current-information
+    wording, clean noun-phrase terms -- return False and never pay a
+    model call.  A question/request shape whose terms are missing or
+    carry predicate fragments (hiragana verb/adjective pieces) is the
+    ambiguous remainder the model classifies.
+    """
+    text = unicodedata.normalize("NFKC", text or "").strip()
+    if not 4 <= len(text) <= 200:
+        return False
+    if _greeting_or_thanks_only(text) or _FOLLOWUP_ONLY.fullmatch(text):
+        return False
+    if _HARD_PRIVATE.search(text):
+        return False
+    if _RELATION.search(text) and _PERSON_NAME.search(text):
+        return False
+    if not _INTENT_ASK.search(text):
+        return False
+    if _CONVERSATION_ONLY.search(text) \
+            and not _PUBLIC_ATTRIBUTE.search(text) \
+            and not re.search(r"調べ|検索", text):
+        return False
+    if _weather_intent(text) or current_info_request(text):
+        return False
+    terms = search_terms(text)
+    if terms is None:
+        return True
+    # Clean noun phrases investigate well as they are.  A token with
+    # hiragana in it is a predicate fragment the extraction failed to
+    # separate from the topic, which is exactly how a new phrasing
+    # announces itself.
+    tokens = [token for token in terms.split()
+              if token not in _TERM_FILLER]
+    return not tokens or any(
+        not _CLEAN_TERM.match(token) for token in tokens)
+
+
+def _valid_intent(original, result):
+    """A model classification safe to route by, or None."""
+    if not isinstance(result, dict):
+        return None
+    route = result.get("route")
+    if route not in {"investigate", "current", "weather",
+                     "self", "conversation"}:
+        return None
+    if route in {"self", "conversation"}:
+        return route, "", "", ""
+    query = " ".join(str(result.get("query") or "").split()).strip()
+    topic = " ".join(str(result.get("topic") or "").split()).strip()[:60]
+    region = " ".join(str(result.get("region") or "").split()).strip()[:40]
+    if not 2 <= len(query) <= 200:
+        return None
+    if _HARD_PRIVATE.search(query) or re.search(r"https?://|www\.", query, re.I):
+        return None
+    if _RELATION.search(query) and _PERSON_NAME.search(query):
+        return None
+    # Numbers are never invented by a rewrite, and private context
+    # from the conversation cannot ride into the search through it:
+    # the rewritten question must build terms (or a weather / current
+    # / FX reading) through the same guards as any other turn.
+    if set(re.findall(r"\d+(?:[.,]\d+)?", query)) \
+            - set(re.findall(r"\d+(?:[.,]\d+)?", original or "")):
+        return None
+    if PRIVATE.search(query) and not (
+            _weather_intent(query) or current_info_request(query)):
+        return None
+    if not (search_terms(query) or fx_rate.currency_pair(query)
+            or _weather_intent(query) or current_info_request(query)):
+        return None
+    if topic and (_HARD_PRIVATE.search(topic) or PRIVATE.search(topic)):
+        topic = ""
+    if region and (_HARD_PRIVATE.search(region) or PRIVATE.search(region)
+                   or not _place_like(region)):
+        region = ""
+    return route, query, topic, region
+
+
+async def _classify_intent(app, text, turn, trace):
+    """(route, query, topic, region) from EVA's model, or None.
+
+    Only ambiguous turns reach here (see _intent_ambiguous).  The
+    model names the intent and rewrites the turn as a plain question
+    the deterministic routes already handle; it does not answer the
+    question itself.  Any failure leaves deterministic routing in
+    place.
+    """
+    packet = {"発話": text, "直近の会話": _hearing_context(app, turn)}
+    request = InferenceRequest("chat", [
+        {"role": "system", "content": (
+            "発話の意図だけを判定します。答え自体は書かないでください。"
+            "routeは次のどれかです。"
+            "weather: 天気・気温・雨や雪・傘や洗濯物のような空模様の"
+            "質問（言い回しが間接的でも）。"
+            "current: 今のニュース・相場・株価・試合・運行・新製品の"
+            "ような現在の公開情報。"
+            "investigate: それ以外の、公開情報を調べれば答えられる"
+            "事実の質問（施設の営業時間、手続き、物の仕様など）。"
+            "self: EVA自身の目的・研究・記録への質問。"
+            "conversation: 意見・好み・相談・雑談・創作など、調べる"
+            "必要のない会話。"
+            "weather/current/investigateの時は、queryに調べやすい"
+            "平易な質問文を書きます（例：今日の天気を教えて、"
+            "ドル円相場を教えて、今日のニュースを教えて、"
+            "図書館の開館時間を教えて）。発話に無い数字や固有名詞や"
+            "私的な情報をqueryに持ち込まないでください。直近の会話は"
+            "話題の手がかりにだけ使います。topicには調べる対象を短く、"
+            "regionには発話や文脈で分かる地域名だけを書きます"
+            "（分からなければ空文字）。self/conversationの時は"
+            "query/topic/regionは空文字です。")},
+        {"role": "user", "content": json.dumps(packet, ensure_ascii=False)},
+    ], response_schema=INTENT_SCHEMA,
+       request_id=turn + ":intent-classify",
+       priority=0, local_only=True, token_budget=260, timeout=25,
+       diagnostics=[], retry_length=False, retry_schema=False)
+    try:
+        async with asyncio.timeout(30):
+            result, _model = await app.router.generate(request)
+    except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
+        trace.stage("reasoning", "intent_classification_failed",
+                    error_type=type(error).__name__)
+        return None
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            result = None
+    valid = _valid_intent(text, result)
+    if valid is None:
+        trace.stage("reasoning", "intent_classification_rejected")
+        return None
+    trace.stage("reasoning", "intent_classification",
+                route=valid[0], topic=valid[2], region=valid[3])
+    return valid
+
+
 # Current public information -- news and headlines, prices, results, new
 # releases -- is investigated as a class, whatever the phrasing.  "ニュース
 # とかあります" carries no question mark and no 調べて, and a broad topic
@@ -2495,15 +2678,24 @@ async def respond(app, bundle, turn, trace):
                      r"|自分の(?:研究|調査|目標|目的|関心)"
                      r"|研究の進み具合", query))
     self_only = set(bundle.scopes) <= {"self"} and not bundle.issues
+    # A turn in words no route recognises may still be an external
+    # request misread as a self facet; it is let through to the intent
+    # classifier below, which decides.  If the classifier does not
+    # confirm an external intent, the self route keeps the turn.
+    ambiguous = bool(set(bundle.scopes) == {"self"} and not about_self
+                     and not external_request
+                     and _intent_ambiguous(query))
     if (bundle.scopes or bundle.issues or bundle.public_research_status
             or _RECENT_RESEARCH_QUESTION.search(bundle.query)) \
-            and not (external_request and self_only and not about_self
+            and not ((external_request or ambiguous) and self_only
+                     and not about_self
                      and not bundle.public_research_status):
         return None
     if any(row.get("provider") in {"code","behavior","document","self","runtime",
                                     "activity","scope","experience"}
            for row in bundle.rows) \
-            and not (external_request and self_only and not about_self):
+            and not ((external_request or ambiguous) and self_only
+                     and not about_self):
         # Scoped evidence was already acquired for this turn; the
         # evidence route answers it.  Saved public material ("research")
         # is different: it has a retrieval date and goes stale, so it
@@ -2563,6 +2755,33 @@ async def respond(app, bundle, turn, trace):
                         bundle.provenance, datetime.now(JST))
                     if found is not None:
                         return note + found[0], found[1]
+    # The 131st phrasing: when no deterministic route recognises the
+    # turn confidently, EVA's model classifies the intent and rewrites
+    # it as a plain question, which then travels the same routes.
+    # Clear turns never reach here, and a classifier failure leaves
+    # the deterministic result in place.
+    if _intent_ambiguous(query) and permitted(app):
+        intent = await _classify_intent(app, query, turn, trace)
+        if intent is not None:
+            route, rewritten, topic, region = intent
+            bundle.provenance["intent_classification"] = {
+                "route": route, "query": rewritten,
+                "topic": topic, "region": region}
+            if route in {"self", "conversation"}:
+                return None
+            if route == "weather":
+                found = await _weather(
+                    app, rewritten, turn, trace, allowed,
+                    bundle.provenance, datetime.now(JST))
+                if found is not None:
+                    return (note + found[0], found[1]) if note else found
+            query = rewritten
+        elif ambiguous:
+            # Let through only for classification; unconfirmed, the
+            # self/evidence route keeps the turn.
+            return None
+    elif ambiguous:
+        return None
     result = await _investigate(app, query, turn, trace, allowed,
                                 bundle.provenance, note, has_saved_public)
     if (voice and investigable and not hearing_attempted
