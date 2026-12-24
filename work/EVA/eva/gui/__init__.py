@@ -37,6 +37,7 @@ from ..cognition.source_inquiry import LABELS as SOURCE_INQUIRY_LABELS
 from ..resources import Budget, MODES
 from .observation import ObservationWindow, runtime_state, _runtime_label
 from .playback_authority import revision_token
+from ..wait_status import activity_label, snapshot_wait_message
 
 log = logging.getLogger("eva.gui")
 UNKNOWN = "未測定"
@@ -262,6 +263,13 @@ class Bridge(QObject):
         self.replica = None
         self.calls = set()
         self.chat_calls = {}
+        # Written on the asyncio thread, read from the GUI thread.
+        # loop_tick_at proves the event loop itself is still turning;
+        # loop_activity names what it is doing.  Together they let a
+        # slow status refresh distinguish "EVA is busy" from "EVA is
+        # stuck" instead of guessing from the wait alone.
+        self.loop_tick_at = None
+        self.loop_activity = "起動中"
         self.thread = threading.Thread(target=self._host, name="EVA asyncio", daemon=False)
 
     def _host(self):
@@ -281,11 +289,13 @@ class Bridge(QObject):
         self.stop_signal = asyncio.Event()
         if self.stop_requested.is_set():
             self.stop_signal.set()
+        heartbeat = asyncio.create_task(self._heartbeat())
         try:
             await self.app.start()
             self.ready.emit(self._snapshot(self.app))
             await self.stop_signal.wait()
         finally:
+            heartbeat.cancel()
             # Bounded, failure-isolated shutdown: a stuck peer/call must
             # not keep the window (or the single-instance lock) alive
             # forever, and app.close() (the save) always gets its turn.
@@ -305,6 +315,28 @@ class Bridge(QObject):
             except Exception as exc:
                 log.warning("EVA close failed: %s", exc)
 
+    async def _heartbeat(self):
+        """Publish loop liveness and current activity for the GUI.
+
+        If a synchronous section holds the loop, this task cannot run
+        and loop_tick_at goes stale: that staleness, not the status
+        wait alone, is the evidence that EVA itself is stuck.
+        """
+        while True:
+            self.loop_tick_at = time.monotonic()
+            app = self.app
+            if app is not None:
+                try:
+                    running = runtime_state(app).get("running") or []
+                    self.loop_activity = activity_label(
+                        getattr(app, "sync_activity", None),
+                        getattr(app, "chat_pending", None), bool(running))
+                except Exception:
+                    # A failed label must not stop the tick itself:
+                    # a stale tick is read as "EVA is stuck".
+                    pass
+            await asyncio.sleep(0.5)
+
     @staticmethod
     def _snapshot(app):
         return {**app.snapshot(), "gui_inference_runtime": runtime_state(app)}
@@ -317,7 +349,15 @@ class Bridge(QObject):
 
         async def process():
             try:
-                value = method(self.app, *args, **kwargs)
+                # The synchronous head of a call holds the loop; name
+                # it so a waiting status refresh can say what EVA is
+                # doing.  Snapshot labels itself more precisely inside.
+                section = getattr(self.app, "sync_section", None)
+                if section is not None and name != "snapshot":
+                    with section("画面からの操作"):
+                        value = method(self.app, *args, **kwargs)
+                else:
+                    value = method(self.app, *args, **kwargs)
                 if asyncio.iscoroutine(value):
                     value = await value
                 self.result.emit(name, value)
@@ -1200,24 +1240,37 @@ class Window(QMainWindow):
                 self._next_speech()
         return True
 
+    def _snapshot_wait_message(self, waited, now):
+        """(message, stuck) for a status refresh that is taking long."""
+        tick = getattr(self.bridge, "loop_tick_at", None)
+        return snapshot_wait_message(
+            waited, None if tick is None else now - tick,
+            getattr(self.bridge, "loop_activity", None))
+
     def _refresh(self, *, immediate=False):
         if self.really_closing or self.startup_failed:
             return
         now = time.monotonic()
         if self.refreshing:
-            # A snapshot that never returns must be visible as a hang,
-            # and must not pile up queued snapshots behind it.
-            if (self.snapshot_started_at is not None
-                    and now - self.snapshot_started_at > 30
-                    and not self.snapshot_hung):
-                self.snapshot_hung = True
-                self.indicator.setText("● 画面更新が止まっています")
-                self.statusBar().showMessage(
-                    "状態取得が30秒以上返っていません。EVA内部で処理が"
-                    "止まっている可能性があります。再起動を検討してください。", 15000)
-                if self.desktop_mascot is not None:
-                    self.desktop_mascot.set_ready(False)
-                    self.desktop_mascot.show_error("状態取得が止まっています")
+            # A slow snapshot must not pile up queued snapshots behind
+            # it, and the wait must say what is happening.  The bridge
+            # heartbeat separates the two cases the old message merged:
+            # EVA busy with a long piece of work (loop still turning)
+            # and EVA itself stuck (heartbeat stale).  Restart is
+            # advised only for the second, and only once it has lasted.
+            if self.snapshot_started_at is not None:
+                waited = now - self.snapshot_started_at
+                if waited > 5:
+                    message, stuck = self._snapshot_wait_message(waited, now)
+                    self.snapshot_hung = stuck
+                    self.indicator.setText(
+                        "● EVA内部の処理が止まっています" if stuck
+                        else "● 状態を集計中です")
+                    self.statusBar().showMessage(message, 4000)
+                    if self.desktop_mascot is not None:
+                        # The mascot stays usable while EVA is merely
+                        # busy; disabling it was part of the old harm.
+                        self.desktop_mascot.show_error(message)
             return
         if now < self.snapshot_backoff_until and not immediate:
             return

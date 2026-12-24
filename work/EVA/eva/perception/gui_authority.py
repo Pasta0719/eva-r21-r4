@@ -6,6 +6,8 @@ An old unlabeled body is not proof of a path or evidence relationship.
 """
 from __future__ import annotations
 
+import json
+
 from ..kernel import digest
 from ..memory import MONITOR_PERMISSION_EPOCH
 from .documents import evaluation_only, indexed_catalogue, indexed_metadata, require_indexed_scope
@@ -43,6 +45,15 @@ class GUIProjection:
     def __init__(self, store):
         self.store = store
         self.lineage = self  # same authority for selected panels and nested DTOs
+        # A projection lives for one snapshot/recall.  The scope policy,
+        # linked records and document proofs do not change inside it,
+        # so they are read once instead of once per row: a status
+        # refresh over hundreds of rows used to repeat the same store
+        # reads hundreds of times on the event loop.
+        self._policy = None
+        self._linked_cache = {}
+        self._proved = set()
+        self._document_exists = {}
 
     def require_document(self, key, expected=None):
         row = indexed_metadata(self.store,key)
@@ -133,7 +144,9 @@ class GUIProjection:
     def _walk(self, body, *, scope_only=False):
         # No natural-language descendant guesses. Follow exact existing keys.
         pending=[(body,0,scope_only)]
-        control=policy(self.store)
+        if self._policy is None:
+            self._policy = policy(self.store)
+        control=self._policy
         restricted=bool(control.denied or control.recovery_disarmed)
         seen=set()
         proved=set()
@@ -145,7 +158,9 @@ class GUIProjection:
             if len(seen)>=MAX_LINKS:
                 raise ReadDenied("gui_lineage_bound")
             seen.add((table,key))
-            value=self.store.get(table,key)
+            if (table,key) not in self._linked_cache:
+                self._linked_cache[(table,key)] = self.store.get(table,key)
+            value=self._linked_cache[(table,key)]
             if isinstance(value,dict):
                 pending.append((value,depth+1,only or table=="inquiry_threads"))
             elif restricted:
@@ -157,11 +172,15 @@ class GUIProjection:
             if origin=="saved_memory":
                 linked("episodes",key)
                 return
-            if self.store.db.execute("SELECT 1 FROM observed_documents WHERE id=?", (key,)).fetchone():
+            if key not in self._document_exists:
+                self._document_exists[key] = bool(self.store.db.execute(
+                    "SELECT 1 FROM observed_documents WHERE id=?", (key,)).fetchone())
+            if self._document_exists[key]:
                 proof=(key,None if only else expected)
-                if proof not in proved:
+                if proof not in proved and proof not in self._proved:
                     self.require_document(*proof)
                     proved.add(proof)
+                    self._proved.add(proof)
                 return
             if origin=="stored_public_research":
                 from ..cognition.research_origin import source
@@ -237,10 +256,11 @@ class GUIProjection:
                 raise ReadDenied("unproved_gui_lineage")
             pending.extend((v,depth+1,only) for v in node.values() if isinstance(v,(dict,list)))
 
-    def get(self, table, key):
+    def get(self, table, key, record=None):
         if table not in TABLES or not _id(key):
             return None
-        record=self.store.get(table,key)
+        if record is None:
+            record=self.store.get(table,key)
         if not isinstance(record,dict):
             return None
         if table=="goals":
@@ -268,9 +288,16 @@ class GUIProjection:
         if not limit:
             return selected
         # callers projecting a batch take the same transaction as the stamp.
-        ids=self.store.db.execute(f"SELECT id FROM {table} ORDER BY updated DESC,id LIMIT ?", (MAX_SCAN,))
-        for (key,) in ids:
-            row=self.get(table,key)
+        # Bodies come back in the same query: one round trip for the
+        # scan window instead of a separate read per row.
+        rows=self.store.db.execute(
+            f"SELECT id,body FROM {table} ORDER BY updated DESC,id LIMIT ?", (MAX_SCAN,))
+        for key, body in rows:
+            try:
+                record=json.loads(body)
+            except (TypeError, ValueError):
+                continue
+            row=self.get(table,key,record)
             if row is not None and eligible(row):
                 selected.append((key,row))
                 if len(selected)>=limit:

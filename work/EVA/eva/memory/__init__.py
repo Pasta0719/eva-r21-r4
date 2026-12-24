@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -56,6 +57,11 @@ class Store:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local_experience = ContextVar('local_experience', default=False)
+        # The main connection belongs to this thread.  Backup and
+        # checkpoint may run on a worker thread (so a long copy does
+        # not freeze the event loop); they open their own connection
+        # there instead of touching this one.
+        self._owner_thread = threading.get_ident()
         self.recovery_notice = None
         recovered = self._open()
         self.db.executescript("""
@@ -435,7 +441,15 @@ class Store:
         return disabled
 
     def checkpoint(self):
-        self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        if threading.get_ident() == self._owner_thread:
+            self.db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return
+        connection = sqlite3.connect(self.path, timeout=5.)
+        try:
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            connection.close()
 
     def backup(self):
         # Unique draft + verify + fsync, then rotate by copy-then-replace
@@ -447,8 +461,15 @@ class Store:
             draft = Path(fp.name)
         try:
             destination = sqlite3.connect(draft)
+            # On a worker thread the source is a fresh connection to
+            # the same WAL database; the online backup API takes a
+            # consistent copy while the owner thread keeps writing.
+            source = (self.db if threading.get_ident() == self._owner_thread
+                      else sqlite3.connect(self.path, timeout=30.))
             try:
-                self.db.backup(destination)
+                if source is not self.db:
+                    source.execute("PRAGMA busy_timeout=30000")
+                source.backup(destination)
                 self._verify(destination)
                 damage = self._logical_damage(destination)
                 if damage is not None:
@@ -456,6 +477,8 @@ class Store:
                         f"バックアップ対象の論理整合性検査に失敗しました（{damage}）")
             finally:
                 destination.close()
+                if source is not self.db:
+                    source.close()
             with draft.open("r+b") as f:
                 os.fsync(f.fileno())
             previous = self.backup_path.with_name(self.backup_path.name + ".1")
