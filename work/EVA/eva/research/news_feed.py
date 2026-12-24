@@ -35,6 +35,24 @@ YAHOO_TOP = "https://news.yahoo.co.jp/rss/topics/top-picks.xml"
 JST = timezone(timedelta(hours=9))
 _TAG = re.compile(r"<[^>]+>")
 _DATE_WORD = re.compile(r"\d+年\d+月\d+日")
+# The publisher behind each feed host, for source display.  Only the
+# Google keyword feed names a per-item source; NHK and Yahoo! items
+# carry no <source>, which is why the transcript showed the headline
+# repeated as its own source.
+_PUBLISHERS = {
+    "www.nhk.or.jp": "NHK",
+    "news.web.nhk": "NHK",
+    "news.yahoo.co.jp": "Yahoo!ニュース",
+    "news.google.com": "Googleニュース",
+}
+
+
+def publisher_name(url, item_source=""):
+    """Who published a headline, from its feed/item, never its title."""
+    if item_source:
+        return item_source
+    host = urlsplit(url).hostname or ""
+    return _PUBLISHERS.get(host, host)
 
 
 def _text(element, name):
@@ -89,7 +107,8 @@ def _page(item):
         body = f"{item['title']}。{detail}"
     else:
         body = item["title"]
-    credit = "、".join(part for part in (item["source"], when) if part)
+    credit = "、".join(part for part in (
+        item.get("publisher") or item["source"], when) if part)
     if credit:
         body = f"{body}（{credit}）"
     return item["url"], item["title"], body
@@ -153,6 +172,8 @@ async def headlines(terms, permitted, *, reader_factory=None,
             return []
         browser_web.check(permitted)
         found = parse_feed(markup or "")
+        for item in found:
+            item["publisher"] = publisher_name(url, item.get("source", ""))
         if not found:
             report(url, "news_feed_empty")
         return found

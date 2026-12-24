@@ -4,10 +4,11 @@ Only the guarded HTTPS client has network access. Chromium parses the static
 documents in a fresh, offline context; page code never runs.
 
 The default search chain is DuckDuckGo's HTML frontend (a general
-index whose robots.txt permits the search path; from the measurement
-network on 2026-12-24 it answered a bot-check page instead of
-results, so what it returns from a home line is a real-machine check,
-not a measured fact), then the Japanese Wikipedia API (an official
+index whose robots.txt permits the search path; measured on
+2026-12-24 it answered a bot-check page instead of results both from
+the measurement network and, the same day, from the owner's home
+line, so it currently contributes its failure reason and nothing
+else), then the Japanese Wikipedia API (an official
 programmatic interface; encyclopedia coverage, strong on facts and
 places, weak on
 products and procedures), then Wiby (a small personal-site index that
@@ -234,6 +235,12 @@ class Reader:
         return await self.get(url, {"application/rss+xml",
                                     "application/atom+xml",
                                     "application/xml", "text/xml"})
+
+    async def api(self, url, *, max_pacing_wait=5, on_pacing=None):
+        """A public JSON API, under the same guards as a document."""
+        await self._robots_gate(url, max_pacing_wait=max_pacing_wait,
+                                on_pacing=on_pacing)
+        return await self.get(url, {"application/json"})
 
     async def document(self, url, *, max_pacing_wait=5, on_pacing=None):
         await self._robots_gate(url, max_pacing_wait=max_pacing_wait,

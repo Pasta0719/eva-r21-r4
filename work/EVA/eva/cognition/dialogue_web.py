@@ -8,10 +8,11 @@ import re
 import unicodedata
 
 import httpx
+from urllib.parse import urlsplit
 
 from ..intelligence.backends import InferenceRequest, InferenceUnavailable
 from ..kernel import now
-from ..research import browser_web, news_feed
+from ..research import browser_web, fx_rate, news_feed
 from ..research.jma_dialogue import JST, normalize_kana, split_prefecture
 
 WEATHER = re.compile(r"天気|天候|予報|降水|気温|降雪|積雪|傘|(?:雨|雪|晴れ|くもり|曇り)(?:は|が)?降")
@@ -157,6 +158,7 @@ _FETCH_FAILURE_REASONS = {
     "web_media_refused": "候補のページが読める形式ではありませんでした",
     "web_document_limit": "候補のページが大きすぎて読み切れませんでした",
     "web_search_no_results": "検索しても該当するページが見つかりませんでした",
+    "web_no_relevant_page": "質問に関係する資料が見つかりませんでした",
     "web_search_challenge": "検索先が自動アクセスの確認を求めたため検索を止めました",
     "web_search_invalid_response": "検索先の応答を読み取れませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
@@ -302,6 +304,125 @@ def _clean_topic(topic):
     return topic
 
 
+# Misheard current-information phrases are interpreted, not confirmed.
+# Voice recognition returned ドル円相場 as トルエンソーバ and 円とドルの
+# 相場 as エンとドルのソーバー; EVA noticed the mishearing, answered
+# about toluene, and ended by asking -- the exact abandonment the
+# owner had already rejected for weather.  The mechanism generalises
+# the weather place matching: canonical current-information phrases
+# carry their kana readings, heard kana runs are folded the same way
+# (voicing, long vowels and doubled consonants absorbed), and a run
+# within a small edit distance of a reading is read as that phrase
+# when the utterance asks about the current state.  The most
+# plausible reading is investigated and named in the reply
+# ("ドル円相場のこととして調べました") instead of a confirmation
+# question.  A bare トルエン (toluene) is not a candidate: the
+# 相場 part must be heard too, and a chemistry question carries no
+# current-state shape, so it is left alone.
+_HEARD_PHRASES = (
+    ("ドル円相場", "どるえんそうば"),
+    ("ユーロ円相場", "ゆうろえんそうば"),
+    ("ポンド円相場", "ぽんどえんそうば"),
+    ("豪ドル円相場", "ごうどるえんそうば"),
+    ("為替相場", "かわせそうば"),
+    ("日経平均株価", "にっけいへいきんかぶか"),
+    ("日経平均", "にっけいへいきん"),
+    ("試合結果", "しあいけっか"),
+    ("株価", "かぶか"),
+    ("新製品", "しんせいひん"),
+    ("ニュース", "にゅうす"),
+    ("相場", "そうば"),
+)
+_CURRENT_SHAPE = re.compile(
+    r"今|現在|今日|きょう|昨日|明日|どう|教えて|いくら|知りたい|"
+    r"あります|ある|調べて|検索|最新|時点")
+_KANA_RUN = re.compile(r"[ァ-ヶー]{2,}|[ぁ-ん]{2,}")
+_CURRENCY_HEARD = re.compile(r"ドル|ユーロ|ポンド|豪ドル|カナダドル|ウォン|円|エン")
+
+
+def _fold_hearing(text):
+    """Fold a heard kana run and a canonical reading the same way.
+
+    normalize_kana alone leaves katakana voicing half-folded
+    (ソーバ -> そば, but そうば -> そうは): a second pass folds the
+    voicing, and long-vowel spellings (そう / ソー) collapse to the
+    short form ASR usually returns.
+    """
+    folded = normalize_kana(normalize_kana(text))
+    folded = re.sub(r"(?<=[おこそとのほもよろを])う", "", folded)
+    folded = re.sub(r"(?<=[えけせてねへめれ])い", "", folded)
+    return folded
+
+
+def _edit_distance(left, right, limit):
+    if abs(len(left) - len(right)) > limit:
+        return limit + 1
+    previous = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        current = [i]
+        for j, b in enumerate(right, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1,
+                               previous[j - 1] + (a != b)))
+        if min(current) > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
+
+
+def interpret_hearing(text):
+    """(interpreted text, label or None) for a possibly misheard turn.
+
+    Only kana runs are reinterpreted, only toward the canonical
+    current-information phrases above, and only when the utterance
+    asks about the current state or the phrase itself is a current
+    numeric topic (相場 / 株価 / 試合結果).  The label names the
+    reading that was investigated so the reply can say so.
+    """
+    original = text or ""
+    text = unicodedata.normalize("NFKC", original)
+    if not _CURRENT_SHAPE.search(text):
+        return original, None
+    replacements = []
+    for match in _KANA_RUN.finditer(text):
+        heard = _fold_hearing(match.group())
+        if len(heard) < 2:
+            continue
+        best = None
+        for surface, reading in _HEARD_PHRASES:
+            folded = _fold_hearing(reading)
+            limit = 0 if len(folded) <= 3 else 1 if len(folded) <= 7 else 2
+            distance = _edit_distance(heard, folded, limit)
+            if distance <= limit and (best is None
+                                      or distance < best[0]
+                                      or (distance == best[0]
+                                          and len(folded) > len(best[2]))):
+                best = (distance, surface, folded)
+        if best is None:
+            continue
+        _distance, surface, _folded = best
+        if surface == "相場" and not _CURRENCY_HEARD.search(text):
+            continue
+        if match.group() == surface:
+            continue
+        replacements.append((match.start(), match.end(), surface))
+    if not replacements:
+        return original, None
+    interpreted = text
+    for start, end, surface in reversed(replacements):
+        interpreted = interpreted[:start] + surface + interpreted[end:]
+    # エン beside a named foreign currency and 相場 is the yen, heard
+    # in kana: エンとドルの相場 -> 円とドルの相場.
+    if "相場" in interpreted and re.search(
+            r"ドル|ユーロ|ポンド|ウォン", interpreted):
+        interpreted = re.sub(r"(?<![ァ-ヶー])エン(?![ァ-ヶー])",
+                             "円", interpreted)
+    label = replacements[0][2]
+    if label == "相場":
+        pair = fx_rate.currency_pair(interpreted)
+        label = pair[2] if pair else label
+    return interpreted, label
+
+
 # Current public information -- news and headlines, prices, results, new
 # releases -- is investigated as a class, whatever the phrasing.  "ニュース
 # とかあります" carries no question mark and no 調べて, and a broad topic
@@ -310,7 +431,7 @@ def _clean_topic(topic):
 # the date the owner means, so headlines from that day are what is found.
 _CURRENT_INFO = re.compile(
     r"ニュース|見出し|時事|今日の出来事|最新情報|株価|為替|ドル円|ユーロ円|"
-    r"試合結果|新製品|新しい製品|新発売")
+    r"ポンド円|豪ドル円|相場|日経平均|試合結果|新製品|新しい製品|新発売")
 _CURRENT_NOT_NEWS = re.compile(r"作り方|書き方|歴史|由来|とは|って何")
 _CURRENT_STRIP = re.compile(
     r"今日の朝の時点で|今日の朝|今朝|今日|きょう|昨日|きのう|明日|あした|"
@@ -319,7 +440,7 @@ _CURRENT_STRIP = re.compile(
     r"とかってあるよ|とかって|ってあるよ|とかありますか|とかあります|"
     r"ありますか|あります|ありますね|あるよ|あるかな|あるか|"
     r"どうなってますか|どうなってます|どうですか|どう|"
-    r"教えてください|教えて|知りたい|調べてください|調べて|検索して|"
+    r"教えてください|教えて|知りたい|欲しい|ほしい|調べてください|調べて|検索して|"
     r"出ましたか|出ました|出た|ですか|ますか|でしょうか|ください|お願いします|お願い")
 _CURRENT_FILLER = {
     "朝", "時点", "面白", "面白そう", "気になる", "何か", "新しい", "製品",
@@ -330,6 +451,7 @@ _CURRENT_FILLER = {
 
 def current_info_request(text):
     """True when a clause asks for current public information."""
+    text, _label = interpret_hearing(text or "")
     return any(_CURRENT_INFO.search(clause)
                and not (_CURRENT_NOT_NEWS.search(clause)
                         and not re.search(r"今日|今朝|最新|今|昨日", clause))
@@ -359,11 +481,14 @@ def _current_terms(text, today):
                     and not re.search(r"あります|あるよ|かって|どう|時点|面白|出ました", word)
                     and word not in words):
                 words.append(word)
-        if "株価" in clause:
+        if "株価" in clause or "日経平均" in clause:
             core = [*words, "株価"]
-        elif re.search(r"為替|ドル円|ユーロ円", clause):
-            pair = [name for name in ("ドル円", "ユーロ円") if name in clause]
-            core = [*pair, *[w for w in words if w not in pair], "為替"]
+        elif re.search(r"為替|相場|ドル円|ユーロ円|ポンド円|豪ドル円", clause):
+            # The pair is named in either order ("円とドルの相場" is
+            # ドル円); the search terms carry the conventional name.
+            pair = fx_rate.currency_pair(clause)
+            name = pair[2].removesuffix("相場") if pair else "ドル円"
+            core = [name, *[w for w in words if w not in name], "為替"]
         elif "試合結果" in clause:
             core = [*words, "試合結果"]
         elif re.search(r"新製品|新しい製品|新発売", clause):
@@ -412,6 +537,7 @@ _RELATION_STRIP = re.compile(r"(?:" + _RELATION.pattern + r")[のはがとにも
 
 def search_terms(question, today=None):
     text = unicodedata.normalize("NFKC", question).strip()
+    text, _label = interpret_hearing(text)
     clauses = [part.strip() for part in re.split(r"[。\n;；？?]", text)
                if part.strip()]
     kept = []
@@ -661,6 +787,7 @@ def _stored_forecast(state, day, provenance):
         f"{stored.get('place_name')}（{region}）"
     provenance["dialogue_web_sources"] = [{
         "url": stored.get("url", ""), "title": f"気象庁 {region}の予報",
+        "source_name": "気象庁",
         "retrieved_at": stored.get("retrieved_at", ""), "forecast_date": stored["day"],
         "issued_at": stored.get("issued", ""), "excerpt": stored["weather"],
         "location": stored.get("place_name"), "prefecture": stored.get("prefecture")}]
@@ -949,7 +1076,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
                      "retrieved_at": retrieved_at,
                      "place_name": place.name, "prefecture": place.prefecture}})
     provenance["dialogue_web_sources"] = [{
-        "url":url,"title":f"気象庁 {region}の予報","retrieved_at":retrieved_at,"forecast_date":day.isoformat(),
+        "url":url,"title":f"気象庁 {region}の予報","source_name":"気象庁","retrieved_at":retrieved_at,"forecast_date":day.isoformat(),
         "issued_at":forecast["issued"].isoformat(),"excerpt":forecast["weather"],
         "location":place.name,"prefecture":place.prefecture}]
     trace.stage("retrieval", "public_lookup_read", provider="jma", date=day.isoformat(), region=region, source_count=1)
@@ -958,6 +1085,70 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     label = region if place.name == region else f"{place.name}（{region}）"
     return await _answer_weather(app, text, turn, trace, label, day, today,
                                  forecast)
+
+
+# Words that name the kind of information, not its topic.  A page
+# matching only these is not evidence about the topic: searching a
+# misheard phrase returned IBM / 秋元康 / a film title, and they were
+# presented as the obtained sources.  Relevance is judged on the
+# distinctive terms, in the title or across the body.
+_GENERIC_TERMS = {
+    "ニュース", "見出し", "最新", "情報", "公式", "株価", "為替", "相場",
+    "試合結果", "新製品", "発売", "営業時間", "開館時間", "料金", "いくら",
+    "時刻表", "運行状況", "開催日", "発売日", "公開日", "入場料",
+    "バージョン", "latest", "version",
+}
+
+
+def _relevant_pages(pages, terms):
+    """Pages that actually mention the distinctive search terms.
+
+    With no distinctive term (a broad headline request) every page
+    is relevant by construction.  Otherwise a page must name a
+    distinctive term in its title, or at least two of them (one when
+    there is only one) in its body.  Kana folding applies, so a
+    reading variant still counts as a mention.
+    """
+    distinctive = []
+    for word in terms.split():
+        if re.fullmatch(r"\d+年\d+月\d+日", word) or word in _GENERIC_TERMS:
+            continue
+        if len(word) >= 2 and word not in distinctive:
+            distinctive.append(word)
+    if not distinctive:
+        return pages
+    kept = []
+    for url, title, body in pages:
+        folded_title = normalize_kana(title.casefold())
+        folded_body = normalize_kana(body.casefold())
+        title_hits = sum(
+            normalize_kana(word.casefold()) in folded_title
+            or word.casefold() in title.casefold()
+            for word in distinctive)
+        body_hits = sum(
+            normalize_kana(word.casefold()) in folded_body
+            or word.casefold() in body.casefold()
+            for word in distinctive)
+        if title_hits or body_hits >= min(2, len(distinctive)):
+            kept.append((url, title, body))
+    return kept
+
+
+def _filter_relevant(pages, headline_items, terms, candidate_failures):
+    """Drop obtained-but-irrelevant pages, keeping items in step."""
+    if not pages:
+        return pages, headline_items
+    if headline_items and len(headline_items) == len(pages):
+        pairs = [(page, item) for page, item in zip(pages, headline_items)
+                 if _relevant_pages([page], terms)]
+        filtered = [page for page, _item in pairs]
+        items = [item for _page, item in pairs]
+    else:
+        filtered = _relevant_pages(pages, terms)
+        items = headline_items if filtered else []
+    if not filtered:
+        candidate_failures.append((None, "web_no_relevant_page"))
+    return filtered, items
 
 
 def _passage(body, terms):
@@ -1031,6 +1222,7 @@ def _support(result, excerpts, question):
             continue
         excerpt = row["text"][match.start():match.end()]
         sources.append({"url": row["url"], "title": row["title"],
+                        "source_name": urlsplit(row["url"]).hostname or "",
                         "retrieved_at": now(), "excerpt": excerpt})
     if not sources:
         return "", [], failures[0] if failures else "quote_not_in_page"
@@ -1079,9 +1271,15 @@ def _headline_fallback(items, provenance):
     parts = []
     sources = []
     for item in chosen:
-        credit = f"（{item['source']}）" if item.get("source") else ""
+        publisher = (item.get("publisher") or item.get("source")
+                     or news_feed.publisher_name(item["url"]))
+        credit = f"（{publisher}）" if publisher else ""
         parts.append(f"「{item['title']}」{credit}")
+        published = item.get("published")
         sources.append({"url": item["url"], "title": item["title"],
+                        "source_name": publisher,
+                        "published_at": published.isoformat()
+                        if published is not None else "",
                         "retrieved_at": now(), "excerpt": item["title"]})
     provenance["dialogue_web_sources"] = sources
     return "いまの見出しです。" + "、".join(parts) + "。", "public_lookup_news_feed"
@@ -1118,6 +1316,7 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures):
         title = " ".join(str(row["title"]).split())[:80]
         parts.append(f"「{title}」")
         sources.append({"url": row["url"], "title": row["title"],
+                        "source_name": urlsplit(row["url"]).hostname or "",
                         "retrieved_at": now(), "excerpt": title})
     provenance["dialogue_web_sources"] = sources
     answer = (f"調べましたが、{reason}。"
@@ -1184,6 +1383,11 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                 candidate_failures.append(
                     (None, browser_web.failure_reason(error)))
             pages, headline_items = [], []
+        # Obtained is not the same as relevant: feed items that never
+        # mention the topic do not block the Web fallback, and cannot
+        # be presented as sources about the question.
+        pages, headline_items = _filter_relevant(
+            pages, headline_items, terms, candidate_failures)
         if pages:
             trace.stage("retrieval", "public_lookup_read",
                         provider="news_feed", source_count=len(pages))
@@ -1202,6 +1406,8 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                     pages = []
                     break
                 browser_web.check(allowed)
+                pages, _items = _filter_relevant(
+                    pages, [], variant, candidate_failures)
                 if pages:
                     terms = variant
                     break
@@ -1390,6 +1596,65 @@ def _source_followup_terms(app, turn, text):
     return None
 
 
+async def _fx_answer(app, question, turn, trace, allowed, provenance):
+    """A currency rate from public reference data, or None to search.
+
+    The number is read deterministically, like the JMA forecast and
+    the news headlines; no model synthesis and no search index stand
+    between the published rate and the owner.  The publication date
+    and the daily cadence are stated, because a daily reference rate
+    presented as this instant's trading price would be a false claim.
+    """
+    if re.search(r"とは|って何|歴史|由来|仕組み|作り方", question):
+        return None
+    pair = fx_rate.currency_pair(question)
+    if pair is None:
+        return None
+    base, quote, label = pair
+    if not re.search(r"相場|為替|今|現在|今日|どう|いくら|教えて|知りたい",
+                     question):
+        return None
+    if not allowed():
+        if re.search(r"調べ|検索", question):
+            return "いまは公開情報を調べる設定がオフです。", \
+                "public_lookup_unavailable"
+        return None
+    failures = []
+    try:
+        async with asyncio.timeout(25):
+            found = await fx_rate.rate(
+                base, quote, allowed,
+                on_failure=lambda host, code: failures.append((host, code)))
+        browser_web.check(allowed)
+    except (TimeoutError, OSError, ValueError) as error:
+        trace.stage("retrieval", "fx_rate_unavailable",
+                    error_type=type(error).__name__,
+                    candidate_failures=failures[:12])
+        return None
+    if found is None:
+        trace.stage("retrieval", "fx_rate_unavailable",
+                    candidate_failures=failures[:12])
+        return None
+    names = {code: name for _spoken, code, name in fx_rate.CURRENCIES}
+    rate = found["rate"]
+    shown = f"{rate:.2f}" if quote == "JPY" or rate >= 100 else \
+        f"{rate:.4f}".rstrip("0").rstrip(".")
+    day = found["date"]
+    answer = (f"1{names[base]}は{shown}{names[quote]}です"
+              f"（{day.year}年{day.month}月{day.day}日公表の基準レート、"
+              f"{found['source_name']}）。"
+              "日次更新の基準レートなので、今この瞬間の取引価格とは"
+              "少し違うことがあります。")
+    provenance["dialogue_web_sources"] = [{
+        "url": found["url"], "title": f"{label} {shown}",
+        "source_name": found["source_name"],
+        "published_at": day.isoformat(), "retrieved_at": now(),
+        "excerpt": answer}]
+    trace.stage("retrieval", "public_lookup_read", provider="fx_rate",
+                pair=f"{base}/{quote}", source_count=1)
+    return answer, "public_lookup_fx_rate"
+
+
 async def respond(app, bundle, turn, trace):
     # Internal research, documents, role approvals and protected evaluation
     # data keep their existing acquisition/response paths.
@@ -1417,6 +1682,17 @@ async def respond(app, bundle, turn, trace):
     weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
     if weather is not None:
         return weather
+    # A misheard current-information phrase is read as the phrase it
+    # sounds like and investigated under that reading, named in the
+    # reply; it is never handed back as a confirmation question.
+    interpreted, heard_label = interpret_hearing(query)
+    note = (f"{heard_label}のこととして調べました。"
+            if heard_label and interpreted != query else "")
+    query = interpreted
+    fx = await _fx_answer(app, query, turn, trace, allowed,
+                          bundle.provenance)
+    if fx is not None:
+        return note + fx[0], fx[1]
     terms = search_terms(query)
     referential = bool(re.search(r"それ|その|あれ|あの|そこ|あそこ|同じ", query))
     if referential:
@@ -1448,7 +1724,10 @@ async def respond(app, bundle, turn, trace):
         if has_saved_public and not current \
                 and not re.search(r"最新|今|現在|今日", query):
             explicit = False
-        return await _web(app, query, terms, turn, trace, allowed,
-                          bundle.provenance, explicit=explicit,
-                          current=current)
+        result = await _web(app, query, terms, turn, trace, allowed,
+                            bundle.provenance, explicit=explicit,
+                            current=current)
+        if result is not None and note:
+            return note + result[0], result[1]
+        return result
     return None

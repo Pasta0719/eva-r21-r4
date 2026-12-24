@@ -169,8 +169,8 @@ INPUT_CHANNEL_MEANINGS = {
     "Crossref": "論文要旨",
     "Wikipedia": "百科事典抜粋",
     "arXiv": "プレプリント要旨",
-    "Web": "一般Web検索の公開ページ抜粋（DuckDuckGo、日本語Wikipedia、Wibyの順。今の情報はニュース配信も）",
-    "DuckDuckGo": "一般Web検索の公開ページ抜粋（日本語Wikipedia、Wibyへ順に予備）",
+    "Web": "一般Web検索の公開ページ抜粋（DuckDuckGoは現在人間確認で止まることがある、日本語Wikipedia、Wibyの順。今の情報はニュース配信、為替は公開基準レートも）",
+    "DuckDuckGo": "一般Web検索の公開ページ抜粋（現在人間確認で止まることがある。日本語Wikipedia、Wibyへ順に予備）",
     "Wiby": "小規模サイト索引の公開ページ抜粋（日本語の一般質問はほぼ拾えない）",
 }
 
