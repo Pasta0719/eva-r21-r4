@@ -125,11 +125,18 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
             result["attempts"] = attempts
             result["strategy"] = strategy
             result["method"] = method_id
+            # Whether reusing an inherited skill beat not reusing one
+            # on the training frontier, carried into the adoption
+            # record alongside the used skills of the measured
+            # candidate.  Older traces without it stay unmeasured.
+            if isinstance(measured.get("reuse_comparison"), dict):
+                result["reuse_comparison"] = measured["reuse_comparison"]
             # One record for the whole task, with the used skills of
             # the very candidate the verdict measured.
             method = record_method(store, task, method_id, verdict["decision"] == "passed", attempts,
                 {"evaluation_scope": "protected_signed_verdict", "receipt_sha256": result["receipt_sha256"],
                  "outcome_kind": "protected_verdict", "quality_measured": True,
+                 "reuse_comparison": result.get("reuse_comparison"),
                  "used_skills": dependencies(nomination.program["ast"])}, admit_recipe=False)
         if verdict["decision"] == "passed":
             ref = verdict["receipt_sha256"]
