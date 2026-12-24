@@ -44,6 +44,27 @@ def test_wait_message_long_stall_advises_restart():
     assert "再起動を検討" in message
 
 
+def test_long_inference_is_not_reported_as_stopped():
+    # 2026-12-24 14:23 real machine: "EVA内部の処理が113秒止まって
+    # います（モデル推論の最中）。再起動を検討してください" while
+    # daily-status.json was updating and the backend was online.
+    # Inference has a generation timeout (240s) plus queue time, so
+    # inside the wait limit it is work in progress, not a stall.
+    for activity in ("モデル推論", "対話への応答"):
+        message, stuck = snapshot_wait_message(113, 113, activity)
+        assert stuck is False
+        assert "止まっています" not in message
+        assert "再起動" not in message
+        assert "113秒経過" in message
+        assert "上限時間" in message
+
+
+def test_inference_beyond_its_limit_advises_restart():
+    message, stuck = snapshot_wait_message(400, 400, "モデル推論")
+    assert stuck is True
+    assert "再起動を検討" in message
+
+
 def test_activity_label_prefers_named_sync_section():
     section = ("評価資料の露出確認", 0.)
     assert activity_label(section, {"turn"}, True) == "評価資料の露出確認"

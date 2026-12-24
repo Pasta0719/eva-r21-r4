@@ -7,6 +7,17 @@ itself is stuck", instead of advising a restart for both.
 """
 from __future__ import annotations
 
+# A model inference may legitimately run long: the daily backend's
+# generation timeout is 240 seconds, plus bounded queue time in the
+# router's turn deadline.  Inside that bound, inference is work in
+# progress, not a stall -- the real machine showed "113秒止まって
+# います。再起動を検討してください" while daily-status.json was
+# still updating and the backend was online (2026-12-24 14:23).
+# Restart advice for inference waits until this limit passes; the
+# inference itself times out and returns before then.
+INFERENCE_WAIT_LIMIT_SECONDS = 300
+_INFERENCE_ACTIVITIES = {"モデル推論", "対話への応答"}
+
 
 def activity_label(section, chat_pending, inference_running):
     """What EVA is doing now, in owner-facing words."""
@@ -29,6 +40,11 @@ def snapshot_wait_message(waited, tick_age, activity):
                 f"EVA自体は動いています（{activity}）。"
                 "画面は前回の状態を表示しています。", False)
     stale = int(tick_age) if tick_age is not None else int(waited)
+    if activity in _INFERENCE_ACTIVITIES \
+            and stale < INFERENCE_WAIT_LIMIT_SECONDS:
+        return (f"{activity}中です（{stale}秒経過）。"
+                "推論には上限時間があり、超えれば時間切れで戻ります。"
+                "画面は前回の状態を表示しています。", False)
     message = f"EVA内部の処理が{stale}秒止まっています（{activity}の最中）。"
     if stale >= 90:
         message += "長引いています。再起動を検討してください。"
