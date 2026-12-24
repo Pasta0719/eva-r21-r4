@@ -73,10 +73,14 @@ def bing_search_url(query):
     if not isinstance(query, str) or not query.isprintable() \
             or not 1 <= len(query) <= 90:
         raise ValueError("web_search_frontend_or_query_invalid")
-    # setlang/cc ask for the Japanese result set a person searching
-    # from Japan sees; without them Bing ranks global pages first.
+    # setlang/cc/mkt ask for the Japanese result set a person
+    # searching from Japan sees; without them Bing ranks global
+    # (English) pages first -- the library self-check's candidates
+    # on 2026-12-24 were English quote sites for a Japanese
+    # facility question.  mkt is the market a Japanese browser
+    # sends; setlang/cc alone did not pin it.
     return BING_SEARCH + "?" + urlencode(
-        {"q": query, "setlang": "ja", "cc": "JP"})
+        {"q": query, "setlang": "ja", "cc": "JP", "mkt": "ja-JP"})
 
 
 def candidate_url(value):

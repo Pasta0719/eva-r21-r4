@@ -2406,10 +2406,26 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             word for word in words if word != "見出し"))
         variants = list(dict.fromkeys(v for v in variants if v))
     else:
+        # A municipal facility's official name glues the region to
+        # the facility with 立 （練馬区立図書館, 市立病院, 都立公園):
+        # that exact name is how the official page titles itself,
+        # and the spaced terms alone can rank unrelated pages
+        # first.  It is the first paraphrase tried, ahead of
+        # dropping a term, because it narrows instead of widening.
+        region = next((word for word in words if re.fullmatch(
+            r"[一-龯々]{1,8}(?:都|道|府|県|市|区|町|村)", word)), None)
+        facility = next((word for word in words
+                         if word in _LOCAL_FACILITIES), None)
+        if region and facility:
+            rest = [word for word in words
+                    if word not in {region, facility}]
+            variants.append(_truncate_terms(
+                " ".join([f"{region}立{facility}", *rest])))
         if len(words) > 1:
             variants.append(" ".join(words[:-1]))
         if "公式" not in terms:
             variants.append(_truncate_terms(terms + " 公式"))
+        variants = list(dict.fromkeys(v for v in variants if v))
     pages = []
     headline_items = []
     last_error = None
@@ -3095,7 +3111,17 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         # when the lookup fails, the reason is reported instead of
         # falling back to a conversation that refuses for lack of a feed.
         current = current_info_request(query)
-        explicit = bool(re.search(r"調べ|検索|最新", query)) or current
+        # 教えて/知りたい about a public attribute （開館時間,
+        # 時刻表, 料金...) is an explicit request for a fact EVA
+        # cannot answer from memory: when the lookup fails, the
+        # reason is reported instead of returning None, which the
+        # self-check recorded as an empty answer on no_route and a
+        # conversation turn would hand to the model to refuse or
+        # invent from.  A general 教えて with no public attribute
+        # keeps the conversation fallback.
+        explicit = bool(re.search(r"調べ|検索|最新", query)) or current \
+            or bool(re.search(r"教えて|知りたい", query)
+                    and _PUBLIC_ATTRIBUTE.search(query))
         # With saved public material as a fallback, a failed fresh
         # lookup falls through to it instead of ending in a failure
         # notice -- unless the owner explicitly asked for the latest.
