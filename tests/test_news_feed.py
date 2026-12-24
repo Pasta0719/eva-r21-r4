@@ -86,7 +86,11 @@ def test_feed_urls_request_shape_words_are_not_a_topic():
             news_feed.NHK_TOP, news_feed.YAHOO_TOP,
             news_feed.GOOGLE_TOP], terms
     topical = news_feed.feed_urls("野球 ニュース 見出し 2026年12月24日")
-    assert all("search" in url for url in topical)
+    # Category feeds first, then the keyword search windows.
+    assert topical[:2] == [
+        "https://www.nhk.or.jp/rss/news/cat7.xml",
+        "https://news.yahoo.co.jp/rss/topics/sports.xml"]
+    assert all("search" in url for url in topical[2:])
 
 
 def test_keyword_feed_refusal_falls_back_to_top_feeds():
@@ -108,8 +112,12 @@ def test_keyword_feed_refusal_falls_back_to_top_feeds():
             reader_factory=lambda permitted: reader,
             on_failure=lambda host, code: failures.append((host, code)))
         assert len(items) == 2 and len(pages) == 2
-        assert reader.seen.count(keyword[0]) == 1
-        assert keyword[1] not in reader.seen
+        # The keyword publisher is asked once, not twice, after
+        # its refusal (category feeds refused too in this fixture,
+        # so the top feeds carried the answer).
+        google = [url for url in keyword if "news.google.com" in url]
+        assert reader.seen.count(google[0]) == 1
+        assert google[1] not in reader.seen
         assert ("news.google.com", "web_robots_disallowed") in failures
 
     asyncio.run(run())

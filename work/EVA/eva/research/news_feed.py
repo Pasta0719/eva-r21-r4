@@ -228,6 +228,71 @@ _FILLER_WORDS = {
 }
 TOP_FEEDS = [NHK_TOP, YAHOO_TOP, GOOGLE_TOP]
 
+# Category feeds measured live on 2026-12-24 (NHK cat7 sports and
+# Yahoo! topics/sports both answered with dated headlines in the
+# same item shape as their top feeds).  A topical request whose
+# topic is a category ("野球のニュース") used to depend entirely on
+# the Google keyword feed; when that publisher refuses automated
+# fetching, the top-feed fallback rarely contains the topic and
+# the relevance filter then drops everything.  Category feeds are
+# the publishers' own topical headline lists, so they are read
+# alongside the keyword search, and items carry their category so
+# the caller can tell a sports headline from an unrelated one
+# even when the headline never says 野球.
+_CATEGORY_FEEDS = {
+    "sports": ("https://www.nhk.or.jp/rss/news/cat7.xml",
+               "https://news.yahoo.co.jp/rss/topics/sports.xml"),
+    "business": ("https://www.nhk.or.jp/rss/news/cat5.xml",
+                 "https://news.yahoo.co.jp/rss/topics/business.xml"),
+    "politics": ("https://www.nhk.or.jp/rss/news/cat4.xml",),
+    "world": ("https://www.nhk.or.jp/rss/news/cat6.xml",
+              "https://news.yahoo.co.jp/rss/topics/world.xml"),
+    "domestic": ("https://www.nhk.or.jp/rss/news/cat1.xml",
+                 "https://news.yahoo.co.jp/rss/topics/domestic.xml"),
+    "science": ("https://www.nhk.or.jp/rss/news/cat3.xml",
+                "https://news.yahoo.co.jp/rss/topics/science.xml"),
+    "entertainment": (
+        "https://www.nhk.or.jp/rss/news/cat2.xml",
+        "https://news.yahoo.co.jp/rss/topics/entertainment.xml"),
+    "it": ("https://news.yahoo.co.jp/rss/topics/it.xml",),
+}
+_CATEGORY_WORDS = {
+    "sports": ("スポーツ", "野球", "サッカー", "プロ野球", "大相撲",
+               "相撲", "ゴルフ", "テニス", "バスケ", "五輪",
+               "オリンピック", "競馬", "ボクシング", "柔道",
+               "フィギュア", "ラグビー", "バレー", "卓球", "水泳",
+               "陸上", "マラソン", "駅伝", "高校野球"),
+    "business": ("経済", "株価", "株式", "日経", "企業", "決算",
+                 "市場", "景気", "物価", "賃金"),
+    "politics": ("政治", "国会", "選挙", "内閣", "首相", "政党",
+                 "法案", "大臣"),
+    "world": ("国際", "海外", "世界", "外交", "戦争", "米国",
+              "アメリカ", "中国", "韓国", "ロシア", "ウクライナ"),
+    "domestic": ("社会", "事件", "事故", "裁判", "警察", "災害",
+                 "地震", "火事"),
+    "science": ("科学", "医療", "宇宙", "研究", "気候", "環境",
+                "感染症", "ワクチン"),
+    "entertainment": ("エンタメ", "芸能", "映画", "音楽", "ドラマ",
+                      "アニメ", "文化", "テレビ"),
+    "it": ("IT", "テクノロジー", "AI", "人工知能", "スマホ",
+           "インターネット", "半導体"),
+}
+_FEED_CATEGORY = {url: category
+                  for category, urls in _CATEGORY_FEEDS.items()
+                  for url in urls}
+
+
+def category_for_terms(terms):
+    """The news category a topical request names, or None."""
+    words = [word for word in (terms or "").split()
+             if not _DATE_WORD.fullmatch(word)
+             and word not in _FILLER_WORDS and word != "見出し"]
+    for word in words:
+        for category, names in _CATEGORY_WORDS.items():
+            if word in names:
+                return category
+    return None
+
 
 def feed_urls(terms):
     """Feed URLs for vetted current-information search terms.
@@ -245,13 +310,18 @@ def feed_urls(terms):
     # The keyword query is the topic alone: ニュース / 見出し in it
     # only narrows the index to headlines containing those words.
     query = " ".join(topic)
-    return [
+    urls = []
+    category = category_for_terms(terms)
+    if category is not None:
+        urls.extend(_CATEGORY_FEEDS[category])
+    urls.extend([
         GOOGLE_SEARCH + urlencode(
             {"q": query + " when:2d", "hl": "ja", "gl": "JP",
              "ceid": "JP:ja"}),
         GOOGLE_SEARCH + urlencode(
             {"q": query, "hl": "ja", "gl": "JP", "ceid": "JP:ja"}),
-    ]
+    ])
+    return urls
 
 
 async def headlines(terms, permitted, *, reader_factory=None,
@@ -306,6 +376,8 @@ async def headlines(terms, permitted, *, reader_factory=None,
         found = parse_feed(markup or "")
         for item in found:
             item["publisher"] = publisher_name(url, item.get("source", ""))
+            if url in _FEED_CATEGORY:
+                item["category"] = _FEED_CATEGORY[url]
         if not found:
             report(url, "news_feed_empty")
             return [], "news_feed_empty"
@@ -331,8 +403,25 @@ async def headlines(terms, permitted, *, reader_factory=None,
                     "TimeoutError"}
 
     async def collect(urls, broad):
-        hosts = [urlsplit(url).hostname for url in urls]
-        if len(set(hosts)) == len(hosts):
+        # Group by publisher: distinct publishers race, while one
+        # publisher's windows (keyword search when:2d, then without)
+        # stay sequential so its pacing is honoured and a refusal
+        # is not asked twice.  A topical request now mixes category
+        # feeds with the keyword windows; treating the whole list
+        # as one publisher's sequence made the first success end
+        # the lookup and a slow first feed eat the budget.
+        groups = {}
+        for url in urls:
+            groups.setdefault(urlsplit(url).hostname, []).append(url)
+
+        async def fetch_group(group_urls):
+            for url in group_urls:
+                found, code = await fetch(url, broad)
+                if found or code in hard_failure:
+                    return found
+            return []
+
+        if len(groups) > 1:
             # Distinct publishers: race them, then merge whatever
             # else lands within a short grace.  Taking only the
             # first feed meant a fast-but-irrelevant publisher
@@ -340,8 +429,8 @@ async def headlines(terms, permitted, *, reader_factory=None,
             # was about to return; waiting for every feed meant one
             # slow publisher starved the answer.
             found_items = []
-            pending = {asyncio.ensure_future(fetch(url, broad)): url
-                       for url in urls}
+            pending = {asyncio.ensure_future(fetch_group(group)): group
+                       for group in groups.values()}
             grace_until = None
             try:
                 while pending:
@@ -357,7 +446,7 @@ async def headlines(terms, permitted, *, reader_factory=None,
                         break
                     for task in done:
                         pending.pop(task)
-                        found, _code = task.result()
+                        found = task.result()
                         if found:
                             found_items.extend(found)
                             if grace_until is None:

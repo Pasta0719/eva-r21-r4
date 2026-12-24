@@ -315,18 +315,31 @@ def bing_rss_links(markup):
     query, no extra service and no fee.  Only item links become
     candidates; bodies are still read from the pages themselves.
     """
+    text_markup = markup or ""
+    if "<item" not in text_markup.lower() \
+            and "&lt;item" in text_markup.lower():
+        # Edge renders an RSS response in its XML viewer, so
+        # page.content() can carry the feed escaped inside viewer
+        # markup instead of as XML.  Unescape once and read that.
+        text_markup = html.unescape(text_markup)
+
+    def _cdata(value):
+        match = re.fullmatch(
+            r"\s*<!\[CDATA\[(.*?)\]\]>\s*", value or "", re.S)
+        return match.group(1) if match else (value or "")
+
     results = []
-    for item in re.findall(r"<item\b.*?</item>", markup or "",
+    for item in re.findall(r"<item\b.*?</item>", text_markup,
                            re.I | re.S):
-        link = re.search(r"<link>(.*?)</link>", item, re.I | re.S)
-        title = re.search(r"<title>(.*?)</title>", item, re.I | re.S)
+        link = re.search(r"<link[^>]*>(.*?)</link>", item, re.I | re.S)
+        title = re.search(r"<title[^>]*>(.*?)</title>", item, re.I | re.S)
         if not link:
             continue
         target = _unwrap_bing_href(
-            html.unescape(link.group(1).strip()))
+            html.unescape(_cdata(link.group(1)).strip()))
         if target:
             text = html.unescape(
-                re.sub(r"<[^>]+>", "", title.group(1))) \
+                re.sub(r"<[^>]+>", "", _cdata(title.group(1)))) \
                 if title else ""
             results.append((target, " ".join(text.split())[:250]))
     seen = set()
@@ -578,16 +591,19 @@ _EXTRACT_SCRIPT = """() => {
         // and opening hours often live outside <main> on
         // municipal pages.
         const text = (clone.innerText || clone.textContent || '')
-            .slice(0, 14000);
+            .slice(0, 40000);
         if (text.length > best.length) best = text;
     }
-    return [document.title.slice(0, 250), best.slice(0, 14000)];
+    return [document.title.slice(0, 250), best.slice(0, 40000)];
 }"""
 
 
 async def _extract_text(page):
     title, excerpt = await page.evaluate(_EXTRACT_SCRIPT)
-    excerpt = " ".join(str(excerpt or "").split())[:9200]
+    # Downstream selects a passage around the question terms,
+    # so carrying more body is safe and keeps hours tables
+    # that sit below a long header/navigation in reach.
+    excerpt = " ".join(str(excerpt or "").split())[:24000]
     # Municipal pages often render the body inside a frame: the
     # main document may hold only a header (already over the old
     # 80-char bar) while the hours live in the frame.  Merge frame
@@ -596,7 +612,7 @@ async def _extract_text(page):
     for frame in getattr(page, "frames", None) or []:
         if frame is getattr(page, "main_frame", None):
             continue
-        if len(excerpt) >= 9200:
+        if len(excerpt) >= 24000:
             break
         try:
             frame_text = await frame.evaluate(
@@ -607,8 +623,8 @@ async def _extract_text(page):
             continue
         frame_text = " ".join(str(frame_text or "").split())
         if len(frame_text) >= 40 and frame_text[:200] not in excerpt:
-            excerpt = (excerpt + " " + frame_text)[:9200] \
-                if excerpt else frame_text[:9200]
+            excerpt = (excerpt + " " + frame_text)[:24000] \
+                if excerpt else frame_text[:24000]
     return title, excerpt
 
 
@@ -800,7 +816,9 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         reason = stop_reason(page.url, markup, has_results=bool(links))
         if reason is not None:
             raise WebStopped(reason)
+        rss_tried = False
         if not links:
+            rss_tried = True
             # The HTML results page would not parse (structure
             # change, late render).  Read the same query's RSS
             # view in the same browser before giving up: falling
@@ -819,7 +837,19 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                     raise WebStopped("web_edge_rate_limited")
                 if rss_status in (401, 403):
                     raise WebStopped("web_access_restricted")
-                rss_markup = await page.content()
+                # Edge shows an RSS response in its XML viewer;
+                # page.content() then returns viewer markup, not
+                # the feed.  The response body is the feed itself.
+                rss_markup = ""
+                if rss_response is not None and hasattr(
+                        rss_response, "body"):
+                    try:
+                        rss_markup = (await rss_response.body()).decode(
+                            "utf-8", "replace")
+                    except Exception:
+                        rss_markup = ""
+                if not rss_markup:
+                    rss_markup = await page.content()
                 links = bing_rss_links(rss_markup)
                 if not links:
                     reason = stop_reason(
@@ -841,74 +871,117 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 on_failure(BING_HOST, "web_edge_no_results" if empty
                            else "web_edge_results_unparsed")
             return []
-        # First result per host first, then same-host extras, in
-        # search order: a person opens the official site's other
-        # page when the first one will not read, so a failed first
-        # page must not discard the rest of that host.  Read one
-        # at a time like a person opening tabs; a failed candidate
-        # does not consume a result slot.
-        first_per_host = []
-        extras = []
-        seen_hosts = {BING_HOST}
-        for target, title in links:
-            host = urlsplit(target).hostname
-            if host in seen_hosts:
-                extras.append((target, title))
-            else:
-                seen_hosts.add(host)
-                first_per_host.append((target, title))
-        candidates = first_per_host + extras
         results = []
-        for index, (target, title) in enumerate(
-                candidates[:MAX_CANDIDATES_TRIED]):
-            if len(results) >= MAX_RESULTS:
-                break
-            if index >= len(first_per_host) and len(results) >= 3:
-                break  # enough distinct pages; extras are recovery
-            if time.monotonic() > deadline:
-                if on_failure is not None:
-                    on_failure(urlsplit(target).hostname,
-                               "web_candidate_timeout")
-                break
-            check(permitted)
-            # A fresh tab per candidate: a crashed renderer, a
-            # beforeunload prompt, or a redirect loop on one page
-            # must not poison the next candidate or the results
-            # page.
-            candidate_page = page
-            try:
-                candidate_page = await context.new_page()
-            except Exception:
-                candidate_page = page
-            try:
-                row = await _read_candidate(
-                    candidate_page, target, title, permitted,
-                    on_failure, deadline=deadline)
-            except PermissionError:
-                raise
-            except WebStopped as error:
-                # A stop on one candidate (human check, 429) ends
-                # further knocking, but pages already read stay
-                # read: discarding them turned a partial success
-                # into a bare failure.  With nothing read, the stop
-                # itself is the result, as before.
-                stop = str(error)
-                if results:
+        tried_targets = set()
+        for _attempt in range(2):
+            # First result per host first, then same-host extras, in
+            # search order: a person opens the official site's other
+            # page when the first one will not read, so a failed first
+            # page must not discard the rest of that host.  Read one
+            # at a time like a person opening tabs; a failed candidate
+            # does not consume a result slot.
+            first_per_host = []
+            extras = []
+            seen_hosts = {BING_HOST}
+            for target, title in links:
+                host = urlsplit(target).hostname
+                if host in seen_hosts:
+                    extras.append((target, title))
+                else:
+                    seen_hosts.add(host)
+                    first_per_host.append((target, title))
+            candidates = first_per_host + extras
+            for index, (target, title) in enumerate(
+                    candidates[:MAX_CANDIDATES_TRIED]):
+                tried_targets.add(target)
+                if len(results) >= MAX_RESULTS:
                     break
-                raise
-            except Exception as error:  # navigation/render failure
-                if on_failure is not None:
-                    on_failure(urlsplit(target).hostname,
-                               candidate_failure(error))
-                continue
-            finally:
-                if candidate_page is not page:
+                if index >= len(first_per_host) and len(results) >= 3:
+                    break  # enough distinct pages; extras are recovery
+                if time.monotonic() > deadline:
+                    if on_failure is not None:
+                        on_failure(urlsplit(target).hostname,
+                                   "web_candidate_timeout")
+                    break
+                check(permitted)
+                # A fresh tab per candidate: a crashed renderer, a
+                # beforeunload prompt, or a redirect loop on one page
+                # must not poison the next candidate or the results
+                # page.
+                candidate_page = page
+                try:
+                    candidate_page = await context.new_page()
+                except Exception:
+                    candidate_page = page
+                try:
+                    row = await _read_candidate(
+                        candidate_page, target, title, permitted,
+                        on_failure, deadline=deadline)
+                except PermissionError:
+                    raise
+                except WebStopped as error:
+                    # A stop on one candidate (human check, 429) ends
+                    # further knocking, but pages already read stay
+                    # read: discarding them turned a partial success
+                    # into a bare failure.  With nothing read, the stop
+                    # itself is the result, as before.
+                    stop = str(error)
+                    if results:
+                        break
+                    raise
+                except Exception as error:  # navigation/render failure
+                    if on_failure is not None:
+                        on_failure(urlsplit(target).hostname,
+                                   candidate_failure(error))
+                    continue
+                finally:
+                    if candidate_page is not page:
+                        try:
+                            await candidate_page.close()
+                        except Exception:
+                            pass
+                if row:
+                    results.append(row)
+            if results or rss_tried or time.monotonic() > deadline:
+                break
+            # Every HTML candidate failed to read: the RSS view of
+            # the same query may list pages the HTML list did not
+            # (or the same pages under readable URLs).  Try its
+            # untried candidates before falling back, instead of
+            # reserving RSS for the zero-links case only.
+            rss_tried = True
+            try:
+                rss_response = await page.goto(
+                    url + "&format=rss",
+                    wait_until="domcontentloaded",
+                    timeout=int(min(10.0, max(
+                        1.0, deadline - time.monotonic())) * 1000))
+                check(permitted)
+                rss_status = rss_response.status \
+                    if rss_response is not None else 0
+                if rss_status == 429:
+                    raise WebStopped("web_edge_rate_limited")
+                if rss_status in (401, 403):
+                    raise WebStopped("web_access_restricted")
+                rss_markup = ""
+                if rss_response is not None and hasattr(
+                        rss_response, "body"):
                     try:
-                        await candidate_page.close()
+                        rss_markup = (await rss_response.body()).decode(
+                            "utf-8", "replace")
                     except Exception:
-                        pass
-            if row:
-                results.append(row)
+                        rss_markup = ""
+                if not rss_markup:
+                    rss_markup = await page.content()
+                links = [(target, title)
+                         for target, title in bing_rss_links(rss_markup)
+                         if target not in tried_targets]
+            except (PermissionError, WebStopped):
+                raise
+            except Exception:
+                links = []
+            if not links:
+                break
         return results
     except WebStopped as error:
         stop = str(error)
