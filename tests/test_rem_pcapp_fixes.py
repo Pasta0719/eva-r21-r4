@@ -215,9 +215,12 @@ def test_app_close_bounded_and_isolated(tmp_path):
         await app.close(task_timeout=0.3, step_timeout=0.3)
         elapsed = time.monotonic() - started
         assert elapsed < 5
-        # Research hung and hub failed, yet later steps still ran in
-        # dependency order and the store was closed last.
-        assert order == ["hub", "research", "router", "registry"]
+        # Research hung and hub failed, yet later steps still ran and
+        # the store was closed last.  Hub/research/router close in
+        # parallel (no dependency between them); the registry, which
+        # the router uses, still closes after them.
+        assert set(order[:3]) == {"hub", "research", "router"}
+        assert order[3] == "registry"
         assert any(e.startswith("hub:") for e in app.close_errors)
         assert any(e.startswith("research:") for e in app.close_errors)
         assert any(e.startswith("tasks_stuck:") for e in app.close_errors)

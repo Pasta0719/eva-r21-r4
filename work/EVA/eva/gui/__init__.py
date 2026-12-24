@@ -270,6 +270,7 @@ class Bridge(QObject):
         # stuck" instead of guessing from the wait alone.
         self.loop_tick_at = None
         self.loop_activity = "起動中"
+        self.close_phase = "終了処理"
         self.thread = threading.Thread(target=self._host, name="EVA asyncio", daemon=False)
 
     def _host(self):
@@ -295,16 +296,18 @@ class Bridge(QObject):
             self.ready.emit(self._snapshot(self.app))
             await self.stop_signal.wait()
         finally:
-            heartbeat.cancel()
             # Bounded, failure-isolated shutdown: a stuck peer/call must
             # not keep the window (or the single-instance lock) alive
             # forever, and app.close() (the save) always gets its turn.
+            # The heartbeat keeps running so the window can name the
+            # phase it is waiting on instead of a bare "saving".
+            self.close_phase = "画面からの操作の終了待ち"
             tasks = [task for task in [self.peer_task, *self.calls]
                      if task is not None and not task.done()]
             for task in tasks:
                 task.cancel()
             if tasks:
-                await asyncio.wait(tasks, timeout=10.)
+                await asyncio.wait(tasks, timeout=4.)
             if self.replica:
                 try:
                     self.replica.close()
@@ -314,6 +317,8 @@ class Bridge(QObject):
                 await self.app.close()
             except Exception as exc:
                 log.warning("EVA close failed: %s", exc)
+            finally:
+                heartbeat.cancel()
 
     async def _heartbeat(self):
         """Publish loop liveness and current activity for the GUI.
@@ -326,6 +331,9 @@ class Bridge(QObject):
             self.loop_tick_at = time.monotonic()
             app = self.app
             if app is not None:
+                phase = getattr(app, "close_phase", None)
+                if phase:
+                    self.close_phase = phase
                 try:
                     running = runtime_state(app).get("running") or []
                     self.loop_activity = activity_label(
@@ -2253,6 +2261,14 @@ class Window(QMainWindow):
             self.tray.hide()
             QApplication.instance().quit()
 
+    def _close_wait_message(self):
+        waited = int(time.monotonic()
+                     - getattr(self, "_close_started_at", time.monotonic()))
+        phase = getattr(self.bridge, "close_phase", "終了処理")
+        self.statusBar().showMessage(
+            f"EVAを終了しています: {phase}（{waited}秒経過。"
+            "もう一度閉じると待たずに終了）")
+
     def closeEvent(self, event: QCloseEvent):
         if not self.really_closing and self.desktop_mascot is not None:
             self.hide()
@@ -2283,8 +2299,12 @@ class Window(QMainWindow):
             self.archive_inspector.close()
         if self.bridge.thread.is_alive():
             self._close_waiting = True
-            self.statusBar().showMessage(
-                "EVAの状態を保存しています（もう一度閉じると保存を待たず終了）")
+            self._close_started_at = time.monotonic()
+            self._close_wait_message()
+            if getattr(self, "_close_timer", None) is None:
+                self._close_timer = QTimer(self)
+                self._close_timer.timeout.connect(self._close_wait_message)
+            self._close_timer.start(500)
             self.bridge.stop()
             event.ignore()
             return
