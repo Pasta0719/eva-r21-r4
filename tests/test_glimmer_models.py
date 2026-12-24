@@ -333,3 +333,50 @@ def test_glimmer_server_log_and_low_reasoning_flags():
     assert '"--log-file", $log' in start
     assert "Add-Content -LiteralPath $log" in start
     assert "-RedirectStandardOutput $log" not in start
+
+
+def test_mode_c_chat_falls_back_to_glimmer_when_qwen_down(tmp_path, monkeypatch):
+    """Audit 2026-12-24: mode C routed chat to Qwen with Qwen as the
+    only fallback, so chat stalled when Qwen stopped even though
+    Glimmer was healthy."""
+    path = workspace(tmp_path)
+    cfg = tmp_path / "settings.json"
+    monkeypatch.setattr(dm, "CONFIG", cfg)
+    cfg.write_text(json.dumps({**CONFIG, "mode": "C"}))
+    posted = []
+
+    def qwen_down(req):
+        raise httpx.ConnectError("lamq stopped", request=req)
+
+    transports = {
+        dm.BACKENDS["qwen"]: httpx.MockTransport(qwen_down),
+        dm.BACKENDS["glimmer"]: httpx.MockTransport(
+            _handler("muse-glimmer-1.5-iq3s", posted, 18082)),
+    }
+
+    async def run():
+        daily = Daily(path)
+        app = EVA(path / "eva.db", path / "experiments", daily=daily,
+                  transports=transports)
+        try:
+            daily.configure(app)
+            await app.registry.refresh()
+            for task in ("chat", "think"):
+                req = InferenceRequest(
+                    task, [{"role": "user", "content": "test"}],
+                    local_only=True)
+                options = app.router.ranked(req)
+                assert [row["model_id"] for _, row in options] == [
+                    "muse-glimmer-1.5-iq3s"]
+                await app.router.generate(req)
+                assert posted[-1] == "muse-glimmer-1.5-iq3s"
+        finally:
+            await app.close()
+
+    asyncio.run(run())
+
+
+def test_start_glimmer_checks_model_id_of_existing_server():
+    start = (ROOT / "Start-Glimmer.ps1").read_text(encoding="utf-8")
+    assert 'if ($ids -contains "muse-glimmer-1.5-iq3s")' in start
+    assert "already serves a different model" in start

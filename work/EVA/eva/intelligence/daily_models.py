@@ -160,6 +160,13 @@ def configure(app, path=None):
         # Modes B/C fall back to Qwen when Glimmer is swapped out or
         # not answering, instead of stalling on a dead endpoint.
         "fallback": q if mode in ("B", "C") and endpoints else None,
+        # Mode C routes chat/think to Qwen, so a single Qwen fallback
+        # left chat with nowhere to go when Qwen stopped while
+        # Glimmer was healthy.  Fall back to the other model per task.
+        "fallbacks": ({t: (q if routes.get(t) == g else g) for t in TASKS}
+                      if mode == "C" and endpoints else
+                      {t: q for t in TASKS}
+                      if mode == "B" and endpoints else {}),
         "previous": old["previous"] if old.get("multi") and isinstance(old.get("previous"), dict) else old,
         "enabled": old["enabled"] if old.get("multi") and isinstance(old.get("enabled"), dict) else enabled,
         "limits": dict(zip(keys, limits)), "context": max(contexts),

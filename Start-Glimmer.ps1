@@ -48,8 +48,14 @@ if (-not $LlamaServer -or -not (Test-Path -LiteralPath $LlamaServer)) {
 }
 try {
     $existing = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/models" -TimeoutSec 3
-    Write-Output "Already serving on port ${Port}: $(@($existing.data | ForEach-Object { $_.id }) -join ', ')"
-    return
+    $ids = @($existing.data | ForEach-Object { $_.id })
+    if ($ids -contains "muse-glimmer-1.5-iq3s") {
+        Write-Output "Already serving on port ${Port}: $($ids -join ', ')"
+        return
+    }
+    throw ("Port $Port already serves a different model " +
+        "($($ids -join ', ')), not muse-glimmer-1.5-iq3s. " +
+        "Stop that server first, or pass a different -Port.")
 } catch { }
 Write-Output "Starting Glimmer: $model"
 Write-Output "Context $Context, port $Port. Check with: (Invoke-RestMethod http://127.0.0.1:$Port/v1/models).data.id"

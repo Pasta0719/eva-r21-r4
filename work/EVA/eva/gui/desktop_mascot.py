@@ -70,7 +70,10 @@ class DesktopMascot(QWidget):
         # MIC ON must mean audio is actually being captured.  While a
         # reply is being made or speech is playing the microphone is
         # only armed, and the old label claimed otherwise.
-        capturing = self.capture is not None
+        # capture stays set through waiting and recognition, when the
+        # microphone is already closed; only the listening phase is
+        # actual capture.
+        capturing = self.phase == "listening"
         painter.setBrush(QColor("#52d9a4" if capturing else
                                 "#d9b452" if self.mic else "#777777"))
         painter.drawEllipse(width - 22, 12, 10, 10)
@@ -251,9 +254,10 @@ class DesktopMascot(QWidget):
     def maybe_listen(self):
         owner = self.owner
         if self.capture is not None and \
-                monotonic() - self.capture_started_at > 150:
-            # Capture is bounded (45s) and recognition is bounded
-            # (90s); past that the turn is wedged.  Without this the
+                monotonic() - self.capture_started_at > 260:
+            # Waiting (15s) + capture (45s) + recognition (90s) + a
+            # context-hallucination re-recognition (90s) can legitimately
+            # take about 240s; past 260s the turn is wedged.  Without this the
             # mascot showed MIC ON forever and never listened again.
             self.capture.set()
             self.capture = None
