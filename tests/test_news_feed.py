@@ -35,8 +35,10 @@ def test_parse_feed_orders_newest_first_and_drops_bad_links():
 
 def test_feed_urls_broad_vs_topical():
     broad = news_feed.feed_urls("ニュース 見出し 2026年12月24日")
-    assert broad[0].startswith("https://news.google.com/rss?")
-    assert broad[1] == news_feed.NHK_TOP
+    # NHK and Yahoo! were measured serving real headlines with
+    # robots.txt allowing this reader; Google is the last fallback.
+    assert broad == [news_feed.NHK_TOP, news_feed.YAHOO_TOP,
+                     news_feed.GOOGLE_TOP]
     topical = news_feed.feed_urls("ドル円 為替 2026年12月24日")
     assert all(url.startswith("https://news.google.com/rss/search?")
                for url in topical)
@@ -64,8 +66,9 @@ class FakeReader:
 def test_headlines_fall_back_to_second_feed_and_report_failures():
     async def run():
         failures = []
-        feeds = {news_feed.GOOGLE_TOP: ValueError("web_access_restricted"),
-                 news_feed.NHK_TOP: RSS}
+        feeds = {news_feed.NHK_TOP: ValueError("web_access_restricted"),
+                 news_feed.YAHOO_TOP: RSS,
+                 news_feed.GOOGLE_TOP: RSS}
         pages, items = await news_feed.headlines(
             "ニュース 見出し 2026年12月24日", lambda: True,
             reader_factory=lambda permitted: FakeReader(permitted, feeds),
@@ -73,7 +76,7 @@ def test_headlines_fall_back_to_second_feed_and_report_failures():
         assert len(pages) == 2 and len(items) == 2
         assert pages[0][1].startswith("新しい見出し")
         assert "新聞社" in pages[0][2] and "11時30分" in pages[0][2]
-        assert failures == [("news.google.com", "web_access_restricted")]
+        assert ("www.nhk.or.jp", "web_access_restricted") in failures
 
         failures.clear()
         empty = {url: "<rss><channel></channel></rss>"
@@ -83,8 +86,8 @@ def test_headlines_fall_back_to_second_feed_and_report_failures():
             reader_factory=lambda permitted: FakeReader(permitted, empty),
             on_failure=lambda host, code: failures.append((host, code)))
         assert pages == [] and items == []
-        assert [code for _host, code in failures] == [
-            "news_feed_empty", "news_feed_empty"]
+        assert sorted(code for _host, code in failures) == [
+            "news_feed_empty"] * 3
 
     asyncio.run(run())
 
@@ -119,5 +122,90 @@ def test_discover_reports_empty_search_instead_of_silence():
             on_failure=lambda host, code: failures.append((host, code)))
         assert pages == []
         assert failures == [("wiby.me", "web_search_no_results")]
+
+    asyncio.run(run())
+
+
+# Shapes measured from the real NHK and Yahoo! feeds on 2026-12-24:
+# NHK items carry description text and a guid equal to the link;
+# Yahoo! topics items carry no source/description and a comments guid.
+NHK_SHAPED = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>NHKONEニュース</title>
+<item><title>京成電鉄脱線事故 影響続く</title>
+<link>https://news.web.nhk/newsweb/na/nd-20261224de96565</link>
+<description>23日、京成電鉄押上線で普通電車が脱線し5人がけがをした事故で、影響が続いています。</description>
+<pubDate>Thu, 24 Dec 2026 11:49:39 +0900</pubDate>
+<guid isPermaLink="false">https://news.web.nhk/newsweb/na/nd-20261224de96565</guid></item>
+</channel></rss>"""
+
+YAHOO_SHAPED = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Yahoo!ニュース・トピックス - 主要</title>
+<item><title>失効免許の流用 33道府県警で確認</title>
+<link>https://news.yahoo.co.jp/pickup/6607410?source=rss</link>
+<pubDate>Thu, 24 Dec 2026 01:36:53 GMT</pubDate>
+<guid isPermaLink="false">https://news.yahoo.co.jp/articles/07308cbad133564d92d2d1639785aafad6405f4b/comments</guid></item>
+</channel></rss>"""
+
+
+def test_parse_feed_real_nhk_and_yahoo_shapes():
+    nhk = news_feed.parse_feed(NHK_SHAPED)
+    assert [item["title"] for item in nhk] == ["京成電鉄脱線事故 影響続く"]
+    assert "脱線" in nhk[0]["description"]
+    yahoo = news_feed.parse_feed(YAHOO_SHAPED)
+    assert [item["title"] for item in yahoo] == [
+        "失効免許の流用 33道府県警で確認"]
+    assert yahoo[0]["url"].startswith("https://news.yahoo.co.jp/pickup/")
+
+
+def test_slow_first_feed_does_not_starve_the_fallbacks():
+    async def run():
+        class SlowReader(FakeReader):
+            async def feed(self, url):
+                if url == news_feed.NHK_TOP:
+                    await asyncio.sleep(30)
+                return await super().feed(url)
+
+        feeds = {news_feed.NHK_TOP: RSS, news_feed.YAHOO_TOP: RSS,
+                 news_feed.GOOGLE_TOP: RSS}
+        pages, items = await asyncio.wait_for(
+            news_feed.headlines(
+                "ニュース 見出し 2026年12月24日", lambda: True,
+                reader_factory=lambda permitted: SlowReader(
+                    permitted, feeds)),
+            timeout=5)
+        assert len(items) == 2 and len(pages) == 2
+
+    asyncio.run(run())
+
+
+
+def test_reader_decodes_gzip_feed_instead_of_refusing_it():
+    # Some publishers gzip even when identity encoding was requested;
+    # refusing those responses turned readable feeds into failures.
+    async def run():
+        import gzip
+
+        import httpx
+
+        body = "<rss><channel></channel></rss>"
+
+        def handler(request):
+            return httpx.Response(
+                200, content=gzip.compress(body.encode()),
+                headers={"content-type": "application/rss+xml",
+                         "content-encoding": "gzip"})
+
+        reader = browser_web.Reader(lambda: True)
+        await reader.http.aclose()
+        reader.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler))
+        try:
+            out = await reader._get_once(
+                "https://example.com/feed.xml", "example.com",
+                httpx.URL("https://example.com/feed.xml"),
+                {"application/rss+xml"}, False, 0, None)
+        finally:
+            await reader.http.aclose()
+        assert out == body
 
     asyncio.run(run())

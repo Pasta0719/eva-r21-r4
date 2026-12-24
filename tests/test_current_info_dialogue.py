@@ -150,3 +150,133 @@ def test_obtained_headlines_are_answered_even_if_synthesis_fails(monkeypatch):
         assert len(provenance["dialogue_web_sources"]) == 2
 
     asyncio.run(run())
+
+
+
+class _Trace:
+    def stage(self, *args, **kwargs):
+        pass
+
+
+class _Daily:
+    web_frontend = "https://wiby.me/"
+
+
+def test_broad_news_headlines_are_presented_without_model_synthesis(monkeypatch):
+    """Obtained headlines reach the owner even if the model cannot run.
+
+    Regression for 2026-12-24 11:57: a broad news request ended in
+    「調べましたが、資料に答えの根拠が見つかりませんでした。」 The
+    headlines themselves are the answer to "any interesting news?";
+    no grounding check stands between them and the owner.
+    """
+    async def run():
+        items = [{"title": "京成電鉄脱線事故 影響続く",
+                  "url": "https://news.web.nhk/newsweb/na/nd-1",
+                  "source": "", "description": "", "published": None},
+                 {"title": "失効免許の流用 33道府県警で確認",
+                  "url": "https://news.yahoo.co.jp/pickup/1",
+                  "source": "", "description": "", "published": None}]
+        pages = [(item["url"], item["title"], item["title"])
+                 for item in items]
+
+        async def headlines(terms, allowed, **_kwargs):
+            return pages, items
+
+        monkeypatch.setattr(lookup.news_feed, "headlines", headlines)
+
+        class Router:
+            async def generate(self, request):
+                raise AssertionError("model must not gate headlines")
+
+        class App:
+            daily = _Daily()
+            router = Router()
+
+        provenance = {}
+        answer, route = await lookup._web(
+            App(), "今日の朝の時点で面白いニュースとかあります。",
+            "ニュース 見出し 2026年12月24日", "turn", _Trace(),
+            lambda: True, provenance, explicit=True, current=True)
+        assert "京成電鉄脱線事故" in answer
+        assert "失効免許の流用" in answer
+        assert route == "public_lookup_news_feed"
+        assert len(provenance["dialogue_web_sources"]) == 2
+
+    asyncio.run(run())
+
+
+def test_feed_failure_and_unsupported_answer_still_deliver_sources(monkeypatch):
+    """The exact 11:57 path: feeds fail, a Web page is obtained, the
+    model finds no grounded answer.  The obtained material and the
+    recorded failure reasons must reach the owner instead of the
+    bare 「資料に答えの根拠が見つかりませんでした。」"""
+    async def run():
+        async def no_headlines(terms, allowed, **kwargs):
+            kwargs["on_failure"]("news.google.com", "web_robots_disallowed")
+            kwargs["on_failure"]("www.nhk.or.jp", "TimeoutError")
+            return [], []
+
+        async def discover(frontend, terms, allowed, **kwargs):
+            kwargs["on_failure"]("html.duckduckgo.com",
+                                 "web_search_challenge")
+            return [("https://ja.wikipedia.org/wiki/news", "ニュース",
+                     "ニュースとは報道のことである。" * 10)]
+
+        monkeypatch.setattr(lookup.news_feed, "headlines", no_headlines)
+        monkeypatch.setattr(lookup.browser_web, "discover", discover)
+
+        class Router:
+            async def generate(self, request):
+                return {"answer": "", "evidence": []}, "model"
+
+        class App:
+            daily = _Daily()
+            router = Router()
+
+        provenance = {}
+        answer, route = await lookup._web(
+            App(), "今日の朝の時点で面白いニュースとかあります。",
+            "ニュース 見出し 2026年12月24日", "turn", _Trace(),
+            lambda: True, provenance, explicit=True, current=True)
+        assert answer != "調べましたが、資料に答えの根拠が見つかりませんでした。"
+        # Obtained material is named, with its source recorded.
+        assert "「ニュース」" in answer
+        assert provenance["dialogue_web_sources"][0]["url"].startswith(
+            "https://ja.wikipedia.org/")
+        # Recorded failures are not discarded.
+        assert "自動取得を許可していませんでした" in answer
+        assert "自動アクセスの確認" in answer
+        assert route == "public_lookup_sources"
+
+    asyncio.run(run())
+
+
+def test_general_question_unsupported_answer_delivers_obtained_sources(monkeypatch):
+    async def run():
+        async def discover(frontend, terms, allowed, **_kwargs):
+            return [("https://example.org/fuji", "富士山",
+                     "富士山は日本の山である。" * 10)]
+
+        monkeypatch.setattr(lookup.browser_web, "discover", discover)
+
+        class Router:
+            async def generate(self, request):
+                return {"answer": "3776メートルです。", "evidence": [
+                    {"source": 1, "quote": "資料にない引用文ですこれは"}]}, \
+                    "model"
+
+        class App:
+            daily = _Daily()
+            router = Router()
+
+        provenance = {}
+        answer, route = await lookup._web(
+            App(), "富士山の高さは？", "富士山 高さ", "turn", _Trace(),
+            lambda: True, provenance, explicit=False, current=False)
+        # The unverified number is not asserted; the material is named.
+        assert "3776" not in answer
+        assert "「富士山」" in answer
+        assert route == "public_lookup_sources"
+
+    asyncio.run(run())
