@@ -309,7 +309,23 @@ class Router:
         exhausted = 0
         overfull = 0
         _, primary, _, auto=self._policy(request)
+        # One total allowance for the whole request, not one per
+        # candidate: with the allowance reset per option, a reset
+        # connection (WinError 10054 on the real machine, twice in
+        # three minutes) moved to the next candidate and bought
+        # another full 240 seconds, so a single cognition turn could
+        # run far past the limit the display and the session expect.
+        overall_started = monotonic()
+        overall_allowance = max(
+            getattr(self.registry.backends[model["backend_id"]],
+                    "generation_timeout", 0) or request.timeout
+            for _key, model in options[:4])
+        if request.resource_ceiling:
+            overall_allowance = min(overall_allowance,
+                                    request.resource_ceiling[2])
         for key, model in options[:4]:
+            if monotonic() - overall_started >= overall_allowance:
+                break
             backend = self.registry.backends[model["backend_id"]]
             preview = model["backend_id"] == PREVIEW_BACKEND and model["model_id"] == PREVIEW_MODEL
             configured=getattr(backend,"generation_tokens",0)
@@ -346,6 +362,8 @@ class Router:
             allowance=getattr(backend,"generation_timeout",0) or candidate.timeout
             if request.resource_ceiling:
                 allowance=min(allowance,request.resource_ceiling[2])
+            allowance=min(allowance,
+                          overall_allowance-(started-overall_started))
             succeeded=False
             endpoint=None
             if model["local"] and getattr(backend,"kind",None)=="compatible":
@@ -392,7 +410,7 @@ class Router:
                          "resource_configured_tokens":self.resources.configured_budget().token_budget,
                          "resource_reasons":self.resources.control()["reasons"],
                          "resource_effective_ceiling":ceiling,
-                         "max_tokens":candidate.token_budget,"timeout_s":allowance,"status":"submitted",
+                         "max_tokens":candidate.token_budget,"timeout_s":remaining,"status":"submitted",
                          "retry_index":number,"queue_ms":queue_ms,
                          "policy":"dynamic" if daily.get("multi")=="D" and not primary else "fixed" if primary or not auto else "auto",
                          "explicit_fallback_used":bool(primary and primary not in (key,model["model_id"]))}
@@ -437,6 +455,19 @@ class Router:
                         attempt["schema_rule"]=exc.validator
                     if isinstance(exc,(TimeoutError,httpx.TimeoutException)):
                         attempt["timeout_phase"]="provider" if attempt.get("provider_started") else "endpoint_wait"
+                    if (number==0 and endpoint is not None
+                            and isinstance(exc,httpx.NetworkError)
+                            and remaining-(monotonic()-lap)>10):
+                        # A reset connection to the local model server
+                        # is usually the server dropping one socket,
+                        # not the route being gone.  Retry the same
+                        # endpoint once, inside the same total
+                        # allowance, instead of spending a fresh
+                        # allowance on the next candidate.
+                        attempt["adjustment"]="retry_same_endpoint_network"
+                        self._observe_phase(candidate,"retry_wait",model["model_id"])
+                        await asyncio.sleep(1.0)
+                        continue
                     if (number==0 and endpoint is not None and attempt.get("http_status")==503
                             and remaining-(monotonic()-lap)>3):
                         attempt["adjustment"]="retry_same_endpoint_busy"
