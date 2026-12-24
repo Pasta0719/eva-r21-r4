@@ -22,6 +22,10 @@ def test_broad_news_request_becomes_dated_headline_search():
     assert lookup.search_terms("今日の面白いニュースとかありますか",
                                today=TODAY) == terms
     assert lookup.search_terms("今朝の見出しを教えて", today=TODAY) == terms
+    # Conversational tails are not search terms.
+    assert lookup.search_terms(
+        "今日の朝の時点で面白そうなニュースとかってあるよ。",
+        today=TODAY) == terms
 
 
 def test_current_information_class_is_investigated_without_question_shape():
@@ -66,6 +70,12 @@ def test_failed_current_lookup_reports_reason_instead_of_refusing(monkeypatch):
 
         monkeypatch.setattr(lookup.browser_web, "discover", discover)
 
+        async def no_headlines(terms, allowed, **kwargs):
+            kwargs["on_failure"]("news.google.com", "news_feed_empty")
+            return [], []
+
+        monkeypatch.setattr(lookup.news_feed, "headlines", no_headlines)
+
         class Trace:
             def stage(self, *args, **kwargs):
                 pass
@@ -82,6 +92,9 @@ def test_failed_current_lookup_reports_reason_instead_of_refusing(monkeypatch):
             lambda: True, {}, explicit=True, current=True)
         assert route == "public_lookup_unavailable"
         assert "フィード" not in answer
+        # The failure carries its reason; never the bare sentence.
+        assert answer != lookup.FAIL
+        assert "見出しがありませんでした" in answer
         # Paraphrases drop the date / headline word, never ask for the
         # official page when hunting headlines.
         assert seen[0] == "ニュース 見出し 2026年12月24日"
@@ -94,3 +107,45 @@ def test_dialogue_prompts_say_web_covers_current_information():
     assert "フィードがないことを理由に" in spoken_final.INSTRUCTION
     guide = session_prompt.input_channels_guide(["Web"])
     assert "ニュース見出し" in guide
+
+
+def test_obtained_headlines_are_answered_even_if_synthesis_fails(monkeypatch):
+    async def run():
+        items = [{"title": "新しい見出しです", "url": "https://example.org/new",
+                  "source": "新聞社", "description": "", "published": None},
+                 {"title": "次の見出しです", "url": "https://example.com/next",
+                  "source": "通信社", "description": "", "published": None}]
+        pages = [(item["url"], item["title"],
+                  f"{item['title']}（{item['source']}）") for item in items]
+
+        async def headlines(terms, allowed, **_kwargs):
+            return pages, items
+
+        monkeypatch.setattr(lookup.news_feed, "headlines", headlines)
+
+        class Trace:
+            def stage(self, *args, **kwargs):
+                pass
+
+        class Daily:
+            web_frontend = "https://wiby.me/"
+
+        class Router:
+            async def generate(self, request):
+                raise lookup.InferenceUnavailable("model down")
+
+        class App:
+            daily = Daily()
+            router = Router()
+
+        provenance = {}
+        answer, route = await lookup._web(
+            App(), "今日の朝の時点で面白そうなニュースとかってあるよ。",
+            "ニュース 見出し 2026年12月24日", "turn", Trace(),
+            lambda: True, provenance, explicit=True, current=True)
+        assert "新しい見出しです" in answer
+        assert "次の見出しです" in answer
+        assert route == "public_lookup_news_feed"
+        assert len(provenance["dialogue_web_sources"]) == 2
+
+    asyncio.run(run())

@@ -353,7 +353,9 @@ def test_discover_reports_excluded_host_reasons():
     message = lookup._fetch_failure_message(failures)
     assert "待ち時間が長すぎて" in message
     assert "別のサイトへ転送" in message
-    assert lookup._fetch_failure_message([]) == lookup.FAIL
+    # An empty lookup still says why; never the bare sentence.
+    assert lookup._fetch_failure_message([]) != lookup.FAIL
+    assert "見つかりませんでした" in lookup._fetch_failure_message([])
     assert "取得できませんでした" in lookup._fetch_failure_message(
         [("x.example.jp", "some_unknown_code")])
 

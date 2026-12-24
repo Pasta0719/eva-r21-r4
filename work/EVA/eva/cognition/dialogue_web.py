@@ -11,7 +11,7 @@ import httpx
 
 from ..intelligence.backends import InferenceRequest, InferenceUnavailable
 from ..kernel import now
-from ..research import browser_web
+from ..research import browser_web, news_feed
 from ..research.jma_dialogue import JST, normalize_kana, split_prefecture
 
 WEATHER = re.compile(r"天気|天候|予報|降水|気温|降雪|積雪|傘|(?:雨|雪|晴れ|くもり|曇り)(?:は|が)?降")
@@ -156,6 +156,18 @@ _FETCH_FAILURE_REASONS = {
     "web_url_refused": "候補のアドレスが公開ページとして使えませんでした",
     "web_media_refused": "候補のページが読める形式ではありませんでした",
     "web_document_limit": "候補のページが大きすぎて読み切れませんでした",
+    "web_search_no_results": "検索しても該当するページが見つかりませんでした",
+    "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
+    "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
+    "web_browser_start_failed": "ページを読むためのブラウザを起動できませんでした",
+    "web_browser_render_failed": "候補のページを表示して読めませんでした",
+    "web_encoding_refused": "候補のページの圧縮形式を読めませんでした",
+    "web_charset_unsupported": "候補のページの文字コードを読めませんでした",
+    "ConnectError": "候補のサイトに接続できませんでした",
+    "ConnectTimeout": "候補のサイトへの接続が時間切れになりました",
+    "ReadTimeout": "候補のサイトからの応答が時間切れになりました",
+    "TimeoutException": "候補のサイトからの応答が時間切れになりました",
+    "TimeoutError": "調べるのに時間がかかりすぎて時間切れになりました",
 }
 
 
@@ -168,7 +180,10 @@ def _fetch_failure_message(failures):
         if text not in reasons:
             reasons.append(text)
     if not reasons:
-        return FAIL
+        # Never a bare failure sentence: an empty lookup with no
+        # recorded candidate failure means the search itself came
+        # back with nothing to read.
+        reasons = [_FETCH_FAILURE_REASONS["web_search_no_results"]]
     return "公開情報を確認できませんでした（" + "、".join(reasons[:3]) + "）。"
 _NON_PLACE_REPLIES = {normalize_kana(word) for word in (
     "こんにちは", "こんばんは", "おはよう", "おはようございます", "ありがとう",
@@ -207,9 +222,9 @@ def _place_like(name):
                 or split_prefecture(name)[0])
 WEB_SCHEMA = {"type":"object","additionalProperties":False,"required":["answer","evidence"],
               "properties":{"answer":{"type":"string","maxLength":700},
-                            "evidence":{"type":"array","maxItems":4,"items":{
+                            "evidence":{"type":"array","maxItems":6,"items":{
                                 "type":"object","additionalProperties":False,"required":["source","quote"],
-                                "properties":{"source":{"type":"integer","minimum":1,"maximum":4},
+                                "properties":{"source":{"type":"integer","minimum":1,"maximum":6},
                                               "quote":{"type":"string","minLength":1,"maxLength":400}}}}}}
 
 
@@ -292,7 +307,8 @@ _CURRENT_STRIP = re.compile(
     r"今日の朝の時点で|今日の朝|今朝|今日|きょう|昨日|きのう|明日|あした|"
     r"明後日|あさって|一昨日|おととい|今|いま|時点|朝|夜|"
     r"ちょっと|面白そうな|面白い|気になる|何か|なにか|新しい|"
-    r"とかありますか|とかあります|ありますか|あります|ありますね|"
+    r"とかってあるよ|とかって|ってあるよ|とかありますか|とかあります|"
+    r"ありますか|あります|ありますね|あるよ|あるかな|あるか|"
     r"どうなってますか|どうなってます|どうですか|どう|"
     r"教えてください|教えて|知りたい|調べてください|調べて|検索して|"
     r"出ましたか|出ました|出た|ですか|ますか|でしょうか|ください|お願いします|お願い")
@@ -331,7 +347,7 @@ def _current_terms(text, today):
                     and not _CURRENT_INFO.search(word)
                     and not PRIVATE.search(word)
                     and not _HARD_PRIVATE.search(word)
-                    and not re.search(r"あります|どう|時点|面白|出ました", word)
+                    and not re.search(r"あります|あるよ|かって|どう|時点|面白|出ました", word)
                     and word not in words):
                 words.append(word)
         if "株価" in clause:
@@ -1041,13 +1057,35 @@ async def _rephrase(app, terms, sources, turn, allowed):
     return answer, model
 
 
+def _headline_fallback(items, provenance):
+    """The headlines themselves, when synthesis cannot summarise them.
+
+    A headline is already source text; listing the newest few needs no
+    model and no grounding repair, so a synthesis failure must not turn
+    obtained headlines back into a failure sentence.
+    """
+    chosen = items[:3]
+    if not chosen:
+        return None
+    parts = []
+    sources = []
+    for item in chosen:
+        credit = f"（{item['source']}）" if item.get("source") else ""
+        parts.append(f"「{item['title']}」{credit}")
+        sources.append({"url": item["url"], "title": item["title"],
+                        "retrieved_at": now(), "excerpt": item["title"]})
+    provenance["dialogue_web_sources"] = sources
+    return "いまの見出しです。" + "、".join(parts) + "。", "public_lookup_news_feed"
+
+
 async def _web(app, question, terms, turn, trace, allowed, provenance,
                explicit=True, current=False):
     # An explicit 調べて that cannot be served is reported as such.  An
     # investigation EVA chose itself, when it finds nothing usable,
     # falls back to the conversation instead of abandoning the question
     # behind a failure notice.
-    unavailable = (FAIL, "public_lookup_unavailable") if explicit else None
+    unavailable = (_fetch_failure_message([]),
+                   "public_lookup_unavailable") if explicit else None
     if not allowed():
         return ("いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable") \
             if explicit else None
@@ -1070,11 +1108,38 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         if "公式" not in terms:
             variants.append((terms + " 公式")[:64].strip())
     pages = []
+    headline_items = []
     last_error = None
     candidate_failures = []
+    if current:
+        # Headlines, prices and results live in news feeds, not in the
+        # small-site index behind the general Web frontend: searching
+        # there for ニュース 見出し returns no candidates at all, which
+        # is how a broad news request used to end in a bare failure
+        # sentence.  Read the feeds first; the Web search below stays
+        # as the fallback when no feed yields anything.
+        try:
+            async with asyncio.timeout(25):
+                pages, headline_items = await news_feed.headlines(
+                    terms, allowed,
+                    on_failure=lambda host, code:
+                        candidate_failures.append((host, code)))
+            browser_web.check(allowed)
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError) as error:
+            trace.stage("retrieval", "news_feed_unavailable",
+                        provider="news_feed",
+                        error_type=type(error).__name__,
+                        candidate_failures=candidate_failures[:12])
+            if not candidate_failures:
+                candidate_failures.append(
+                    (None, browser_web.failure_reason(error)))
+            pages, headline_items = [], []
+        if pages:
+            trace.stage("retrieval", "public_lookup_read",
+                        provider="news_feed", source_count=len(pages))
     try:
         async with asyncio.timeout(30):
-            for variant in variants:
+            for variant in variants if not pages else ():
                 try:
                     pages = await browser_web.discover(
                         app.daily.web_frontend, variant, allowed,
@@ -1101,8 +1166,14 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                     "public_lookup_unavailable")
         return unavailable
     excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
-                for i,(url,title,body) in enumerate(pages[:3],1)}
+                for i,(url,title,body) in enumerate(
+                    pages[:6 if current else 3],1)}
     if not excerpts:
+        if last_error is not None and not candidate_failures:
+            # A transport failure that stopped the search is the
+            # reason; it must not be replaced by "nothing found".
+            candidate_failures.append(
+                (None, browser_web.failure_reason(last_error)))
         trace.stage("retrieval", "no_public_page", provider="web",
                     candidate_failures=candidate_failures[:12])
         if explicit:
@@ -1112,7 +1183,9 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     if candidate_failures:
         trace.stage("retrieval", "web_candidate_failures", provider="web",
                     candidate_failures=candidate_failures[:12])
-    trace.stage("retrieval", "public_lookup_read", provider="web", source_count=len(excerpts))
+    trace.stage("retrieval", "public_lookup_read",
+                provider="news_feed" if headline_items else "web",
+                source_count=len(excerpts))
     packet = {"query": question,
               "jst_date": datetime.now(JST).date().isoformat(),
               "jst_tomorrow": (datetime.now(JST).date()
@@ -1151,6 +1224,14 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             trace.stage("reasoning", "public_page_synthesis_failed",
                         attempts=request.diagnostics,
                         public_reply_error=type(error).__name__)
+            if headline_items:
+                return _headline_fallback(headline_items, provenance)
+            if explicit:
+                reason = ("答えを作る推論が時間切れになりました"
+                          if isinstance(error, TimeoutError) else
+                          "答えを作る推論が使えませんでした")
+                return (f"資料は見つかりましたが、{reason}。",
+                        "public_lookup_unavailable")
             return unavailable
         trace.stage("reasoning", "public_page_synthesis",
                     attempts=request.diagnostics)
@@ -1165,6 +1246,8 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             break
     trace.stage("retrieval", "public_lookup_read", answer_support=disposition)
     if not answer or not sources:
+        if headline_items:
+            return _headline_fallback(headline_items, provenance)
         if explicit:
             reasons = {
                 "quote_not_in_page": "見つけた資料の原文と一致する引用を作れませんでした",
