@@ -159,13 +159,15 @@ def test_keyword_feed_query_is_topic_only():
 
 
 def test_headlines_merge_publishers_within_grace():
+    from email.utils import format_datetime
+    now = datetime.now(timezone.utc)
     rss_a = ("<rss><channel><item><title>NHKの見出し</title>"
              "<link>https://example.com/a</link>"
-             "<pubDate>Thu, 24 Dec 2026 01:00:00 GMT</pubDate>"
+             f"<pubDate>{format_datetime(now - timedelta(hours=2))}</pubDate>"
              "</item></channel></rss>")
     rss_b = ("<rss><channel><item><title>Yahooの見出し</title>"
              "<link>https://example.org/b</link>"
-             "<pubDate>Thu, 24 Dec 2026 02:00:00 GMT</pubDate>"
+             f"<pubDate>{format_datetime(now - timedelta(hours=1))}</pubDate>"
              "</item></channel></rss>")
 
     class Reader:
@@ -214,7 +216,7 @@ def test_fx_malformed_and_stale_payloads_fall_back():
             if "frankfurter" in url:
                 return '["not", "an", "object"]'
             stamp = int(datetime.now(timezone.utc).timestamp())
-            return ('{"rates": {"JPY": 161.5}, '
+            return ('{"base_code": "USD", "rates": {"JPY": 161.5}, '
                     f'"time_last_update_unix": {stamp}}}')
 
     async def run():
@@ -228,7 +230,7 @@ def test_fx_malformed_and_stale_payloads_fall_back():
         class Stale(Reader):
             async def api(self, url):
                 if "frankfurter" in url:
-                    return (f'{{"date": "{stale}", '
+                    return (f'{{"base": "USD", "date": "{stale}", '
                             '"rates": {"JPY": 150.0}}')
                 return (f'{{"date": "{fresh}", '
                         '"rates": {"JPY": 161.0}}') \

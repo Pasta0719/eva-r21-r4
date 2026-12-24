@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import html
 import re
-from datetime import timezone, timedelta
+from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode, urlsplit
 import xml.etree.ElementTree as ET
@@ -33,6 +33,16 @@ GOOGLE_SEARCH = "https://news.google.com/rss/search?"
 NHK_TOP = "https://www.nhk.or.jp/rss/news/cat0.xml"
 YAHOO_TOP = "https://news.yahoo.co.jp/rss/topics/top-picks.xml"
 JST = timezone(timedelta(hours=9))
+# A top feed is read as "the headlines now", so its items must be
+# datable and recent: a cached feed serving three-day-old items, an
+# undated item, or one dated in the future is not current news and
+# must not be presented as いまの見出し.  Two days still covers a
+# quiet weekend feed; the one-hour future allowance absorbs clock
+# skew between publisher and this machine.  A topical keyword
+# search may legitimately surface an older article (its date
+# travels with it), so only the future bound applies there.
+BROAD_MAX_AGE = timedelta(hours=48)
+FUTURE_TOLERANCE = timedelta(hours=1)
 _TAG = re.compile(r"<[^>]+>")
 _DATE_WORD = re.compile(r"\d+年\d+月\d+日")
 # The publisher behind each feed host, for source display.  Only the
@@ -167,6 +177,27 @@ def parse_feed(markup):
     return dated + [row for row in items if row["published"] is None]
 
 
+def fresh_items(items, now, *, broad):
+    """Drop items that cannot honestly be called current headlines.
+
+    Future-dated items are dropped on every route.  On the broad
+    (top-feed) route undated and over-age items are dropped too;
+    a topical search keeps older and undated items, whose dates
+    (or lack of one) travel with them into the answer.
+    """
+    kept = []
+    for item in items:
+        published = item.get("published")
+        if published is not None \
+                and published > now + FUTURE_TOLERANCE:
+            continue
+        if broad and (published is None
+                      or published < now - BROAD_MAX_AGE):
+            continue
+        kept.append(item)
+    return kept
+
+
 def _page(item):
     when = ""
     if item["published"] is not None:
@@ -224,13 +255,17 @@ def feed_urls(terms):
 
 
 async def headlines(terms, permitted, *, reader_factory=None,
-                    on_failure=None, limit=6):
+                    on_failure=None, limit=6, now=None):
     """Headline pages for current-information terms, newest first.
 
     Returns (pages, items).  Every feed that cannot be read or holds
     nothing is reported through on_failure(host, code) so the caller can
-    tell the owner why, instead of a bare failure sentence.
+    tell the owner why, instead of a bare failure sentence.  A feed
+    whose items are all too old, undated (broad route) or
+    future-dated is reported as news_feed_stale, so a broad request
+    that ends with nothing still says why.
     """
+    now = now or datetime.now(timezone.utc)
     reader = (reader_factory or browser_web.Reader)(permitted)
     seen_titles = set()
     items = []
@@ -244,7 +279,7 @@ async def headlines(terms, permitted, *, reader_factory=None,
         if on_failure is not None:
             on_failure(urlsplit(url).hostname, code)
 
-    async def fetch(url):
+    async def fetch(url, broad):
         """(one feed's items, failure code or None), failure reported.
 
         Each feed gets its own time budget: a slow first feed must not
@@ -274,7 +309,15 @@ async def headlines(terms, permitted, *, reader_factory=None,
         if not found:
             report(url, "news_feed_empty")
             return [], "news_feed_empty"
-        return found, None
+        fresh = fresh_items(found, now, broad=broad)
+        if not fresh:
+            # Items arrived but none can be called current; saying
+            # so (instead of presenting them, or a bare empty) is
+            # what lets the caller name the reason and, on the
+            # keyword route, widen the window.
+            report(url, "news_feed_stale")
+            return [], "news_feed_stale"
+        return fresh, None
 
     # A refusal by the publisher (robots, access restriction, human
     # check, timeout) will not be fixed by asking the same publisher
@@ -287,7 +330,7 @@ async def headlines(terms, permitted, *, reader_factory=None,
                     "web_robots_pacing", "web_robots_pacing_over_budget",
                     "TimeoutError"}
 
-    async def collect(urls):
+    async def collect(urls, broad):
         hosts = [urlsplit(url).hostname for url in urls]
         if len(set(hosts)) == len(hosts):
             # Distinct publishers: race them, then merge whatever
@@ -297,7 +340,7 @@ async def headlines(terms, permitted, *, reader_factory=None,
             # was about to return; waiting for every feed meant one
             # slow publisher starved the answer.
             found_items = []
-            pending = {asyncio.ensure_future(fetch(url)): url
+            pending = {asyncio.ensure_future(fetch(url, broad)): url
                        for url in urls}
             grace_until = None
             try:
@@ -334,21 +377,25 @@ async def headlines(terms, permitted, *, reader_factory=None,
         # Same publisher (keyword search windows): sequential, so
         # its pacing is honoured between requests.
         for url in urls:
-            found, code = await fetch(url)
+            found, code = await fetch(url, broad)
             if found or code in hard_failure:
                 return found
         return []
 
     try:
         urls = feed_urls(terms)
-        items = await collect(urls)
+        # Top-feed items are presented as the headlines now, so the
+        # broad freshness bound applies to them even when they are
+        # the fallback for a topical request; keyword results may
+        # be older articles with their dates attached.
+        items = await collect(urls, broad=urls == TOP_FEEDS)
         if not items and urls != TOP_FEEDS:
             # The keyword index refused or held nothing: that must
             # not end the headline route.  The top feeds may still
             # carry the topic (the caller filters by relevance), and
             # for a request whose topic words were only request
             # shape they are the answer outright.
-            items = await collect(list(TOP_FEEDS))
+            items = await collect(list(TOP_FEEDS), broad=True)
     finally:
         await reader.http.aclose()
     deduped = []

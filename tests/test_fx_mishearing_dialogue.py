@@ -8,7 +8,7 @@ mishearing, answered about toluene and ended by asking; the retry
 DuckDuckGo was stopped by its bot check on the home line too.
 """
 import asyncio
-from datetime import date
+from datetime import date, datetime, timezone
 
 from eva.cognition import dialogue_web as lookup
 from eva.research import fx_rate, news_feed
@@ -139,8 +139,9 @@ def test_fx_rate_falls_back_with_attribution():
             async def api(self, url):
                 if "frankfurter" in url:
                     raise ValueError("web_access_restricted")
+                stamp = int(datetime.now(timezone.utc).timestamp())
                 return ('{"result":"success","time_last_update_unix":'
-                        '1798070551,"base_code":"USD",'
+                        f'{stamp},"base_code":"USD",'
                         '"rates":{"JPY":161.9}}')
 
         failures = []

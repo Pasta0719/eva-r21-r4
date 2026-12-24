@@ -257,7 +257,7 @@ def forecast_on(data, place, day: date, instant: datetime):
     temps = None
     if not isinstance(data, list):
         return None
-    for bulletin in data:
+    for bulletin_index, bulletin in enumerate(data):
         # One malformed bulletin/series/area must not kill the
         # whole forecast: skip the broken part, keep the rest.
         if not isinstance(bulletin, dict):
@@ -326,9 +326,15 @@ def forecast_on(data, place, day: date, instant: datetime):
                             if day == instant.astimezone(JST).date() \
                                     and target + timedelta(hours=6) <= instant:
                                 continue
+                            # As with temperatures: on an
+                            # issued-time tie the weekly bulletin's
+                            # daily probability must not be appended
+                            # to the short-range 6-hour blocks (the
+                            # same hour then carries two values).
                             if pops is None or issued > pops[0]:
-                                pops = (issued, [])
-                            if issued == pops[0]:
+                                pops = (issued, [], bulletin_index)
+                            if issued == pops[0] \
+                                    and bulletin_index == pops[2]:
                                 entry = {"time": f"{target.hour}時",
                                          "value": value.strip()}
                                 if entry not in pops[1]:
