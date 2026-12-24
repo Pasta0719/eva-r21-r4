@@ -243,11 +243,15 @@ def test_region_from_recent_turn_when_weather_never_asked(tmp_path):
 
 def test_start_eva_updates_itself_safely():
     script = (ROOT / "Start-EVA.ps1").read_text(encoding="utf-8")
-    # Fast-forward only, never a merge that can conflict or destroy.
-    assert "pull --ff-only" in script
+    # Fast-forward only, never a merge that can conflict or destroy,
+    # and to what the fetch actually brought in (no second fetch).
+    assert "merge --ff-only" in script and "FETCH_HEAD" in script
     assert "merge-base --is-ancestor" in script
-    # Local changes and a non-main branch are left untouched.
-    assert "status --porcelain" in script
+    # Tracked local changes and a non-main branch are left untouched;
+    # untracked files alone do not disable self-update forever.
+    assert "status --porcelain --untracked-files=no" in script
+    # The fetch can never hang the launch on a credential prompt.
+    assert "GIT_TERMINAL_PROMPT" in script
     assert '$branch -ne "main"' in script
     # Opt-out and the restart-once guard exist, and the outcome is
     # recorded where it can be read afterwards.
@@ -256,3 +260,120 @@ def test_start_eva_updates_itself_safely():
     assert "startup-update.json" in script
     # ASCII only (Windows PowerShell 5.1 mojibake rule, PR #66).
     script.encode("ascii")
+
+
+def test_eva_selfcheck_zero_records_skipped_without_asking(tmp_path,
+                                                           monkeypatch):
+    monkeypatch.setenv("EVA_SELFCHECK", "0")
+    app = fake_app(tmp_path)  # otherwise fully enabled
+
+    async def sleep(seconds):
+        raise AssertionError("EVA_SELFCHECK=0 must not wait or ask")
+
+    record = asyncio.run(selfcheck.run_once(app, sleep=sleep))
+    assert record["overall"] == "skipped"
+    assert app.daily.selfcheck_state["overall"] == "skipped"
+
+
+def test_record_write_failure_does_not_abort_checks(tmp_path):
+    app = fake_app(tmp_path)
+
+    async def respond(app_, bundle, turn, trace):
+        for check in selfcheck.CHECKS:
+            if bundle.query == check["question"]:
+                return GOOD[check["id"]]
+        raise AssertionError(bundle.query)
+
+    async def sleep(seconds):
+        pass
+
+    def broken_publish(record):
+        raise OSError("read-only profile")
+
+    record = asyncio.run(selfcheck.run_checks(
+        app, respond_fn=respond, pacing_seconds=0, sleep=sleep,
+        publish_fn=broken_publish))
+    assert record["overall"] == "pass"
+    assert len(record["checks"]) == 4
+    assert "read-only profile" in record["record_error"]
+    assert app.daily.selfcheck_state["overall"] == "pass"
+
+
+def test_hanging_check_times_out_and_rest_still_run(tmp_path):
+    app = fake_app(tmp_path)
+
+    async def respond(app_, bundle, turn, trace):
+        if "天気" in bundle.query:
+            await asyncio.sleep(30)
+        for check in selfcheck.CHECKS:
+            if bundle.query == check["question"]:
+                return GOOD[check["id"]]
+        raise AssertionError(bundle.query)
+
+    async def sleep(seconds):
+        pass
+
+    record = asyncio.run(selfcheck.run_checks(
+        app, respond_fn=respond, pacing_seconds=0, sleep=sleep,
+        check_timeout_seconds=0.05))
+    assert record["overall"] == "fail"
+    assert len(record["checks"]) == 4
+    by_id = {c["id"]: c for c in record["checks"]}
+    assert not by_id["weather"]["ok"]
+    assert "時間切れ" in by_id["weather"]["reason"]
+    assert by_id["library"]["ok"]
+
+
+def test_selfcheck_turns_do_not_write_weather_conversation_state():
+    # The self-check travels the real lookup route, but the owner
+    # never asked its questions: it must not leave a pending
+    # "which region?" behind, nor clear a real one.
+    from datetime import datetime, timedelta, timezone
+    from eva.cognition import dialogue_web
+
+    instant = datetime(2026, 12, 24, 18, 0,
+                       tzinfo=timezone(timedelta(hours=9)))
+    trace = SimpleNamespace(stage=lambda *a, **k: None)
+
+    def weather_app(state):
+        puts = []
+        store = SimpleNamespace(
+            get=lambda section, key, default=None:
+                state if (section, key) == ("operational", "dialogue-weather")
+                else default,
+            rows=lambda *a, **k: [],
+            put=lambda section, key, value: puts.append((section, key, value)))
+        return SimpleNamespace(store=store, daily=SimpleNamespace()), puts
+
+    # No region known: a real turn records the pending question,
+    # a self-check turn must not.
+    app, puts = weather_app({})
+    found = asyncio.run(dialogue_web._weather(
+        app, "明日の天気はどう？", "selfcheck:weather", trace,
+        lambda: True, {}, instant))
+    assert found[1] == "public_lookup_clarification"
+    assert puts == []
+
+    app, puts = weather_app({})
+    asyncio.run(dialogue_web._weather(
+        app, "明日の天気はどう？", "turn-1", trace,
+        lambda: True, {}, instant))
+    assert len(puts) == 1 and puts[0][2]["need_place"] is True
+
+    # A real pending region question survives the self-check's
+    # non-weather questions; a real topic change still clears it.
+    pending = {"day": "2026-12-25", "place": "", "need_place": True,
+               "at": instant.isoformat(), "prefecture": "",
+               "forecast": None}
+    app, puts = weather_app(dict(pending))
+    found = asyncio.run(dialogue_web._weather(
+        app, "現時点のドル円相場を調べて教えて", "selfcheck:fx", trace,
+        lambda: True, {}, instant))
+    assert found is None
+    assert puts == []
+
+    app, puts = weather_app(dict(pending))
+    asyncio.run(dialogue_web._weather(
+        app, "現時点のドル円相場を調べて教えて", "turn-2", trace,
+        lambda: True, {}, instant))
+    assert len(puts) == 1 and puts[0][2]["need_place"] is False

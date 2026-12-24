@@ -1678,6 +1678,19 @@ async def _answer_weather(app, question, turn, trace, label, day, today,
     return answer, model
 
 
+def _put_weather_state(app, turn, value):
+    """Persist the weather conversation state, except for self-check
+    turns.  The startup self-check asks its questions through this
+    same route, but the owner never asked them: writing here would
+    leave a pending "which region?" the owner's next utterance gets
+    swallowed by, clear a real pending question, or replace the
+    forecast under discussion.  Reading the state is fine (the check
+    should travel the real route); writing it is not."""
+    if str(turn).startswith("selfcheck:"):
+        return
+    app.store.put("operational", "dialogue-weather", value)
+
+
 async def _weather(app, text, turn, trace, allowed, provenance, instant):
     state = _live_state(app, instant)
     request = weather_request(app, text, turn, instant.astimezone(JST).date(), instant)
@@ -1687,8 +1700,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
         # A greeting / thanks alone is not a topic change: the region
         # question stays open for the next turn.
         if state.get("need_place") and not _greeting_or_thanks_only(text):
-            app.store.put("operational", "dialogue-weather",
-                          {**state, "need_place": False})
+            _put_weather_state(app, turn, {**state, "need_place": False})
         return None
     names, day, recall = request
     if day is None:
@@ -1743,7 +1755,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     if not names or not all(PLACE.fullmatch(name) for name in names):
         if not allowed() and not re.search(r"調べ|検索", text):
             return None
-        app.store.put("operational", "dialogue-weather", pending_place)
+        _put_weather_state(app, turn, pending_place)
         return "どこの天気ですか？", "public_lookup_clarification"
     if not allowed():
         if names[0] == state.get("place"):
@@ -1790,7 +1802,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
                 # instead of reciting the previous forecast at it.
                 return None
             if place is None and len(resolved) > 1:
-                app.store.put("operational", "dialogue-weather", pending_place)
+                _put_weather_state(app, turn, pending_place)
                 options = "、".join(sorted(
                     f"{p.prefecture or ''}{p.name}" for p in resolved))
                 return (f"地域が複数挙がりました（{options}）。"
@@ -1799,9 +1811,8 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
             if place is None:
                 heard_prefecture = next((split_prefecture(name)[0] for name in names
                                          if split_prefecture(name)[0]), "")
-                app.store.put("operational", "dialogue-weather",
-                              {**pending_place,
-                               "prefecture": heard_prefecture or state.get("prefecture", "")})
+                _put_weather_state(app, turn, {**pending_place,
+                    "prefecture": heard_prefecture or state.get("prefecture", "")})
                 heard = "、".join(names)
                 candidates = []
                 if ambiguous and hasattr(reader, "candidates"):
@@ -1855,7 +1866,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     retrieved_at = now()
     # Keep the obtained forecast with the region, so later turns can
     # refer back to it instead of answering that it cannot be referenced.
-    app.store.put("operational", "dialogue-weather", {
+    _put_weather_state(app, turn, {
         "day": day.isoformat(), "place": names[0], "need_place": False,
         "at": instant.isoformat(), "prefecture": place.prefecture or "",
         "forecast": {"day": day.isoformat(), "region": region,
