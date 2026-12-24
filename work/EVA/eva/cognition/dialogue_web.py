@@ -180,6 +180,7 @@ _FETCH_FAILURE_REASONS = {
     "web_edge_navigation_failed": "検索ページの移動が終わらず読めませんでした",
     "web_search_invalid_response": "検索先の応答を読み取れませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
+    "news_feed_stale": "ニュースの見出しが古いか、日付を確認できなかったため使いませんでした",
     "web_browser_dependency_missing": "ページを読むためのブラウザ部品が入っていませんでした",
     "web_browser_start_failed": "ページを読むためのブラウザを起動できませんでした",
     "web_browser_render_failed": "候補のページを表示して読めませんでした",
@@ -207,6 +208,7 @@ _FETCH_FAILURE_REASONS = {
     "web_encoding_refused": "候補のページの圧縮形式を読めませんでした",
     "fx_rate_missing": "為替の基準レートを取得できませんでした",
     "fx_rate_stale": "為替の基準レートが古かったため使いませんでした",
+    "fx_rate_base_mismatch": "為替の基準レートの通貨が合わなかったため使いませんでした",
     "ReadError": "候補のサイトとの通信が途中で切れました",
     "RemoteProtocolError": "候補のサイトとの通信が途中で切れました",
 }
@@ -233,6 +235,7 @@ _FEED_FAILURE_REASONS = {
     "web_media_refused": "ニュース配信の形式を読めませんでした",
     "web_charset_unsupported": "ニュース配信の文字コードを読めませんでした",
     "news_feed_empty": "ニュースの配信元に見出しがありませんでした",
+    "news_feed_stale": "ニュースの見出しが古いか、日付を確認できなかったため使いませんでした",
 }
 
 
@@ -251,7 +254,7 @@ def _failure_reason_texts(failures):
             or host in _FEED_HOSTS \
             or code in {"web_search_challenge", "web_login_required",
                         "web_browser_dependency_missing",
-                        "news_feed_empty"} else 1
+                        "news_feed_empty", "news_feed_stale"} else 1
 
     reasons = []
     for host, code in sorted(failures, key=priority):
@@ -1513,7 +1516,48 @@ def _stored_forecast(state, day, provenance):
     return label, stored
 
 
-def _weather_fallback(question, label, day, today, forecast, stored=False):
+def _issued_moment(forecast):
+    issued = forecast.get("issued")
+    if isinstance(issued, datetime):
+        return issued.astimezone(JST)
+    if isinstance(issued, str) and issued:
+        try:
+            return datetime.fromisoformat(issued).astimezone(JST)
+        except ValueError:
+            return None
+    return None
+
+
+def _stale_issued_label(forecast, instant):
+    """発表時刻 label when the forecast is older than one JMA cycle.
+
+    Bulletins are accepted up to 36 hours after issue (a cached or
+    stored forecast can be that old), and the short-range cycle is
+    roughly 6-12 hours; past 12 hours a newer bulletin would
+    normally exist, so the answer must say when this one was
+    issued instead of presenting it as the latest forecast.
+    """
+    issued = _issued_moment(forecast)
+    if issued is None or instant is None:
+        return ""
+    if instant.astimezone(JST) - issued <= timedelta(hours=12):
+        return ""
+    return (f"{issued.month}月{issued.day}日"
+            f"{issued.hour}時{issued.minute:02d}分発表")
+
+
+def _weather_fallback(question, label, day, today, forecast, stored=False,
+                      instant=None):
+    answer = _weather_fallback_text(question, label, day, today,
+                                    forecast, stored)
+    stale = _stale_issued_label(forecast, instant)
+    if stale:
+        answer += f"（{stale}の予報です）"
+    return answer
+
+
+def _weather_fallback_text(question, label, day, today, forecast,
+                           stored=False):
     """Question-shaped answer used only when the model cannot answer.
 
     Even the fallback addresses what was asked (snow, rain, umbrella,
@@ -1552,7 +1596,7 @@ def _weather_fallback(question, label, day, today, forecast, stored=False):
 
 
 async def _answer_weather(app, question, turn, trace, label, day, today,
-                          forecast, stored=False):
+                          forecast, stored=False, instant=None):
     """Reason about the obtained forecast instead of reciting it.
 
     The forecast is fetched deterministically from the JMA, but the
@@ -1572,6 +1616,12 @@ async def _answer_weather(app, question, turn, trace, label, day, today,
              "気温": [{"時刻": row.get("label") or row["time"],
                        "気温": row["value"] + "度"}
                       for row in forecast.get("temps") or []],
+             "発表時刻": (f"{issued.month}月{issued.day}日"
+                          f"{issued.hour}時{issued.minute:02d}分"
+                          if (issued := _issued_moment(forecast))
+                          else ""),
+             "発表から12時間以上経過": bool(
+                 _stale_issued_label(forecast, instant)),
              "さっき確認した予報": stored}
     request = InferenceRequest("chat", [
         {"role": "system", "content": (
@@ -1582,6 +1632,8 @@ async def _answer_weather(app, question, turn, trace, label, day, today,
             "「雪の予報ではなく」と言ってよいです。予報にないことは断定せず、"
             "数字は与えられた予報にあるものだけを使います。"
             "聞き違いと思われる語は文脈で解釈し、確認質問で終わらせません。"
+            "「発表から12時間以上経過」がtrueの時は、発表時刻を添えて"
+            "古い発表の予報であることが分かるようにします。"
             "URLは出しません。")},
         {"role": "user", "content": json.dumps(facts, ensure_ascii=False)},
     ], request_id=turn + ":weather-answer", local_only=True, priority=0,
@@ -1592,7 +1644,8 @@ async def _answer_weather(app, question, turn, trace, label, day, today,
     except (TimeoutError, OSError, InferenceUnavailable, ValueError) as error:
         trace.stage("reasoning", "weather_synthesis_failed",
                     error_type=type(error).__name__)
-        return (_weather_fallback(question, label, day, today, forecast, stored),
+        return (_weather_fallback(question, label, day, today, forecast, stored,
+                              instant=instant),
                 "public_lookup_jma")
     answer = answer.strip() if isinstance(answer, str) else ""
 
@@ -1613,8 +1666,14 @@ async def _answer_weather(app, question, turn, trace, label, day, today,
             or not re.search(r"[ぁ-んァ-ヶ]", answer)):
         trace.stage("reasoning", "weather_synthesis_rejected",
                     grounded=grounded, addressed=addressed)
-        return (_weather_fallback(question, label, day, today, forecast, stored),
+        return (_weather_fallback(question, label, day, today, forecast, stored,
+                              instant=instant),
                 "public_lookup_jma")
+    # A stale bulletin must be recognisable as one even when the
+    # model leaves the issue time out despite the instruction.
+    stale = _stale_issued_label(forecast, instant)
+    if stale and "発表" not in answer:
+        answer += f"（{stale}の予報です）"
     trace.stage("reasoning", "weather_synthesis", model=model)
     return answer, model
 
@@ -1653,7 +1712,8 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
             return None
         label, stored = found
         return await _answer_weather(app, text, turn, trace, label, day,
-                                     today, stored, stored=True)
+                                     today, stored, stored=True,
+                                     instant=instant)
 
     if recall:
         stored = await stored_answer()
@@ -1815,7 +1875,7 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
     # place name was understood, instead of only the forecast district.
     label = region if place.name == region else f"{place.name}（{region}）"
     return await _answer_weather(app, text, turn, trace, label, day, today,
-                                 forecast)
+                                 forecast, instant=instant)
 
 
 # Words that name the kind of information, not its topic.  A page
@@ -2112,7 +2172,7 @@ async def _rephrase(app, terms, sources, turn, allowed):
     return answer, model
 
 
-def _headline_fallback(items, provenance):
+def _headline_fallback(items, provenance, instant=None):
     """The headlines themselves, when synthesis cannot summarise them.
 
     A headline is already source text; listing the newest few needs no
@@ -2122,7 +2182,15 @@ def _headline_fallback(items, provenance):
     # The same story from two publishers is one headline, and a
     # headline's publication time travels with it: presenting a
     # day-old cached feed as いまの見出し without its date is how
-    # stale news passes as current.
+    # stale news passes as current.  いま is claimed only when every
+    # headline shown is dated within the broad freshness window;
+    # undated or older items (a topical search may legitimately
+    # surface them) are listed with their dates, without いま.
+    # Future-dated items are not headlines at all and are dropped.
+    moment = instant or datetime.now(JST)
+    items = [item for item in items
+             if item.get("published") is None
+             or item["published"] <= moment + news_feed.FUTURE_TOLERANCE]
     chosen = []
     seen = set()
     for item in items:
@@ -2156,7 +2224,13 @@ def _headline_fallback(items, provenance):
                         if published is not None else "",
                         "retrieved_at": now(), "excerpt": item["title"]})
     provenance["dialogue_web_sources"] = sources
-    return "いまの見出しです。" + "、".join(parts) + "。", "public_lookup_news_feed"
+    current = all(
+        item.get("published") is not None
+        and item["published"] >= moment - news_feed.BROAD_MAX_AGE
+        for item in chosen)
+    head = "いまの見出しです。" if current else \
+        "見出しです（日付が古いか確認できないものを含みます）。"
+    return head + "、".join(parts) + "。", "public_lookup_news_feed"
 
 
 def _broad_news_terms(terms):
@@ -2403,7 +2477,15 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         # model synthesis stands between obtained headlines and the
         # owner, so no grounding check can turn them back into a
         # failure sentence.
-        return _headline_fallback(headline_items, provenance)
+        fallback = _headline_fallback(headline_items, provenance)
+        if fallback is not None:
+            return fallback
+        # Every headline was future-dated: say why nothing is shown
+        # instead of returning silence.
+        return (_fetch_failure_message(
+                    candidate_failures
+                    + [(None, "news_feed_stale")], terms),
+                "public_lookup_unavailable") if explicit else unavailable
     packet = {"query": question,
               "jst_date": datetime.now(JST).date().isoformat(),
               "jst_tomorrow": (datetime.now(JST).date()
@@ -2443,7 +2525,9 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                         attempts=request.diagnostics,
                         public_reply_error=type(error).__name__)
             if headline_items:
-                return _headline_fallback(headline_items, provenance)
+                fallback = _headline_fallback(headline_items, provenance)
+                if fallback is not None:
+                    return fallback
             reason = ("答えを作る推論が時間切れになりました"
                       if isinstance(error, TimeoutError) else
                       "答えを作る推論が使えませんでした")
@@ -2463,7 +2547,9 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     trace.stage("retrieval", "public_lookup_read", answer_support=disposition)
     if not answer or not sources:
         if headline_items:
-            return _headline_fallback(headline_items, provenance)
+            fallback = _headline_fallback(headline_items, provenance)
+            if fallback is not None:
+                return fallback
         reasons = {
             "quote_not_in_page": "見つけた資料の原文と一致する引用を作れませんでした",
             "quote_too_short": "根拠として示せる引用が短すぎました",

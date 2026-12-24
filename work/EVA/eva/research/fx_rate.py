@@ -137,18 +137,36 @@ def _rates(data):
 
 
 def _check_day(day):
-    """A reference rate weeks old (or from the future) is not a rate.
+    """A reference rate well past its publication cycle is not current.
 
-    Weekends and holidays legitimately leave the last publication
-    a few days old; beyond two weeks the source is stale and the
-    fallback (or a named failure) is more honest than the number.
+    The ECB-based source publishes on working days, so a weekend
+    plus back-to-back holidays (Easter, Christmas) legitimately
+    leaves the last publication up to five days old.  Beyond that
+    the source has stopped updating: the rate is refused as stale
+    and the next source is tried.  When every source is stale the
+    caller gets no rate at all, with fx_rate_stale recorded for
+    each, rather than an old number presented as the latest.
     """
     from datetime import timedelta
     today = datetime.now(timezone(timedelta(hours=9))).date()
     if day > today + timedelta(days=1) \
-            or day < today - timedelta(days=14):
+            or day < today - timedelta(days=5):
         raise ValueError("fx_rate_stale")
     return day
+
+
+def _check_base(data, field, base):
+    """The response must be denominated in the currency asked for.
+
+    A payload whose base is another currency (or that names no
+    base at all, so the denomination cannot be verified) carries
+    rates for a different pair: reading its JPY figure as
+    1ドル = 何円 would state a wrong number with full confidence.
+    Refuse it so the next source is tried.
+    """
+    if not isinstance(data, dict) \
+            or str(data.get(field) or "").upper() != base:
+        raise ValueError("fx_rate_base_mismatch")
 
 
 async def _frankfurter(reader, base, quote):
@@ -156,6 +174,7 @@ async def _frankfurter(reader, base, quote):
     body = await reader.api(url)
     data = json.loads(body)
     rate = _rates(data).get(quote)
+    _check_base(data, "base", base)
     day = _check_day(date.fromisoformat(str(data.get("date"))))
     if not _valid_rate(rate):
         raise ValueError("fx_rate_missing")
@@ -171,6 +190,7 @@ async def _er_api(reader, base, quote):
     body = await reader.api(ER_API + base)
     data = json.loads(body)
     rate = _rates(data).get(quote)
+    _check_base(data, "base_code", base)
     stamp = data.get("time_last_update_unix")
     if not _valid_rate(rate) or not isinstance(stamp, (int, float)) \
             or isinstance(stamp, bool):

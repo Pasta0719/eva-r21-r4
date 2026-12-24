@@ -6,22 +6,35 @@ Web frontend (Wiby) holds no Japanese headlines, the search returned
 no candidates, and no failure reason was recorded anywhere.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 from eva.research import browser_web, news_feed
 
-RSS = """<?xml version="1.0" encoding="UTF-8"?>
+
+def _rss():
+    # Relative dates: a fixed pubDate turns this fixture stale (and
+    # the broad freshness filter then rightly drops every item)
+    # once the calendar moves past it.
+    now = datetime.now(timezone.utc)
+    older = format_datetime(now - timedelta(hours=3))
+    newer = format_datetime(now - timedelta(minutes=30))
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>トップニュース</title>
 <item><title>古い見出しです - 通信社</title>
 <link>https://example.com/old</link>
-<pubDate>Wed, 24 Dec 2026 00:00:00 GMT</pubDate>
+<pubDate>{older}</pubDate>
 <source url="https://example.com">通信社</source></item>
 <item><title>新しい見出しです - 新聞社</title>
 <link>https://example.org/new</link>
 <description>&lt;a href="https://example.org/new"&gt;新しい見出しです&lt;/a&gt;</description>
-<pubDate>Thu, 24 Dec 2026 02:30:00 GMT</pubDate>
+<pubDate>{newer}</pubDate>
 <source url="https://example.org">新聞社</source></item>
 <item><title>リンクのない見出し</title><link>not-a-url</link></item>
 </channel></rss>"""
+
+
+RSS = _rss()
 
 
 def test_parse_feed_orders_newest_first_and_drops_bad_links():
@@ -114,7 +127,9 @@ def test_headlines_fall_back_to_second_feed_and_report_failures():
             on_failure=lambda host, code: failures.append((host, code)))
         assert len(pages) == 2 and len(items) == 2
         assert pages[0][1].startswith("新しい見出し")
-        assert "新聞社" in pages[0][2] and "11時30分" in pages[0][2]
+        local = items[0]["published"].astimezone(news_feed.JST)
+        assert "新聞社" in pages[0][2]
+        assert f"{local.hour}時{local.minute}分" in pages[0][2]
         assert ("www.nhk.or.jp", "web_access_restricted") in failures
 
         failures.clear()
