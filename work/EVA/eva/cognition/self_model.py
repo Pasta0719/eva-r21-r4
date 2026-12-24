@@ -61,7 +61,13 @@ FACETS = {
     "improvement": r"改善|修復|克服|向上|伸ば|進化|強化|能力を増や|(?:次に|今後|これから).{0,12}(?:学|身につ|試)|学(?:びたい|び直したい)",
     "experiments": r"実験|試験|検証|評価|測定|成績|テスト",
     "failures": r"失敗|不合格|不採用|拒否|うまくいかな|落ちた|障害",
-    "goals": r"目的|目標|関心|取り組|調べて|何.*知りたい",
+    # 調べて教えて is an instruction to investigate an external topic,
+    # not a question about EVA's goals; only the ongoing form
+    # (調べている / 調べてる) names EVA's own activity.  The bare
+    # imperative here once routed 「現時点のドル円相場を調べて教えて」
+    # to the self ledger, and the dialogue model refused for lack of
+    # a recorded rate instead of fetching one (2026-12-24).
+    "goals": r"目的|目標|関心|取り組|調べ(?:て(?:い|お)る|てる|ていること)|何.*知りたい",
     "current_activity": r"(?:今(?!日|週|月|年)|いま|現在|直近).{0,16}(?:(?:考えて|検討して|思案して)(?:い|お)|頭の中|思考中)|(?:何|(?:どんな|どのような|どういう)(?:こと|事|問題|内容))を(?:考えて|検討して|思案して)(?:い|お)|考えていること",
     "motive": r"なぜ|どうして|きっかけ|発端|経緯|由来|どう.*始|動機",
     "identity": r"自己紹介|識別|同一個体|どういう存在|自分.*何者|あなた.*何者|どんな存在",
