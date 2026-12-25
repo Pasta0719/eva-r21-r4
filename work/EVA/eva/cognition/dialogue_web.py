@@ -161,6 +161,7 @@ _FETCH_FAILURE_REASONS = {
     "web_document_limit": "候補のページが大きすぎて読み切れませんでした",
     "web_search_no_results": "検索しても該当するページが見つかりませんでした",
     "web_no_relevant_page": "質問に関係する資料が見つかりませんでした",
+    "web_no_attribute_page": "関係する資料は見つかりましたが、聞かれた内容が書かれたページに届きませんでした",
     "web_search_challenge": "検索先が自動アクセスの確認を求めたため検索を止めました",
     "web_login_required": "候補のページがログインを求めたため取得を止めました",
     "web_edge_rate_limited": "検索先に短時間のアクセスを制限されたため検索を止めました",
@@ -2411,6 +2412,71 @@ def _attribute_satisfied(pages, terms):
     return False
 
 
+# Synonym shapes an operator page titles itself with: a person whose
+# 営業時間 search finds no hours tries 店舗情報 next, and 利用案内
+# for 開館時間, instead of repeating the same words.
+_ATTRIBUTE_SYNONYMS = {
+    "営業時間": "店舗情報",
+    "開館時間": "利用案内",
+    "料金": "料金案内",
+    "入場料": "料金案内",
+    "時刻表": "運行情報",
+    "住所": "アクセス",
+    "場所": "アクセス",
+}
+
+
+def _search_variants(terms, current=False):
+    """Search-term shapes in the order a person would try them.
+
+    Only the first variant of an investigation queries Bing (the
+    Edge gate's minimum interval sends later variants to the
+    guarded fallback), so the first shape must be the one most
+    likely to surface the answering page.  For an operational
+    attribute (hours, fees, timetable, address) that is the
+    operator's official page, so 公式 leads instead of trailing
+    as a paraphrase that never reaches the general index; the
+    plain terms and an operator-page synonym follow.  Other
+    questions keep the plain terms first.  A municipal facility's
+    official name （地域立施設） still leads when it applies: that
+    exact name is how its official page titles itself.
+    """
+    words = terms.split()
+    if current:
+        variants = [terms,
+                    " ".join(word for word in words
+                             if not re.fullmatch(
+                                 r"\d+年\d+月\d+日", word)),
+                    " ".join(word for word in words
+                             if word != "見出し")]
+        return list(dict.fromkeys(v for v in variants if v))
+    operational = [word for word in words if word in _ATTRIBUTE_TERMS]
+    variants = []
+    region = next((word for word in words if re.fullmatch(
+        r"[一-龯々]{1,8}(?:都|道|府|県|市|区|町|村)", word)), None)
+    facility = next((word for word in words
+                     if word in _LOCAL_FACILITIES), None)
+    if region and facility:
+        rest = [word for word in words
+                if word not in {region, facility}]
+        variants.append(_truncate_terms(
+            " ".join([f"{region}立{facility}", *rest])))
+    if operational and "公式" not in terms:
+        variants.append(_truncate_terms(terms + " 公式"))
+    variants.append(terms)
+    for word in operational:
+        synonym = _ATTRIBUTE_SYNONYMS.get(word)
+        if synonym and synonym not in terms:
+            variants.append(_truncate_terms(" ".join(
+                synonym if token == word else token
+                for token in words)))
+    if len(words) > 1:
+        variants.append(" ".join(words[:-1]))
+    if not operational and "公式" not in terms:
+        variants.append(_truncate_terms(terms + " 公式"))
+    return list(dict.fromkeys(v for v in variants if v))
+
+
 async def _web(app, question, terms, turn, trace, allowed, provenance,
                explicit=True, current=False):
     # An explicit 調べて that cannot be served is reported as such.  An
@@ -2422,46 +2488,13 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     if not allowed():
         return ("いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable") \
             if explicit else None
-    # One search shape is not one chance: paraphrase variants (drop the
-    # last term, ask for the official page) are tried while the budget
-    # lasts, and the reason each attempt failed is kept for the trace.
-    variants = [terms]
-    words = terms.split()
-    if current:
-        # Headline hunting paraphrases drop the date, then the headline
-        # word; asking for the official page does not find the news.
-        variants.append(" ".join(
-            word for word in words if not re.fullmatch(r"\d+年\d+月\d+日", word)))
-        variants.append(" ".join(
-            word for word in words if word != "見出し"))
-        variants = list(dict.fromkeys(v for v in variants if v))
-    else:
-        # A municipal facility's official name glues the region to
-        # the facility with 立 （練馬区立図書館, 市立病院, 都立公園):
-        # that exact name is how the official page titles itself,
-        # and the spaced terms alone can rank unrelated pages
-        # first.  It is the first paraphrase tried, ahead of
-        # dropping a term, because it narrows instead of widening.
-        region = next((word for word in words if re.fullmatch(
-            r"[一-龯々]{1,8}(?:都|道|府|県|市|区|町|村)", word)), None)
-        facility = next((word for word in words
-                         if word in _LOCAL_FACILITIES), None)
-        if region and facility:
-            rest = [word for word in words
-                    if word not in {region, facility}]
-            # First, not second: the Edge gate's minimum interval
-            # means only the first variant queries Bing, and the
-            # spaced terms alone ranked office-supply shopping
-            # sites first on the real machine (2026-12-24 library
-            # self-check) while the official-name query is the
-            # one the official page titles itself with.
-            variants.insert(0, _truncate_terms(
-                " ".join([f"{region}立{facility}", *rest])))
-        if len(words) > 1:
-            variants.append(" ".join(words[:-1]))
-        if "公式" not in terms:
-            variants.append(_truncate_terms(terms + " 公式"))
-        variants = list(dict.fromkeys(v for v in variants if v))
+    # One search shape is not one chance: paraphrase variants are
+    # tried while the budget lasts, and the reason each attempt
+    # failed is kept for the trace.  The order is the human one
+    # (_search_variants): for an operational attribute the
+    # official-page shape leads, because only the first variant
+    # reaches Bing inside the Edge gate's interval.
+    variants = _search_variants(terms, current=current)
     pages = []
     headline_items = []
     last_error = None
@@ -2550,9 +2583,15 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     # official hours page fourth, outside the excerpt cap.
     pages = sorted(pages, key=lambda row: not _attribute_satisfied(
         [row], terms))
+    # An operational question may need the fourth or fifth page
+    # read (the operator page behind encyclopedia and aggregator
+    # pages); those pages were read precisely so they can answer,
+    # so they reach the synthesis instead of being cut at three.
+    excerpt_cap = 6 if current or any(
+        word in _ATTRIBUTE_TERMS for word in terms.split()) else 3
     excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
                 for i,(url,title,body) in enumerate(
-                    pages[:6 if current else 3],1)}
+                    pages[:excerpt_cap],1)}
     if not excerpts:
         if last_error is not None and not candidate_failures:
             # A transport failure that stopped the search is the

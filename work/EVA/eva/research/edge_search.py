@@ -385,16 +385,63 @@ _GENERIC_TERMS = {
     "場所", "住所", "時刻表", "運行状況", "開催日", "発売日",
     "公開日", "ニュース", "見出し",
 }
+# Operational attributes live on the operator's own page (hours, fees,
+# timetables, address), not in an encyclopedia article about the
+# operator: a person asking 営業時間 opens the official/store page
+# first and the encyclopedia last, whatever order the index used.
+_OPERATIONAL_TERMS = {
+    "開館時間", "営業時間", "料金", "入場料", "時刻表", "運行状況",
+    "開催日", "発売日", "公開日", "場所", "住所",
+}
+_SECONDARY_HOST = re.compile(
+    r"(?:^|\.)(?:wikipedia\.org|kotobank\.jp|weblio\.jp|"
+    r"dictionary\.goo\.ne\.jp)$")
+_OPERATOR_PAGE = re.compile(
+    r"店舗情報|店舗案内|店舗|アクセス|利用案内|ご利用案内|"
+    r"営業時間|開館時間|休業日|定休日|料金案内|入場料|時刻表")
+_OPERATOR_PATH = re.compile(
+    r"/(?:shop|store|tenpo|access|hours|guide|info|facility|"
+    r"location)(?:[/_.-]|$)", re.I)
+_TIME_VALUE = re.compile(r"\d{1,2}\s*(?:時|:|：)\s*\d{0,2}")
+
+
+def _attribute_satisfied(results, query):
+    """Whether read pages carry the operational attribute asked for.
+
+    Relevant is not answered: an encyclopedia page about a company
+    mentions it but carries no opening hours, and stopping there
+    left the official page unread.  Queries naming no operational
+    attribute are satisfied by relevance alone.
+    """
+    wanted = [word for word in str(query).split()
+              if word in _OPERATIONAL_TERMS]
+    if not wanted:
+        return True
+    for _url, title, body in results:
+        text = f"{title} {body}"
+        for word in wanted:
+            if word in text:
+                return True
+            if word in {"開館時間", "営業時間", "時刻表"} \
+                    and _TIME_VALUE.search(text):
+                return True
+    return False
 
 
 def _candidate_score(target, title, terms):
-    host = (urlsplit(target).hostname or "").lower()
+    parsed = urlsplit(target)
+    host = (parsed.hostname or "").lower()
     title = title or ""
+    operational = bool(set(terms) & _OPERATIONAL_TERMS)
     score = 0
     if _OFFICIAL_HOST.search(host):
         score += 6
     if "公式" in title:
-        score += 2
+        score += 5 if operational else 2
+    if operational and _OPERATOR_PAGE.search(title):
+        score += 5
+    if operational and _OPERATOR_PATH.search(parsed.path or ""):
+        score += 3
     distinctive = [t for t in terms if t not in _GENERIC_TERMS]
     for term in terms:
         if term and term in title:
@@ -404,12 +451,20 @@ def _candidate_score(target, title, terms):
     glued = "".join(distinctive)
     if len(glued) >= 4 and glued in title.replace(" ", ""):
         score += 4  # 練馬区立図書館: the official name itself
-    if _COMMERCE_TITLE.search(title) or re.search(
-            r"(?:^|[.-])(?:shop|store|mall|cart)(?:[.-]|$)", host):
+    # A shop/store host is a commerce page for a general query, but
+    # for an operational question it is often the operator's own
+    # store page carrying exactly the hours asked for; only a
+    # commerce-shaped title still counts against it there.
+    if _COMMERCE_TITLE.search(title) or (
+            not operational and re.search(
+                r"(?:^|[.-])(?:shop|store|mall|cart)(?:[.-]|$)", host)):
         score -= 6
-    if host.endswith("wikipedia.org"):
-        score -= 2  # secondary when a primary page is a candidate
-    if _LOGIN_PATH.search(urlsplit(target).path or ""):
+    if _SECONDARY_HOST.search(host):
+        # Secondary when a primary page is a candidate; for an
+        # operational attribute the encyclopedia almost never
+        # carries the answer, so it goes behind operator pages.
+        score -= 8 if operational else 2
+    if _LOGIN_PATH.search(parsed.path or ""):
         score -= 10
     return score
 
@@ -971,9 +1026,17 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
             for index, (target, title) in enumerate(
                     candidates[:MAX_CANDIDATES_TRIED]):
                 tried_targets.add(target)
-                if len(results) >= MAX_RESULTS:
+                # A person keeps opening candidates while none of
+                # the pages read so far carries the asked-for
+                # attribute: the result cap only stops the reading
+                # once the answer's attribute is in hand (or was
+                # never asked for).  The tried-candidate cap and
+                # the time budget still bound the reading.
+                answered = _attribute_satisfied(results, query)
+                if len(results) >= MAX_RESULTS and answered:
                     break
-                if index >= len(first_per_host) and len(results) >= 3:
+                if index >= len(first_per_host) and len(results) >= 3 \
+                        and answered:
                     break  # enough distinct pages; extras are recovery
                 if time.monotonic() > deadline:
                     if on_failure is not None:
@@ -1019,8 +1082,14 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                             pass
                 if row:
                     results.append(row)
-            if results or rss_tried or time.monotonic() > deadline:
+            if stop or (results
+                        and _attribute_satisfied(results, query)) \
+                    or rss_tried or time.monotonic() > deadline:
                 break
+            # Readable pages without the asked-for attribute do not
+            # end the search either: the RSS view may list the
+            # operator page the HTML list buried, so its untried
+            # candidates get read before falling back.
             # Every HTML candidate failed to read: the RSS view of
             # the same query may list pages the HTML list did not
             # (or the same pages under readable URLs).  Try its
@@ -1059,7 +1128,13 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 links = []
             if not links:
                 break
-        return results
+        # Pages carrying the asked-for attribute lead, and the cap
+        # applies after that ordering: reading past the cap to find
+        # the operator page must not leave it outside the results.
+        results = sorted(
+            results,
+            key=lambda row: not _attribute_satisfied([row], query))
+        return results[:MAX_RESULTS]
     except WebStopped as error:
         stop = str(error)
         raise

@@ -681,9 +681,14 @@ async def _discover_frontend(frontend, query, permitted, reader,
             batch = candidates[start:start + 4]
             fetched = await asyncio.gather(*(fetch(t) for t in batch))
             results.extend(row for row in fetched if row)
-            if len(results) >= 4:
+            # Four readable pages are enough only once one carries
+            # the asked-for attribute; otherwise a person opens
+            # the next candidates instead of stopping at pages
+            # that never answer the question.
+            if len(results) >= 4 and _attribute_satisfied(
+                    results, query):
                 break
-        return results[:4]
+        return _merge_pages(results, [], query, cap=4)
 
 
 # Attribute/generic words name what is asked about a topic, not the
@@ -699,6 +704,47 @@ _GENERIC_QUERY_WORDS = {
     "意味", "読み方", "作り方", "使い方", "違い", "理由", "方法",
     "手順", "条件", "期間", "日程",
 }
+
+
+# Operational attributes (hours, fees, timetables, address) live on
+# the operator's own page.  A relevant page without the attribute --
+# an encyclopedia article about a company, asked for its opening
+# hours -- is material, not an answer, and must not end the chain
+# while another step could still reach the operator page.
+_OPERATIONAL_QUERY_WORDS = {
+    "開館時間", "営業時間", "料金", "入場料", "時刻表", "運行状況",
+    "開催日", "発売日", "公開日", "場所", "住所",
+}
+_TIME_VALUE = re.compile(r"\d{1,2}\s*(?:時|:|：)\s*\d{0,2}")
+
+
+def _attribute_satisfied(results, query):
+    wanted = [word for word in str(query).split()
+              if word in _OPERATIONAL_QUERY_WORDS]
+    if not wanted:
+        return True
+    for _url, title, body in results:
+        text = f"{title} {body}"
+        for word in wanted:
+            if word in text:
+                return True
+            if word in {"開館時間", "営業時間", "時刻表"} \
+                    and _TIME_VALUE.search(text):
+                return True
+    return False
+
+
+def _merge_pages(first, second, query, cap=6):
+    """Distinct pages, attribute-carrying ones first."""
+    seen = set()
+    merged = []
+    for row in [*first, *second]:
+        if row[0] in seen:
+            continue
+        seen.add(row[0])
+        merged.append(row)
+    merged.sort(key=lambda row: not _attribute_satisfied([row], query))
+    return merged[:cap]
 
 
 def _mentions_query(results, query):
@@ -764,6 +810,10 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
         chain = DEFAULT_SEARCH_CHAIN
     reader = reader_factory(permitted)
     last_error = None
+    # Relevant pages that do not carry the asked-for operational
+    # attribute, kept as material while later steps look for the
+    # page that does.  Returned only if no step does better.
+    fallback_pages = []
     try:
         for index, step in enumerate(chain):
             check(permitted)
@@ -797,7 +847,28 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
             if results:
                 relevant = _mentions_query(results, query)
                 if relevant:
-                    return relevant
+                    if _attribute_satisfied(relevant, query):
+                        return _merge_pages(relevant, fallback_pages,
+                                            query)
+                    if step in {"edge-bing", "wikipedia-ja"} \
+                            and index + 1 < len(chain):
+                        # The general index or the encyclopedia
+                        # found pages about the topic but none
+                        # carrying the hours/fees asked for: keep
+                        # them as material and let the next step
+                        # look for the operator page, instead of
+                        # ending the chain on a page that cannot
+                        # answer (くら寿司 営業時間 read only the
+                        # encyclopedia company article, 2026-12-25).
+                        fallback_pages = _merge_pages(
+                            fallback_pages, relevant, query)
+                        if on_failure is not None:
+                            host = {"wikipedia-ja": "ja.wikipedia.org",
+                                    "edge-bing": "www.bing.com"}.get(
+                                        step, urlsplit(step).hostname)
+                            on_failure(host, "web_no_attribute_page")
+                        continue
+                    return _merge_pages(relevant, fallback_pages, query)
                 if index + 1 < len(chain):
                     # Readable but about something else (English
                     # quote sites for a Japanese facility question):
@@ -812,7 +883,9 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                                     step, urlsplit(step).hostname)
                         on_failure(host, "web_no_relevant_page")
                     continue
-                return results
+                return _merge_pages(results, fallback_pages, query)
+        if fallback_pages:
+            return fallback_pages
         if last_error is not None and len(chain) == 1:
             # A single configured frontend keeps its old contract:
             # the caller sees the stop/failure itself (the public
