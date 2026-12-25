@@ -1033,10 +1033,17 @@ class Broker:
         match["count"] += 1
         match["last"] = now
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(prev))
+        strong = match["count"] >= 3
         return (f"前にも調べた: 同じ/似た{'検索' if kind=='query' else '資料取得'}"
                 f"はこれで{match['count']}回目（前回 {when}）。"
-                "検索を続けることもできるが、同じ不足が繰り返されるなら"
-                "学習準備（prepare_learning）で課題にして学ぶ選択肢もある。")
+                + ("同じ不足を3回以上調べている。調べるだけでは不足は"
+                   "減らず、学習候補も溜まったままになる。"
+                   "学習準備（prepare_learning）で課題にして学ぶ方が"
+                   "既定の次行動である。検索自体は禁止しないが、"
+                   "続けるならなぜ今調べる方が先かを記すこと。"
+                   if strong else
+                   "検索を続けることもできるが、同じ不足が繰り返されるなら"
+                   "学習準備（prepare_learning）で課題にして学ぶ選択肢もある。"))
 
     def _with_repeat_feedback(self, receipt, kind, subject):
         if receipt.status != "done":

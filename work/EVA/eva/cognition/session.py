@@ -512,6 +512,9 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
         instructions.append(signal_adapter.SIGNAL_GUIDE)
     if packet.get("learning_task_candidates"):
         instructions.append(signal_adapter.LEARNING_CANDIDATE_GUIDE)
+    drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
+    if drive and "prepare_learning" in menu:
+        instructions.append(drive)
     return "\n".join(instructions)
 
 
@@ -2235,6 +2238,15 @@ def _pending_learning_candidates(app,seed):
         return []
 
 
+def _learning_backlog(app,seed):
+    try:
+        exclude=(seed.get("signal_candidate_id") or seed.get("record")
+                 if signal_adapter.is_signal_seed(seed) else None)
+        return signal_adapter.learning_backlog(app.store,exclude_id=exclude)
+    except Exception:
+        return None
+
+
 def packet_for(app,row,refs,*,include_memories=True):
     seed=row["seed"]
     focus=" ".join(filter(None,[(row.get("reasoning") or {}).get("question"),seed["label"]]))
@@ -2313,6 +2325,9 @@ def packet_for(app,row,refs,*,include_memories=True):
          **({"learning_task_candidates":_learning_candidates}
             if (_learning_candidates:=_pending_learning_candidates(app,seed))
             else {}),
+         **({"learning_drive":_backlog}
+            if (_backlog:=_learning_backlog(app,seed))
+            and _backlog.get("pending_candidates") else {}),
          "current_eva":grounded_state.current(app.store),
          "session":{"id":row["id"],"origin":seed["table"],"origin_record_id":seed["record"],
                     "focus":seed["label"],"origin_note":seed["experience"],
@@ -2349,7 +2364,7 @@ _DROPPABLE_PACKET_FIELDS=(
     "parked","approval_options","social_state","approved_public_topic",
     "search_error_feedback","citation_feedback",
     "evaluation_access","pending_search_review",
-    "specialists","training_catalogue","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
+    "specialists","training_catalogue","learning_drive","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
 
@@ -2601,6 +2616,9 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         select_instructions.append(signal_adapter.SIGNAL_GUIDE)
     if packet.get("learning_task_candidates") and "prepare_learning" in menu:
         select_instructions.append(signal_adapter.LEARNING_CANDIDATE_GUIDE)
+    drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
+    if drive and "prepare_learning" in menu:
+        select_instructions.append(drive)
     # The same failure feedback the complete/full stages explain must
     # reach selection, or selection only sees raw packet fields (which
     # budget packing drops first) and defaults to retrying recall.
@@ -3275,8 +3293,11 @@ async def _reason(app,row):
             packet.pop(private_branch,None)
     # Substantive options first, exits last: menu order is presentation,
     # and pc_operate/prepare_learning must not sit behind wait/finish.
-    _menu_order=["recall","calculate","prepare_learning","learn","public",
-                 "pc_operate","branch","resume","share","ask","social",
+    _drive=bool((packet.get("learning_drive") or {}).get("default_next_action"))
+    _menu_order=(["prepare_learning","recall","calculate","learn","public"]
+                 if _drive else
+                 ["recall","calculate","prepare_learning","learn","public"])
+    _menu_order+=["pc_operate","branch","resume","share","ask","social",
                  "request_approval","defer","wait","finish","switch"]
     menu=sorted(menu,key=lambda a:_menu_order.index(a)
                 if a in _menu_order else len(_menu_order))
@@ -3463,6 +3484,9 @@ async def _reason(app,row):
         instructions+=signal_adapter.SIGNAL_GUIDE
     if packet.get("learning_task_candidates") and "prepare_learning" in menu:
         instructions+=signal_adapter.LEARNING_CANDIDATE_GUIDE
+    drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
+    if drive and "prepare_learning" in menu:
+        instructions+=drive
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
     instructions+=session_prompt.SELF_REWRITE_GUIDE

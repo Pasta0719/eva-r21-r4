@@ -1213,17 +1213,14 @@ def candidate_presentation(candidate: dict) -> dict:
     }
 
 
-def learning_task_candidates(store, limit: int = 3,
-                             exclude_id: str = None) -> list[dict]:
-    """Top pending failure clusters, for ordinary cognition packets.
+# When this many learning candidates are waiting, learning preparation
+# becomes the default next action (still choosable, never forced: another
+# action only needs its reason stated). Below it, presentation stays a
+# plain option so daily thinking is not steered.
+LEARNING_DRIVE_THRESHOLD = 10
 
-    Signal sessions fire at most one candidate per cooldown, so pending
-    clusters were invisible in ordinary sessions and prepare_learning
-    was chosen without any concrete candidate in view. Presenting the
-    strongest few (evidence only, no task content) makes the option
-    actually choosable without forcing it. Superseded buckets and
-    non-failure signal types are excluded; infrastructure failures are
-    never mined (see classify_entry), so they cannot appear here."""
+
+def _pending_learning_rows(store, exclude_id=None):
     rows = [row for _, row in store.rows(
         "operational", 1000, kind=CANDIDATE_KIND)
         if isinstance(row, dict)]
@@ -1237,6 +1234,49 @@ def learning_task_candidates(store, limit: int = 3,
         -(row.get("score") if isinstance(row.get("score"), (int, float))
           else 0),
         row.get("cluster_key") or ""))
+    return pending
+
+
+def learning_backlog(store, exclude_id: str = None) -> dict:
+    """How much unlearned material is waiting, and whether learning is
+    the default next action. Counts only; no task content, no order."""
+    pending = _pending_learning_rows(store, exclude_id)
+    drive = len(pending) >= LEARNING_DRIVE_THRESHOLD
+    return {
+        "pending_candidates": len(pending),
+        "default_next_action": "prepare_learning" if drive else None,
+        "note": (
+            f"学習候補が{len(pending)}件溜まっている。"
+            "既定の次行動はprepare_learning（上位候補から1つ選び、"
+            "下書きを確認・修正して送るだけ）。"
+            "別の行動を選ぶ場合は、なぜ今学ぶよりそれが先かを"
+            "不足・目標に一文で記すこと。日常の思考や対話を止める"
+            "命令ではなく、何を学ぶかは自分で決める。"
+            if drive else
+            f"学習候補が{len(pending)}件ある。選ぶかどうかは自分で決める。"),
+    }
+
+
+def learning_drive_guide(backlog) -> str:
+    if not backlog or not backlog.get("default_next_action"):
+        return ""
+    return ("learning_drive: " + str(backlog.get("note") or "")
+            + "調べるだけでは候補は減らない。学んで採用されれば"
+              "できることが増え、候補も減る。")
+
+
+def learning_task_candidates(store, limit: int = 3,
+                             exclude_id: str = None) -> list[dict]:
+    """Top pending failure clusters, for ordinary cognition packets.
+
+    Signal sessions fire at most one candidate per cooldown, so pending
+    clusters were invisible in ordinary sessions and prepare_learning
+    was chosen without any concrete candidate in view. Presenting the
+    strongest few (evidence only, no task content) makes the option
+    actually choosable without forcing it. Superseded buckets and
+    non-failure signal types are excluded; infrastructure failures are
+    never mined (see classify_entry), so they cannot appear here."""
+    pending = _pending_learning_rows(store, exclude_id)
     return [candidate_presentation(row) for row in pending[:limit]]
 
 
