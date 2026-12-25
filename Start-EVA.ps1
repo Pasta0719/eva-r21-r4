@@ -34,8 +34,8 @@
 #      profile / evaluation / self-rewrite wiring.
 [CmdletBinding()]
 param(
-    [string]$Profile = "C:\EVA-Test\profile-20261223b",
-    [string]$EvaluationRoot = "C:\EVA-Eval",
+    [string]$Profile = "D:\EVA\EVA-Test\profile-20261223b",
+    [string]$EvaluationRoot = "D:\EVA\EVA-Eval",
     [string]$ModelDir = "C:\EVA-Models",
     [string]$LlamaServer = "",
     [switch]$NoSupply,

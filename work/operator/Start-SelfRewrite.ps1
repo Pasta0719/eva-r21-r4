@@ -5,7 +5,7 @@
 [CmdletBinding()]
 param(
     [string]$Profile = '',
-    [string]$Root = 'C:\EVA-Eval\self-rewrite',
+    [string]$Root = 'D:\EVA\EVA-Eval\self-rewrite',
     [string]$Repo = '',
     [string]$Python = '',
     [switch]$Once

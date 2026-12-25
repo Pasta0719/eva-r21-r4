@@ -25,7 +25,7 @@ def test_desktop_start_passes_daily_wiring_through():
         assert parameter in DESKTOP, parameter
         assert f"$dailyOptions.{parameter[1:]}" in DESKTOP, parameter
     # Provisioned deployment defaults, with explicit opt-outs.
-    assert "Test-ProvisionedEvaluationRoot 'C:\\EVA-Eval'" in DESKTOP
+    assert "Test-ProvisionedEvaluationRoot 'D:\\EVA\\EVA-Eval'" in DESKTOP
     assert "'public\\issuer.pub.hex'" in DESKTOP
     assert "$NoEvaluation" in DESKTOP and "$NoSelfRewrite" in DESKTOP
     assert "EVA_PROFILE" in DESKTOP

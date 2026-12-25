@@ -2,7 +2,7 @@
 # Crossref, Wikipedia, arXiv and general Web search (DuckDuckGo chain).
 # -PublicProvider narrows that set; -WebFrontend overrides the search page.
 # Queries are derived from public material only, never from dialogue.
-# -EvaluationRoot C:\EVA-Eval derives the evaluation inbox and signer from
+# -EvaluationRoot D:\EVA\EVA-Eval derives the evaluation inbox and signer from
 # the provisioned evaluator root (inbox + public\issuer.pub.hex).
 # -SelfRewriteRoot C:\EVA-SelfRewrite runs the self-rewrite pre-start
 # verification (health check, automatic generation rollback if the tree

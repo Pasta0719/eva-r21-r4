@@ -5,7 +5,7 @@
 #
 # Defaults match the provisioned daily deployment when it is present:
 #   -PublicResearch alone opens Crossref, Wikipedia, arXiv and Web.
-#   EvaluationRoot defaults to C:\EVA-Eval when its inbox and issuer
+#   EvaluationRoot defaults to D:\EVA\EVA-Eval when its inbox and issuer
 #   public key exist; SelfRewriteRoot defaults to <EvaluationRoot>\self-rewrite
 #   when that folder exists. Pass -NoEvaluation / -NoSelfRewrite to opt out,
 #   or pass the roots explicitly. EVA_PROFILE, EVA_EVALUATION_ROOT,
@@ -78,13 +78,13 @@ function Test-ProvisionedEvaluationRoot([string]$Root) {
         (Test-Path -LiteralPath (Join-Path $Root 'public\issuer.pub.hex') -PathType Leaf)
 }
 if (-not $NoEvaluation -and -not $EvaluationRoot -and -not $EvaluationInbox -and
-        -not $ProtectedTrainingInbox -and (Test-ProvisionedEvaluationRoot 'C:\EVA-Eval')) {
-    $EvaluationRoot = 'C:\EVA-Eval'
+        -not $ProtectedTrainingInbox -and (Test-ProvisionedEvaluationRoot 'D:\EVA\EVA-Eval')) {
+    $EvaluationRoot = 'D:\EVA\EVA-Eval'
 }
 if (-not $NoSelfRewrite -and -not $SelfRewriteRoot) {
     $candidates = @()
     if ($EvaluationRoot) { $candidates += Join-Path $EvaluationRoot 'self-rewrite' }
-    $candidates += 'C:\EVA-Eval\self-rewrite'
+    $candidates += 'D:\EVA\EVA-Eval\self-rewrite'
     foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate -PathType Container) {
             $SelfRewriteRoot = $candidate

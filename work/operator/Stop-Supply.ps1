@@ -7,7 +7,7 @@ param(
     [string]$ReviewerTaskName = 'EVA-Evaluation-Reviewer',
     [string]$SelfRewriteRoot = '',
     [string]$SelfRewriteTaskName = 'EVA-SelfRewrite-Watch',
-    [string]$Root = 'C:\EVA-Eval',
+    [string]$Root = 'D:\EVA\EVA-Eval',
     [string]$Repo = ''
 )
 

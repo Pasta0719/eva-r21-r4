@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [string]$Profile = '',
-    [string]$Root = 'C:\EVA-Eval',
+    [string]$Root = 'D:\EVA\EVA-Eval',
     [string]$Repo = '',
     [string]$TaskName = 'EVA-Evaluation-Supply',
     [string]$ReviewerTaskName = 'EVA-Evaluation-Reviewer',

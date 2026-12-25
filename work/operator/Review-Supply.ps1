@@ -7,7 +7,7 @@
 # Extra arguments are passed through to daily_supply_review.py.
 [CmdletBinding()]
 param(
-    [string]$Root = 'C:\EVA-Eval',
+    [string]$Root = 'D:\EVA\EVA-Eval',
     [string]$Repo = '',
     [string]$Request = '',
     [Parameter(ValueFromRemainingArguments = $true)]
