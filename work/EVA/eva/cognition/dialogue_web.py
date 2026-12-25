@@ -28,7 +28,10 @@ _WEATHER_SPLIT = re.compile(
 
 
 # Whole conversation-lookup budget (search + candidate reading).
-LOOKUP_BUDGET_SECONDS = 60
+# A lookup that can answer still returns as soon as it does; this
+# only lengthens how long a hard lookup keeps trying before giving
+# up (owner instruction 2026-12-25: 「伸ばそう！」).
+LOOKUP_BUDGET_SECONDS = 120
 
 
 def _weather_intent(text):
@@ -2389,31 +2392,12 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures,
 _ATTRIBUTE_TERMS = (
     "開館時間", "営業時間", "開催日", "発売日", "公開日", "入場料",
     "料金", "時刻表", "運行状況", "場所", "住所")
-_TIME_VALUE = re.compile(r"\d{1,2}\s*(?:時|:|：)\s*\d{0,2}")
 
-
-def _attribute_satisfied(pages, terms):
-    """Whether read pages carry the attribute the query asks for.
-
-    Relevant is not answered: a Wikipedia page about a branch
-    library mentions the facility but carries no opening hours,
-    and stopping the variant loop there (2026-12-24 library
-    self-check) meant the official-name variant never ran.
-    Queries naming no attribute are satisfied by relevance alone.
-    """
-    wanted = [word for word in terms.split()
-              if word in _ATTRIBUTE_TERMS]
-    if not wanted:
-        return True
-    for _url, title, body in pages:
-        text = f"{title} {body}"
-        for word in wanted:
-            if word in text:
-                return True
-            if word in {"開館時間", "営業時間", "時刻表"} \
-                    and _TIME_VALUE.search(text):
-                return True
-    return False
+# The shared attribute judgement (browser_web): relevant is not
+# answered -- a page about the facility that carries no opening
+# hours must not end the variant loop, and playback positions on
+# a video page do not count as hours (2026-12-25).
+_attribute_satisfied = browser_web.attribute_satisfied
 
 
 # Synonym shapes an operator page titles itself with: a person whose
@@ -2552,11 +2536,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     scratch = getattr(app, "scratch", None)
     edge_profile = (str(scratch) + "/eva-edge-profile") if scratch else None
     try:
-        # Whole-lookup budget, widened 2026-12-25 from 30s: reading
-        # several candidates across three engines (20/14/14s) plus
-        # the guarded fallback does not fit in 30s, and the official
-        # page timed out unread.  Bounded at 60s so a lookup still
-        # ends; pages already read survive a timeout below.
+        # Whole-lookup budget, widened 2026-12-25 first from 30s
+        # to 60s and then to 120s: candidates kept timing out
+        # unread (nine or more in one facility-hours lookup), and
+        # a lookup that can answer returns early anyway, so the
+        # longer bound only delays giving up.  Still bounded so a
+        # lookup ends; pages already read survive a timeout below.
         async with asyncio.timeout(LOOKUP_BUDGET_SECONDS):
             for variant in variants if not pages else ():
                 try:

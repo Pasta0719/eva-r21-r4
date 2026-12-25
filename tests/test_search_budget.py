@@ -4,8 +4,10 @@
 list but its display timed out unread inside the 30s lookup
 budget (engines 12/8/8s, candidate display 7s), and answer
 synthesis stopped contending with running learning inference.
-The budget is now bounded-but-wider (60s whole, 20/14/14 per
-engine, 12s candidate display), pages already read survive a
+The budget is now bounded-but-wider (120s whole, 40/28/28 per
+engine, 25s candidate display; widened again 2026-12-25 after
+nine or more candidates timed out unread at 60/20/14/14/12),
+pages already read survive a
 budget timeout, and dialogue inference preempts every running
 background learning inference (requeued, not lost) while new
 background inference does not start until dialogue finishes.
@@ -23,14 +25,19 @@ from eva.research import edge_search
 
 
 def test_budgets_wider_but_bounded():
-    assert lookup.LOOKUP_BUDGET_SECONDS == 60
+    assert lookup.LOOKUP_BUDGET_SECONDS == 120
     assert edge_search.ENGINE_BUDGET_SECONDS == {
-        "brave": 20.0, "mojeek": 14.0, "bing": 14.0}
+        "brave": 40.0, "mojeek": 28.0, "bing": 28.0}
     # All three engines fit inside the whole-lookup budget with
     # room for the guarded fallback.
     assert sum(edge_search.ENGINE_BUDGET_SECONDS.values()) \
         < lookup.LOOKUP_BUDGET_SECONDS
-    assert edge_search.CANDIDATE_GOTO_SECONDS == 12.0
+    assert edge_search.CANDIDATE_GOTO_SECONDS == 25.0
+    # One slow candidate can use its full display allowance
+    # inside every engine's budget.
+    assert all(budget > edge_search.CANDIDATE_GOTO_SECONDS
+               for budget in
+               edge_search.ENGINE_BUDGET_SECONDS.values())
 
 
 def test_pages_read_survive_budget_timeout(monkeypatch):

@@ -65,7 +65,13 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
-from .browser_web import WebStopped, check, failure_reason, public_url
+from .browser_web import (WebStopped, attribute_satisfied, check,
+                          failure_reason, is_video_page, public_url)
+
+# The shared attribute judgement (browser_web): playback
+# positions on a video page do not count as opening hours there,
+# so they do not end this route's reading either.
+_attribute_satisfied = attribute_satisfied
 
 BING_SEARCH = "https://www.bing.com/search"
 BING_HOST = "www.bing.com"
@@ -81,16 +87,19 @@ MOJEEK_HOST = "www.mojeek.com"
 ENGINE_HOSTS = {"brave": BRAVE_HOST, "mojeek": MOJEEK_HOST,
                 "bing": BING_HOST}
 # Per-engine reading budget inside one discover() chain.  Widened
-# 2026-12-25: at 12/8/8 the official page reached the candidate
-# list but its display timed out before it could be read
-# (くら寿司 営業時間), and the caller's whole lookup budget is
-# now 60 seconds, so each engine can afford to open and read
-# several candidates.  Still bounded per engine, so one slow
-# engine cannot eat the whole lookup.
-ENGINE_BUDGET_SECONDS = {"brave": 20.0, "mojeek": 14.0, "bing": 14.0}
+# 2026-12-25 in two steps (12/8/8 -> 20/14/14 -> 40/28/28): the
+# official page kept reaching the candidate list but timing out
+# unread, and the caller's whole lookup budget is now 120
+# seconds, so each engine can afford to open and read several
+# slow candidates.  The three budgets together still leave room
+# inside the whole lookup for the guarded fallback, and each is
+# bounded so one slow engine cannot eat the whole lookup.
+ENGINE_BUDGET_SECONDS = {"brave": 40.0, "mojeek": 28.0, "bing": 28.0}
 # One candidate page's display allowance.  Official operator
-# pages are often slow first loads; 7 seconds cut them off.
-CANDIDATE_GOTO_SECONDS = 12.0
+# pages are often slow first loads; 7 seconds cut them off, and
+# 12 seconds still left nine or more candidates unread in one
+# facility-hours lookup (2026-12-25).
+CANDIDATE_GOTO_SECONDS = 25.0
 # One investigation, one Bing query: variants tried seconds later by
 # the caller hit this interval and fall through to the guarded chain
 # instead of re-querying Bing with reworded terms.
@@ -570,30 +579,7 @@ _OPERATOR_PAGE = re.compile(
 _OPERATOR_PATH = re.compile(
     r"/(?:shop|store|tenpo|access|hours|guide|info|facility|"
     r"location)(?:[/_.-]|$)", re.I)
-_TIME_VALUE = re.compile(r"\d{1,2}\s*(?:時|:|：)\s*\d{0,2}")
-
-
-def _attribute_satisfied(results, query):
-    """Whether read pages carry the operational attribute asked for.
-
-    Relevant is not answered: an encyclopedia page about a company
-    mentions it but carries no opening hours, and stopping there
-    left the official page unread.  Queries naming no operational
-    attribute are satisfied by relevance alone.
-    """
-    wanted = [word for word in str(query).split()
-              if word in _OPERATIONAL_TERMS]
-    if not wanted:
-        return True
-    for _url, title, body in results:
-        text = f"{title} {body}"
-        for word in wanted:
-            if word in text:
-                return True
-            if word in {"開館時間", "営業時間", "時刻表"} \
-                    and _TIME_VALUE.search(text):
-                return True
-    return False
+_HOURS_TERMS = {"開館時間", "営業時間"}
 
 
 def _candidate_score(target, title, terms):
@@ -632,6 +618,17 @@ def _candidate_score(target, title, terms):
         # operational attribute the encyclopedia almost never
         # carries the answer, so it goes behind operator pages.
         score -= 8 if operational else 2
+    if set(terms) & _HOURS_TERMS and is_video_page(target):
+        # Opening hours live on the operator's page, not in a
+        # video: a video whose title carries the facility's exact
+        # name otherwise outranks the operator page on title
+        # match alone and burns the reading budget first
+        # (2026-12-25, a YouTube page read for a facility-hours
+        # question while the official candidates timed out).
+        # Behind the encyclopedia too, but still readable when
+        # nothing else is: demoted, not refused.  Other
+        # questions keep video pages where the index put them.
+        score -= 24
     if _LOGIN_PATH.search(parsed.path or ""):
         score -= 10
     return score
@@ -1037,9 +1034,17 @@ async def _read_candidate(page, url, fallback_title, permitted,
         title, excerpt = await _extract_text(page)
     check(permitted)
     if len(excerpt) < 40:
-        # Late-rendering pages: one short settle, then judge.
+        # Late-rendering pages: one settle inside the remaining
+        # budget, then judge.  The display allowance is 25s now;
+        # a body that renders a few seconds after domcontentloaded
+        # should not be judged empty at 1.5s.
+        remaining = None if deadline is None \
+            else max(0.0, deadline - time.monotonic())
         try:
-            await page.wait_for_load_state("networkidle", timeout=1500)
+            await page.wait_for_load_state(
+                "networkidle",
+                timeout=5000 if remaining is None
+                else int(min(5.0, remaining) * 1000))
         except Exception:
             pass
         try:
@@ -1129,7 +1134,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         check(permitted)
         response = await page.goto(
             url, wait_until="domcontentloaded",
-            timeout=int(min(15.0, max(
+            timeout=int(min(25.0, max(
                 1.0, deadline - time.monotonic())) * 1000))
         check(permitted)
         status = response.status if response is not None else 0
@@ -1140,7 +1145,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         try:
             await page.wait_for_selector(
                 {"brave": "div.snippet", "mojeek": "a.title",
-                 "bing": "li.b_algo"}[engine], timeout=5000)
+                 "bing": "li.b_algo"}[engine], timeout=10000)
         except Exception:
             pass  # no results (or a stop page): judged from the markup
         check(permitted)
@@ -1162,7 +1167,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 rss_response = await page.goto(
                     url + "&format=rss",
                     wait_until="domcontentloaded",
-                    timeout=int(min(10.0, max(
+                    timeout=int(min(20.0, max(
                         1.0, deadline - time.monotonic())) * 1000))
                 check(permitted)
                 rss_status = rss_response.status \
@@ -1302,7 +1307,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 rss_response = await page.goto(
                     url + "&format=rss",
                     wait_until="domcontentloaded",
-                    timeout=int(min(10.0, max(
+                    timeout=int(min(20.0, max(
                         1.0, deadline - time.monotonic())) * 1000))
                 check(permitted)
                 rss_status = rss_response.status \

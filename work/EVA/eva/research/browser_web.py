@@ -718,23 +718,106 @@ _OPERATIONAL_QUERY_WORDS = {
     "開館時間", "営業時間", "料金", "入場料", "時刻表", "運行状況",
     "開催日", "発売日", "公開日", "場所", "住所",
 }
+_HOURS_QUERY_WORDS = {"開館時間", "営業時間"}
 _TIME_VALUE = re.compile(r"\d{1,2}\s*(?:時|:|：)\s*\d{0,2}")
+# Video pages are not where opening hours live, and their text is
+# full of playback positions (0:00, 4:23, 40:45) that look exactly
+# like clock times.  On 2026-12-25 a facility-hours lookup read a
+# YouTube page whose title matched the facility name, and those
+# positions counted as "a time is written here", ending the
+# search before the operator page.  Hosts are the well-known
+# video platforms; the path shapes catch a video page on any
+# other site (an operator's own /video/ introduction included --
+# for an hours question it is still a video, not the hours page).
+_VIDEO_HOST = re.compile(
+    r"(?:^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be|"
+    r"nicovideo\.jp|vimeo\.com|dailymotion\.com|twitch\.tv|"
+    r"tiktok\.com|bilibili\.com)$")
+_VIDEO_PATH = re.compile(
+    r"/(?:watch|shorts|reel|reels|video|videos)(?:[/_.-]|$)", re.I)
+# Hours actually stated, as opposed to a playback position: a
+# Japanese 時 expression, or a colon-clock range.  A lone colon
+# value (4:23) is how a chapter list writes a position, so on a
+# video page it never counts by itself.
+_STATED_HOURS = re.compile(
+    r"(?<!\d)(?:午前|午後)?\s*(?:[01]?\d|2[0-3])\s*時(?!間)"
+    r"(?:\s*[0-5]\d\s*分?|\s*半)?"
+    r"|(?<!\d)(?:[01]?\d|2[0-3])[:：][0-5]\d\s*"
+    r"(?:～|~|-|–|—|から|まで)\s*"
+    r"(?:[01]?\d|2[0-3])[:：][0-5]\d")
 
 
-def _attribute_satisfied(results, query):
+def is_video_page(url):
+    """Whether a candidate URL is a video page, by host or shape."""
+    parsed = urlsplit(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    return bool(_VIDEO_HOST.search(host)
+                or _VIDEO_PATH.search(parsed.path or ""))
+
+
+def _video_hours_stated(text, wanted):
+    """Hours stated near the asked-for word on a video page.
+
+    The word alone in a title (「○○図書館の開館時間について」)
+    with only playback positions in the body is not an answer;
+    the stated hours must sit near the word, in a shape a
+    playback position does not take.
+    """
+    for word in wanted:
+        start = 0
+        while True:
+            index = text.find(word, start)
+            if index < 0:
+                break
+            window = text[max(0, index - 40):index + len(word) + 120]
+            if _STATED_HOURS.search(window):
+                return True
+            start = index + len(word)
+    return False
+
+
+def attribute_satisfied(results, query):
+    """Whether read pages carry the attribute the query asks for.
+
+    Relevant is not answered: a page about the operator that
+    carries no opening hours is material, not an answer, and
+    must not end the search while another candidate could still
+    reach the operator page.  Queries naming no operational
+    attribute are satisfied by relevance alone.  This is the one
+    shared judgement: the Edge route, the guarded chain and the
+    conversation caller all ask here, so a shape fixed in one
+    place (video playback positions counting as clock times,
+    2026-12-25) is fixed everywhere.
+    """
     wanted = [word for word in str(query).split()
               if word in _OPERATIONAL_QUERY_WORDS]
     if not wanted:
         return True
-    for _url, title, body in results:
+    hours = [word for word in wanted if word in _HOURS_QUERY_WORDS]
+    for url, title, body in results:
         text = f"{title} {body}"
-        for word in wanted:
+        row_wanted = wanted
+        if hours and is_video_page(url):
+            # Playback positions are not opening hours, and the
+            # hours word in a video title is not either; only
+            # hours stated as hours count, and the search keeps
+            # going past the video until they are found.
+            if _video_hours_stated(text, hours):
+                return True
+            row_wanted = [word for word in wanted
+                          if word not in _HOURS_QUERY_WORDS]
+            if not row_wanted:
+                continue
+        for word in row_wanted:
             if word in text:
                 return True
             if word in {"開館時間", "営業時間", "時刻表"} \
                     and _TIME_VALUE.search(text):
                 return True
     return False
+
+
+_attribute_satisfied = attribute_satisfied
 
 
 def _merge_pages(first, second, query, cap=6):
