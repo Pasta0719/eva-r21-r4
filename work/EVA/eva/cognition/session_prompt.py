@@ -158,6 +158,9 @@ PC_OPERATION_GUIDE = (
     "段階で停止。不可はパスワード突破・ログイン・認証情報使用と"
     "理念「人を助け、ともに歩む」書き換えだけ。画面提示は割り込むため価値がある時だけ、"
     "読み書き・外部書込は割り込まない。"
+    "pc_exploration_candidatesは開けそうなファイル・アプリ・場所の候補。"
+    "資料の不足を埋めるためでなくても、気になれば開いて見てよい日常・探索の活動で、"
+    "選ばなくてもよい。候補のpc_requestをそのまま使える。"
 )
 
 
@@ -803,6 +806,7 @@ def stage_packet(packet, phase, action=None):
             out.pop("social_state", None)
         if action != "pc_operate":
             out.pop("pc_operation", None)
+            out.pop("pc_exploration_candidates", None)
         # Keep dataset choice binding whenever the dataset identity contract
         # is in force, including on wait/finish.
         if action not in _LEARNING and not out.get("dataset_identity"):

@@ -275,6 +275,19 @@ def spoken_public_status(status):
 async def synthesize(app, bundle, turn_id, trace):
     if not bundle.public_research_status:
         if getattr(app, "daily", None) is not None:
+            # A PC request in dialogue (open a file, launch an app,
+            # write a memo, clipboard, list a folder) is executed
+            # through the same broker the session menu uses, with
+            # the result read back, before investigation routing.
+            from .dialogue_pc import respond as pc_respond
+            try:
+                acted = await pc_respond(app, bundle, turn_id, trace)
+            except Exception as error:
+                trace.stage("reasoning", "dialogue_pc_failed",
+                            error_type=type(error).__name__)
+                acted = None
+            if acted is not None:
+                return acted
             from .dialogue_web import respond
             try:
                 found = await respond(app, bundle, turn_id, trace)

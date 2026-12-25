@@ -2416,6 +2416,7 @@ _DROPPABLE_PACKET_FIELDS=(
     # Composite candidates/draft and the return-reason outcomes are
     # what the writing stage decides with; they yield only after
     # evidence-adjacent sections, not before them.
+    "pc_exploration_candidates",
     "composite_candidates","composite_draft","learning_draft","recent_outcomes",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
@@ -2793,6 +2794,11 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                 core|={"learning_preparation","evaluation_access","learning_task_candidates",
                        "composite_candidates","composite_draft","learning_draft",
                        "recent_outcomes"}
+            if action=="pc_operate":
+                # The exploration candidates are what this stage
+                # writes the pc_request from; dropping them under
+                # shrink pressure recreates choosing blind.
+                core.add("pc_exploration_candidates")
             if packet.get("signal_context"):
                 core.add("signal_context")
             if action=="calculate":
@@ -3370,6 +3376,16 @@ async def _reason(app,row):
     if pc_caps and not is_learning_followup:
         menu.append("pc_operate")
         packet["pc_operation"]=pc_packet_info(app,pc_caps)
+        # Exploration is an activity too, not only filling material
+        # gaps: concrete files/apps/places EVA may open and look at
+        # while alone, each with a ready pc_request.  Choosing one
+        # is EVA's judgement; nothing here obliges it.  Fail open.
+        try:
+            _candidates=_pc_broker(app).exploration_candidates()
+        except Exception:
+            _candidates=[]
+        if _candidates:
+            packet["pc_exploration_candidates"]=_candidates
     if is_learning_followup:
         # A measured internal change starts reflection, not a cascade of
         # new learning tasks or an instruction to use an external tool.

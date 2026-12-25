@@ -992,6 +992,79 @@ class Broker:
     def launchable_apps(self) -> tuple[str, ...]:
         return tuple(sorted(self._app_commands))
 
+    def exploration_candidates(self, limit: int = 10) -> list[dict]:
+        """Concrete things EVA could touch while alone, as choices.
+
+        Humans do more than fill material gaps: they open a file to
+        see what is in it, start an app, look through a folder.  The
+        session packet used to name capabilities only, so EVA had to
+        invent a path or app name before it could explore at all.
+        These candidates name real, choosable targets (launchable
+        apps, the output folder's contents, common places) with a
+        ready pc_request each.  Choosing one is never required and
+        no conclusion is attached; credential territory is omitted.
+        """
+        if self._stopped:
+            return []
+        candidates: list[dict] = []
+        for app in self.launchable_apps():
+            candidates.append({
+                "kind": "app", "label": f"アプリ「{app}」を起動してみる",
+                "pc_request": {"capability": "pc.launch_app", "app": app}})
+        places = []
+        if self._output_dir:
+            places.append(("出力フォルダ", self._output_dir))
+        home = Path.home()
+        for label, name in (("ドキュメント", "Documents"),
+                            ("ダウンロード", "Downloads"),
+                            ("デスクトップ", "Desktop")):
+            places.append((label, str(home / name)))
+        seen = set()
+        for label, raw in places:
+            try:
+                path = Path(raw).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if str(path) in seen or not path.is_dir() \
+                    or _credential_path(path):
+                continue
+            seen.add(str(path))
+            candidates.append({
+                "kind": "place", "label": f"{label}の中身を見てみる",
+                "pc_request": {"capability": "pc.list_dir",
+                               "path": str(path)}})
+        # The output folder is EVA's own: its recent contents are the
+        # files it can open and read back without inventing a path.
+        if self._output_dir:
+            try:
+                entries = []
+                for entry in Path(self._output_dir).iterdir():
+                    if len(entries) >= 200:
+                        break
+                    if _credential_path(entry):
+                        continue
+                    try:
+                        entries.append((entry.stat().st_mtime, entry))
+                    except OSError:
+                        continue
+                entries.sort(key=lambda item: item[0], reverse=True)
+                for _mtime, entry in entries[:6]:
+                    if entry.is_dir():
+                        request = {"capability": "pc.list_dir",
+                                   "path": str(entry)}
+                        label = f"出力フォルダの「{entry.name}」を開いてみる"
+                    elif entry.is_file():
+                        request = {"capability": "pc.read_file",
+                                   "path": str(entry)}
+                        label = f"出力フォルダの「{entry.name}」を読んでみる"
+                    else:
+                        continue
+                    candidates.append({"kind": "file", "label": label,
+                                       "pc_request": request})
+            except OSError:
+                pass
+        return candidates[:max(0, limit)]
+
     # -- helpers ------------------------------------------------------------
 
     # -- repeated-retrieval feedback (information, not a ban) ----------
