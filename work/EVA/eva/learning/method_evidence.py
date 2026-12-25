@@ -712,9 +712,27 @@ def select_method(store, task, has_skills, stagnant=False):
     evidence go first, so a stream of newly written candidates
     cannot keep pushing a partly measured one back forever; fresh
     candidates follow once no partial evidence is outstanding.
+    Allocation counts every slot a candidate has consumed, including
+    ones that ended "already covered": those are not trials and earn
+    no evidence, but they did spend the slot. A candidate that has
+    spent at least its initial quota on already-covered outcomes
+    without completing its initial evidence therefore goes behind
+    candidates that have not, or partial-first ordering would
+    reselect it forever and never reach the untried ones behind it.
     A candidate that completed its initial trials without reaching
     adoption quality earns a bounded recovery slot every
     RECOVERY_SLOT_EVERY selections instead of being frozen out.
+    One that is already within a few perfect trials of every
+    adoption condition (quality, the Wilson bound, or the recorded
+    no-degradation confirmation) also needs measuring: while any
+    unexplored candidate exists the recovery slot never opens, so
+    however close it is it would never get another slot. One slot
+    in four goes to the closest such candidate; with nothing left
+    to explore it takes the slot outright, since its remaining
+    evidence is the only measurement still outstanding. Each
+    recorded candidate outcome, already-covered included, advances
+    the rotation, and a candidate whose shortfall grows beyond a
+    few perfect trials drops out of the near slot on its own.
     Adoption conditions are unchanged; this only decides who gets
     measured.
     """
@@ -761,6 +779,11 @@ def select_method(store, task, has_skills, stagnant=False):
             "raw_trials": entry["raw_trials"] if entry else 0,
             "successes": round(entry["successes"], 2) if entry else 0,
             "reuse_successes": entry["reuse_successes"] if entry else 0,
+            # Every slot consumed, counted trials and pending
+            # verdicts and already-covered outcomes alike.
+            "allocations": (entry["raw_trials"]
+                            + entry.get("pending_trials", 0)
+                            + entry["reuse_successes"]) if entry else 0,
             "reuse_skill_ids": sorted(entry["reuse_skill_ids"])
                                if entry else [],
             "shapes": len(entry["shapes"]) if entry else 0,
@@ -792,6 +815,8 @@ def select_method(store, task, has_skills, stagnant=False):
                     receipt["methods"][name]["score"] + 0.15, 4)
     exploration = []
     recovery = []
+    near_adoption = {}
+    candidate_allocations = 0
     for name, spec in methods.items():
         if not name.startswith("method:"):
             continue
@@ -803,6 +828,7 @@ def select_method(store, task, has_skills, stagnant=False):
         shapes = set(entry["shapes"]) if entry else set()
         if entry:
             shapes |= entry.get("pending_shapes", set())
+        candidate_allocations += receipt["methods"][name]["allocations"]
         # Pending verdicts are trials already spent: they count
         # toward the initial-evidence quota so allocation does not
         # keep handing the same candidate slots while judgement is
@@ -814,8 +840,39 @@ def select_method(store, task, has_skills, stagnant=False):
             # Initial evidence complete but adoption not reached:
             # eligible for the bounded recovery slot below.
             recovery.append(name)
+            # Past the exploration floor, one reachable condition
+            # short of adoption: quality within a few perfect trials
+            # of 0.8 with the Wilson bound already met, quality
+            # already at 0.8 with only the Wilson bound outstanding,
+            # or both met with only the recorded no-degradation
+            # confirmation missing. A success recorded despite a
+            # degradation failure blocks adoption outright, so such
+            # a candidate is never near, however good its quality.
+            # The shortfall is recomputed from recorded evidence
+            # each time, so a candidate that stops improving drops
+            # out by itself.
+            if entry.get("degraded_successes", 0):
+                continue
+            quality_trials = entry.get("quality_trials", 0.0)
+            quality = (entry["quality"] / quality_trials
+                       if quality_trials else 0.0)
+            wilson = _wilson_lower(entry["successes"], entry["trials"])
+            if wilson > 0.3 and quality_trials and quality < 0.8:
+                needed = math.ceil(
+                    (0.8 * quality_trials - entry["quality"]) / 0.2
+                    - 1e-9)
+                if 1 <= needed <= 3:
+                    near_adoption[name] = needed
+            elif quality >= 0.8 and wilson <= 0.3:
+                near_adoption[name] = 1
+            elif (quality >= 0.8 and wilson > 0.3
+                  and not entry.get("preserved_successes", 0)):
+                near_adoption[name] = 1
     receipt["exploration_candidates"] = sorted(exploration)
     receipt["recovery_candidates"] = sorted(recovery)
+    receipt["near_adoption_candidates"] = dict(sorted(
+        near_adoption.items()))
+    receipt["candidate_allocations"] = candidate_allocations
     # Selection counter drives the recovery slot; it is recorded in
     # the receipt so the allocation stays auditable.
     try:
@@ -827,18 +884,39 @@ def select_method(store, task, has_skills, stagnant=False):
     except Exception:
         selection_count = 0
     receipt["selection_count"] = selection_count
-    if exploration:
+    if near_adoption and (not exploration
+                          or candidate_allocations % 4 == 3):
+        # Closest to adoption first, so the bounded slot is spent
+        # where a few more trials can actually settle the outcome.
+        chosen = min(near_adoption, key=lambda name: (
+            near_adoption[name],
+            -receipt["methods"][name]["quality"], name))
+        receipt["reason"] = "near_adoption_trial_slot"
+    elif exploration:
         # Finish partly measured candidates before starting fresh
         # ones: most trials first, then most shapes. A fresh
         # candidate (0 trials) still gets its slot as soon as no
         # partial evidence is outstanding, and new candidates
-        # arriving cannot starve an older partial one.
-        chosen = min(exploration, key=lambda name: (
-            -(receipt["methods"][name]["raw_trials"]
-              + receipt["methods"][name]["pending_trials"]),
-            -len((evidence.get(name) or {}).get("shapes", set())
-                 | (evidence.get(name) or {}).get("pending_shapes", set())),
-            -receipt["methods"][name]["score"], name))
+        # arriving cannot starve an older partial one. The one
+        # exception is a candidate stuck on already-covered tasks:
+        # once it has spent at least its initial quota of slots
+        # that way without completing its initial evidence, it goes
+        # behind candidates that have not, least allocations first
+        # among the stuck, so the slot rotates instead of being
+        # held forever by outcomes that earn no evidence.
+        def exploration_key(name):
+            method = receipt["methods"][name]
+            stuck = method["reuse_successes"] >= 3
+            return (
+                stuck,
+                method["allocations"] if stuck else 0,
+                -(method["raw_trials"] + method["pending_trials"]),
+                -len((evidence.get(name) or {}).get("shapes", set())
+                     | (evidence.get(name) or {}).get(
+                         "pending_shapes", set())),
+                -method["score"], name)
+
+        chosen = min(exploration, key=exploration_key)
         receipt["reason"] = "exploration_trial_slot"
     elif recovery and selection_count % RECOVERY_SLOT_EVERY == 0:
         # Closest to adoption quality first, so recovery evidence is
