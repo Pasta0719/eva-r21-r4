@@ -515,10 +515,13 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         instructions.append(drive)
-    from .learning_flow import learn_ready_guide
+    from .learning_flow import composite_guide, learn_ready_guide
     ready_guide=learn_ready_guide(packet.get("learning_ready"))
     if ready_guide and "learn" in menu:
         instructions.append(ready_guide)
+    composite=composite_guide(packet.get("composite_candidates"))
+    if composite and "prepare_learning" in menu:
+        instructions.append(composite)
     return "\n".join(instructions)
 
 
@@ -2251,6 +2254,15 @@ def _pending_learning_candidates(app,seed):
         return []
 
 
+def _composite_candidates(app):
+    """Chainable skill pairs as choosable composite tasks. Fail open."""
+    try:
+        from .learning_flow import composite_candidates
+        return composite_candidates(app.store)
+    except Exception:
+        return []
+
+
 def _learning_backlog(app,seed):
     try:
         exclude=(seed.get("signal_candidate_id") or seed.get("record")
@@ -2338,6 +2350,9 @@ def packet_for(app,row,refs,*,include_memories=True):
          **({"learning_task_candidates":_learning_candidates}
             if (_learning_candidates:=_pending_learning_candidates(app,seed))
             else {}),
+         **({"composite_candidates":_composite}
+            if (_composite:=_composite_candidates(app))
+            else {}),
          **({"learning_drive":_backlog}
             if (_backlog:=_learning_backlog(app,seed))
             and _backlog.get("pending_candidates") else {}),
@@ -2377,7 +2392,7 @@ _DROPPABLE_PACKET_FIELDS=(
     "parked","approval_options","social_state","approved_public_topic",
     "search_error_feedback","citation_feedback",
     "evaluation_access","pending_search_review",
-    "specialists","training_catalogue","learning_drive","learning_ready","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
+    "specialists","training_catalogue","learning_drive","learning_ready","learning_task_candidates","composite_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
 
@@ -2632,10 +2647,13 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         select_instructions.append(drive)
-    from .learning_flow import learn_ready_guide
+    from .learning_flow import composite_guide, learn_ready_guide
     ready_guide=learn_ready_guide(packet.get("learning_ready"))
     if ready_guide and "learn" in menu:
         select_instructions.append(ready_guide)
+    composite=composite_guide(packet.get("composite_candidates"))
+    if composite and "prepare_learning" in menu:
+        select_instructions.append(composite)
     # The same failure feedback the complete/full stages explain must
     # reach selection, or selection only sees raw packet fields (which
     # budget packing drops first) and defaults to retrying recall.
@@ -3513,10 +3531,13 @@ async def _reason(app,row):
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         instructions+=drive
-    from .learning_flow import learn_ready_guide
+    from .learning_flow import composite_guide, learn_ready_guide
     ready_guide=learn_ready_guide(packet.get("learning_ready"))
     if ready_guide and "learn" in menu:
         instructions+=ready_guide
+    composite=composite_guide(packet.get("composite_candidates"))
+    if composite and "prepare_learning" in menu:
+        instructions+=composite
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
     instructions+=session_prompt.SELF_REWRITE_GUIDE
@@ -3983,8 +4004,10 @@ async def _reason(app,row):
                               status="equivalent_learning_preparation",
                               action=action,
                               detail="同一課題は公開originが無いため要求を作れない。recallで公開資料の根拠を取るか、提供元の到着を待つか、別課題を提案する。")
-        from .learning_flow import already_covered, duplicate_proposal
-        if covered:=already_covered(store,task):
+        from .learning_flow import (already_covered, duplicate_proposal,
+                                    single_skill_covered)
+        if covered:=(already_covered(store,task)
+                     or single_skill_covered(store,task)):
             return record(store,row,"no_progress",
                           status="already_covered_by_inherited_skill",
                           action=action,
