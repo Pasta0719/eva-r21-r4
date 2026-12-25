@@ -792,6 +792,9 @@ def stage_packet(packet, phase, action=None):
         if action not in _LEARNING:
             out.pop("training_catalogue", None)
             out.pop("learning_task_candidates", None)
+            out.pop("composite_candidates", None)
+            out.pop("composite_draft", None)
+            out.pop("learning_draft", None)
         if action != "public":
             out.pop("approved_public_topic", None)
         if action != "resume":
@@ -858,6 +861,18 @@ def completion_instructions(action, packet, comparing, attachment):
     if packet.get("search_error_feedback"):
         lines.append(search_error_guide(packet["search_error_feedback"],
             "prepare_learning" in (packet.get("available_actions") or [])))
+    if action == "prepare_learning" and (
+            packet.get("composite_candidates")
+            or packet.get("composite_draft")):
+        # The task is written here, at complete: the composite
+        # candidate, writing form, and draft must be visible here,
+        # not only at the select stage that chose the action name.
+        from .learning_flow import composite_guide, composite_writing_guide
+        lines.append(composite_guide(packet.get("composite_candidates")
+                                     or [{}]))
+        lines.append(composite_writing_guide(
+            packet.get("composite_candidates")
+            or packet.get("composite_draft")))
     if packet.get("dataset_identity"):
         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
     if comparing:

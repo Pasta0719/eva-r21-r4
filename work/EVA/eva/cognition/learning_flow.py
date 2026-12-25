@@ -173,6 +173,107 @@ def composite_guide(packet_value):
             "日常の思考や対話を止めるものではない。")
 
 
+def _first_candidate(packet_value):
+    """First composite candidate from a list, packet dict, or draft."""
+    if isinstance(packet_value, dict):
+        if packet_value.get("skills"):
+            return packet_value
+        for key in ("composite_candidates", "candidates"):
+            value = packet_value.get(key)
+            if isinstance(value, list) and value:
+                return value[0]
+        draft = packet_value.get("composite_draft")
+        if isinstance(draft, dict):
+            return draft.get("composite_candidate") or draft
+        return None
+    if isinstance(packet_value, list) and packet_value:
+        return packet_value[0]
+    return None
+
+
+def composite_draft(packet_value, intent=""):
+    """Editable composite-task draft, as easy to send as the single draft.
+
+    Form only: the two existing skills, their chain shape, and the
+    declaration wording that makes the proposal recognisable as
+    composite.  Dataset and what the combined task should achieve
+    stay EVA's decision -- the intent text, when present, is EVA's
+    own stated gap, and every field may be edited before sending.
+    Nothing is submitted by showing it.
+    """
+    candidate = _first_candidate(packet_value)
+    if not candidate or not candidate.get("skills"):
+        return None
+    first, second = (list(candidate["skills"]) + ["", ""])[:2]
+    intent = " ".join(str(intent or "").split())
+    operation = (f"既存スキル「{first}」の後に「{second}」を組み合わせ、"
+                 "前段の出力を後段の入力にして課題を解く")
+    criterion = (f"複合課題:「{first}」と「{second}」の組み合わせで、"
+                 + (intent[:80] if intent else "不足を解消できるか")
+                 + "を判定する")
+    return {
+        "learning_task": {
+            "dataset": intent[:64],
+            "operation": operation[:160],
+            "criterion": criterion[:160],
+            "input_type": candidate.get("input_type") or "texts",
+            "output_type": candidate.get("output_type") or "text",
+            "collection": "独立評価側の供給を待つ",
+            "method": "",
+            "single_reason": "",
+        },
+        "composite_candidate": candidate,
+        "note": ("複合課題の下書き。prepare_learningを選ぶならこの"
+                 "learning_taskをそのまま使っても、直して送ってもよい。"
+                 "datasetと課題の中身はEVAの判断で、受理可否は"
+                 "独立評価側が決める。単体を選ぶ場合はsingle_reasonに"
+                 "複合では解けないことを説明する。"),
+    }
+
+
+def composite_writing_guide(packet_value):
+    """How to write a composite task, shown where the task is written.
+
+    The select stage only picks an action name; the task itself is
+    written at complete (or in the full contract), so the candidate,
+    the adapter meanings, and a filled example must be visible
+    there, not only at selection time.
+    """
+    candidate = _first_candidate(packet_value)
+    if not candidate:
+        # Candidates exist but their detail was packed away: still
+        # state the writing form so the choice stays choosable.
+        if not packet_value:
+            return ""
+        candidate = {}
+    skills = candidate.get("skills") or []
+    shape = candidate.get("shape") or ""
+    lines = ["複合課題の書き方（課題を書く段階でも有効）:"]
+    if skills:
+        lines.append("候補1件:「" + "」の後に「".join(skills) + "」"
+                     + (f"（形 {shape}）" if shape else "") + "。")
+    lines.append(
+        "splitはtextをtextsに分ける変換、first_textはtextsの先頭を"
+        "textにする変換で、スキル間の型をつなぐ。")
+    if skills:
+        lines.append(
+            "記入例: learning_task.operationに「既存スキル『"
+            + skills[0] + "』の後に『" + (skills[1] if len(skills) > 1 else "")
+            + "』を組み合わせ、前段の出力を後段の入力にして課題を解く」、"
+            "criterionに組み合わせで何を判定するか、input_type="
+            + str(candidate.get("input_type") or "texts")
+            + "、output_type=" + str(candidate.get("output_type") or "text")
+            + "、datasetに自分で選んだ教材名を書く。")
+    lines.append(
+        "composite_draftがあれば、そのlearning_taskを確認・修正して"
+        "そのまま送れる（単体のlearning_draftと同じ書きやすさ）。"
+        "recent_outcomesに返却記録があれば、そのsummaryが返却理由で、"
+        "同じ単体提案を繰り返さず、複合に切り替えるかsingle_reasonに"
+        "複合では解けないことを新しく説明すること。命令ではなく既定で、"
+        "何を学ぶかは自分で決める。単体も説明できれば通る。")
+    return "".join(lines)
+
+
 _COMPOSITE_MARKERS = ("既存", "組み合わせ", "組合せ", "複合", "部品",
                       "composite", "reuse")
 
@@ -464,5 +565,15 @@ def single_return_feedback(store, row, task, covered):
     else:
         detail += "説明は一文で書くこと。"
     detail += "命令ではなく、何を学ぶかは自分で決める。"
-    return {"detail": detail, "repeat_count": attempt,
+    # Short summary carried into the next packet (brief() truncates
+    # the full detail away): why it was returned and the two ways
+    # through, so EVA can actually read the reason next turn.
+    summary = (f"単体提案{attempt}回目を返却: 既存能力「"
+               + str(covered["description"]) + "」で既にできる形。"
+               "複合課題に切り替えるか、learning_task.single_reasonに"
+               "提示された複合候補では解けないことを新しく説明すること"
+               "（材料不足だけ・同じ理由の使い回しは通らない）。"
+               + recommendation["detail"])
+    return {"detail": detail, "summary": summary[:320],
+            "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}

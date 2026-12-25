@@ -496,6 +496,15 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
                             "fresh_evaluator_registration=新規登録、source_permission_clarification=閲覧範囲の確認。")
     if packet.get("research_policy"):
         instructions.append("R19研究: 失敗から別方法を検討。評価原文は取得不可でも適合Dの隔離評価を利用可。非公開評価の登録・開示を人に求めない。")
+    if "prepare_learning" in menu and (
+            packet.get("composite_candidates")
+            or packet.get("composite_draft")):
+        from .learning_flow import composite_guide, composite_writing_guide
+        instructions.append(composite_guide(
+            packet.get("composite_candidates") or [{}]))
+        instructions.append(composite_writing_guide(
+            packet.get("composite_candidates")
+            or packet.get("composite_draft")))
     if packet.get("continuation_context"):
         instructions.append("continuation_contextは過去の結果。現在の手段と照合し、別の疑問、方法変更、合理的待機を検討する。")
     if packet.get("parent_learning_result"):
@@ -2215,10 +2224,21 @@ def brief(entry):
         fields.pop("execution_key",None)
         fields["tested_rows"]=[n for n in value.get("rows",[]) if n is not None]
         fields["input_count"]=len(value.get("case_keys",[]))
-    return fields if estimate(compact(fields))<420 else {
+    if estimate(compact(fields))<420:
+        return fields
+    # Truncated form must still say why: a return record whose only
+    # surviving field was its status name left EVA repeating the
+    # same proposal without ever reading the reason.
+    summary=(entry.get("summary") or entry.get("reason")
+             or entry.get("output_summary")
+             or (entry.get("detail")[:320]
+                 if isinstance(entry.get("detail"),str) else None))
+    return {
         "kind":entry["kind"],"at":entry["at"],"status":entry.get("status"),
-        "summary":entry.get("reason") or entry.get("output_summary"),"full_record_saved":True,
-        **{k:fields[k] for k in ("tested_rows","input_count","paired_research","search_error") if k in fields}}
+        "summary":summary,"full_record_saved":True,
+        **{k:fields[k] for k in ("tested_rows","input_count","paired_research","search_error",
+                                 "repeat_count","task_shape","composite_candidate")
+           if k in fields}}
 
 
 def _latest_reply(store,row,attachments):
@@ -2392,7 +2412,11 @@ _DROPPABLE_PACKET_FIELDS=(
     "parked","approval_options","social_state","approved_public_topic",
     "search_error_feedback","citation_feedback",
     "evaluation_access","pending_search_review",
-    "specialists","training_catalogue","learning_drive","learning_ready","learning_task_candidates","composite_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
+    "specialists","training_catalogue","learning_drive","learning_ready","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","variables","batch_inputs",
+    # Composite candidates/draft and the return-reason outcomes are
+    # what the writing stage decides with; they yield only after
+    # evidence-adjacent sections, not before them.
+    "composite_candidates","composite_draft","learning_draft","recent_outcomes",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
 
@@ -2665,6 +2689,11 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     composite=composite_guide(packet.get("composite_candidates"))
     if composite and "prepare_learning" in menu:
         select_instructions.append(composite)
+        if packet.get("composite_draft"):
+            select_instructions.append(
+                "composite_draftは複合課題の編集可能な下書き。"
+                "prepare_learningを選べば、そのまま確認して送るか、"
+                "直して送れる。")
     # The same failure feedback the complete/full stages explain must
     # reach selection, or selection only sees raw packet fields (which
     # budget packing drops first) and defaults to retrying recall.
@@ -2757,7 +2786,13 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                   "self_rewrite_context","pc_last_result","pc_operation",
                   "continuation_context","parent_learning_result","self_structure"}
             if action in {"prepare_learning","learn"}:
-                core|={"learning_preparation","evaluation_access","learning_task_candidates"}
+                # The writing stage decides with these: dropping the
+                # composite candidates, both drafts, and the return
+                # reasons under shrink pressure is what left EVA
+                # repeating single proposals it could not read back.
+                core|={"learning_preparation","evaluation_access","learning_task_candidates",
+                       "composite_candidates","composite_draft","learning_draft",
+                       "recent_outcomes"}
             if packet.get("signal_context"):
                 core.add("signal_context")
             if action=="calculate":
@@ -3383,6 +3418,11 @@ async def _reason(app,row):
         draft=draft_packet(intent)
         if draft:
             packet["learning_draft"]=draft
+        if packet.get("composite_candidates"):
+            from .learning_flow import composite_draft
+            cdraft=composite_draft(packet["composite_candidates"],intent)
+            if cdraft:
+                packet["composite_draft"]=cdraft
     schema={**SEMANTIC,"properties":{**SEMANTIC["properties"],"action":{"enum":menu}}}
     if (store.get("operational","inference",{}).get("multi") and "prepare_learning" in menu
             and len(cards)>=2 and any(c["kind"]=="acquisition" for c in cards)):
@@ -3553,6 +3593,9 @@ async def _reason(app,row):
     composite=composite_guide(packet.get("composite_candidates"))
     if composite and "prepare_learning" in menu:
         instructions+=composite
+        from .learning_flow import composite_writing_guide
+        instructions+=composite_writing_guide(
+            packet.get("composite_candidates"))
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
     instructions+=session_prompt.SELF_REWRITE_GUIDE
@@ -4044,6 +4087,7 @@ async def _reason(app,row):
                                           str(task.get("output_type") or "")],
                               repeat_count=feedback["repeat_count"],
                               composite_candidate=feedback["composite_candidate"],
+                              summary=feedback["summary"],
                               detail=feedback["detail"])
         if duplicate:=duplicate_proposal(store,row,task,KIND):
             return record(store,row,"no_progress",
