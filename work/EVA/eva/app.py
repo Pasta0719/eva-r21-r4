@@ -33,7 +33,7 @@ from .cognition.evaluation import TurnTrace
 from .perception.documents import (analyze, chunks, evidence as document_evidence, evaluation_provenance, find_document, FILE_REF,
                                    FOLLOW, OBS_REF, SOURCE_INTENT, positive_file_refs, recover_jobs, update_status)
 from .cognition.semantic import Deliberation, normalized, valid_label
-from .cognition import learning_origin, prediction_origin
+from .cognition import learning_origin, learning_parallel, prediction_origin
 from .distributed import Hub
 from .dsl import skills_for_batch
 from .emotion import update as update_emotion
@@ -157,6 +157,7 @@ class EVA:
         self.close_errors = []
         self.supervisors = set()
         self.workers = {}
+        self._lane_rows = {}
         self.sensor_tasks = {}
         self.sensor_clocks = {}
         self.tick_count = 0
@@ -834,6 +835,8 @@ class EVA:
                     if row and row["state"]=="ready":
                         self.store.put("operational","activity_dispatch",{"decision":"cognition_session",
                             "turn_id":row["id"],"stage":row["stage"],"selection":row.get("dispatch_selection"),"at":now()})
+                        self._lane_rows["cognition_session"]=(
+                            row["id"],learning_parallel.proposal_shape(row))
                         self._activity_task("cognition_session",self._run_cognition_session(row))
                     elif not method_started:
                         pending=[] if self._autonomous_research else session.dialogue_threads(self.store,active_only=True)
@@ -851,10 +854,53 @@ class EVA:
                             self._session_idle_after_dispatch = data["decision"]
                 if self.tick_count%6==0:
                     update_emotion(self.store,pressure=self.resources.pressure())
+        self._dispatch_learning_lanes()
         if self.tick_count%4==0 and not self.workers and not self.chat_pending:
             await self._embedding_step()
         if wait and self.workers:
             await asyncio.gather(*tuple(self.workers.values()),return_exceptions=True)
+
+    def _session_lane_names(self):
+        return [name for name in self.workers
+                if name == "cognition_session"
+                or name.startswith("cognition_session:")]
+
+    def _dispatch_learning_lanes(self):
+        """Extra learning lanes so search/supply waits overlap thinking.
+
+        Inference stays serialized per endpoint, so quality is produced
+        exactly as before; lanes only overlap waiting.  No lane starts
+        while dialogue is pending, duplicates a running session/shape,
+        or runs while recent format/technical failures are high.
+        """
+        if self.chat_pending or self.deliberation_lock.locked():
+            return
+        if not (self.settings["background_enabled"]
+                and self.settings["background_reasoning"]):
+            return
+        if not self._local_think_ready():
+            return
+        limit = learning_parallel.lane_limit(
+            learning_parallel.recent_journal_kinds(
+                self.store, session.KIND))
+        while len(self._session_lane_names()) < limit:
+            running_ids = {row_id for row_id, _shape
+                           in self._lane_rows.values()}
+            running_shapes = {shape for _row_id, shape
+                              in self._lane_rows.values() if shape[0]}
+            rows = [row for _key, row in self.store.rows(
+                "operational", 200, kind=session.KIND, state="ready")]
+            row = learning_parallel.pick_lane_session(
+                rows, running_ids, running_shapes)
+            if not row:
+                return
+            lane = 2
+            while f"cognition_session:{lane}" in self.workers:
+                lane += 1
+            name = f"cognition_session:{lane}"
+            self._lane_rows[name] = (
+                row["id"], learning_parallel.proposal_shape(row))
+            self._activity_task(name, self._run_cognition_session(row))
 
     def _capture_method_cost_admission(self):
         token=graph_runtime._runtime_token(self)
@@ -1008,7 +1054,8 @@ class EVA:
 
         def remove(done):
             self.workers.pop(name, None)
-            if name=="cognition_session":
+            self._lane_rows.pop(name, None)
+            if name=="cognition_session" or name.startswith("cognition_session:"):
                 # Wake only after the completed worker no longer occupies the slot.
                 self.activity_sleep.set()
             if not done.cancelled() and (error := done.exception()):
