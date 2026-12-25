@@ -157,10 +157,12 @@ def composite_candidates(store, limit=3):
 def composite_guide(packet_value):
     if not packet_value:
         return ""
-    return ("既存スキルを部品として組み合わせた複合課題も提案できる"
-            "（composite_candidates）。既存スキル1つで解ける課題は"
-            "新しい能力にならない。複合課題では既存スキルを使うことが"
-            "必要になる。命令ではなく、何を学ぶかは自分で決める。"
+    return ("既存スキルを部品として組み合わせた複合課題の候補がある"
+            "（composite_candidates）。既定の次行動は、prepare_learningで"
+            "複合課題を提案すること。既存スキル1つで解ける課題は"
+            "新しい能力にならない。単体課題や別の行動を選ぶ場合は、"
+            "なぜ今複合課題よりそれが先かを一文で記すこと。"
+            "命令ではなく既定であり、何を学ぶかは自分で決める。"
             "日常の思考や対話を止めるものではない。")
 
 

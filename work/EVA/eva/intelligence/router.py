@@ -433,18 +433,33 @@ class Router:
                 lap=monotonic()
                 attempt["_attempt_start"]=lap
                 try:
-                    async with asyncio.timeout(max(0,remaining)):
-                        if endpoint is not None:
-                            # A cancelled client need not mean the server has released its GPU.
-                            self._observe_phase(candidate,"endpoint_wait",model["model_id"])
-                            lock=self.busy_endpoints.setdefault(endpoint,asyncio.Lock())
-                            async with lock:
-                                self.protected[request.request_id]=started+allowance
-                                try:
-                                    output=await dispatch(attempt)
-                                finally:
-                                    self.protected.pop(request.request_id,None)
-                        else:
+                    if endpoint is not None:
+                        # A cancelled client need not mean the server has released its GPU.
+                        # Queueing behind another lane at the single
+                        # endpoint is not generation: the wait gets its
+                        # own bounded window and does not eat this
+                        # request's allowance, or lanes expire while
+                        # waiting their turn.  The dispatch itself
+                        # keeps the original allowance timeout.
+                        self._observe_phase(candidate,"endpoint_wait",model["model_id"])
+                        lock=self.busy_endpoints.setdefault(endpoint,asyncio.Lock())
+                        wait_started=monotonic()
+                        async with asyncio.timeout(max(0,remaining)+allowance):
+                            await lock.acquire()
+                        waited=monotonic()-wait_started
+                        attempt["endpoint_wait_ms"]=round(waited*1000)
+                        started+=waited
+                        overall_started+=waited
+                        remaining=allowance-(monotonic()-started)
+                        self.protected[request.request_id]=monotonic()+max(0,remaining)
+                        try:
+                            async with asyncio.timeout(max(0,remaining)):
+                                output=await dispatch(attempt)
+                        finally:
+                            self.protected.pop(request.request_id,None)
+                            lock.release()
+                    else:
+                        async with asyncio.timeout(max(0,remaining)):
                             output=await dispatch(attempt)
                     attempt["status"]="decoded"
                     if daily.get("multi"):

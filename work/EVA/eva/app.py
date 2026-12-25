@@ -832,7 +832,13 @@ class EVA:
                         row=session.next_prediction_followup(self)
                     if not row and not method_started:
                         method_started=graph_runtime.start(self)
-                    if row and row["state"]=="ready":
+                    if row and learning_parallel.primary_dispatch_blocked(
+                            row["id"],self._lane_rows):
+                        # An extra lane is already stepping this
+                        # session; running it in the primary lane too
+                        # only records interrupted inference.
+                        pass
+                    elif row and row["state"]=="ready":
                         self.store.put("operational","activity_dispatch",{"decision":"cognition_session",
                             "turn_id":row["id"],"stage":row["stage"],"selection":row.get("dispatch_selection"),"at":now()})
                         self._lane_rows["cognition_session"]=(

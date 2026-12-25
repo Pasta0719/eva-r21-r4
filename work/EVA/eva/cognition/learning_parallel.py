@@ -93,3 +93,30 @@ def pick_lane_session(rows, running_ids, running_shapes):
             continue
         return row
     return None
+
+
+def split_deadline_seconds(pending_inferences, base=240):
+    """Split-inference deadline given lanes queued at the endpoint.
+
+    Background inference is serialized at the single model endpoint,
+    so a lane's select/complete calls wait behind other lanes.  That
+    queue wait must not eat the session's own inference allowance:
+    each already-running/queued background inference adds one base
+    window, capped at three windows total.
+    """
+    pending = max(0, int(pending_inferences or 0))
+    return base * (1 + min(pending, 2))
+
+
+def primary_dispatch_blocked(row_id, lane_rows):
+    """True when an extra lane is already running this session.
+
+    The primary lane picks the top ready session without knowing an
+    extra lane is mid-step on it; stepping the same row concurrently
+    records interrupted inference and repeats the same intent.  The
+    primary lane waits for the next tick instead.
+    """
+    if not row_id:
+        return False
+    return any(lane_row_id == row_id
+               for lane_row_id, _shape in (lane_rows or {}).values())

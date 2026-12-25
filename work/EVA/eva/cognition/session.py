@@ -2608,7 +2608,18 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         # made design findings unreachable whenever the full contract
         # did not fit, which is now the ordinary case.
         packet,instructions,schema=design_contract
-    deadline=asyncio.get_running_loop().time()+240
+    # Lanes queue behind each other at the single model endpoint;
+    # that queue wait is not this session's inference time, so the
+    # split deadline grows with the number of background inferences
+    # already running/queued (bounded), instead of expiring while
+    # waiting its turn.
+    from .learning_parallel import split_deadline_seconds
+    _router=getattr(app,"router",None)
+    _pending=(len(getattr(_router,"jobs",{}) or {})
+              +(_router.queue.qsize()
+                if getattr(_router,"queue",None) is not None else 0))
+    deadline=(asyncio.get_running_loop().time()
+              +split_deadline_seconds(_pending))
     menu=schema["properties"]["action"]["enum"]
 
 
@@ -3336,10 +3347,14 @@ async def _reason(app,row):
     # and pc_operate/prepare_learning must not sit behind wait/finish.
     _drive=bool((packet.get("learning_drive") or {}).get("default_next_action"))
     _learn_ready=bool((packet.get("learning_ready") or {}).get("default_next_action")=="learn")
+    # Composite candidates present: proposing a composite task is the
+    # default next action, so prepare_learning heads the menu (learn
+    # still heads it when material for this session has arrived).
+    _composite=bool(packet.get("composite_candidates"))
     _menu_order=(["learn","prepare_learning","recall","calculate","public"]
                  if _learn_ready else
                  ["prepare_learning","recall","calculate","learn","public"]
-                 if _drive else
+                 if _drive or _composite else
                  ["recall","calculate","prepare_learning","learn","public"])
     _menu_order+=["pc_operate","branch","resume","share","ask","social",
                  "request_approval","defer","wait","finish","switch"]
