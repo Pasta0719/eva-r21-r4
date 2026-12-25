@@ -144,12 +144,24 @@ def composite_candidates(store, limit=3):
                 continue
             middle = (f" -> {adapter} -> {second['input_type']}"
                       if adapter else "")
+            # Visible before writing: if one inherited skill already
+            # has this pair's overall shape, a proposal that only
+            # declares the combination will be returned at proposal
+            # time (the supplied material would be a single kind that
+            # skill reproduces).  Naming it here lets EVA write a
+            # genuinely two-step criterion instead of discovering it
+            # after evaluation.
+            same_shape = next(
+                (skill["description"] for skill in skills
+                 if (skill["input_type"], skill["output_type"]) == (
+                     first["input_type"], second["output_type"])), None)
             candidates.append({
                 "skills": [first["description"], second["description"]],
                 "input_type": first["input_type"],
                 "output_type": second["output_type"],
                 "shape": (f"{first['input_type']} -> {first['output_type']}"
                           f"{middle} -> {second['output_type']}"),
+                "same_shape_single_skill": same_shape,
             })
             if len(candidates) >= limit:
                 return candidates
@@ -167,6 +179,14 @@ def composite_guide(packet_value):
             "その上で書いてよいが、材料不足だけでは通らない。"
             "前に書いた理由と同じ・似た理由も通らない。"
             "理由が書かれていない単体提案は受理されない。"
+            "複合と宣言するだけでは複合にならない:全体の形が既存スキル"
+            "1件と同じで、criterionが単体の種類に写像される提案は、"
+            "供給される材料も単体でそのスキルが再現できるため、提案の"
+            "段階で理由付きで返される。組み合わせないと解けない課題は、"
+            "criterionを→でつないだ2段以上の合成かspec/1の式で書き、"
+            "前段の出力が後段の入力になり、最終の答えが前段だけでは"
+            "決まらない形にすること。全体の形がどの既存スキルとも違う"
+            "課題も返されない。"
             "複合では解けないことを説明すれば単体も通る。単体をやるごとに"
             "複合の勧めは強くなり、必要な理由も具体的になる。"
             "命令ではなく既定であり、何を学ぶかは自分で決める。"
@@ -223,11 +243,23 @@ def composite_draft(packet_value, intent=""):
             "single_reason": "",
         },
         "composite_candidate": candidate,
-        "note": ("複合課題の下書き。prepare_learningを選ぶならこの"
-                 "learning_taskをそのまま使っても、直して送ってもよい。"
-                 "datasetと課題の中身はEVAの判断で、受理可否は"
-                 "独立評価側が決める。単体を選ぶ場合はsingle_reasonに"
-                 "複合では解けないことを説明する。"),
+        "same_shape_single_skill": candidate.get(
+            "same_shape_single_skill"),
+        "note": ("複合課題の下書き。datasetと課題の中身はEVAの判断で、"
+                 "受理可否は独立評価側が決める。宣言文だけでは複合に"
+                 "ならない:全体の形が既存スキル1件と同じでcriterionが"
+                 "単体の種類に写像されると、供給材料も単体になり、その"
+                 "スキルで再現できるため提案段階で返される。"
+                 + (f"この候補は既存スキル「{candidate['same_shape_single_skill']}」"
+                    "と全体の形が同じなので、criterionを→でつないだ"
+                    "2段以上の合成かspec/1の式に書き直し、前段の出力が"
+                    "後段の入力になり最終の答えが前段だけでは決まらない"
+                    "形にすること。"
+                    if candidate.get("same_shape_single_skill") else
+                    "criterionは前段の出力が後段の入力になり、最終の"
+                    "答えが前段だけでは決まらない形にすること。")
+                 + "単体を選ぶ場合はsingle_reasonに複合では解けない"
+                 "ことを説明する。"),
     }
 
 
@@ -264,9 +296,25 @@ def composite_writing_guide(packet_value):
             + str(candidate.get("input_type") or "texts")
             + "、output_type=" + str(candidate.get("output_type") or "text")
             + "、datasetに自分で選んだ教材名を書く。")
+    if candidate.get("same_shape_single_skill"):
+        lines.append(
+            "注意:この候補の全体の形は既存スキル「"
+            + str(candidate["same_shape_single_skill"])
+            + "」と同じである。複合と宣言しスキル名を書くだけでは、"
+            "criterionは単体の種類に写像され、供給材料も単体になって"
+            "そのスキルが再現できるため、提案段階で返される。")
+    lines.append(
+        "組み合わせないと解けない書き方:criterionを→でつないだ2段以上"
+        "の合成（例:各文字列の文字数→数列の合計。型が合う順に）か"
+        "spec/1の式で書き、前段の出力が後段の入力になり、最終の答えが"
+        "前段の結果だけでは決まらないようにする。散文で2つの行為を"
+        "並べても供給側では単体の種類1つに写像される。全体の形がどの"
+        "既存スキルとも違う課題は、この返却の対象ではない。")
     lines.append(
         "composite_draftがあれば、そのlearning_taskを確認・修正して"
-        "そのまま送れる（単体のlearning_draftと同じ書きやすさ）。"
+        "送れる（単体のlearning_draftと同じ書きやすさ）。ただし宣言文"
+        "のままでは上記の理由で返されることがあるので、criterionは"
+        "2段の形に書き直すこと。"
         "recent_outcomesに返却記録があれば、そのsummaryが返却理由で、"
         "同じ単体提案を繰り返さず、複合に切り替えるかsingle_reasonに"
         "複合では解けないことを新しく説明すること。命令ではなく既定で、"
@@ -278,33 +326,168 @@ _COMPOSITE_MARKERS = ("既存", "組み合わせ", "組合せ", "複合", "部�
                       "composite", "reuse")
 
 
-def single_skill_covered(store, task):
-    """A proposal one inherited skill already solves by shape.
+def declared_composite(task, skills=None):
+    """The proposal declares it combines existing skills.
 
-    Same input/output types as an adopted skill means the bare skill
-    call is a candidate and evaluation would likely only report
-    "already able", whatever the dataset.  Returning it at proposal
-    time steers EVA to a composite task (existing skill as a part) or
-    a shape it cannot do yet.  A proposal that declares it combines
-    existing skills is not returned: that is cumulative growth.
+    Declaration is wording only: it does not by itself make the
+    supplied material two-step (see composite_single_solvable).
     """
     task = task or {}
-    input_type = str(task.get("input_type") or "").strip()
-    output_type = str(task.get("output_type") or "").strip()
-    if not input_type or not output_type:
-        return None
     declared = " ".join(str(task.get(field) or "")
                         for field in ("operation", "criterion"))
+    if any(marker in declared for marker in _COMPOSITE_MARKERS):
+        return True
+    return any(skill.get("description")
+               and skill["description"] in declared
+               for skill in (skills or []))
+
+
+def _canonical_criterion(task, acceptance):
+    if acceptance:
+        return acceptance.get("canonical_criterion")
+    return None
+
+
+def effective_shape(task, acceptance=None):
+    """Input/output types the supplied material will actually carry.
+
+    A general/research family's evaluated form fixes its types, and
+    the supply request carries the family's types from then on, so a
+    proposal declaring texts->text whose criterion maps to a
+    texts->texts family is evaluated as texts->texts.  Judging the
+    declared types alone let such proposals slip past the
+    single-skill check and only fail as "already able" later.
+    """
+    task = task or {}
+    canonical = _canonical_criterion(task, acceptance)
+    if canonical:
+        try:
+            from .criterion_general import general_triple, is_general
+            if is_general(canonical):
+                triple = general_triple(canonical)
+                if triple:
+                    return triple[1], triple[2]
+            from .criterion_research import is_research, research_triple
+            if is_research(canonical):
+                triple = research_triple(canonical)
+                if triple:
+                    return triple[1], triple[2]
+        except Exception:
+            pass
+    return (str(task.get("input_type") or "").strip(),
+            str(task.get("output_type") or "").strip())
+
+
+def _real_composition(task, acceptance=None):
+    """Criterion encodes an actual multi-step composition.
+
+    The supply side treats a ``→`` chain of base kinds and an
+    authored ``spec/1`` expression as composite semantics: the
+    material's answer is the composition, so no single base kind --
+    and no inherited skill that is one kind -- reproduces it by
+    construction.  Prose naming two acts, or a ``→`` between general
+    family names, maps to one general family instead; that is a
+    declaration, not a composition.  Acceptance (computed by the
+    caller with the supply mirror) decides when present: an exact
+    ``→`` triple is authorized with no canonical remapping, and a
+    spec carries its canonical form.
+    """
+    task = task or {}
+    criterion = str(task.get("criterion") or "")
+    canonical = _canonical_criterion(task, acceptance)
+    if canonical and str(canonical).startswith("spec/1:"):
+        return True
+    if "→" not in criterion:
+        return False
+    parts = [part.strip() for part in criterion.split("→")
+             if part.strip()]
+    if len(parts) < 2:
+        return False
+    try:
+        from .criterion_general import FAMILIES
+        general_names = {triple[0] for triple in FAMILIES.values()}
+    except Exception:
+        general_names = set()
+    if any(part in general_names for part in parts):
+        return False
+    if acceptance is not None:
+        # Authorized as written (no canonical remapping), or the
+        # canonical form itself is the chain: supply treats it as a
+        # composition.  A canonical single family means the chain
+        # wording was remapped onto one kind.
+        if canonical is None:
+            return acceptance.get("status") == (
+                "criterion_triple_authorized")
+        return "→" in str(canonical)
+    return True
+
+
+def composite_single_solvable(store, task, acceptance=None):
+    """Declared composite that one inherited skill already solves.
+
+    Observed on the real machine: fourteen composite-declared
+    proposals, every learning result "already able", reproduced by
+    one inherited skill.  The declaration changed nothing downstream:
+    the criterion mapped to a single general/research kind, the
+    supplied material was that single kind, and a skill of the same
+    effective shape reproduced it.  Judging that here, at proposal
+    time, returns it with the concrete reason instead of spending
+    supply and evaluation to learn the same thing.
+
+    A real composition (``→`` chain / ``spec/1``) and a shape no
+    single skill has are not returned.  Single itself is not banned:
+    the single_reason route remains open (see session handling).
+    """
+    task = task or {}
     skills = inherited_skills(store)
-    if any(marker in declared for marker in _COMPOSITE_MARKERS) or any(
-            skill["description"] and skill["description"] in declared
-            for skill in skills):
+    if not declared_composite(task, skills):
+        return None
+    if _real_composition(task, acceptance):
+        return None
+    shape = effective_shape(task, acceptance)
+    if not all(shape):
         return None
     for skill in skills:
-        if (skill["input_type"], skill["output_type"]) == (
-                input_type, output_type):
+        if (skill["input_type"], skill["output_type"]) == shape:
             return {"skill_id": skill["skill_id"],
-                    "description": skill["description"]}
+                    "description": skill["description"],
+                    "declared_composite": True,
+                    "effective_shape": list(shape),
+                    "canonical_criterion": _canonical_criterion(
+                        task, acceptance)}
+    return None
+
+
+def single_skill_covered(store, task, acceptance=None):
+    """A proposal one inherited skill already solves by shape.
+
+    Same effective input/output types as an adopted skill means the
+    bare skill call is a candidate and evaluation would likely only
+    report "already able", whatever the dataset.  Returning it at
+    proposal time steers EVA to a composite task (existing skill as
+    a part) or a shape it cannot do yet.  Declaring a combination no
+    longer exempts a proposal by itself: a declared composite whose
+    criterion maps to a single kind of the same shape is returned
+    too (composite_single_solvable), while a real ``→``/``spec/1``
+    composition or a shape no single skill has passes.
+    """
+    task = task or {}
+    covered = composite_single_solvable(store, task, acceptance)
+    if covered:
+        return covered
+    skills = inherited_skills(store)
+    if declared_composite(task, skills):
+        return None
+    shape = effective_shape(task, acceptance)
+    if not all(shape):
+        return None
+    for skill in skills:
+        if (skill["input_type"], skill["output_type"]) == shape:
+            return {"skill_id": skill["skill_id"],
+                    "description": skill["description"],
+                    "effective_shape": list(shape),
+                    "canonical_criterion": _canonical_criterion(
+                        task, acceptance)}
     return None
 
 
@@ -574,6 +757,57 @@ def single_return_feedback(store, row, task, covered):
                "提示された複合候補では解けないことを新しく説明すること"
                "（材料不足だけ・同じ理由の使い回しは通らない）。"
                + recommendation["detail"])
+    return {"detail": detail, "summary": summary[:320],
+            "repeat_count": attempt,
+            "composite_candidate": recommendation["composite_candidate"]}
+
+
+def composite_return_feedback(store, row, task, covered):
+    """Return message for a declared composite one skill already solves.
+
+    States concretely why: the declaration does not change the
+    supplied material, the criterion maps to a single kind, and an
+    inherited skill of the same effective shape reproduces that
+    kind -- so evaluation would only report "already able".  Then
+    the ways to write a task that actually needs the combination.
+    Single is not banned: the single_reason route stays open, and
+    what to learn remains EVA's decision.
+    """
+    attempt = single_attempt_count(store, row, task) + 1
+    recommendation = composite_recommendation(store, attempt)
+    shape = covered.get("effective_shape") or [
+        str((task or {}).get("input_type") or ""),
+        str((task or {}).get("output_type") or "")]
+    canonical = covered.get("canonical_criterion")
+    mapped = (f"criterionは単体の種類「{canonical}」に写像され、"
+              if canonical else
+              "criterionは2段の合成の形になっておらず、")
+    detail = ("複合と宣言された提案を返却する。宣言やスキル名を書く"
+              "だけでは供給される材料は2段にならない。"
+              + mapped
+              + "材料はその単体の種類で作られ、全体の形"
+              + f"（{shape[0]}→{shape[1]}）が同じ既存能力「"
+              + str(covered["description"])
+              + "」がそのまま再現できる。評価まで進んでも「すでに"
+              "できる」になるため、提案の段階で返す。"
+              "組み合わせないと解けない課題にするには、criterionを"
+              "→でつないだ2段以上の合成（型が合う順に、例:各文字列の"
+              "文字数→数列の合計）かspec/1の式で書き、前段の出力が"
+              "後段の入力になり、最終の答えが前段の結果だけでは"
+              "決まらない形にすること。散文で2つの行為を並べても"
+              "供給側では単体の種類1つに写像される。全体の形がどの"
+              "既存スキルとも違う課題も返されない。実際に単体で"
+              "よい課題なら、learning_task.single_reasonに提示された"
+              "複合候補では解けないことを説明すれば単体も通る。"
+              "命令ではなく、何を学ぶかは自分で決める。")
+    detail += recommendation["detail"]
+    summary = (f"複合宣言の提案{attempt}回目を返却: 宣言だけでは材料は"
+               "2段にならず、" + mapped + "既存能力「"
+               + str(covered["description"])
+               + "」で再現できる。criterionを→の2段以上の合成か"
+               "spec/1の式に書き直し、前段の出力が後段の入力で最終の"
+               "答えが前段だけでは決まらない形にすること。単体でよい"
+               "ならsingle_reasonに複合では解けないことを説明すること。")
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}

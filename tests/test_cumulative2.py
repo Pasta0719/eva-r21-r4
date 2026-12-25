@@ -51,15 +51,23 @@ def test_single_skill_covered_any_dataset_same_shape():
         store, {**task, "output_type": "bool"}) is None
 
 
-def test_composite_declaration_not_returned():
+def test_composite_declaration_alone_is_returned():
+    # Declaration wording alone does not make the supplied material
+    # two-step: same overall shape as one skill and no real
+    # composition form means that skill reproduces it, so it is
+    # returned at proposal time with the reason.
     store = FakeStore(SKILLS)
     task = {"dataset": "brand_new_docs", "input_type": "texts",
             "output_type": "text",
             "operation": "既存スキルを組み合わせて条件比較の後に手順点検",
             "criterion": "match"}
-    assert lf.single_skill_covered(store, task) is None
+    covered = lf.single_skill_covered(store, task)
+    assert covered["declared_composite"] is True
     named = {**task, "operation": "資料間の条件一致・分岐の列挙を使って判定"}
-    assert lf.single_skill_covered(store, named) is None
+    assert lf.single_skill_covered(store, named)["declared_composite"]
+    # A real two-step composition form is not returned.
+    chained = {**task, "criterion": "文字列リストの連結→前後の空白を除去"}
+    assert lf.single_skill_covered(store, chained) is None
 
 
 def _candidate(ast, score):

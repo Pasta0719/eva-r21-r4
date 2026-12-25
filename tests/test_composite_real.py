@@ -1,0 +1,155 @@
+"""Declared composite that one inherited skill already solves.
+
+Real machine, 2026-12-25: fourteen composite-declared proposals,
+every learning result "already able", reproduced by one inherited
+skill.  The declaration exempted the proposal at the entrance, but
+the criterion mapped to a single general kind, the supplied
+material was that single kind, and a skill of the same effective
+shape reproduced it.  These tests pin the proposal-time judgement:
+declaration alone is returned with the concrete reason and the
+two-step writing form, while a real composition, a shape no single
+skill has, and the single_reason route all stay open.  Single is
+not banned, no conclusion is handed over, and the independent
+evaluation criteria are untouched.
+"""
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "work", "EVA"))
+from eva.cognition import learning_flow as lf
+from eva.cognition import session_prompt
+
+SKILLS = {
+    "s1": {"task": "experience:missing", "input_type": "texts",
+           "output_type": "texts", "description": "不足情報の特定"},
+    "s2": {"task": "experience:select", "input_type": "texts",
+           "output_type": "texts",
+           "description": "資料間の条件一致・分岐の列挙"},
+    "s3": {"task": "experience:procedure", "input_type": "text",
+           "output_type": "texts", "description": "手順の順序と不足の点検"},
+}
+
+
+class FakeStore:
+    def __init__(self, skills=None, sessions=None):
+        self._skills = SKILLS if skills is None else skills
+        self._sessions = sessions or []
+
+    def get(self, table, key, default=None):
+        return self._skills.get(key, default)
+
+    def genome(self):
+        return {"inherited_skill_ids": list(self._skills)}
+
+    def rows(self, table, limit=100, **filters):
+        return [(s["id"], s) for s in self._sessions]
+
+
+# The shape EVA actually sent: composite declaration, skill names,
+# declared texts->text, criterion prose that maps to one family.
+DECLARED = {
+    "dataset": "不足の確認",
+    "operation": "既存スキル「不足情報の特定」の後に"
+                 "「資料間の条件一致・分岐の列挙」を組み合わせ、"
+                 "前段の出力を後段の入力にして課題を解く",
+    "criterion": "複合課題:「不足情報の特定」と"
+                 "「資料間の条件一致・分岐の列挙」の組み合わせで、"
+                 "不足を解消できるかを判定する",
+    "input_type": "texts", "output_type": "text",
+}
+
+
+def test_declared_composite_mapping_to_single_kind_is_returned():
+    acceptance = session_prompt.criterion_acceptance(DECLARED)
+    # Supply reality: one general family, whose form is texts->texts.
+    assert acceptance["canonical_criterion"] == "general/1:missing"
+    covered = lf.composite_single_solvable(
+        FakeStore(), DECLARED, acceptance)
+    assert covered["declared_composite"] is True
+    assert covered["description"] == "不足情報の特定"
+    # Effective shape, not the declared texts->text, is judged.
+    assert covered["effective_shape"] == ["texts", "texts"]
+    assert lf.single_skill_covered(
+        FakeStore(), DECLARED, acceptance)["skill_id"] == "s1"
+
+
+def test_return_feedback_states_reason_and_two_step_form():
+    acceptance = session_prompt.criterion_acceptance(DECLARED)
+    covered = lf.composite_single_solvable(
+        FakeStore(), DECLARED, acceptance)
+    fb = lf.composite_return_feedback(
+        FakeStore(), {"id": "a", "journal": []}, DECLARED, covered)
+    assert "general/1:missing" in fb["detail"]
+    assert "不足情報の特定" in fb["detail"]
+    assert "宣言やスキル名を書くだけでは" in fb["detail"]
+    assert "→" in fb["detail"] and "spec/1" in fb["detail"]
+    assert "前段の出力が後段の入力" in fb["detail"]
+    # Single stays open through single_reason; not a ban.
+    assert "single_reason" in fb["detail"]
+    assert "命令ではなく" in fb["detail"]
+    assert len(fb["summary"]) <= 320
+    assert "返却" in fb["summary"]
+
+
+def test_real_composition_and_spec_are_not_returned():
+    chained = {**DECLARED, "criterion": "各文字列の文字数→数列の合計",
+               "output_type": "num"}
+    acceptance = session_prompt.criterion_acceptance(chained)
+    assert acceptance["status"] == "criterion_triple_authorized"
+    assert lf.composite_single_solvable(
+        FakeStore(), chained, acceptance) is None
+    assert lf.single_skill_covered(FakeStore(), chained, acceptance) is None
+    spec = {**DECLARED, "criterion": "spec/1:eq(mod(x,2),0)",
+            "input_type": "num", "output_type": "bool"}
+    acceptance = session_prompt.criterion_acceptance(spec)
+    assert lf.composite_single_solvable(
+        FakeStore(), spec, acceptance) is None
+
+
+def test_general_family_arrow_is_still_a_declaration():
+    # A chain of general family names maps to one family on the
+    # supply side, so it does not count as a real composition.
+    task = {**DECLARED,
+            "criterion": "不足情報の特定→条件を満たす対象の抽出と順序付け",
+            "output_type": "texts"}
+    acceptance = session_prompt.criterion_acceptance(task)
+    assert acceptance["canonical_criterion"] == "general/1:missing"
+    assert lf.composite_single_solvable(
+        FakeStore(), task, acceptance)["declared_composite"] is True
+
+
+def test_shape_no_single_skill_has_is_not_returned():
+    task = {**DECLARED, "criterion": "複合課題:組み合わせで判定する",
+            "input_type": "graph", "output_type": "bool"}
+    assert lf.composite_single_solvable(FakeStore(), task) is None
+    assert lf.single_skill_covered(FakeStore(), task) is None
+
+
+def test_single_route_unchanged():
+    # Non-declared single of a covered shape is still returned, and
+    # explaining why the composite cannot solve it still passes.
+    task = {"dataset": "new_docs", "input_type": "texts",
+            "output_type": "texts", "operation": "compare",
+            "criterion": "match"}
+    covered = lf.single_skill_covered(FakeStore(), task)
+    assert covered["skill_id"] == "s1"
+    assert not covered.get("declared_composite")
+    reasoned = {**task, "single_reason":
+                "提示された複合候補では後段が前段の列挙を潰してしまい"
+                "不足の有無を判定できないため単体で学ぶ"}
+    assert lf.single_reason_check(
+        reasoned, 1, FakeStore(), {"id": "a", "journal": []})
+
+
+def test_candidates_and_draft_show_same_shape_single_skill():
+    candidates = lf.composite_candidates(FakeStore(), limit=12)
+    assert candidates
+    assert all("same_shape_single_skill" in c for c in candidates)
+    warned = [c for c in candidates if c["same_shape_single_skill"]]
+    assert warned  # texts->texts pairs match an inherited skill
+    draft = lf.composite_draft(warned)
+    assert draft["same_shape_single_skill"] == (
+        warned[0]["same_shape_single_skill"])
+    assert "宣言文だけでは複合にならない" in draft["note"]
+    guide = lf.composite_writing_guide(warned)
+    assert "提案段階で返される" in guide
+    assert "→" in guide and "spec/1" in guide
+    assert "単体も説明できれば通る" in guide

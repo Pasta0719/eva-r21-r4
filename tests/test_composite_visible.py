@@ -39,8 +39,13 @@ def test_composite_draft_is_sendable_form():
     assert "組み合わせ" in task["operation"]
     assert "資料間の条件一致・分岐の列挙" in task["operation"]
     assert task["dataset"] == "条件の一致を確かめたい"
-    # Declared composite: not returned as a single-skill proposal.
-    assert lf.single_skill_covered(FakeStore(), task) is None
+    # Declaration alone is not a composite: the draft's overall shape
+    # matches an inherited skill and its criterion is not a two-step
+    # form, so sending it verbatim is returned with the reason, and
+    # the draft note says so instead of promising acceptance.
+    covered = lf.single_skill_covered(FakeStore(), task)
+    assert covered["declared_composite"] is True
+    assert "宣言文だけでは複合にならない" in draft["note"]
     assert lf.composite_draft([]) is None
     assert lf.composite_draft(None) is None
 

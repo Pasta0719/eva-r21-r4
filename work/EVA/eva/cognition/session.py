@@ -4103,22 +4103,36 @@ async def _reason(app,row):
                               action=action,
                               detail="同一課題は公開originが無いため要求を作れない。recallで公開資料の根拠を取るか、提供元の到着を待つか、別課題を提案する。")
         from .learning_flow import (already_covered, composite_recommendation,
-                                    duplicate_proposal, single_attempt_count,
+                                    composite_return_feedback,
+                                    composite_single_solvable,
+                                    declared_composite, duplicate_proposal,
+                                    inherited_skills, single_attempt_count,
                                     single_reason_check, single_return_feedback,
                                     single_skill_covered)
         single_attempt=None
-        if covered:=(already_covered(store,task)
-                     or single_skill_covered(store,task)):
+        # A declared composite is judged by what the supply side will
+        # actually make of it (acceptance carries the canonical kind):
+        # declaration alone used to exempt it, the material stayed a
+        # single kind, and evaluation only reported "already able".
+        if covered:=(composite_single_solvable(store,task,acceptance)
+                     or already_covered(store,task)
+                     or single_skill_covered(store,task,acceptance)):
+            if declared_composite(task,inherited_skills(store)):
+                covered={**covered,"declared_composite":True}
             # Single is not banned: explaining why the presented
             # composite candidate cannot solve it passes (material
             # shortage alone, or a reused reason, does not).  Without
             # that explanation it is not accepted, so the choice is
             # explain or switch to a composite task.  Every single
             # attempt strengthens the composite recommendation and
-            # the reason required next time.
+            # the reason required next time.  A declared composite
+            # that one skill already solves gets its own concrete
+            # reason and the two-step writing form instead.
             single_attempt=single_attempt_count(store,row,task)+1
             if not single_reason_check(task,single_attempt,store,row):
-                feedback=single_return_feedback(store,row,task,covered)
+                feedback=(composite_return_feedback(store,row,task,covered)
+                          if covered.get("declared_composite")
+                          else single_return_feedback(store,row,task,covered))
                 return record(store,row,"no_progress",
                               status="already_covered_by_inherited_skill",
                               action=action,
