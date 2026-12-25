@@ -44,7 +44,7 @@ def test_pc_read_back_file_list_clipboard(tmp_path):
     page = broker.read_file(pc_operation.ReadFileRequest(
         "memo.txt", offset=6, max_chars=5))
     assert page.content == "world"
-    listing = broker.list_dir(pc_operation.ListDirRequest(""))
+    listing = broker.list_dir(pc_operation.ListDirRequest("."))
     assert "memo.txt" in listing.content
     clip = broker.clipboard_read(pc_operation.ClipboardReadRequest())
     assert clip.content == "clip text"

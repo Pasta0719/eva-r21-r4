@@ -479,10 +479,10 @@ class ReadBackPagingAndCredentialTest(unittest.TestCase):
                 with open(os.path.join(
                         tmp, "out", f"f{i:03d}.txt"), "w") as f:
                     f.write("x")
-            page = broker.list_dir(ListDirRequest(""))
+            page = broker.list_dir(ListDirRequest("."))
             self.assertIn("f000.txt", page.content)
             self.assertIn("next_offset=200", page.detail)
-            page2 = broker.list_dir(ListDirRequest("", offset=200))
+            page2 = broker.list_dir(ListDirRequest(".", offset=200))
             self.assertIn("f249.txt", page2.content)
             self.assertNotIn("f000.txt", page2.content)
             self.assertNotIn("next_offset", page2.detail)
@@ -498,12 +498,12 @@ class ReadBackPagingAndCredentialTest(unittest.TestCase):
             for name in names:
                 with open(os.path.join(tmp, "out", name), "w") as f:
                     f.write("x")
-            page = broker.list_dir(ListDirRequest(""))
+            page = broker.list_dir(ListDirRequest("."))
             self.assertLessEqual(len(page.content), 4000)
             shown = page.content.count(".txt")
             self.assertLess(shown, 100)
             self.assertIn(f"next_offset={shown}", page.detail)
-            page2 = broker.list_dir(ListDirRequest("", offset=shown))
+            page2 = broker.list_dir(ListDirRequest(".", offset=shown))
             self.assertIn(names[shown], page2.content)
             self.assertNotIn(names[0], page2.content)
 

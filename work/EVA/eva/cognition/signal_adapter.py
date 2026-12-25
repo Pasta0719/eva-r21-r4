@@ -770,6 +770,9 @@ def seed_for(candidate: dict) -> dict:
         "evidence_first_at": evidence.get("first_at"),
         "evidence_last_at": evidence.get("last_at"),
         "evidence_window_days": evidence.get("window_days"),
+        # Concrete counts, so the fired session sees why this cluster
+        # was presented instead of only its name.
+        "evidence_summary": _evidence_summary(evidence),
         # Exploration track: experience-derived attention, never a
         # research-linked origin. No origin_source_ids (see docstring).
         "track": "exploration",
@@ -961,6 +964,76 @@ SIGNAL_GUIDE = (
 )
 
 
+LEARNING_CANDIDATE_GUIDE = (
+    "learning_task_candidatesは、自分の構造化ログで繰り返された失敗の集計から"
+    "作られた学習課題の候補であり、命令ではない。各候補の根拠（失敗の種類・"
+    "回数・セッション数）を見て、操作の不足として切り出せるものがあれば"
+    "prepare_learningを選べる。その場合learning_taskの下書きとして候補の根拠を"
+    "引用できるが、課題の中身（何を学ぶか・採点条件）は自分で決めること。"
+    "知識の不足ならrecall/検索でよい。候補を選ばないことも正常であり、"
+    "日常の思考に学習課題の出力を強制するものではない。"
+)
+
+# Signal types that describe a repeated shortfall in EVA's own activity.
+# Curiosity/compression candidates are exploration topics, not failure
+# evidence, so they are not presented as learning-task candidates.
+LEARNING_CANDIDATE_TYPES = {"failure", "costly_success", "progress"}
+
+
+def _evidence_summary(evidence) -> dict:
+    evidence = evidence if isinstance(evidence, dict) else {}
+    keys = ("count", "sessions", "family_attempts", "failure_rate",
+            "unresolved_ratio", "mean_cost_calls", "window_days",
+            "first_at", "last_at")
+    return {k: evidence[k] for k in keys if evidence.get(k) is not None}
+
+
+def candidate_presentation(candidate: dict) -> dict:
+    """One pending failure cluster as a choosable learning-task candidate.
+
+    Evidence and a draft hint only: the mechanism never writes the task
+    itself, so what to learn remains EVA's judgement."""
+    return {
+        "candidate_id": candidate.get("id"),
+        "signal_type": candidate.get("signal_type"),
+        "cluster_key": candidate.get("cluster_key"),
+        "label": candidate.get("label"),
+        "evidence": _evidence_summary(candidate.get("evidence")),
+        "provenance": "own_structured_logs_not_a_public_source",
+        "draft_hint": (
+            "prepare_learningを選ぶ場合、learning_taskの根拠としてこの"
+            "失敗集計を引用できる。課題の中身は自分で決める。"),
+        "choice": "optional_not_mandatory",
+    }
+
+
+def learning_task_candidates(store, limit: int = 3,
+                             exclude_id: str = None) -> list[dict]:
+    """Top pending failure clusters, for ordinary cognition packets.
+
+    Signal sessions fire at most one candidate per cooldown, so pending
+    clusters were invisible in ordinary sessions and prepare_learning
+    was chosen without any concrete candidate in view. Presenting the
+    strongest few (evidence only, no task content) makes the option
+    actually choosable without forcing it. Superseded buckets and
+    non-failure signal types are excluded; infrastructure failures are
+    never mined (see classify_entry), so they cannot appear here."""
+    rows = [row for _, row in store.rows(
+        "operational", 1000, kind=CANDIDATE_KIND)
+        if isinstance(row, dict)]
+    stale_ids = {row.get("id") for row in superseded_pending(rows)}
+    pending = [row for row in rows
+               if row.get("state") == "pending"
+               and row.get("signal_type") in LEARNING_CANDIDATE_TYPES
+               and row.get("id") not in stale_ids
+               and row.get("id") != exclude_id]
+    pending.sort(key=lambda row: (
+        -(row.get("score") if isinstance(row.get("score"), (int, float))
+          else 0),
+        row.get("cluster_key") or ""))
+    return [candidate_presentation(row) for row in pending[:limit]]
+
+
 def is_signal_seed(seed) -> bool:
     return isinstance(seed, dict) and seed.get("table") == SEED_TABLE
 
@@ -980,8 +1053,12 @@ def presentation(seed: dict) -> dict:
             "last_at": seed.get("evidence_last_at"),
             "window_days": seed.get("evidence_window_days"),
         },
+        "evidence": seed.get("evidence_summary") or {},
         "provenance": "own_structured_logs_not_a_public_source",
         "independent_material_request": "available_via_prepare_learning",
+        "draft_hint": (
+            "prepare_learningを選ぶ場合、learning_taskの根拠としてこの"
+            "失敗集計を引用できる。課題の中身は自分で決める。"),
         "choice": SIGNAL_GUIDE,
     }
 

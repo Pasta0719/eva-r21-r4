@@ -791,6 +791,7 @@ def stage_packet(packet, phase, action=None):
             out.pop("document_catalogue", None)
         if action not in _LEARNING:
             out.pop("training_catalogue", None)
+            out.pop("learning_task_candidates", None)
         if action != "public":
             out.pop("approved_public_topic", None)
         if action != "resume":
@@ -815,7 +816,7 @@ def completion_instructions(action, packet, comparing, attachment):
         # here produced plans the validator refuses on form alone.
         "recall":SEARCH_WIRE_GUIDE,
         "switch":"移動先はsearch_planのN=目録IDで1資料を指定。",
-        "prepare_learning":"不足を引用。learning_taskに教材名（既存なら目録の正式名）、操作・採点・分割計画。"+PREPARE_LEARNING_GUIDE,
+        "prepare_learning":"不足を引用。learning_draftがあれば確認・修正してlearning_taskに使う。短い意図（criterionかoperationだけ）でも残りの欄は補完される。教材名が既存なら目録の正式名。"+PREPARE_LEARNING_GUIDE,
         "learn":"適合するDを検討。採点例や正解は作らない。",
         "calculate":"calculation_goalに求める量。式やコマンドは禁止。",
         "branch":"別の疑問を根拠付ける。",

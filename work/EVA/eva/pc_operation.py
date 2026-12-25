@@ -948,6 +948,7 @@ class Broker:
         self._opener = opener or _default_opener(launcher)
         self._external_writer = external_writer or _default_external_writer
         self._public_fetcher = public_fetcher or _default_public_fetcher
+        self._retrieval_history: list[dict] = []
 
     # -- owner-facing control surface (not reachable from EVA) -------------
     def set_grant(self, grant: Optional[Grant]) -> None:
@@ -992,6 +993,64 @@ class Broker:
         return tuple(sorted(self._app_commands))
 
     # -- helpers ------------------------------------------------------------
+
+    # -- repeated-retrieval feedback (information, not a ban) ----------
+    @staticmethod
+    def _query_tokens(text: str) -> frozenset:
+        return frozenset(t for t in re.split(r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff]+", text.lower()) if t)
+
+    def _note_retrieval(self, kind: str, subject: str) -> str:
+        """Record a search/fetch; if similar to a previous one, return
+        feedback for EVA (count + previous time + the learning option).
+        The retrieval itself is never blocked; choice stays with EVA."""
+        now = self._clock()
+        if kind == "url":
+            parts = urlsplit(subject)
+            key = f"{parts.scheme}://{parts.netloc}{parts.path}".lower()
+            tokens = frozenset()
+        else:
+            key = " ".join(subject.lower().split())
+            tokens = self._query_tokens(subject)
+        match = None
+        for entry in self._retrieval_history:
+            if entry["kind"] != kind:
+                continue
+            if entry["key"] == key:
+                match = entry; break
+            if kind == "query" and tokens and entry["tokens"]:
+                inter = len(tokens & entry["tokens"])
+                union = len(tokens | entry["tokens"])
+                if inter and (inter / union >= 0.5 or
+                              tokens <= entry["tokens"] or
+                              entry["tokens"] <= tokens):
+                    match = entry; break
+        if match is None:
+            self._retrieval_history.append(
+                {"kind": kind, "key": key, "tokens": tokens,
+                 "count": 1, "last": now})
+            return ""
+        prev = match["last"]
+        match["count"] += 1
+        match["last"] = now
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(prev))
+        return (f"前にも調べた: 同じ/似た{'検索' if kind=='query' else '資料取得'}"
+                f"はこれで{match['count']}回目（前回 {when}）。"
+                "検索を続けることもできるが、同じ不足が繰り返されるなら"
+                "学習準備（prepare_learning）で課題にして学ぶ選択肢もある。")
+
+    def _with_repeat_feedback(self, receipt, kind, subject):
+        if receipt.status != "done":
+            return receipt
+        note = self._note_retrieval(kind, subject)
+        if not note:
+            return receipt
+        return Receipt(receipt.status, receipt.reason,
+                       getattr(receipt, "query", ""), getattr(receipt, "provider", ""),
+                       url=receipt.url, capability=receipt.capability,
+                       detail=(receipt.detail + " " + note).strip(),
+                       content=note + "\n" + (receipt.content or ""),
+                       error=receipt.error)
+
     def _refuse(self, capability_id, reason, detail=""):
         self._emit_generic(capability_id, "refused", reason, detail)
         return Receipt("refused", reason, capability=capability_id,
@@ -1256,8 +1315,9 @@ class Broker:
     def list_dir(self, request: ListDirRequest) -> Receipt:
         if self._stopped:
             return self._refuse("pc.list_dir", "stopped_or_revoked")
-        raw_path = request.path if isinstance(request.path, str) \
-            and request.path.strip() else self.relative_base()
+        if not (isinstance(request.path, str) and request.path.strip()):
+            return self._list_places()
+        raw_path = request.path
         resolved = self._resolve(raw_path)
         if resolved is None or not resolved.is_dir():
             return self._refuse("pc.list_dir", "path_not_found",
@@ -1301,6 +1361,41 @@ class Broker:
         self._emit_generic("pc.list_dir", "done", "ok", str(resolved))
         return Receipt("done", "ok", capability="pc.list_dir",
                        detail=detail, content="\n".join(lines))
+
+
+    def _list_places(self) -> Receipt:
+        """No path given: return commonly used places to choose from,
+        instead of silently listing one default folder."""
+        candidates = []
+        for root in self.roots():
+            candidates.append(("資料・プロファイル等", root))
+        if self._output_dir:
+            candidates.append(("出力フォルダ", self._output_dir))
+        candidates.append(("作業フォルダ", self.relative_base()))
+        candidates.append(("EVAのソース", str(Path(__file__).resolve().parent)))
+        home = Path.home()
+        candidates.append(("ホーム", str(home)))
+        for label, name in (("ドキュメント", "Documents"),
+                            ("ダウンロード", "Downloads"),
+                            ("デスクトップ", "Desktop")):
+            candidates.append((label, str(home / name)))
+        lines, seen = [], set()
+        for label, raw in candidates:
+            try:
+                path = Path(raw).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if str(path) in seen or not path.is_dir() or _credential_path(path):
+                continue
+            seen.add(str(path))
+            lines.append(f"{label}: {path}")
+        content = ("場所が指定されていないため、よく使う場所の一覧を返す。"
+                   "目的に合う場所を選んで pc.list_dir(path) で指定すること。\n"
+                   + "\n".join(lines))
+        self._emit_generic("pc.list_dir", "done", "places_listed", "")
+        return Receipt("done", "ok", capability="pc.list_dir",
+                       detail=f"places {len(lines)} listed; specify path to list one",
+                       content=content)
 
     def clipboard_read(self, request: ClipboardReadRequest) -> Receipt:
         if self._stopped:
@@ -1464,9 +1559,10 @@ class Broker:
         _parts, reason = _validate_external_url(request.url)
         if reason:
             return self._refuse("pc.fetch_url", reason)
-        return self._fetch_public("pc.fetch_url",
-                                  _normalize_url(request.url),
-                                  request.offset, request.max_chars)
+        receipt = self._fetch_public("pc.fetch_url",
+                                     _normalize_url(request.url),
+                                     request.offset, request.max_chars)
+        return self._with_repeat_feedback(receipt, "url", request.url.strip())
 
     def search_web(self, request: SearchWebRequest) -> Receipt:
         if self._stopped:
@@ -1497,10 +1593,11 @@ class Broker:
                                request.provider, url=receipt.url,
                                capability="pc.search_web", detail=detail,
                                content="", error=detail)
-        return Receipt(receipt.status, receipt.reason, query,
-                       request.provider, url=receipt.url,
-                       capability="pc.search_web", detail=receipt.detail,
-                       content=receipt.content, error=receipt.error)
+        out = Receipt(receipt.status, receipt.reason, query,
+                      request.provider, url=receipt.url,
+                      capability="pc.search_web", detail=receipt.detail,
+                      content=receipt.content, error=receipt.error)
+        return self._with_repeat_feedback(out, "query", query)
 
     def _fetch_public(self, capability_id, url, offset, max_chars) -> Receipt:
         """Fetch and return text to EVA; 401/403 is the login step."""

@@ -61,10 +61,13 @@ LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
-LEARNING_BRIEF["required"]=[f for f in LEARNING_BRIEF["required"]
-    if f not in ("collection","dataset","operation","method")]
-# dataset/operation duplicate criterion; the executor fills them from
-# criterion when omitted, like collection. Explicit values are kept.
+LEARNING_BRIEF["required"]=[]
+# A short intent is enough: dataset/operation duplicate criterion, the
+# types default to texts, and collection is the independent side's job.
+# The executor prefills every omitted field from EVA's own wording
+# (learning_prefill) and records which fields it filled; explicit
+# values are kept.  Requiring the full form here turned choosing
+# prepare_learning into the most burdensome action on the menu.
 
 
 def matches_learning(task,group):
@@ -507,6 +510,8 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
                             "独立評価の不足は取得・質問・別方法を検討。評価は省略しない。")
     if packet.get("signal_context"):
         instructions.append(signal_adapter.SIGNAL_GUIDE)
+    if packet.get("learning_task_candidates"):
+        instructions.append(signal_adapter.LEARNING_CANDIDATE_GUIDE)
     return "\n".join(instructions)
 
 
@@ -2215,6 +2220,21 @@ def _latest_reply(store,row,attachments):
     return {**ids,"status":"reply_reference_unavailable"}
 
 
+def _pending_learning_candidates(app,seed):
+    """Repeated-failure clusters as choosable learning-task candidates.
+
+    Evidence only (counts, kind, draft hint); the task content stays
+    EVA's judgement and choosing one is never forced. Fail open: a
+    candidate read must never break an ordinary cognition packet."""
+    try:
+        exclude=(seed.get("signal_candidate_id") or seed.get("record")
+                 if signal_adapter.is_signal_seed(seed) else None)
+        return signal_adapter.learning_task_candidates(
+            app.store,exclude_id=exclude)
+    except Exception:
+        return []
+
+
 def packet_for(app,row,refs,*,include_memories=True):
     seed=row["seed"]
     focus=" ".join(filter(None,[(row.get("reasoning") or {}).get("question"),seed["label"]]))
@@ -2290,6 +2310,9 @@ def packet_for(app,row,refs,*,include_memories=True):
          **({"parent_learning_result":measured} if measured is not None else {}),
          **({"signal_context":signal_adapter.presentation(seed)}
             if signal_adapter.is_signal_seed(seed) else {}),
+         **({"learning_task_candidates":_learning_candidates}
+            if (_learning_candidates:=_pending_learning_candidates(app,seed))
+            else {}),
          "current_eva":grounded_state.current(app.store),
          "session":{"id":row["id"],"origin":seed["table"],"origin_record_id":seed["record"],
                     "focus":seed["label"],"origin_note":seed["experience"],
@@ -2326,7 +2349,7 @@ _DROPPABLE_PACKET_FIELDS=(
     "parked","approval_options","social_state","approved_public_topic",
     "search_error_feedback","citation_feedback",
     "evaluation_access","pending_search_review",
-    "specialists","training_catalogue","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
+    "specialists","training_catalogue","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
 
@@ -2560,6 +2583,11 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         select_instructions.append(session_prompt.PC_OPERATION_GUIDE)
     if "prepare_learning" in menu:
         select_instructions.append(session_prompt.SUPPLY_GUIDE)
+        if packet.get("learning_draft"):
+            select_instructions.append(
+                "learning_draftは不足から作った編集可能な下書き。"
+                "prepare_learningを選べば、そのまま確認して送るか、"
+                "直して送れる。短い意図だけでも欄は補完される。")
         if "learn" not in menu:
             select_instructions.append(
                 "実行可能な教材は提示されていない。学習へ進む経路はprepare_learning"
@@ -2571,6 +2599,8 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             public_research.get("providers_configured")))
     if packet.get("signal_context"):
         select_instructions.append(signal_adapter.SIGNAL_GUIDE)
+    if packet.get("learning_task_candidates") and "prepare_learning" in menu:
+        select_instructions.append(signal_adapter.LEARNING_CANDIDATE_GUIDE)
     # The same failure feedback the complete/full stages explain must
     # reach selection, or selection only sees raw packet fields (which
     # budget packing drops first) and defaults to retrying recall.
@@ -2663,7 +2693,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                   "self_rewrite_context","pc_last_result","pc_operation",
                   "continuation_context","parent_learning_result","self_structure"}
             if action in {"prepare_learning","learn"}:
-                core|={"learning_preparation","evaluation_access"}
+                core|={"learning_preparation","evaluation_access","learning_task_candidates"}
             if packet.get("signal_context"):
                 core.add("signal_context")
             if action=="calculate":
@@ -3258,6 +3288,21 @@ async def _reason(app,row):
         packet["calculation_mode"]={"scope":"same_admitted_inputs_no_adoption",
                                     "comparison":"matched_local_exploration"}
     packet["available_actions"]=menu
+    if "prepare_learning" in menu and not row.get("learning_preparation"):
+        # Editable draft from EVA's own stated gap, so choosing
+        # prepare_learning is confirming/editing a form instead of
+        # composing one from scratch.  Nothing is submitted by showing
+        # it; the task content remains EVA's decision.
+        from .learning_prefill import draft_packet
+        earlier=packet.get("earlier_understanding") or {}
+        intent=next((str(earlier.get(k) or "").strip()
+                     for k in ("missing","goal","question")
+                     if str(earlier.get(k) or "").strip()), "")
+        if not intent and packet.get("signal_context"):
+            intent=str(packet["signal_context"].get("cluster_key") or "")
+        draft=draft_packet(intent)
+        if draft:
+            packet["learning_draft"]=draft
     schema={**SEMANTIC,"properties":{**SEMANTIC["properties"],"action":{"enum":menu}}}
     if (store.get("operational","inference",{}).get("multi") and "prepare_learning" in menu
             and len(cards)>=2 and any(c["kind"]=="acquisition" for c in cards)):
@@ -3416,6 +3461,8 @@ async def _reason(app,row):
         instructions+=session_prompt.PREPARE_LEARNING_GUIDE
     if packet.get("signal_context"):
         instructions+=signal_adapter.SIGNAL_GUIDE
+    if packet.get("learning_task_candidates") and "prepare_learning" in menu:
+        instructions+=signal_adapter.LEARNING_CANDIDATE_GUIDE
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
     instructions+=session_prompt.SELF_REWRITE_GUIDE
@@ -3831,31 +3878,14 @@ async def _reason(app,row):
                 return save(store,row,state="ready",stage="reason",pending=None,reason=None)
         return park_research(app, row, plan["reason"], witness=support)
     if action=="prepare_learning":
-        task=dict(plan.get("learning_task") or {})
-        # Supply is the independent side's job; an empty collection plan
-        # is not a form failure.  Fill the standing wording so the saved
-        # six-field form and request digest stay stable.
-        if not str(task.get("collection") or "").strip():
-            task["collection"]="独立評価側の供給を待つ"
-        for field in ("criterion","operation","dataset"):
-            if isinstance(task.get(field),str):
-                task[field]=" ".join(task[field].split())
-        if not str(task.get("operation") or "").strip():
-            task["operation"]=str(task.get("criterion") or "").strip()
-        if not str(task.get("dataset") or "").strip():
-            task["dataset"]=str(task.get("criterion") or "").strip()
-        if not str(task.get("criterion") or "").strip():
-            task["criterion"]=str(task.get("operation") or "").strip()
-        # Declared types are form; the evaluation family fixes the
-        # evaluated form, so a missing type is not a refusal.
-        if not str(task.get("input_type") or "").strip():
-            task["input_type"]="texts"
-        if not str(task.get("output_type") or "").strip():
-            task["output_type"]="texts"
-        if isinstance(task.get("method"),str):
-            task["method"]=task["method"].strip()[:4000]
-        if isinstance(task.get("collection"),str):
-            task["collection"]=task["collection"].strip()[:1000]
+        # Short intent is enough: omitted fields are prefilled from
+        # EVA's own wording (criterion/operation, then its stated
+        # missing) and the filled fields are recorded, so what the
+        # mechanism added stays visible instead of silent.
+        from .learning_prefill import draft_learning_task
+        drafted,prefilled_fields=draft_learning_task(
+            plan.get("missing") or "", plan.get("learning_task") or {})
+        task=drafted or dict(plan.get("learning_task") or {})
         detail=[]
         signal_seed=signal_adapter.is_signal_seed(row.get("seed"))
         if "prepare_learning" not in menu: detail.append("not_offered")
@@ -3913,7 +3943,8 @@ async def _reason(app,row):
                 {"signal_candidate_id":row["seed"].get("signal_candidate_id"),
                  "cluster_key":row["seed"].get("cluster_key")})
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
-                       missing=plan["missing"],provenance=provenance,model=model)
+                       missing=plan["missing"],provenance=provenance,model=model,
+                       prefilled_fields=prefilled_fields)
             # Record why independent supply will or will not accept this
             # triple, so non-acceptance is visible next session instead of
             # silent waiting. Acceptance itself stays with the independent
