@@ -3,14 +3,17 @@
 This is the conversation lookup's main search route: the owner asked
 for a search as broad as a person searching in a browser, without
 paying for a search API and without an API key.  EVA therefore opens
-Bing in its own dedicated Edge profile (the same profile directory
+Brave, then Mojeek, then Bing in its own dedicated Edge profile
+(Bing measured on 2026-12-25 returning unrelated results to this
+automated browser while answering a person normally, so it is no
+longer first) (the same profile directory
 ``pc.present_search`` uses, never the owner's everyday browser),
 reads the organic result list, then opens several candidate pages
 and reads their body text.  Answers are never built from result
 snippets alone.
 
-Guard relaxation, stated plainly: Bing's robots.txt disallows
-automated reading of its search path, and candidate pages are read
+Guard relaxation, stated plainly: The search engines' robots.txt disallow
+automated reading of their search paths, and candidate pages are read
 by a real browser instead of the guarded ``Reader``, so neither the
 search page nor the candidate pages get a robots.txt check, the
 ``EVA-Public-Reader`` user agent, or DNS pinning.  That is a
@@ -27,16 +30,16 @@ sites, facilities, product pages).  What is *not* relaxed:
   to non-public hosts are aborted, and downloads and permissions
   stay off;
 - a login screen, a human-check page, or a 429 stops this route
-  with a reason code and the caller falls back to the guarded
-  chain (Japanese Wikipedia API, then Wiby) instead of pushing on;
+  with a reason code and the caller moves to the next engine, then the guarded
+  chain (Japanese Wikipedia API, then Wiby), instead of pushing on;
 - frequency is capped in-process: one Edge search at a time, a
   minimum interval between searches (so paraphrase variants of one
   investigation do not re-hit Bing), and a cooldown after Bing
   stops us.
 
 No stealth measures are used: no user-agent spoofing, no
-automation-flag hiding, no CAPTCHA solving.  If Bing presents a
-human check, this route stops and says so.
+automation-flag hiding, no CAPTCHA solving.  If an engine presents a
+human check, that engine stops and says so.
 """
 from __future__ import annotations
 
@@ -54,6 +57,21 @@ from .browser_web import WebStopped, check, failure_reason, public_url
 
 BING_SEARCH = "https://www.bing.com/search"
 BING_HOST = "www.bing.com"
+BRAVE_SEARCH = "https://search.brave.com/search"
+BRAVE_HOST = "search.brave.com"
+MOJEEK_SEARCH = "https://www.mojeek.com/search"
+MOJEEK_HOST = "www.mojeek.com"
+# Trial order: Brave and Mojeek first because Bing returned
+# unrelated results to this automated browser on 2026-12-25
+# (くら寿司 営業時間 公式 -> Google/知乎, no official page) while
+# answering a person normally.  Whether Brave/Mojeek do the same
+# is exactly what this order measures on the real machine.
+ENGINE_HOSTS = {"brave": BRAVE_HOST, "mojeek": MOJEEK_HOST,
+                "bing": BING_HOST}
+# Per-engine reading budget inside one discover() chain: the
+# caller's whole lookup is about 30 seconds, so three engines at
+# the old single-engine 20 seconds would starve the fallback.
+ENGINE_BUDGET_SECONDS = {"brave": 12.0, "mojeek": 8.0, "bing": 8.0}
 # One investigation, one Bing query: variants tried seconds later by
 # the caller hit this interval and fall through to the guarded chain
 # instead of re-querying Bing with reworded terms.
@@ -69,10 +87,30 @@ _STOP_REASONS = {"web_search_challenge", "web_edge_rate_limited",
                  "web_edge_consent_wall"}
 
 
-def bing_search_url(query):
+def _valid_query(query):
     if not isinstance(query, str) or not query.isprintable() \
             or not 1 <= len(query) <= 90:
         raise ValueError("web_search_frontend_or_query_invalid")
+    return query
+
+
+def brave_search_url(query):
+    _valid_query(query)
+    # country/search_lang ask for the Japanese result set a person
+    # searching from Japan sees, as Bing's setlang/cc/mkt do below.
+    return BRAVE_SEARCH + "?" + urlencode(
+        {"q": query, "source": "web", "country": "jp",
+         "search_lang": "ja"})
+
+
+def mojeek_search_url(query):
+    _valid_query(query)
+    # lb boosts the named language's pages in Mojeek's ranking.
+    return MOJEEK_SEARCH + "?" + urlencode({"q": query, "lb": "ja"})
+
+
+def bing_search_url(query):
+    _valid_query(query)
     # setlang/cc/mkt ask for the Japanese result set a person
     # searching from Japan sees; without them Bing ranks global
     # (English) pages first -- the library self-check's candidates
@@ -310,6 +348,117 @@ def bing_result_links(markup):
             seen.add(url)
             results.append((url, title))
     return results[:20]
+
+
+class _EngineResults(HTMLParser):
+    """Organic result anchors for Brave/Mojeek result markup.
+
+    Brave wraps each result in a ``snippet`` container whose first
+    anchor is the result (later anchors are sitelinks); Mojeek
+    marks the result anchor ``a.title`` inside a list item.  Ads
+    and engine-internal links never become candidates, and only
+    the first anchor per result container is taken.
+    """
+
+    _VOID = {"area", "base", "br", "col", "embed", "hr", "img",
+             "input", "link", "meta", "param", "source", "track",
+             "wbr"}
+
+    def __init__(self, engine):
+        super().__init__(convert_charrefs=True)
+        self.engine = engine
+        self.results = []
+        self._stack = []  # (tag, classes, element id)
+        self._next_id = 0
+        self._anchor = None  # [href, classes, container id, text]
+        self._used_containers = set()
+
+    def _container(self, anchor_classes):
+        if self.engine == "mojeek":
+            if "title" not in anchor_classes:
+                return None
+            for _tag, _classes, ident in reversed(self._stack):
+                return ident
+            return None
+        for _tag, classes, ident in reversed(self._stack):
+            if classes & {"ad", "ads", "sponsored"}:
+                return None
+            if classes & {"snippet", "result"}:
+                return ident
+        if anchor_classes & {"title", "result-title"}:
+            return ("anchor", self._next_id)
+        return None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        if tag == "a" and self._anchor is None:
+            container = self._container(classes)
+            if container is not None \
+                    and container not in self._used_containers:
+                self._anchor = [attrs.get("href"), container, []]
+        if tag not in self._VOID:
+            self._next_id += 1
+            self._stack.append((tag, classes, self._next_id))
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "a":
+            self.handle_starttag(tag, attrs)
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._anchor is not None:
+            href, container, text = self._anchor
+            self._anchor = None
+            self._used_containers.add(container)
+            target = _engine_target(href, self.engine)
+            title = " ".join("".join(text).split())[:250]
+            if target:
+                self.results.append((target, title))
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index][0] == tag:
+                del self._stack[index:]
+                break
+
+    def handle_data(self, data):
+        if self._anchor is not None:
+            self._anchor[2].append(data)
+
+
+def _engine_target(href, engine):
+    """A public candidate target from a Brave/Mojeek href, or None."""
+    if not href:
+        return None
+    base = {"brave": "https://search.brave.com/",
+            "mojeek": "https://www.mojeek.com/"}[engine]
+    absolute = urljoin(base, html.unescape(href))
+    host = (urlsplit(absolute).hostname or "").lower()
+    if host in {ENGINE_HOSTS[engine], "brave.com", "mojeek.com"} \
+            or host.endswith((".brave.com", ".mojeek.com")):
+        return None  # engine-internal link
+    return candidate_url(absolute)
+
+
+def engine_result_links(engine, markup):
+    """[(url, title)] from a Brave/Mojeek results page, order kept."""
+    parser = _EngineResults(engine)
+    parser.feed(markup or "")
+    parser.close()
+    seen = set()
+    results = []
+    for url, title in parser.results:
+        if url not in seen:
+            seen.add(url)
+            results.append((url, title))
+    return results[:20]
+
+
+def brave_result_links(markup):
+    return engine_result_links("brave", markup)
+
+
+def mojeek_result_links(markup):
+    return engine_result_links("mojeek", markup)
 
 
 def bing_rss_links(markup):
@@ -591,7 +740,14 @@ def _request_allowed(url):
 
 
 class EdgeSearchGate:
-    """In-process frequency cap: one at a time, spaced, with cooldown."""
+    """In-process frequency cap: one at a time, spaced, with cooldown.
+
+    Spacing and cooldown are per engine: Brave, Mojeek and Bing are
+    different services, so one engine's interval must not block the
+    next engine in the same chain, while re-querying the same
+    engine inside its interval still falls through.  The dedicated
+    profile itself is shared, so only one search runs at a time.
+    """
 
     def __init__(self, *, min_interval=MIN_INTERVAL_SECONDS,
                  cooldown=STOP_COOLDOWN_SECONDS, clock=time.monotonic):
@@ -600,29 +756,30 @@ class EdgeSearchGate:
         self.clock = clock
         self._lock = threading.Lock()
         self._busy = False
-        self._last_started = None
-        self._cooldown_until = None
+        self._last_started = {}
+        self._cooldown_until = {}
 
-    def acquire(self):
+    def acquire(self, engine="bing"):
         """None when the search may run, else the pacing reason code."""
         with self._lock:
             now = self.clock()
             if self._busy:
                 return "web_edge_search_busy"
-            if self._cooldown_until is not None and now < self._cooldown_until:
+            if now < self._cooldown_until.get(engine, 0):
                 return "web_edge_search_cooldown"
-            if self._last_started is not None \
-                    and now - self._last_started < self.min_interval:
+            last = self._last_started.get(engine)
+            if last is not None and now - last < self.min_interval:
                 return "web_edge_search_pacing"
             self._busy = True
-            self._last_started = now
+            self._last_started[engine] = now
             return None
 
-    def release(self, stop=None):
+    def release(self, stop=None, engine="bing"):
         with self._lock:
             self._busy = False
             if stop in _STOP_REASONS:
-                self._cooldown_until = self.clock() + self.cooldown
+                self._cooldown_until[engine] = \
+                    self.clock() + self.cooldown
 
 
 _GATE = EdgeSearchGate()
@@ -871,19 +1028,28 @@ async def _read_candidate(page, url, fallback_title, permitted,
     return None
 
 async def search(query, permitted, *, profile_dir, on_failure=None,
-                 gate=None, context_factory=None, budget_seconds=20.0):
-    """Bing via dedicated Edge; [(url, title, excerpt)] from page bodies.
+                 gate=None, context_factory=None, budget_seconds=None,
+                 engine="bing"):
+    """One engine via dedicated Edge; [(url, title, excerpt)] bodies.
 
-    Raises WebStopped when Bing or a candidate stops the route
+    ``engine`` is "brave", "mojeek" or "bing" (the discover chain
+    tries them in that order).  Raises WebStopped when the engine
+    or a candidate stops the route
     (human check, 429, login on the search page itself); raises a
     plain ValueError pacing code when the frequency cap refuses, so
     the caller still tries its guarded fallback for this variant.
     ``context_factory`` is the test seam: an async callable taking
     the profile dir and returning a Playwright-like context.
     """
-    url = bing_search_url(query)  # validate before touching the gate
+    if engine not in ENGINE_HOSTS:
+        raise ValueError("web_search_frontend_or_query_invalid")
+    url = {"brave": brave_search_url, "mojeek": mojeek_search_url,
+           "bing": bing_search_url}[engine](query)
+    engine_host = ENGINE_HOSTS[engine]
+    if budget_seconds is None:
+        budget_seconds = ENGINE_BUDGET_SECONDS[engine]
     gate = gate or _GATE
-    pacing = gate.acquire()
+    pacing = gate.acquire(engine)
     if pacing is not None:
         # Raised, not reported here: discover() records the step's
         # failure reason through on_failure, like every other step.
@@ -939,17 +1105,20 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
         if status in (401, 403):
             raise WebStopped("web_access_restricted")
         try:
-            await page.wait_for_selector("li.b_algo", timeout=5000)
+            await page.wait_for_selector(
+                {"brave": "div.snippet", "mojeek": "a.title",
+                 "bing": "li.b_algo"}[engine], timeout=5000)
         except Exception:
             pass  # no results (or a stop page): judged from the markup
         check(permitted)
         markup = await page.content()
-        links = bing_result_links(markup)
+        links = bing_result_links(markup) if engine == "bing" \
+            else engine_result_links(engine, markup)
         reason = stop_reason(page.url, markup, has_results=bool(links))
         if reason is not None:
             raise WebStopped(reason)
-        rss_tried = False
-        if not links:
+        rss_tried = engine != "bing"
+        if not links and engine == "bing":
             rss_tried = True
             # The HTML results page would not parse (structure
             # change, late render).  Read the same query's RSS
@@ -1000,7 +1169,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 empty = bool(re.search(
                     r"no results|結果が見つかりません|"
                     r"該当する.*ありません", markup or "", re.I))
-                on_failure(BING_HOST, "web_edge_no_results" if empty
+                on_failure(engine_host, "web_edge_no_results" if empty
                            else "web_edge_results_unparsed")
             return []
         results = []
@@ -1014,7 +1183,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
             # does not consume a result slot.
             first_per_host = []
             extras = []
-            seen_hosts = {BING_HOST}
+            seen_hosts = {engine_host}
             for target, title in rank_candidates(links, query):
                 host = urlsplit(target).hostname
                 if host in seen_hosts:
@@ -1168,4 +1337,4 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 await driver.stop()
         except Exception:
             pass
-        gate.release(stop)
+        gate.release(stop, engine)

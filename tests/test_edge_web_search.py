@@ -283,7 +283,7 @@ def run_discover(edge_searcher, frontend=web.DUCKDUCKGO):
 
 
 def test_discover_edge_is_main_route_and_skips_fallback():
-    async def searcher(query, permitted, *, profile_dir, on_failure=None):
+    async def searcher(query, permitted, *, profile_dir, on_failure=None, engine="bing"):
         assert profile_dir == "/scratch/eva-edge-profile"
         return [("https://www.example.jp/fuji", "富士山", BODY)]
 
@@ -299,7 +299,7 @@ def test_discover_edge_is_main_route_and_skips_fallback():
     (ValueError("web_edge_profile_busy"), "web_edge_profile_busy"),
 ])
 def test_discover_falls_back_to_wikipedia_when_edge_stops(error, code):
-    async def searcher(query, permitted, *, profile_dir, on_failure=None):
+    async def searcher(query, permitted, *, profile_dir, on_failure=None, engine="bing"):
         raise error
 
     results, failures, reader = run_discover(searcher)

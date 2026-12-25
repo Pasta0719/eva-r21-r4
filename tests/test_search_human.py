@@ -172,7 +172,7 @@ class _WibyBrowser:
 
 def _discover(reader, edge_results):
     async def searcher(_query, _permitted, *, profile_dir,
-                       on_failure=None):
+                       on_failure=None, engine="bing"):
         return edge_results
 
     failures = []
@@ -206,7 +206,7 @@ def test_chain_keeps_material_when_no_step_answers():
             return [] if searching else [OFFICIAL[1], HOURS]
 
     async def searcher(_query, _permitted, *, profile_dir,
-                       on_failure=None):
+                       on_failure=None, engine="bing"):
         return [(WIKI[0], WIKI[1], NO_HOURS)]
 
     results = asyncio.run(web.discover(

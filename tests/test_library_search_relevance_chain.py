@@ -55,7 +55,7 @@ def test_irrelevant_readable_pages_do_not_end_the_chain():
     failures = []
 
     async def quote_searcher(query, permitted, *, profile_dir,
-                             on_failure=None):
+                             on_failure=None, engine="bing"):
         # The real-machine shape: readable English quote pages for
         # a Japanese facility question, plus their failures.
         if on_failure:
@@ -82,7 +82,7 @@ def test_relevant_pages_still_end_the_chain():
     reader = _WikiReader(lambda: True)
 
     async def searcher(query, permitted, *, profile_dir,
-                       on_failure=None):
+                       on_failure=None, engine="bing"):
         return [("https://www.lib.example.jp/hours",
                  "利用案内 | 練馬区立図書館", LIBRARY_BODY)]
 

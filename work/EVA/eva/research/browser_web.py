@@ -22,12 +22,15 @@ an owner-named SearXNG or Wiby frontend is still honoured as the
 single frontend, exactly as configured.
 
 Conversation lookup additionally passes the dedicated Edge profile
-directory: then the main route is Bing read in that real browser
-profile (``edge_search``), which deliberately relaxes the robots.txt
-/ reader-user-agent / DNS-pinning conditions above -- see that
-module's docstring for exactly what is and is not relaxed -- and
-this guarded chain's Wikipedia/Wiby steps become the fallback when
-Edge is stopped, paced, or finds nothing readable.  Callers that do
+directory: then the main route is Brave, Mojeek, then Bing read in
+that real browser profile (``edge_search``; Bing returned unrelated
+results to the automated browser on 2026-12-25 while answering a
+person normally, so it is tried last of the three), which
+deliberately relaxes the robots.txt / reader-user-agent /
+DNS-pinning conditions above -- see that module's docstring for
+exactly what is and is not relaxed -- and this guarded chain's
+Wikipedia/Wiby steps become the fallback when every engine is
+stopped, paced, or finds nothing readable.  Callers that do
 not pass a profile (the autonomous public lane, whose query rate is
 higher and which has no owner waiting on the answer) keep the
 guarded chain exactly as before.
@@ -793,9 +796,11 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
     nothing readable moves to the next, and every step's failure
     reason is reported through on_failure instead of being discarded.
     When ``edge_profile_dir`` is given (conversation lookup only),
-    Bing in the dedicated Edge profile is the main route instead of
-    DuckDuckGo -- which currently answers a bot check even from the
-    owner's home line -- and Wikipedia/Wiby stay as the fallback;
+    Brave, Mojeek, then Bing in the dedicated Edge profile are the
+    main route instead of DuckDuckGo -- which currently answers a
+    bot check even from the owner's home line -- stopping at the
+    first engine whose pages carry the asked-for attribute, and
+    Wikipedia/Wiby stay as the fallback;
     see ``edge_search`` for the guard relaxation that involves.  An
     owner-named frontend (SearXNG, Wiby) is the single step, as
     configured, profile or not.  Permission revocation always stops
@@ -805,7 +810,8 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
     if public_url(frontend) != DUCKDUCKGO:
         chain = (frontend,)
     elif edge_profile_dir:
-        chain = ("edge-bing", "wikipedia-ja", WIBY)
+        chain = ("edge-brave", "edge-mojeek", "edge-bing",
+                 "wikipedia-ja", WIBY)
     else:
         chain = DEFAULT_SEARCH_CHAIN
     reader = reader_factory(permitted)
@@ -818,14 +824,15 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
         for index, step in enumerate(chain):
             check(permitted)
             try:
-                if step == "edge-bing":
+                if step.startswith("edge-"):
                     if edge_searcher is None:
                         from . import edge_search
                         edge_searcher = edge_search.search
                     results = await edge_searcher(
                         query, permitted,
                         profile_dir=edge_profile_dir,
-                        on_failure=on_failure)
+                        on_failure=on_failure,
+                        engine=step.removeprefix("edge-"))
                 elif step == "wikipedia-ja":
                     results = await _wikipedia_ja_pages(
                         reader, query, permitted, on_failure)
@@ -839,6 +846,8 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                 last_error = error
                 if on_failure is not None:
                     host = {"wikipedia-ja": "ja.wikipedia.org",
+                            "edge-brave": "search.brave.com",
+                            "edge-mojeek": "www.mojeek.com",
                             "edge-bing": "www.bing.com"}.get(
                                 step, urlsplit(step).hostname)
                     on_failure(host, failure_reason(error))
@@ -850,7 +859,8 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                     if _attribute_satisfied(relevant, query):
                         return _merge_pages(relevant, fallback_pages,
                                             query)
-                    if step in {"edge-bing", "wikipedia-ja"} \
+                    if (step.startswith("edge-")
+                            or step == "wikipedia-ja") \
                             and index + 1 < len(chain):
                         # The general index or the encyclopedia
                         # found pages about the topic but none
@@ -864,7 +874,9 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                             fallback_pages, relevant, query)
                         if on_failure is not None:
                             host = {"wikipedia-ja": "ja.wikipedia.org",
-                                    "edge-bing": "www.bing.com"}.get(
+                                    "edge-brave": "search.brave.com",
+                            "edge-mojeek": "www.mojeek.com",
+                            "edge-bing": "www.bing.com"}.get(
                                         step, urlsplit(step).hostname)
                             on_failure(host, "web_no_attribute_page")
                         continue
@@ -879,7 +891,9 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                     # it read; the caller judges relevance there.
                     if on_failure is not None:
                         host = {"wikipedia-ja": "ja.wikipedia.org",
-                                "edge-bing": "www.bing.com"}.get(
+                                "edge-brave": "search.brave.com",
+                            "edge-mojeek": "www.mojeek.com",
+                            "edge-bing": "www.bing.com"}.get(
                                     step, urlsplit(step).hostname)
                         on_failure(host, "web_no_relevant_page")
                     continue

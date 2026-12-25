@@ -2429,8 +2429,8 @@ _ATTRIBUTE_SYNONYMS = {
 def _search_variants(terms, current=False):
     """Search-term shapes in the order a person would try them.
 
-    Only the first variant of an investigation queries Bing (the
-    Edge gate's minimum interval sends later variants to the
+    Only the first variant of an investigation queries the Edge
+    engines (the gate's per-engine interval sends later variants to the
     guarded fallback), so the first shape must be the one most
     likely to surface the answering page.  For an operational
     attribute (hours, fees, timetable, address) that is the
@@ -2493,7 +2493,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     # failed is kept for the trace.  The order is the human one
     # (_search_variants): for an operational attribute the
     # official-page shape leads, because only the first variant
-    # reaches Bing inside the Edge gate's interval.
+    # reaches the Edge engines inside the gate's interval.
     variants = _search_variants(terms, current=current)
     pages = []
     headline_items = []
@@ -2532,11 +2532,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                         provider="news_feed", source_count=len(pages))
     # Conversation lookup is the Edge-profile route's only caller:
     # the dedicated profile (shared with pc.present_search, never the
-    # owner's everyday browser) makes Bing the main search route and
-    # the guarded Wikipedia/Wiby chain the fallback.  Paraphrase
-    # variants still run, but the Edge gate's minimum interval means
-    # only the first variant of an investigation queries Bing; later
-    # variants fall through to the guarded chain.
+    # owner's everyday browser) makes Brave, Mojeek, then Bing the
+    # main search route and the guarded Wikipedia/Wiby chain the
+    # fallback.  Paraphrase variants still run, but the Edge gate's
+    # per-engine minimum interval means only the first variant of an
+    # investigation queries those engines; later variants fall
+    # through to the guarded chain.
     scratch = getattr(app, "scratch", None)
     edge_profile = (str(scratch) + "/eva-edge-profile") if scratch else None
     try:
@@ -3175,7 +3176,7 @@ async def _investigate(app, query, turn, trace, allowed, provenance,
         # in context, is that region heard wrong （リノック for
         # 練馬区): search under the context region from the start,
         # because a same-turn retry after the failed search cannot
-        # query Bing again inside the Edge gate's interval and would
+        # query the Edge engines again inside the gate's interval and would
         # fall to the Wikipedia fallback that never reaches the
         # official page.  The interpretation is named in the reply.
         facility, heard = misheard
