@@ -721,7 +721,11 @@ def pc_packet_info(app,capabilities):
         apps_total=0
     return {"capabilities":list(capabilities),
             "apps_total":apps_total,
-            "apps_how":("インストール済みアプリは全部起動できる。"
+            "apps_how":("インストール済みアプリは、山口さんに対話で"
+                        "頼まれた時は全部起動できる。一人ではbanリスクの"
+                        "あるオンラインゲーム等は開かない（探索候補から"
+                        "除かれ、一人での起動も拒否される）。該当するか"
+                        "不明なものも開かず、山口さんに聞く。"
                         "pc.list_apps(offset,query)で全一覧をページ読みし、"
                         "返った名前をpc.launch_app(app)にそのまま書く。"
                         "コマンド名やパスも可。候補は"
@@ -745,7 +749,7 @@ def _pc_notice(app,text):
             pass
 
 
-def _pc_typed_request(capability,request):
+def _pc_typed_request(capability,request,autonomous=True):
     """Model fields -> typed broker request.
 
     No per-item approval: search queries and clipboard text derived from
@@ -760,7 +764,8 @@ def _pc_typed_request(capability,request):
     if capability=="pc.open_url":
         return pc_operation.OpenUrlRequest(url=get("url"))
     if capability in {"pc.reveal_path","pc.open_file_readonly","pc.delete_path"}:
-        return pc_operation.PathRequest(path=get("path"))
+        return pc_operation.PathRequest(path=get("path"),
+                                        autonomous=autonomous)
     if capability=="pc.read_file":
         offset=request.get("offset")
         max_chars=request.get("max_chars")
@@ -781,12 +786,13 @@ def _pc_typed_request(capability,request):
         return pc_operation.LaunchAppRequest(
             app=get("app"),
             args=tuple(a for a in args if isinstance(a,str))
-            if isinstance(args,list) else ())
+            if isinstance(args,list) else (),
+            autonomous=autonomous)
     if capability=="pc.list_apps":
         offset=request.get("offset")
         return pc_operation.ListAppsRequest(
             offset=offset if isinstance(offset,int) and offset>0 else 0,
-            query=get("query"))
+            query=get("query"),autonomous=autonomous)
     if capability=="pc.clipboard_write":
         return pc_operation.ClipboardWriteRequest(
             text=get("text"),origin=pc_operation.QueryOrigin.NON_PUBLIC_DERIVED)

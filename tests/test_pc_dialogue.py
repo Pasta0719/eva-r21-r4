@@ -331,6 +331,75 @@ class PcDialogueTest(unittest.TestCase):
         self.assertIn("Steam", result[0])
         self.assertIn("Apex Legends", result[0])
 
+    def test_ban_risk_apps_not_suggested_or_launched_alone(self):
+        broker = self.use_catalog([
+            {"name": "Steam", "app": r"D:\Steam\Steam.exe"},
+            {"name": "VALORANT",
+             "app": r"C:\Riot Games\VALORANT\VALORANT.exe"},
+            {"name": "Apex Legends",
+             "app": r"D:\EA Games\Apex\r5apex.exe"},
+            {"name": "777タウン.net起動",
+             "app": r"D:\777town\777boot.lnk"},
+            {"name": "星空オンラインMMORPG", "app": "hoshizora.exe"},
+            {"name": "Renamed Shortcut",
+             "app": r"D:\SteamLibrary\steamapps\common\x\x.exe"},
+            {"name": "Google Chrome",
+             "app": r"C:\Program Files\Chrome\chrome.exe"},
+            {"name": "Offline Puzzle", "app": "puzzle.exe"}])
+        ban = {"Steam", "VALORANT", "Apex Legends", "777タウン.net起動",
+               "星空オンラインMMORPG", "Renamed Shortcut"}
+        # Alone: rotation never suggests a ban-risk app, but safe
+        # apps (including an offline game) still come round.
+        seen = set()
+        for _ in range(12):
+            seen |= {c["pc_request"]["app"]
+                     for c in broker.exploration_candidates()
+                     if c["kind"] == "app"}
+        self.assertFalse(seen & ban)
+        self.assertIn("Google Chrome", seen)
+        self.assertIn("Offline Puzzle", seen)
+        # Alone: even naming one directly (found via pc.list_apps)
+        # is refused, by name, by partial name, and by path.
+        for app in ("Steam", "Apex", r"D:\777town\777boot.exe"):
+            receipt = broker.execute(
+                "pc.launch_app",
+                session._pc_typed_request(
+                    "pc.launch_app", {"app": app}))
+            self.assertEqual(
+                receipt.reason,
+                "ban_risk_autonomous_launch_refused", app)
+        self.assertEqual(self.launched, [])
+        # The autonomous list still shows everything, with the
+        # warning that listing is not proof it is safe to open.
+        receipt = broker.execute(
+            "pc.list_apps",
+            session._pc_typed_request("pc.list_apps", {}))
+        self.assertIn("Steam", receipt.content)
+        self.assertIn("banリスク", receipt.detail)
+        # Owner asked in dialogue: the same apps open.
+        result = self.run_respond(
+            "VALORANTを開いて",
+            {"action": "pc_operate", "pc_request": {
+                "capability": "pc.launch_app", "app": "VALORANT"}})
+        self.assertIsNotNone(result)
+        self.assertEqual(
+            self.launched,
+            [(r"C:\Riot Games\VALORANT\VALORANT.exe",)])
+        # Dialogue candidates include the requested ban-risk app.
+        candidates = broker.exploration_candidates(
+            query="Steamを開いて", owner_requested=True)
+        self.assertIn("Steam", {c["pc_request"].get("app")
+                                 for c in candidates})
+        # Unknown titles carry no host signal: the model itself is
+        # told to judge and not open when unsure.
+        guide = session_prompt.PC_OPERATION_GUIDE
+        self.assertIn("banリスク", guide)
+        self.assertIn("該当・不明なら開かず", guide)
+        self.assertIn("banリスク",
+                      session.pc_packet_info(
+                          self.app,
+                          broker.available_capabilities())["apps_how"])
+
     def test_session_packet_points_at_full_catalog(self):
         self.use_catalog([{"name": f"App {i}", "app": f"a{i}.exe"}
                           for i in range(50)])

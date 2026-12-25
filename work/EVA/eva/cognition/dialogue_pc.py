@@ -125,7 +125,8 @@ async def _plan(app, text, turn, trace, broker, capabilities):
             "apps": [entry["name"]
                      for entry in broker.app_candidates(text)],
             "relative_base": broker.relative_base(),
-            "candidates": broker.exploration_candidates(query=text),
+            "candidates": broker.exploration_candidates(
+                query=text, owner_requested=True),
         },
     }
     request = InferenceRequest("chat", [
@@ -280,7 +281,7 @@ async def respond(app, bundle, turn, trace):
         return None
     capability = fields["capability"]
     from .session import _pc_typed_request
-    typed = _pc_typed_request(capability, fields)
+    typed = _pc_typed_request(capability, fields, autonomous=False)
     if typed is None:
         return None
     receipt = await asyncio.to_thread(broker.execute, capability, typed)

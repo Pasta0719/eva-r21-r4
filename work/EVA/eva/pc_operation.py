@@ -351,6 +351,10 @@ class OpenUrlRequest:
 @dataclass(frozen=True)
 class PathRequest:
     path: str
+    # Host-set, never model-supplied: True when EVA acts alone in a
+    # session, False when the owner asked in dialogue.  Ban-risk
+    # apps may only be opened in the latter case.
+    autonomous: bool = False
     declared_effects: Optional[frozenset[Effect]] = None
 
 
@@ -358,6 +362,8 @@ class PathRequest:
 class LaunchAppRequest:
     app: str
     args: tuple[str, ...] = ()
+    # Host-set, never model-supplied (see PathRequest).
+    autonomous: bool = False
     declared_effects: Optional[frozenset[Effect]] = None
 
 
@@ -365,6 +371,7 @@ class LaunchAppRequest:
 class ListAppsRequest:
     offset: int = 0
     query: str = ""
+    autonomous: bool = False
     declared_effects: Optional[frozenset[Effect]] = None
 
 
@@ -548,6 +555,47 @@ _NON_APP_NAME = re.compile(
     r"release notes|リリースノート|website|ウェブサイト|"
     r"documentation|ドキュメント$|manual|マニュアル",
     re.IGNORECASE)
+
+# Ban risk: online games and account-based game services forbid
+# bots/automated operation, so EVA must not open them on its own;
+# the owner asking in dialogue is the only way in.  Host-side
+# signals below (known platforms/titles on this PC, install-path
+# shapes, anti-cheat, category words in the name) keep such apps
+# out of autonomous exploration candidates and refuse autonomous
+# launches even when EVA finds the name via pc.list_apps.  This is
+# a floor, not the whole judgement: an unknown title carries no
+# signal here, so the session guide also tells EVA's model to
+# judge for itself and, when unsure whether something is an
+# online/account service, not to open it alone.  A plain "game"
+# in the name is not a signal (offline games are fine to explore).
+_BAN_RISK = re.compile(
+    r"steam|epic games|riot|valorant|league of legends|"
+    r"apex legends|overwatch|battle\.net|battlenet|blizzard|"
+    r"fortnite|counter-?strike|dota|pubg|minecraft|roblox|"
+    r"genshin|原神|final fantasy xiv|ffxiv|dragon quest x|"
+    r"phantasy star online|pso2|ウマ娘|fate/grand order|"
+    r"ea games|electronic arts|ubisoft|xbox|playstation|"
+    r"nintendo|bluestacks|gameloop|ldplayer|android emulator|"
+    r"777\s?town|777タウン|pachinko|パチンコ|パチスロ|"
+    r"casino|カジノ|online game|オンラインゲーム|mmorpg|"
+    r"\bmmo\b|multiplayer|マルチプレイ|battle royale|"
+    r"バトルロワイヤル|バトロワ|steamapps|"
+    r"easyanticheat|battleye|anti-?cheat|アンチチート|"
+    r"[\\/]games[\\/]",
+    re.IGNORECASE)
+
+
+def ban_risk_reason(name, target=""):
+    """Why this app is ban-risk, or None if no host signal fires.
+
+    Judged on the catalogue name plus the launch target, so a
+    renamed shortcut into a game platform's folder still counts.
+    """
+    text = f"{name or ''} {target or ''}"
+    if _BAN_RISK.search(text):
+        return ("オンラインゲーム／アカウント制ゲームサービス等、"
+                "自動操作が規約違反・banにつながり得るもの")
+    return None
 
 
 def _app_entry(name, target, source):
@@ -1271,7 +1319,8 @@ class Broker:
                 in scored[:max(0, limit)]]
 
     def exploration_candidates(self, limit: int = 16,
-                               query: str = "") -> list[dict]:
+                               query: str = "",
+                               owner_requested: bool = False) -> list[dict]:
         """Concrete things EVA could touch while alone, as choices.
 
         Humans do more than fill material gaps: they open a file to
@@ -1282,7 +1331,10 @@ class Broker:
         and recent output files keep their slots.  Choosing one is
         never required and no conclusion is attached; credential
         territory is omitted, and uninstallers/help entries are in
-        pc.list_apps but are not suggested here.
+        pc.list_apps but are not suggested here.  Ban-risk apps
+        (online games etc.) are likewise not suggested while EVA
+        is alone; owner_requested (dialogue, the owner asked)
+        includes them.
         """
         if self._stopped or limit <= 0:
             return []
@@ -1346,11 +1398,17 @@ class Broker:
         reserved = min(len(places_and_files), max(0, limit // 2))
         app_slots = limit - reserved
         catalog = [entry for entry in self.app_catalog()
-                   if not _NON_APP_NAME.search(entry["name"])]
+                   if not _NON_APP_NAME.search(entry["name"])
+                   and (owner_requested
+                        or not ban_risk_reason(entry["name"],
+                                               entry["app"]))]
         if query:
             matched = [entry for entry in self.app_candidates(
                 query, limit=len(catalog))
-                if not _NON_APP_NAME.search(entry["name"])]
+                if not _NON_APP_NAME.search(entry["name"])
+                and (owner_requested
+                     or not ban_risk_reason(entry["name"],
+                                            entry["app"]))]
             rest = [entry for entry in catalog
                     if entry not in matched]
             ordered = matched + rest
@@ -1579,6 +1637,15 @@ class Broker:
         if _credential_path(resolved):
             return self._refuse("pc.open_file_readonly",
                                 "credential_path_refused")
+        if request.autonomous and resolved.suffix.lower() in (
+                ".exe", ".lnk", ".url", ".bat", ".cmd", ".com",
+                ".appref-ms") and ban_risk_reason(
+                    resolved.name, str(resolved)):
+            return self._refuse(
+                "pc.open_file_readonly",
+                "ban_risk_autonomous_launch_refused",
+                "banリスクのあるアプリは一人では開きません。"
+                "山口さんに対話で頼まれた時だけ開けます")
         try:
             self._opener(str(resolved))
         except Exception as exc:
@@ -1663,6 +1730,13 @@ class Broker:
             else:
                 argv = self._app_argv(app, args)
                 detail = app
+        if request.autonomous and (
+                ban_risk_reason(app, " ".join(argv))
+                or ban_risk_reason(detail)):
+            return self._refuse(
+                "pc.launch_app", "ban_risk_autonomous_launch_refused",
+                f"「{app}」はbanリスクのあるアプリのため一人では"
+                "開きません。山口さんに対話で頼まれた時だけ開けます")
         try:
             self._launcher(argv)
         except Exception as exc:
@@ -1694,6 +1768,11 @@ class Broker:
         end = offset + len(page)
         detail = (f"apps[{offset}:{end}] of {len(names)}"
                   + (f" query={query!r}" if query else "")
+                  + (" 一覧にあることは一人で開いてよい証拠ではない。"
+                     "banリスクのあるオンラインゲーム等は候補から"
+                     "除かれ一人での起動も拒否される。該当するか"
+                     "不明なものは開かず山口さんに聞く"
+                     if request.autonomous else "")
                   + (f" next_offset={end}" if end < len(names) else ""))
         self._emit_generic("pc.list_apps", "done", "ok", query)
         return Receipt("done", "ok", capability="pc.list_apps",
