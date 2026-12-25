@@ -24,6 +24,8 @@ from __future__ import annotations
 import codecs
 import concurrent.futures
 import hashlib
+import json
+import shlex
 from html.parser import HTMLParser
 import inspect
 import os
@@ -54,6 +56,7 @@ class Effect(Enum):
     LOCAL_OPEN_READONLY = "local.open_readonly"
     APP_LAUNCH_ALLOWLISTED = "app.launch_allowlisted"
     APP_LAUNCH = "app.launch"
+    APP_LIST = "app.list"
     CLIPBOARD_WRITE = "clipboard.write"
     CLIPBOARD_READ = "clipboard.read"
     LOCAL_FILE_READ = "local.file_read"
@@ -145,8 +148,15 @@ CAPABILITY_CONTRACTS = {
         {"foreground_interruptions": 1.0}, _NO_APPROVAL),
     "pc.launch_app": _contract(
         "pc.launch_app", {Effect.PRESENT_FOREGROUND, Effect.APP_LAUNCH},
-        "launch any app/command with the proposed arguments",
+        "launch any installed app (by catalogue name), command, or "
+        "path with the proposed arguments",
         {"foreground_interruptions": 1.0}, _NO_APPROVAL),
+    "pc.list_apps": _contract(
+        "pc.list_apps", {Effect.APP_LIST},
+        "list every installed app EVA can launch, paged by entry "
+        "offset with an optional name query; names returned here are "
+        "accepted by pc.launch_app as-is",
+        {"disk_bytes": 0.0}, _NO_APPROVAL),
     "pc.clipboard_write": _contract(
         "pc.clipboard_write", {Effect.CLIPBOARD_WRITE},
         "place plain text on the clipboard, overwriting the current "
@@ -352,6 +362,13 @@ class LaunchAppRequest:
 
 
 @dataclass(frozen=True)
+class ListAppsRequest:
+    offset: int = 0
+    query: str = ""
+    declared_effects: Optional[frozenset[Effect]] = None
+
+
+@dataclass(frozen=True)
 class ClipboardWriteRequest:
     text: str
     origin: QueryOrigin = QueryOrigin.NON_PUBLIC_DERIVED
@@ -512,6 +529,188 @@ def _default_opener(launcher):
         else:
             launcher(("xdg-open", path))
     return open_file
+
+
+# -- installed-app catalogue -------------------------------------------
+# Every app on the PC, not just calculator/notepad: the catalogue is
+# what pc.list_apps pages through, what exploration candidates rotate
+# over, and what pc.launch_app resolves names against.  Sources, in
+# priority order: Windows Get-StartApps (Start-menu + Store apps),
+# Start-menu/Desktop shortcuts, and the App Paths registry.  Any
+# source failing leaves the others; discovery never raises.
+APP_CATALOG_TTL_SECONDS = 600
+_SHORTCUT_SUFFIXES = frozenset({".lnk", ".url", ".appref-ms"})
+# Entries that are not really the app itself.  They stay in the full
+# catalogue (pc.list_apps shows everything) but exploration rotation
+# does not suggest opening an uninstaller while alone.
+_NON_APP_NAME = re.compile(
+    r"uninstall|アンインストール|削除|help|ヘルプ|readme|"
+    r"release notes|リリースノート|website|ウェブサイト|"
+    r"documentation|ドキュメント$|manual|マニュアル",
+    re.IGNORECASE)
+
+
+def _app_entry(name, target, source):
+    name = str(name or "").strip()
+    target = str(target or "").strip()
+    if not name or not target or _CONTROL.search(name) \
+            or _CONTROL.search(target):
+        return None
+    if ("/" in target or "\\" in target) \
+            and _credential_path(Path(target)):
+        return None
+    return {"name": name, "app": target, "source": source}
+
+
+def _start_apps_entries() -> list[dict]:
+    """Get-StartApps: every Start-menu and Store app, by AppID."""
+    if not sys.platform.startswith("win"):
+        return []
+    try:
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
+             "-Command",
+             "Get-StartApps | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=10,
+            stdin=subprocess.DEVNULL)
+        rows = json.loads(done.stdout or "[]")
+    except Exception:
+        return []
+    if isinstance(rows, dict):
+        rows = [rows]
+    entries = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        app_id = str(row.get("AppID") or "").strip()
+        entry = _app_entry(row.get("Name"),
+                           "shell:AppsFolder\\" + app_id
+                           if app_id else "", "start_apps")
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def _shortcut_roots() -> list[Path]:
+    roots = []
+    for env, tail in (("APPDATA", ("Microsoft", "Windows", "Start Menu",
+                                   "Programs")),
+                      ("ProgramData", ("Microsoft", "Windows",
+                                       "Start Menu", "Programs")),
+                      ("USERPROFILE", ("Desktop",)),
+                      ("PUBLIC", ("Desktop",))):
+        base = os.environ.get(env)
+        if base:
+            roots.append(Path(base).joinpath(*tail))
+    return roots
+
+
+def _shortcut_entries(roots) -> list[dict]:
+    entries = []
+    for root in roots or ():
+        # Bounded walk: a Desktop folder tree must not turn app
+        # discovery into a full-disk scan.
+        paths = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                depth = len(Path(dirpath).relative_to(root).parts) \
+                    if str(dirpath) != str(root) else 0
+                if depth >= 4:
+                    dirnames[:] = []
+                paths += [Path(dirpath) / name
+                          for name in sorted(filenames)]
+                if len(paths) >= 5000:
+                    break
+        except OSError:
+            continue
+        for path in paths[:5000]:
+            suffix = path.suffix.lower()
+            try:
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
+            if suffix in _SHORTCUT_SUFFIXES:
+                entry = _app_entry(path.stem, str(path), "shortcut")
+            elif suffix == ".desktop":
+                entry = _desktop_entry(path)
+            else:
+                continue
+            if entry:
+                entries.append(entry)
+    return entries
+
+
+def _desktop_entry(path: Path):
+    name = exec_line = ""
+    try:
+        for line in path.read_text(encoding="utf-8",
+                                   errors="replace").splitlines():
+            if line.startswith("Name=") and not name:
+                name = line[5:].strip()
+            elif line.startswith("Exec=") and not exec_line:
+                exec_line = line[5:].strip()
+            if name and exec_line:
+                break
+    except OSError:
+        return None
+    # Field codes (%u, %F, ...) are file/URL placeholders, not args
+    # for a bare launch.
+    exec_line = re.sub(r"\s+%[a-zA-Z]", "", exec_line).strip()
+    return _app_entry(name or path.stem, exec_line, "desktop")
+
+
+def _app_paths_entries() -> list[dict]:
+    """App Paths registry: exe name -> full path, for installed apps
+    that registered themselves (browsers, Office, ...)."""
+    if not sys.platform.startswith("win"):
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    entries = []
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            key = winreg.OpenKey(
+                hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                      r"\App Paths")
+        except OSError:
+            continue
+        with key:
+            index = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(key, sub_name) as sub:
+                        target, _kind = winreg.QueryValueEx(sub, "")
+                except OSError:
+                    continue
+                name = sub_name[:-4] if sub_name.lower().endswith(
+                    ".exe") else sub_name
+                entry = _app_entry(name, str(target or "").strip()
+                                   .strip('"'), "app_paths")
+                if entry:
+                    entries.append(entry)
+    return entries
+
+
+def discover_installed_apps(roots=None) -> list[dict]:
+    """All installed apps the host can find.  ``roots`` (shortcut
+    folders) replaces the default scan and skips the Windows-only
+    sources, which is how tests exercise this without a real PC."""
+    if roots is not None:
+        return _shortcut_entries(roots)
+    if not sys.platform.startswith("win"):
+        return []
+    entries = _start_apps_entries()
+    entries += _shortcut_entries(_shortcut_roots())
+    entries += _app_paths_entries()
+    return entries
 
 
 def write_clipboard_text(text: str) -> None:
@@ -921,6 +1120,8 @@ class Broker:
                  allowed_roots=(),
                  output_dir: Optional[str] = None,
                  app_commands: Mapping[str, Sequence[str]] = DEFAULT_APP_COMMANDS,
+                 app_catalog_provider: Optional[Callable[[], object]] = None,
+                 app_search_roots=None,
                  clipboard_writer: Optional[Callable[[str], None]] = None,
                  clipboard_reader: Optional[Callable[[], str]] = None,
                  revealer: Optional[Callable[[str], None]] = None,
@@ -949,6 +1150,11 @@ class Broker:
         self._external_writer = external_writer or _default_external_writer
         self._public_fetcher = public_fetcher or _default_public_fetcher
         self._retrieval_history: list[dict] = []
+        self._app_catalog_provider = app_catalog_provider
+        self._app_search_roots = app_search_roots
+        self._app_catalog_cache: tuple[float, tuple[dict, ...]] = \
+            (0.0, ())
+        self._exploration_rotation = 0
 
     # -- owner-facing control surface (not reachable from EVA) -------------
     def set_grant(self, grant: Optional[Grant]) -> None:
@@ -989,28 +1195,98 @@ class Broker:
             return ()
         return tuple(CAPABILITY_CONTRACTS)
 
-    def launchable_apps(self) -> tuple[str, ...]:
-        return tuple(sorted(self._app_commands))
+    def app_catalog(self) -> tuple[dict, ...]:
+        """Every installed app, cached.  Shortcut ids (calculator,
+        notepad) are always present; discovery adds the rest of the
+        PC.  Same name from several sources keeps the first (Start
+        apps before shortcuts before App Paths)."""
+        cached_at, cached = self._app_catalog_cache
+        if cached and self._clock() - cached_at < APP_CATALOG_TTL_SECONDS:
+            return cached
+        raw = [{"name": name, "app": name, "source": "shortcut_id"}
+               for name in sorted(self._app_commands)]
+        try:
+            if self._app_catalog_provider is not None:
+                found = self._app_catalog_provider()
+            else:
+                found = discover_installed_apps(self._app_search_roots)
+        except Exception:
+            found = []
+        for item in found or []:
+            if isinstance(item, Mapping):
+                entry = _app_entry(item.get("name"), item.get("app"),
+                                   item.get("source") or "catalogue")
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                entry = _app_entry(item[0], item[1], "catalogue")
+            else:
+                entry = _app_entry(item, item, "catalogue")
+            if entry:
+                raw.append(entry)
+        seen_names, seen_targets, entries = set(), set(), []
+        for entry in raw:
+            name_key = entry["name"].casefold()
+            target_key = entry["app"].casefold()
+            if name_key in seen_names or target_key in seen_targets:
+                continue
+            seen_names.add(name_key)
+            seen_targets.add(target_key)
+            entries.append(entry)
+        entries.sort(key=lambda e: e["name"].casefold())
+        catalog = tuple(entries)
+        self._app_catalog_cache = (self._clock(), catalog)
+        return catalog
 
-    def exploration_candidates(self, limit: int = 10) -> list[dict]:
+    def launchable_apps(self) -> tuple[str, ...]:
+        """Names of every app pc.launch_app can resolve by name."""
+        return tuple(entry["name"] for entry in self.app_catalog())
+
+    def app_candidates(self, query: str = "",
+                       limit: int = 20) -> list[dict]:
+        """Catalogue entries matching a query/utterance, best first.
+
+        Exact and substring name matches, plus names whose words
+        appear in the text (dialogue: 「Steamを開いて」 finds Steam
+        without dumping the whole catalogue into the packet)."""
+        text = str(query or "").casefold()
+        scored = []
+        for entry in self.app_catalog():
+            name = entry["name"].casefold()
+            if not text:
+                score = 0
+            elif name == text:
+                score = 4
+            elif name in text:
+                score = 3
+            elif text in name:
+                score = 2
+            elif any(word and word in text
+                     for word in re.split(r"[\s\-_/]+", name)
+                     if len(word) >= 3):
+                score = 1
+            else:
+                continue
+            scored.append((-score, name, entry))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _score, _name, entry
+                in scored[:max(0, limit)]]
+
+    def exploration_candidates(self, limit: int = 16,
+                               query: str = "") -> list[dict]:
         """Concrete things EVA could touch while alone, as choices.
 
         Humans do more than fill material gaps: they open a file to
-        see what is in it, start an app, look through a folder.  The
-        session packet used to name capabilities only, so EVA had to
-        invent a path or app name before it could explore at all.
-        These candidates name real, choosable targets (launchable
-        apps, the output folder's contents, common places) with a
-        ready pc_request each.  Choosing one is never required and
-        no conclusion is attached; credential territory is omitted.
+        see what is in it, start an app, look through a folder.  App
+        candidates rotate over the whole installed catalogue, so
+        every app is presented over time instead of only the first
+        few; a query (dialogue) puts matching apps first.  Places
+        and recent output files keep their slots.  Choosing one is
+        never required and no conclusion is attached; credential
+        territory is omitted, and uninstallers/help entries are in
+        pc.list_apps but are not suggested here.
         """
-        if self._stopped:
+        if self._stopped or limit <= 0:
             return []
-        candidates: list[dict] = []
-        for app in self.launchable_apps():
-            candidates.append({
-                "kind": "app", "label": f"アプリ「{app}」を起動してみる",
-                "pc_request": {"capability": "pc.launch_app", "app": app}})
+        places_and_files: list[dict] = []
         places = []
         if self._output_dir:
             places.append(("出力フォルダ", self._output_dir))
@@ -1029,7 +1305,7 @@ class Broker:
                     or _credential_path(path):
                 continue
             seen.add(str(path))
-            candidates.append({
+            places_and_files.append({
                 "kind": "place", "label": f"{label}の中身を見てみる",
                 "pc_request": {"capability": "pc.list_dir",
                                "path": str(path)}})
@@ -1059,11 +1335,50 @@ class Broker:
                         label = f"出力フォルダの「{entry.name}」を読んでみる"
                     else:
                         continue
-                    candidates.append({"kind": "file", "label": label,
-                                       "pc_request": request})
+                    places_and_files.append(
+                        {"kind": "file", "label": label,
+                         "pc_request": request})
             except OSError:
                 pass
-        return candidates[:max(0, limit)]
+        # Apps take the slots places/files do not, at least half:
+        # with a full catalogue the rotation is the point, and
+        # places/files must not be crowded out either.
+        reserved = min(len(places_and_files), max(0, limit // 2))
+        app_slots = limit - reserved
+        catalog = [entry for entry in self.app_catalog()
+                   if not _NON_APP_NAME.search(entry["name"])]
+        if query:
+            matched = [entry for entry in self.app_candidates(
+                query, limit=len(catalog))
+                if not _NON_APP_NAME.search(entry["name"])]
+            rest = [entry for entry in catalog
+                    if entry not in matched]
+            ordered = matched + rest
+            chosen = ordered[:app_slots]
+        elif catalog:
+            start = self._exploration_rotation % len(catalog)
+            self._exploration_rotation += app_slots
+            chosen = [catalog[(start + i) % len(catalog)]
+                      for i in range(min(app_slots, len(catalog)))]
+        else:
+            chosen = []
+        candidates = [{
+            "kind": "app",
+            "label": f"アプリ「{entry['name']}」を起動してみる",
+            "pc_request": {"capability": "pc.launch_app",
+                           "app": entry["name"]}}
+            for entry in chosen]
+        candidates += places_and_files[:reserved]
+        if len(candidates) < limit:
+            extra = [entry for entry in catalog
+                     if entry not in chosen]
+            for entry in extra[:limit - len(candidates)]:
+                candidates.append({
+                    "kind": "app",
+                    "label": f"アプリ「{entry['name']}」を起動してみる",
+                    "pc_request": {"capability": "pc.launch_app",
+                                   "app": entry["name"]}})
+        return candidates[:limit]
 
     # -- helpers ------------------------------------------------------------
 
@@ -1274,6 +1589,43 @@ class Broker:
         return Receipt("presented", "ok", capability="pc.open_file_readonly",
                        detail=str(resolved))
 
+    def _resolve_app(self, app: str):
+        """Catalogue entry for a name, or (None, ambiguous names).
+
+        Exact name (any case) first, then a unique partial match.
+        No match is not a refusal: the string may be a command or
+        path EVA named directly, which launches as-is."""
+        catalog = self.app_catalog()
+        folded = app.casefold()
+        for entry in catalog:
+            if entry["name"].casefold() == folded:
+                return entry, ()
+        partial = [entry for entry in catalog
+                   if folded in entry["name"].casefold()]
+        if len(partial) == 1:
+            return partial[0], ()
+        if partial and "/" not in app and "\\" not in app \
+                and not app.lower().endswith(
+                    (".exe", ".bat", ".cmd", ".com")) \
+                and shutil.which(app) is None:
+            return None, tuple(entry["name"] for entry in partial[:10])
+        return None, ()
+
+    @staticmethod
+    def _app_argv(target: str, args) -> tuple[str, ...]:
+        # Shortcuts and Store AppIDs are shell objects, not
+        # executables CreateProcess can start; explorer launches
+        # them.  A .desktop Exec line is a command line already.
+        if target.casefold().startswith("shell:appsfolder\\") \
+                or Path(target).suffix.lower() in _SHORTCUT_SUFFIXES:
+            return ("explorer.exe", target) + tuple(args)
+        if " " in target and "/" not in target and "\\" not in target:
+            try:
+                return tuple(shlex.split(target)) + tuple(args)
+            except ValueError:
+                pass
+        return (target,) + tuple(args)
+
     def launch_app(self, request: LaunchAppRequest) -> Receipt:
         if self._stopped:
             return self._refuse("pc.launch_app", "stopped_or_revoked")
@@ -1286,7 +1638,31 @@ class Broker:
         if any(_credential_path(Path(a)) for a in (app, *args)
                if "/" in a or "\\" in a):
             return self._refuse("pc.launch_app", "credential_path_refused")
-        argv = self._app_commands.get(app, (app,)) + args
+        if app in self._app_commands:
+            argv = self._app_commands[app] + args
+            detail = app
+        else:
+            entry, ambiguous = self._resolve_app(app)
+            if ambiguous:
+                return self._refuse(
+                    "pc.launch_app", "app_ambiguous",
+                    f"「{app}」に合うアプリが複数あります: "
+                    + "、".join(ambiguous)
+                    + "。pc.list_appsで確認して名前をそのまま"
+                      "指定してください")
+            if entry is not None:
+                target = entry["app"]
+                if ("/" in target or "\\" in target) \
+                        and _credential_path(Path(target)):
+                    return self._refuse("pc.launch_app",
+                                        "credential_path_refused")
+                argv = (self._app_commands[target] + args
+                        if target in self._app_commands
+                        else self._app_argv(target, args))
+                detail = f"{entry['name']} ({target})"
+            else:
+                argv = self._app_argv(app, args)
+                detail = app
         try:
             self._launcher(argv)
         except Exception as exc:
@@ -1296,7 +1672,32 @@ class Broker:
                            detail=receipt.detail, error=receipt.error)
         self._emit_generic("pc.launch_app", "presented", "ok", app)
         return Receipt("presented", "ok", argv=argv,
-                       capability="pc.launch_app", detail=app)
+                       capability="pc.launch_app", detail=detail)
+
+    def list_apps(self, request: ListAppsRequest) -> Receipt:
+        """Every installed app, paged.  Content is one name per line;
+        those names launch as-is through pc.launch_app."""
+        if self._stopped:
+            return self._refuse("pc.list_apps", "stopped_or_revoked")
+        query = request.query.strip().casefold() \
+            if isinstance(request.query, str) else ""
+        names = [entry["name"] for entry in self.app_catalog()
+                 if not query or query in entry["name"].casefold()]
+        offset = request.offset if isinstance(request.offset, int) \
+            and request.offset > 0 else 0
+        page, size = [], 0
+        for name in names[offset:]:
+            if page and size + len(name) + 1 > MAX_READ_CHARS:
+                break
+            page.append(name)
+            size += len(name) + 1
+        end = offset + len(page)
+        detail = (f"apps[{offset}:{end}] of {len(names)}"
+                  + (f" query={query!r}" if query else "")
+                  + (f" next_offset={end}" if end < len(names) else ""))
+        self._emit_generic("pc.list_apps", "done", "ok", query)
+        return Receipt("done", "ok", capability="pc.list_apps",
+                       detail=detail, content="\n".join(page))
 
     def clipboard_write(self, request: ClipboardWriteRequest) -> Receipt:
         if self._stopped:
@@ -1772,6 +2173,7 @@ class Broker:
             "pc.reveal_path": self.reveal_path,
             "pc.open_file_readonly": self.open_file_readonly,
             "pc.launch_app": self.launch_app,
+            "pc.list_apps": self.list_apps,
             "pc.clipboard_write": self.clipboard_write,
             "pc.read_file": self.read_file,
             "pc.list_dir": self.list_dir,

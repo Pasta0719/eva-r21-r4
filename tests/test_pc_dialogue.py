@@ -188,6 +188,160 @@ class PcDialogueTest(unittest.TestCase):
         self.assertEqual(receipt.status, "done")
         self.assertIn("hello", receipt.content)
 
+    def use_catalog(self, entries):
+        broker = pc_operation.Broker(
+            dedicated_profile_dir=str(self.root / "profile"),
+            output_dir=str(self.root / "out"),
+            allowed_roots=(str(self.root),),
+            launcher=lambda argv: self.launched.append(tuple(argv)),
+            clipboard_writer=lambda text: self.clipboard.update(text=text),
+            clipboard_reader=lambda: self.clipboard["text"],
+            app_catalog_provider=lambda: entries)
+        self.broker = broker
+        self.app.pc_operation = broker
+        return broker
+
+    def test_all_installed_apps_listed_paged_and_launchable(self):
+        entries = [{"name": f"App {i:03d}", "app": f"app{i}.exe"}
+                   for i in range(300)]
+        entries.append({"name": "Steam", "app": r"D:\Steam\Steam.exe"})
+        entries.append({"name": "Google Chrome",
+                        "app": r"C:\Program Files\Chrome\chrome.exe"})
+        entries.append({"name": "電卓アプリ",
+                        "app": r"shell:AppsFolder\Microsoft.Calculator!App"})
+        entries.append({"name": "777タウン.net起動",
+                        "app": r"D:\777town\777boot.lnk"})
+        broker = self.use_catalog(entries)
+        # Every app is reachable by paging list_apps to the end.
+        names, offset = [], 0
+        while True:
+            receipt = broker.execute(
+                "pc.list_apps",
+                session._pc_typed_request("pc.list_apps",
+                                          {"offset": offset}))
+            self.assertEqual(receipt.status, "done")
+            names += receipt.content.splitlines()
+            if "next_offset=" not in receipt.detail:
+                break
+            offset = int(receipt.detail.split("next_offset=")[1])
+        self.assertEqual(len(names), len(set(names)))
+        self.assertGreaterEqual(len(names), 304)
+        for expected in ("Steam", "Google Chrome", "App 299",
+                         "calculator", "notepad"):
+            self.assertIn(expected, names)
+        # Query narrows the list.
+        receipt = broker.list_apps(
+            pc_operation.ListAppsRequest(query="steam"))
+        self.assertEqual(receipt.content, "Steam")
+        # Launch by exact name (any case), unique partial, Store
+        # AppID, and shortcut all resolve; detail reads back target.
+        for app, argv in (
+                ("steam", (r"D:\Steam\Steam.exe",)),
+                ("Chrome", (r"C:\Program Files\Chrome\chrome.exe",)),
+                ("電卓アプリ",
+                 ("explorer.exe",
+                  r"shell:AppsFolder\Microsoft.Calculator!App")),
+                ("777タウン.net起動",
+                 ("explorer.exe", r"D:\777town\777boot.lnk"))):
+            receipt = broker.launch_app(
+                pc_operation.LaunchAppRequest(app))
+            self.assertEqual(receipt.status, "presented", app)
+            self.assertEqual(self.launched[-1], argv)
+            self.assertIn(argv[-1], receipt.detail)
+
+    def test_ambiguous_app_name_reads_back_matches(self):
+        broker = self.use_catalog([
+            {"name": "Zqx Editor", "app": "editor.exe"},
+            {"name": "Zqx Runner", "app": "runner.exe"}])
+        receipt = broker.launch_app(
+            pc_operation.LaunchAppRequest("code-xyz-not-a-command"))
+        self.assertEqual(receipt.status, "presented")
+        receipt = broker.launch_app(
+            pc_operation.LaunchAppRequest("Zqx"))
+        self.assertEqual(receipt.reason, "app_ambiguous")
+        self.assertIn("Zqx Editor", receipt.detail)
+        self.assertIn("Zqx Runner", receipt.detail)
+
+    def test_exploration_rotation_covers_whole_catalog(self):
+        entries = [{"name": f"Game {i:02d}", "app": f"game{i}.exe"}
+                   for i in range(40)]
+        entries.append({"name": "Uninstall Game", "app": "unins.exe"})
+        broker = self.use_catalog(entries)
+        (self.root / "out").mkdir(exist_ok=True)
+        (self.root / "out" / "note.txt").write_text("x",
+                                                    encoding="utf-8")
+        seen, kinds = set(), set()
+        for _ in range(12):
+            candidates = broker.exploration_candidates()
+            kinds |= {c["kind"] for c in candidates}
+            seen |= {c["pc_request"]["app"] for c in candidates
+                     if c["kind"] == "app"}
+        for i in range(40):
+            self.assertIn(f"Game {i:02d}", seen)
+        self.assertNotIn("Uninstall Game", seen)
+        self.assertIn("place", kinds)
+        self.assertIn("file", kinds)
+        # The full list still shows the uninstaller.
+        receipt = broker.list_apps(
+            pc_operation.ListAppsRequest(query="uninstall"))
+        self.assertIn("Uninstall Game", receipt.content)
+
+    def test_shortcut_scan_builds_catalog(self):
+        start = self.root / "StartMenu"
+        (start / "Games").mkdir(parents=True)
+        (start / "Steam.lnk").write_bytes(b"x")
+        (start / "Games" / "VALORANT.lnk").write_bytes(b"x")
+        (start / "Steam.url").write_text("[InternetShortcut]",
+                                         encoding="utf-8")
+        found = pc_operation.discover_installed_apps([str(start)])
+        names = {entry["name"] for entry in found}
+        self.assertEqual(names, {"Steam", "VALORANT"})
+        broker = pc_operation.Broker(
+            dedicated_profile_dir=str(self.root / "profile"),
+            output_dir=str(self.root / "out"),
+            launcher=lambda argv: self.launched.append(tuple(argv)),
+            app_search_roots=[str(start)])
+        receipt = broker.launch_app(
+            pc_operation.LaunchAppRequest("VALORANT"))
+        self.assertEqual(receipt.status, "presented")
+        self.assertEqual(self.launched[-1][0], "explorer.exe")
+        self.assertTrue(self.launched[-1][1].endswith("VALORANT.lnk"))
+
+    def test_dialogue_launches_named_installed_app(self):
+        self.use_catalog([
+            {"name": "Steam", "app": r"D:\Steam\Steam.exe"},
+            {"name": "Apex Legends", "app": r"D:\Apex\Apex.exe"}])
+        self.assertTrue(dialogue_pc.looks_like_pc_request(
+            "Steamを開いて"))
+        result = self.run_respond(
+            "Steamを開いて",
+            {"action": "pc_operate", "pc_request": {
+                "capability": "pc.launch_app", "app": "Steam"}})
+        self.assertIsNotNone(result)
+        self.assertEqual(self.launched, [(r"D:\Steam\Steam.exe",)])
+        self.assertIn("Steam", result[0])
+        packet = self.app.router.requests[0].messages[1]["content"]
+        self.assertIn('"apps_total": 4', packet)
+        self.assertIn('"Steam"', packet)
+        # Listing apps from dialogue reads the names back.
+        result = self.run_respond(
+            "起動できるアプリの一覧を見せて",
+            {"action": "pc_operate", "pc_request": {
+                "capability": "pc.list_apps"}})
+        self.assertIn("Steam", result[0])
+        self.assertIn("Apex Legends", result[0])
+
+    def test_session_packet_points_at_full_catalog(self):
+        self.use_catalog([{"name": f"App {i}", "app": f"a{i}.exe"}
+                          for i in range(50)])
+        info = session.pc_packet_info(
+            self.app, self.broker.available_capabilities())
+        self.assertEqual(info["apps_total"], 52)
+        self.assertNotIn("apps", info)
+        self.assertIn("pc.list_apps", info["apps_how"])
+        self.assertIn("pc.list_apps",
+                      session_prompt.PC_OPERATION_GUIDE)
+
     def test_candidates_visible_at_select_and_pc_complete(self):
         packet = {"pc_operation": {"capabilities": []},
                   "pc_exploration_candidates": [{"kind": "app"}]}

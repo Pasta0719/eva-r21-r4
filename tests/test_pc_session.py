@@ -74,7 +74,12 @@ class PcSessionTest(unittest.TestCase):
         self.assertIn("pc.present_search", caps)
         self.assertIn("pc.create_file", caps)
         info = session.pc_packet_info(self.app, caps)
-        self.assertIn("calculator", info["apps"])
+        # The whole installed catalogue is reachable by paging, not
+        # dumped into every packet.
+        self.assertGreaterEqual(info["apps_total"], 2)
+        self.assertIn("pc.list_apps", info["apps_how"])
+        self.assertIn("calculator",
+                      self.app.pc_operation.launchable_apps())
         guide = session_prompt.PC_OPERATION_GUIDE
         for capability in caps:
             self.assertIn(capability, guide)

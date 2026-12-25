@@ -1,6 +1,6 @@
 """PC operation from dialogue: the owner asks, EVA touches the PC.
 
-The broker's sixteen capabilities used to be reachable only from the
+The broker's capabilities used to be reachable only from the
 autonomous session menu, where the only useful ones are search and
 fetch.  Opening a file, launching an app, writing a memo, or using
 the clipboard are useful while talking with the owner, so the same
@@ -28,8 +28,9 @@ from ..intelligence.backends import InferenceRequest
 # session-menu choices and are not newly exposed here.
 DIALOGUE_CAPABILITIES = (
     "pc.open_url", "pc.reveal_path", "pc.open_file_readonly",
-    "pc.launch_app", "pc.clipboard_write", "pc.clipboard_read",
-    "pc.read_file", "pc.list_dir", "pc.create_file", "pc.write_file",
+    "pc.launch_app", "pc.list_apps", "pc.clipboard_write",
+    "pc.clipboard_read", "pc.read_file", "pc.list_dir",
+    "pc.create_file", "pc.write_file",
 )
 
 # Broad gate, not a phrasing list: a turn that mentions the PC, a
@@ -54,10 +55,23 @@ _REQUEST_SHAPE = re.compile(
     r"(?:ほしい|ください|おいて)?[。！!]*$")
 
 
-def looks_like_pc_request(text: str) -> bool:
+# A launch verb with an object is a possible app request whatever
+# the app is called (「Steamを開いて」); the planner decides, and
+# ordinary chat without a launch/request shape never reaches it.
+_LAUNCH_SHAPE = re.compile(
+    r"(?:開いて|起動して|立ち上げて|立ちあげて|開け)"
+    r"(?:ほしい|ください|おいて|くれる|くれない)?[。！!？?]*$")
+
+
+def looks_like_pc_request(text: str, app_names=()) -> bool:
     text = text or ""
-    return bool(_PC_NOUN.search(text) and _PC_VERB.search(text)
-                and _REQUEST_SHAPE.search(text))
+    if not (_PC_VERB.search(text) and _REQUEST_SHAPE.search(text)):
+        return False
+    if _PC_NOUN.search(text) or _LAUNCH_SHAPE.search(text.strip()):
+        return True
+    folded = text.casefold()
+    return any(name and len(name) >= 2
+               and name.casefold() in folded for name in app_names)
 
 
 def _broker(app):
@@ -84,6 +98,7 @@ def _schema(capabilities):
                     "required": ["capability"],
                     "properties": {
                         "capability": {"enum": list(capabilities)},
+                        "query": string(500),
                         "url": string(2000), "path": string(1000),
                         "app": string(500),
                         "args": {"type": "array", "maxItems": 20,
@@ -103,9 +118,14 @@ async def _plan(app, text, turn, trace, broker, capabilities):
         "直近の会話": recent(app.store, turn),
         "pc_operation": {
             "capabilities": list(capabilities),
-            "apps": list(broker.launchable_apps()),
+            # Every installed app is launchable; the packet carries
+            # the ones matching this utterance plus the total, not
+            # the whole catalogue.
+            "apps_total": len(broker.app_catalog()),
+            "apps": [entry["name"]
+                     for entry in broker.app_candidates(text)],
             "relative_base": broker.relative_base(),
-            "candidates": broker.exploration_candidates(),
+            "candidates": broker.exploration_candidates(query=text),
         },
     }
     request = InferenceRequest("chat", [
@@ -115,8 +135,11 @@ async def _plan(app, text, turn, trace, broker, capabilities):
             "書かないでください。"
             "pc.open_file_readonly(path): ファイルを既定アプリで開く。"
             "pc.reveal_path(path): ファイルの場所を表示する。"
-            "pc.launch_app(app,args): アプリを起動する（appsの名前、"
-            "またはコマンド名）。"
+            "pc.launch_app(app,args): アプリを起動する。インストール"
+            "済みアプリは全部起動できる。appsは発話に合う候補で、"
+            "無くてもアプリ名・コマンド名・パスをそのままappに"
+            "書けばホスト側が全カタログから解決する。"
+            "pc.list_apps(offset,query): 起動できるアプリ全一覧。"
             "pc.create_file(name,content)/pc.write_file(name,content): "
             "メモやファイルを書く（裸の名前は出力フォルダ）。"
             "pc.clipboard_write(text): クリップボードへ入れる。"
@@ -196,6 +219,7 @@ def _reply(capability, fields, receipt, read_back):
             "pc.open_file_readonly": "ファイルを開きました。",
             "pc.reveal_path": "場所を表示しました。",
             "pc.launch_app": "アプリを起動しました。",
+            "pc.list_apps": "起動できるアプリの一覧です。",
             "pc.create_file": "メモを書きました。",
             "pc.write_file": "ファイルを書きました。",
             "pc.clipboard_write": "クリップボードに入れました。",
@@ -212,8 +236,9 @@ def _reply(capability, fields, receipt, read_back):
             parts.append(f"（{receipt.detail}）")
         content = (getattr(receipt, "content", "") or "").strip()
         if content:
-            parts.append(content[:1500]
-                         + ("…" if len(content) > 1500 else ""))
+            cap = 4000 if capability == "pc.list_apps" else 1500
+            parts.append(content[:cap]
+                         + ("…" if len(content) > cap else ""))
         return "\n".join(parts)
     reason = receipt.reason or receipt.status
     if "credential" in reason or "login" in reason:
@@ -236,10 +261,16 @@ async def respond(app, bundle, turn, trace):
         return None
     text = bundle.query or ""
     if not looks_like_pc_request(text):
-        return None
-    broker = _broker(app)
-    if broker is None:
-        return None
+        # An app name EVA has never been told as a noun still counts:
+        # check the catalogue names before giving up on the turn.
+        broker = _broker(app)
+        if broker is None or not looks_like_pc_request(
+                text, broker.launchable_apps()):
+            return None
+    else:
+        broker = _broker(app)
+        if broker is None:
+            return None
     capabilities = tuple(c for c in DIALOGUE_CAPABILITIES
                          if c in broker.available_capabilities())
     if not capabilities:

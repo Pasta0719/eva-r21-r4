@@ -711,8 +711,21 @@ def pc_capabilities(app,row=None):
 
 def pc_packet_info(app,capabilities):
     broker=_pc_broker(app)
+    # The whole catalogue does not fit every packet, and dumping it
+    # would get pc_operation dropped under budget pressure.  The
+    # count plus pc.list_apps paging makes every app reachable;
+    # pc_exploration_candidates rotates concrete app choices.
+    try:
+        apps_total=len(broker.app_catalog())
+    except Exception:
+        apps_total=0
     return {"capabilities":list(capabilities),
-            "apps":list(broker.launchable_apps()),
+            "apps_total":apps_total,
+            "apps_how":("インストール済みアプリは全部起動できる。"
+                        "pc.list_apps(offset,query)で全一覧をページ読みし、"
+                        "返った名前をpc.launch_app(app)にそのまま書く。"
+                        "コマンド名やパスも可。候補は"
+                        "pc_exploration_candidatesに回って出る。"),
             "providers":sorted(pc_operation.DEFAULT_PROVIDERS),
             "relative_base":broker.relative_base(),
             "path_scope":"相対=relative_base基準、絶対可(認証情報・理念除く)。結果はpc_last_resultへ。"}
@@ -769,6 +782,11 @@ def _pc_typed_request(capability,request):
             app=get("app"),
             args=tuple(a for a in args if isinstance(a,str))
             if isinstance(args,list) else ())
+    if capability=="pc.list_apps":
+        offset=request.get("offset")
+        return pc_operation.ListAppsRequest(
+            offset=offset if isinstance(offset,int) and offset>0 else 0,
+            query=get("query"))
     if capability=="pc.clipboard_write":
         return pc_operation.ClipboardWriteRequest(
             text=get("text"),origin=pc_operation.QueryOrigin.NON_PUBLIC_DERIVED)
