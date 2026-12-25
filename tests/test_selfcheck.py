@@ -1,7 +1,7 @@
-"""Startup self-check: the four real-machine questions, asked by EVA
+"""Startup self-check: the three real-machine questions, asked by EVA
 itself through the public-lookup route, recorded in selfcheck.json.
 
-The owner must not have to ask four questions and paste the answers
+The owner must not have to ask three questions and paste the answers
 back before a fresh build is known to work on the real machine.
 """
 import asyncio
@@ -20,8 +20,6 @@ GOOD = {
                 "public_lookup_jma"),
     "news": ("野球の見出しです。「巨人が勝ちました」（NHK）",
              "public_lookup_news_feed"),
-    "library": ("練馬区の図書館のこととして調べました。開館時間は"
-                "平日9:00から20:00です。", "public_lookup_web"),
 }
 
 
@@ -60,43 +58,42 @@ def run(app, answers):
     return record, calls, sleeps
 
 
-def test_four_checks_pass_and_record_is_written(tmp_path):
+def test_three_checks_pass_and_record_is_written(tmp_path):
     app = fake_app(tmp_path)
     record, calls, sleeps = run(app, GOOD)
     assert record["overall"] == "pass"
     assert [c["id"] for c in record["checks"]] == [
-        "fx", "weather", "news", "library"]
+        "fx", "weather", "news"]
     assert all(c["ok"] for c in record["checks"])
     # Asked through the lookup route with a self-check turn id, never
     # as a conversation turn the owner did not make.
     assert all(turn.startswith("selfcheck:") for _, turn in calls)
     # Pacing between checks respects the search interval.
-    assert sleeps == [13.0, 13.0, 13.0]
+    assert sleeps == [13.0, 13.0]
     saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))
     assert saved["overall"] == "pass"
-    assert saved["checks"][3]["sources"][0]["url"].endswith("/x")
+    assert saved["checks"][2]["sources"][0]["url"].endswith("/x")
     assert app.daily.selfcheck_state["overall"] == "pass"
 
 
 def test_failure_is_recorded_with_reason_not_raised(tmp_path):
     answers = dict(GOOD)
-    answers["library"] = (
-        "練馬区の図書館のこととして調べました。調べましたが、資料に"
-        "答えの根拠が見つかりませんでした。",
+    answers["weather"] = (
+        "調べましたが、資料に答えの根拠が見つかりませんでした。",
         "public_lookup_sources")
     answers["fx"] = ("公開情報を確認できませんでした。",
                      "public_lookup_unavailable")
     record, _, _ = run(fake_app(tmp_path), answers)
     assert record["overall"] == "fail"
     by_id = {c["id"]: c for c in record["checks"]}
-    assert by_id["weather"]["ok"] and by_id["news"]["ok"]
-    assert not by_id["library"]["ok"] and by_id["library"]["reason"]
+    assert by_id["news"]["ok"]
+    assert not by_id["weather"]["ok"] and by_id["weather"]["reason"]
     assert not by_id["fx"]["ok"] and by_id["fx"]["reason"]
 
 
 def test_clarification_and_empty_answers_fail():
     assert not selfcheck.judge(
-        "library", "どこの図書館ですか？地域名を教えてください。",
+        "weather", "どこの天気ですか？地域名を教えてください。",
         "public_lookup_clarification")[0]
     assert not selfcheck.judge("weather", "", "no_route")[0]
     # An answer about the wrong thing is not a pass.
@@ -122,7 +119,7 @@ def test_exception_in_one_check_does_not_stop_the_rest(tmp_path):
         pacing_seconds=0, sleep=sleep))
     assert record["overall"] == "fail"
     by_id = {c["id"]: c for c in record["checks"]}
-    assert len(record["checks"]) == 4
+    assert len(record["checks"]) == 3
     assert "jma down" in by_id["weather"]["reason"]
 
 
@@ -172,18 +169,7 @@ def test_partial_success_is_a_pass_with_the_failure_noted():
     assert not selfcheck.judge(
         "news", "いまの見出しです。「巨人が勝ちました」。",
         "public_lookup_news_feed")[0]
-    # A quoted passage carrying the hours is material the owner can
-    # use, like the model-down source listing that already passed;
-    # synthesis failing to summarise it is noted, not a route fail.
-    ok, reason = selfcheck.judge(
-        "library",
-        "練馬区の図書館のこととして調べました。調べましたが、資料に"
-        "答えの根拠が見つかりませんでした。本文まで読めた資料は"
-        "「利用案内」です。該当箇所は「練馬区立図書館の開館時間は"
-        "平日午前9時から午後8時までです」です。",
-        "public_lookup_sources",
-        [{"title": "利用案内", "url": "https://example.invalid/"}])
-    assert ok and "まとめられませんでした" in reason
+
 
 
 def test_synthesised_topic_news_answer_passes_without_quotes():
@@ -223,11 +209,11 @@ def test_synthesised_topic_news_answer_passes_without_quotes():
         "public_lookup_news_feed")[0]
 
 
-def test_known_region_names_the_weather_and_library_questions(tmp_path):
+def test_known_region_names_the_weather_question(tmp_path):
     # The settled weather region outlives the twelve-hour
-    # conversation window: asked bare the next morning, weather and
-    # library both answer with a clarification question and the
-    # check fails although every route is healthy.
+    # conversation window: asked bare the next morning, weather
+    # answers with a clarification question and the check fails
+    # although the route is healthy.
     app = fake_app(tmp_path)
     app.store.get = lambda section, key, default=None: (
         {"place": "練馬区", "need_place": False,
@@ -256,7 +242,7 @@ def test_known_region_names_the_weather_and_library_questions(tmp_path):
         app, respond_fn=respond, pacing_seconds=0, sleep=sleep))
     assert record["region"] == "練馬区"
     assert "練馬区の明日の天気はどう？" in asked
-    assert "練馬区の図書館の開館時間を教えて" in asked
+    assert not any("図書館" in question for question in asked)
     assert record["overall"] == "pass"
     # The retrieval trace and the source name reach the record, so
     # selfcheck.json alone says which provider answered and which
@@ -333,7 +319,7 @@ def test_record_write_failure_does_not_abort_checks(tmp_path):
         app, respond_fn=respond, pacing_seconds=0, sleep=sleep,
         publish_fn=broken_publish))
     assert record["overall"] == "pass"
-    assert len(record["checks"]) == 4
+    assert len(record["checks"]) == 3
     assert "read-only profile" in record["record_error"]
     assert app.daily.selfcheck_state["overall"] == "pass"
 
@@ -346,6 +332,8 @@ def test_hanging_check_times_out_and_rest_still_run(tmp_path):
             await asyncio.sleep(30)
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
+                bundle.provenance["dialogue_web_sources"] = [
+                    {"title": "出典", "url": "https://example.invalid/x"}]
                 return GOOD[check["id"]]
         raise AssertionError(bundle.query)
 
@@ -356,11 +344,11 @@ def test_hanging_check_times_out_and_rest_still_run(tmp_path):
         app, respond_fn=respond, pacing_seconds=0, sleep=sleep,
         check_timeout_seconds=0.05))
     assert record["overall"] == "fail"
-    assert len(record["checks"]) == 4
+    assert len(record["checks"]) == 3
     by_id = {c["id"]: c for c in record["checks"]}
     assert not by_id["weather"]["ok"]
     assert "時間切れ" in by_id["weather"]["reason"]
-    assert by_id["library"]["ok"]
+    assert by_id["news"]["ok"]
 
 
 def test_selfcheck_turns_do_not_write_weather_conversation_state():

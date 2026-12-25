@@ -1,18 +1,18 @@
-"""The four self-check questions through the real lookup route.
+"""The three self-check questions through the real lookup route.
 
 test_selfcheck.py covers the record and the judging with a fake
 respondent; this file runs ``selfcheck.run_checks`` against the
 real ``dialogue_web.respond`` with only the network and the model
 replaced, using the live data shapes measured on 2026-12-24
 (NHK/Yahoo! category feeds, Frankfurter, ExchangeRate-API, the JMA
-Tokyo forecast, the official library page).  Routing, search-term
+Tokyo forecast).  Routing, search-term
 generation, candidate reading, relevance, sources, failure reasons
 and the self-check record are all the production code.
 
 The settled region is deliberately stale (days old): at startup
 after a quiet night the conversation context has expired, and the
-check must still reach the forecast and the library instead of
-recording two clarification questions as route failures.
+check must still reach the forecast instead of recording a
+clarification question as a route failure.
 """
 import asyncio
 import json
@@ -112,15 +112,6 @@ def _jma_tokyo():
                    "tempsMin": ["", "18"], "tempsMax": ["", "23"]}]}]}]
 
 
-LIBRARY_BODY = (
-    "利用案内 開館時間 施設 平日 土・日・祝休日 "
-    "光が丘図書館・練馬図書館・石神井図書館 午前9時～午後8時 "
-    "貫井図書館・春日町図書館 午前9時～午後9時 "
-    "練馬区立図書館の開館時間は平日午前9時から午後8時までです。") * 4
-MUSEUM_BODY = (
-    "練馬区立美術館は美術館である。近くの図書館と連携する。"
-    "開館時間は午前10時から午後6時までです。") * 2
-
 
 class _Reader:
     """The guarded reader, answered from the measured shapes."""
@@ -204,11 +195,7 @@ class _Router:
                      "evidence": [{"source": 1, "quote":
                                    "菅野智之投手が3年ぶりに巨人復帰へ"}]},
                     "fake-model")
-        return ({"answer": "練馬区立図書館の開館時間は、平日午前9時から"
-                           "午後8時までです。",
-                 "evidence": [{"source": 1, "quote":
-                               "練馬区立図書館の開館時間は平日午前9時から"
-                               "午後8時までです。"}]},
+        return ({"answer": "分かりませんでした。", "evidence": []},
                 "fake-model")
 
 
@@ -224,12 +211,6 @@ def _run(tmp_path, monkeypatch, *, weather, model_down=False):
             if on_failure:
                 on_failure("www.bing.com", "web_edge_search_pacing")
             return []
-        if "図書館" in query:
-            return [
-                ("https://www.lib.example.jp/hours",
-                 "利用案内 | 練馬区立図書館 公式ホームページ", LIBRARY_BODY),
-                ("https://museum.example.jp/", "練馬区立美術館",
-                 MUSEUM_BODY)]
         return []
 
     monkeypatch.setattr(browser_web, "Reader", _Reader)
@@ -258,7 +239,7 @@ STALE_REGION = {"place": "練馬区", "need_place": False,
                 "prefecture": "東京都"}
 
 
-def test_four_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
+def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     record, searched, _app = _run(
         tmp_path, monkeypatch, weather=dict(STALE_REGION))
     assert record["overall"] == "pass", record["checks"]
@@ -280,21 +261,17 @@ def test_four_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     # relevant by category, with publisher names as sources.
     assert "菅野智之" in by_id["news"]["answer"]
     assert by_id["news"]["sources"]
-    # Library: searched under the known region by its official
-    # name first (only the first variant queries Bing), the
-    # official page is the source that answers, not the museum.
-    assert "練馬区立図書館 開館時間" in searched
-    assert "午前9時から午後8時" in by_id["library"]["answer"]
-    assert by_id["library"]["sources"][0]["url"].endswith("/hours")
+    # No facility opening-hours question is asked at startup.
+    assert [c["id"] for c in record["checks"]] == ["fx", "weather", "news"]
+    assert not any("図書館" in query for query in searched)
     saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))
     assert saved["overall"] == "pass" and saved["region"] == "練馬区"
     assert all(c["trace"] for c in saved["checks"])
 
 
-def test_four_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
+def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
     # Deterministic fallbacks carry every route: the JMA forecast
-    # text, the headlines themselves (no 野球 in either title), and
-    # the library passage with its hours.
+    # text and the headlines themselves (no 野球 in either title).
     record, _searched, _app = _run(
         tmp_path, monkeypatch, weather=dict(STALE_REGION),
         model_down=True)
@@ -303,18 +280,16 @@ def test_four_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
     assert by_id["weather"]["route"] == "public_lookup_jma"
     assert by_id["news"]["route"] == "public_lookup_news_feed"
     assert "阪神" in by_id["news"]["answer"]
-    assert "午前9時" in by_id["library"]["answer"]
 
 
 def test_no_known_region_records_the_clarifications(tmp_path, monkeypatch):
-    # With no region ever settled, weather and library correctly
-    # ask which region; that is recorded as the failure, with the
-    # reason, while the direct-data checks still pass.
+    # With no region ever settled, weather correctly asks which
+    # region; that is recorded as the failure, with the reason,
+    # while the direct-data checks still pass.
     record, _searched, _app = _run(tmp_path, monkeypatch, weather=None)
     assert record["overall"] == "fail"
     by_id = {c["id"]: c for c in record["checks"]}
     assert by_id["fx"]["ok"] and by_id["news"]["ok"]
     assert not by_id["weather"]["ok"]
     assert "どこの天気" in by_id["weather"]["reason"]
-    assert not by_id["library"]["ok"]
-    assert "どこの図書館" in by_id["library"]["reason"]
+    assert "library" not in by_id

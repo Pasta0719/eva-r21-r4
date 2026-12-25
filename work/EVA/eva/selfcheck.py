@@ -1,8 +1,8 @@
-"""Startup self-check of the four real-machine dialogue routes.
+"""Startup self-check of the three real-machine dialogue routes.
 
-The owner should not have to ask four questions and paste the answers
+The owner should not have to ask three questions and paste the answers
 back before anyone knows whether a fresh build works on the real
-machine.  Once per daily start, EVA itself asks the same four
+machine.  Once per daily start, EVA itself asks the same three
 questions through the same public-lookup route a conversation turn
 uses (``cognition.dialogue_web.respond``) and records the outcome in
 ``selfcheck.json`` in the profile directory, so the result -- pass,
@@ -17,18 +17,21 @@ between them so the dedicated-browser search interval is respected,
 and they wait while a real conversation turn is in flight instead of
 competing with it for the model.
 
-Weather and library questions name the region EVA already knows
+The weather question names the region EVA already knows
 (the settled weather region, else the region of the owner's recent
 turns), however long ago it was settled.  Asked bare at startup,
-both routes quite correctly answer with a clarification question
+the route quite correctly answers with a clarification question
 once the conversation context has expired (twelve hours), so the
-check failed every morning after a quiet night even though every
+check failed every morning after a quiet night even though the
 route was healthy -- a failure record that says nothing about the
 route is worse than no record.  Only the region name itself travels
-into the question, the same name the conversation route already
-puts into search terms for a bare facility question.  With no known
-region the bare questions are asked and the clarification is
-recorded as the failure it is.
+into the question.  With no known region the bare question is
+asked and the clarification is recorded as the failure it is.
+
+Facility opening-hours questions are deliberately not part of
+this check: they are answered through the visible browser in a
+real conversation, and re-checking one at every startup only
+recorded search-engine pacing as a route failure.
 """
 from __future__ import annotations
 
@@ -40,13 +43,12 @@ import time
 from .kernel import now
 from .research.public_lane import publish
 
-# Order matters for pacing: the direct-data routes (FX, weather,
-# headline feeds) go first and the dedicated-browser search (library)
-# last.  The FX question asks for the current value, so when the
-# published reference rate is from an earlier day (the normal case:
-# it is published once per working day) that check also touches the
-# search gate; the pauses between checks keep it and the library
-# search outside the gate's minimum interval.
+# The direct-data routes (FX, weather, headline feeds) are the
+# whole check.  The FX question asks for the current value, so
+# when the published reference rate is from an earlier day (the
+# normal case: it is published once per working day) that check
+# also touches the search gate; the pauses between checks keep
+# it outside the gate's minimum interval.
 CHECKS = (
     {"id": "fx", "label": "明確な為替質問",
      "question": "現時点のドル円相場を調べて教えて"},
@@ -54,8 +56,6 @@ CHECKS = (
      "question": "明日の天気はどう？"},
     {"id": "news", "label": "話題ありニュース",
      "question": "野球のニュース教えて"},
-    {"id": "library", "label": "図書館の開館時間",
-     "question": "図書館の開館時間を教えて"},
 )
 
 _FAIL_PHRASES = (
@@ -72,7 +72,6 @@ _EXPECT = {
     "fx": (r"ドル", r"円", r"\d"),
     "weather": (r"天気|晴|雨|曇|雪|気温|℃|度",),
     "news": (r"野球",),
-    "library": (r"図書館", r"開館|閉館|\d{1,2}[:：]\d{2}|\d{1,2}時"),
 }
 
 # A settled region as the weather route stores it （練馬区,
@@ -136,8 +135,6 @@ def _known_region(app):
 def _question(check, region):
     if region and check["id"] == "weather":
         return f"{region}の明日の天気はどう？"
-    if region and check["id"] == "library":
-        return f"{region}の図書館の開館時間を教えて"
     return check["question"]
 
 
@@ -216,9 +213,8 @@ def judge(check_id, answer, route, sources=()):
     page check beside a published reference rate, headline listing
     instead of synthesis, a quoted passage instead of a summarised
     answer -- is recorded in the reason, not counted as the route
-    failing: the search route's own health is what the library
-    check measures, and a synthesis failure beside obtained
-    material is already visible in the answer and the trace.
+    failing: a synthesis failure beside obtained material is
+    already visible in the answer and the trace.
     A clarification question, an unavailable notice, or an answer
     missing the thing asked about is a failure, never a pass.
     """
@@ -263,12 +259,6 @@ def judge(check_id, answer, route, sources=()):
         if failed:
             return False, text[:200]
         return False, f"答えに必要な内容がありません: {text[:200]}"
-    if check_id == "library" and all(
-            re.search(pattern, text) for pattern in _EXPECT["library"]):
-        if failed:
-            return True, ("開館時間の該当箇所は示せましたが、"
-                          "答えにまとめられませんでした")
-        return True, ""
     if failed:
         return False, text[:200]
     missing = [pattern for pattern in _EXPECT.get(check_id, ())
@@ -305,7 +295,7 @@ async def _wait_for_quiet(app, sleep):
 async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
                      sleep=asyncio.sleep, publish_fn=None,
                      check_timeout_seconds=240.0):
-    """Run the four checks once, publishing progress after each.
+    """Run the three checks once, publishing progress after each.
 
     Returns the final record (also written to ``selfcheck.json``).
     Never raises for a failed check: the failure is the record.
