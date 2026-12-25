@@ -1,4 +1,4 @@
-"""General Web search through the dedicated Edge profile, headless.
+"""General Web search through the dedicated Edge profile.
 
 This is the conversation lookup's main search route: the owner asked
 for a search as broad as a person searching in a browser, without
@@ -11,6 +11,18 @@ longer first) (the same profile directory
 reads the organic result list, then opens several candidate pages
 and reads their body text.  Answers are never built from result
 snippets alone.
+
+Visible mode (``visible=True``, conversation lookup only): the
+same dedicated profile opens as a real window on the owner's
+screen, the way a person searching would see it, because the
+engines measured on 2026-12-25 restrict or mis-answer the hidden
+automated browser while answering a person normally.  It is still
+the dedicated profile, never the owner's everyday signed-in
+browser, so no login session or private history is touched, and
+the window closes when the lookup ends so the profile is free
+for the next search.  Learning-session and public-lane searches
+keep the hidden form: nobody asked, so nothing appears on screen.
+``EVA_VISIBLE_SEARCH=0`` turns the window off again.
 
 Guard relaxation, stated plainly: The search engines' robots.txt disallow
 automated reading of their search paths, and candidate pages are read
@@ -792,8 +804,17 @@ class EdgeSearchGate:
 _GATE = EdgeSearchGate()
 
 
-async def _launch_context(playwright, profile_dir):
-    """Persistent headless context on the dedicated profile.
+def visible_search_enabled():
+    """Owner opt-out for the on-screen conversation search window."""
+    return os.environ.get("EVA_VISIBLE_SEARCH", "1") != "0"
+
+
+async def _launch_context(playwright, profile_dir, *, visible=False):
+    """Persistent context on the dedicated profile.
+
+    ``visible`` opens a real window on the owner's screen (the
+    conversation lookup a person asked for); otherwise headless,
+    so background work never appears on screen unasked.
 
     Edge (channel="msedge") on Windows, where it is part of the OS;
     bundled Chromium elsewhere, and as a fallback if Edge cannot
@@ -805,7 +826,7 @@ async def _launch_context(playwright, profile_dir):
                "TEMP", "TMP", "TMPDIR", "LANG", "LOCALAPPDATA",
                "APPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"}
     kwargs = dict(
-        headless=True,
+        headless=not visible,
         chromium_sandbox=True,
         accept_downloads=False,
         service_workers="block",
@@ -1037,7 +1058,7 @@ async def _read_candidate(page, url, fallback_title, permitted,
 
 async def search(query, permitted, *, profile_dir, on_failure=None,
                  gate=None, context_factory=None, budget_seconds=None,
-                 engine="bing"):
+                 engine="bing", visible=False):
     """One engine via dedicated Edge; [(url, title, excerpt)] bodies.
 
     ``engine`` is "brave", "mojeek" or "bing" (the discover chain
@@ -1048,6 +1069,8 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
     the caller still tries its guarded fallback for this variant.
     ``context_factory`` is the test seam: an async callable taking
     the profile dir and returning a Playwright-like context.
+    ``visible`` opens the browser as a window on the owner's
+    screen (conversation lookup only; see the module docstring).
     """
     if engine not in ENGINE_HOSTS:
         raise ValueError("web_search_frontend_or_query_invalid")
@@ -1080,7 +1103,9 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                 raise ValueError(
                     "web_browser_dependency_missing") from error
             driver = await async_playwright().start()
-            context = await _launch_context(driver, profile_dir)
+            context = await _launch_context(
+                driver, profile_dir,
+                visible=visible and visible_search_enabled())
 
         async def guard(route):
             if _request_allowed(route.request.url):

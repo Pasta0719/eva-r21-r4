@@ -788,7 +788,8 @@ def _mentions_query(results, query):
 
 async def discover(frontend, query, permitted, *, reader_factory=Reader,
                    browser_factory=Browser, on_failure=None,
-                   edge_profile_dir=None, edge_searcher=None):
+                   edge_profile_dir=None, edge_searcher=None,
+                   edge_visible=False):
     """Search, returning [(url, title, excerpt)] from readable pages.
 
     With the default frontend the chain is DuckDuckGo HTML, then the
@@ -828,11 +829,14 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
                     if edge_searcher is None:
                         from . import edge_search
                         edge_searcher = edge_search.search
+                    # visible is passed only when asked, so the
+                    # hidden route's call shape is unchanged.
                     results = await edge_searcher(
                         query, permitted,
                         profile_dir=edge_profile_dir,
                         on_failure=on_failure,
-                        engine=step.removeprefix("edge-"))
+                        engine=step.removeprefix("edge-"),
+                        **({"visible": True} if edge_visible else {}))
                 elif step == "wikipedia-ja":
                     results = await _wikipedia_ja_pages(
                         reader, query, permitted, on_failure)

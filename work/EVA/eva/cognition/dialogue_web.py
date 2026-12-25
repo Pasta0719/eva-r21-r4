@@ -2542,6 +2542,13 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     # per-engine minimum interval means only the first variant of an
     # investigation queries those engines; later variants fall
     # through to the guarded chain.
+    # The browser opens as a visible window: the owner asked in
+    # conversation, and the engines restrict or mis-answer the
+    # hidden automated browser while answering a person searching
+    # on screen normally (measured 2026-12-25).  Learning-session
+    # searches do not come through here, and the startup
+    # self-check travels this route without the owner asking, so
+    # its turns stay hidden: nothing appears on screen unasked.
     scratch = getattr(app, "scratch", None)
     edge_profile = (str(scratch) + "/eva-edge-profile") if scratch else None
     try:
@@ -2556,6 +2563,8 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                     found = await browser_web.discover(
                         app.daily.web_frontend, variant, allowed,
                         edge_profile_dir=edge_profile,
+                        **({} if str(turn).startswith("selfcheck:")
+                           else {"edge_visible": True}),
                         on_failure=lambda host, code:
                             candidate_failures.append((host, code)))
                 except (httpx.HTTPError, OSError, ValueError) as error:
