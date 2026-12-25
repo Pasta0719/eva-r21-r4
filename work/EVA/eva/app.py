@@ -718,11 +718,32 @@ class EVA:
                 return
             config = signal_adapter.Config(
                 multipliers=state.get("multipliers") or {})
+            # Everything EVA experiences is learning material: dialogue,
+            # search results, success, failure and daily activity all
+            # enter the experience pool. Nothing is discarded at the
+            # entrance; clustering/priority in the adapter only bound
+            # how many candidates are presented. A scan failure here
+            # must not stop the cognition loop (handled below).
+            experiences = {}
+            for table, limit in (("episodes", 400), ("events", 200),
+                                 ("history", 200), ("thoughts", 200),
+                                 ("observed_documents", 200),
+                                 ("research_sources", 200),
+                                 ("learning_results", 200),
+                                 ("dialogue_traces", 200),
+                                 ("knowledge_claims", 200)):
+                try:
+                    experiences[table] = [row for _, row in
+                                          store.rows(table, limit)
+                                          if isinstance(row, dict)]
+                except Exception:
+                    experiences[table] = []
             result = signal_adapter.scan(
                 sessions,
                 {k: v for k, v in store.rows("skills", 200)},
                 {k: v for k, v in store.rows("interests", 100)},
                 {k: v for k, v in store.rows("knowledge_claims", 200)},
+                experiences=experiences,
                 moment=moment, config=config,
                 known_candidate_ids={k for k, _ in store.rows(
                     "operational", 200, kind="signal_candidate")})

@@ -120,6 +120,13 @@ class Config:
     progress_min_attempts: int = 8      # in each of recent/prior windows
     progress_min_delta: float = 0.15
     progress_band: tuple = (0.15, 0.85)  # middle band of recent success rate
+    # experience pool: every recorded experience (dialogue, search,
+    # success, failure, daily activity) enters the pool; nothing is
+    # discarded at the entrance. Clustering + thresholds below only
+    # bound how many become presented candidates, never what is kept.
+    experience_min_count: int = 3
+    experience_failure_min_count: int = 2
+    experience_verified_min_count: int = 1
     # curiosity channel
     curiosity_min_uncertainty: float = 0.7
     curiosity_min_strength: float = 0.4
@@ -693,15 +700,210 @@ def _combination_candidates(skills: dict, week_bucket=0) -> list[dict]:
 
 # --- Scan orchestration --------------------------------------------------
 
+
+# --- Experience pool: everything EVA experiences is learning material ---
+# Human memory keeps what was seen, within capacity, and it may become
+# learning later; web information becomes learning once it turns out to
+# be correct. So every recorded experience enters this pool: dialogue,
+# search/fetch, success, failure and ordinary daily activity. Entry is
+# never refused. What is bounded is presentation: records are clustered
+# (deduplicated) by structured shape, prioritised (unanswered dialogue
+# and failure first, later-verified information next, repeated success
+# and neutral activity last), and only the top few are ever shown.
+# Adoption as a capability still requires independent evaluation; this
+# pool only supplies candidate material and never a conclusion.
+# Free text is dropped at the boundary, as everywhere in this module:
+# only structured fields (source/kind/status/route) are read, so private
+# wording cannot leak into a candidate record.
+
+EXPERIENCE_SOURCES = ("episodes", "events", "history", "thoughts",
+                      "observed_documents", "research_sources",
+                      "learning_results", "dialogue_traces",
+                      "session_journal")
+# Statuses that mean information was later confirmed correct: a web /
+# search result whose answer was supported by its sources, a reproduced
+# measured result, a witnessed criterion, an adopted learning result.
+VERIFIED_STATUSES = {"supported", "supported_rephrase", "reproduced",
+                     "criterion_witnessed_provisional",
+                     "quote_bound_interpretation_provisional",
+                     "adopted", "verified", "confirmed"}
+UNANSWERED_STATUSES = {"reply_failed", "unanswered", "clarification",
+                       "no_supported_answer", "unsupported_number"}
+EXPERIENCE_FAILURE_STATUSES = FAILURE_STATUSES | PC_FAILURE_STATUSES | {
+    "failed", "failure", "error", "refused", "rejected", "invalid",
+    "invalid_proposal", "no_local_match", "timeout"}
+EXPERIENCE_SUCCESS_STATUSES = SUCCESS_STATUSES | PC_SUCCESS_STATUSES | {
+    "processed", "done", "completed", "success", "records_retrieved"}
+
+
+def _experience_outcome(row: dict) -> str:
+    status = row.get("status") or row.get("state") or row.get("reason")
+    if row.get("reply_failed") or status in UNANSWERED_STATUSES:
+        return "unanswered"
+    if status in VERIFIED_STATUSES or row.get("verified") is True:
+        return "verified"
+    # Web/search information that turned out correct: an answer whose
+    # provenance carries citations/source refs was supported by the
+    # retrieved sources, so the stored information is confirmed.
+    provenance = row.get("provenance") or {}
+    if isinstance(provenance, dict) and (
+            provenance.get("citations") or provenance.get("source_refs")):
+        return "verified"
+    if status in EXPERIENCE_FAILURE_STATUSES:
+        return "failure"
+    if status in EXPERIENCE_SUCCESS_STATUSES:
+        return "success"
+    kind = row.get("kind") or row.get("event_type") or row.get("type")
+    if kind in SUCCESS_KINDS:
+        return "success"
+    if kind in FAILURE_KINDS:
+        return "failure"
+    return "neutral"
+
+
+def normalise_experiences(rows_by_source) -> list[dict]:
+    """Project records from every source table to pool entries.
+
+    ``rows_by_source`` maps a source name to plain dict rows. Every row
+    becomes one pool entry; nothing is filtered out here. Only
+    structured fields survive."""
+    out = []
+    for source, rows in (rows_by_source or {}).items():
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            provenance = row.get("provenance") or {}
+            if not isinstance(provenance, dict):
+                provenance = {}
+            kind = (row.get("kind") or row.get("event_type")
+                    or row.get("type") or "record")
+            status = (row.get("status") or row.get("state")
+                      or row.get("reason") or "")
+            route = (row.get("route") or row.get("provider")
+                     or row.get("capability")
+                     or provenance.get("route")
+                     or provenance.get("model") or "")
+            out.append({
+                "source": str(source), "kind": str(kind),
+                "status": str(status), "route": str(route),
+                "outcome": _experience_outcome(row),
+                "at": _parse_time(row.get("at") or row.get("timestamp")
+                                  or row.get("created_at")),
+            })
+    return out
+
+
+# Priority weights: what most deserves to become learning first.
+_EXPERIENCE_WEIGHT = {"unanswered": 4.0, "failure": 3.5,
+                      "verified": 3.0, "success": 1.0, "neutral": 0.5}
+
+
+def experience_pool_summary(experiences) -> dict:
+    """Counts proving what entered the pool, by source and outcome."""
+    return {
+        "total": len(experiences),
+        "by_source": dict(Counter(e["source"] for e in experiences)),
+        "by_outcome": dict(Counter(e["outcome"] for e in experiences)),
+    }
+
+
+def experience_candidates(experiences, moment, config: Config) -> list[dict]:
+    """Cluster pool entries into candidate material.
+
+    Deduplication is by structured shape (source/kind/status/route/
+    outcome): a thousand similar records become one cluster with a
+    count, not a thousand candidates. A cluster becomes a candidate
+    when it repeats enough for its outcome class; later-verified
+    information needs only one confirmation, because the confirmation
+    itself is the event that turns stored information into learning
+    material. Entries below the bar stay in the pool (counted in the
+    scan summary) and can cross it later as more accumulate."""
+    start = moment - timedelta(days=config.window_days)
+    clusters: dict[tuple, dict] = {}
+    for entry in experiences:
+        # Undated records are kept, not discarded: memory without a
+        # timestamp can still become learning later.
+        if entry["at"] is not None and not _in_window(
+                entry["at"], start, moment):
+            continue
+        key = (entry["source"], entry["kind"], entry["status"],
+               entry["route"], entry["outcome"])
+        cluster = clusters.setdefault(key, {
+            "count": 0, "first_at": entry["at"], "last_at": entry["at"]})
+        cluster["count"] += 1
+        for field in ("first_at", "last_at"):
+            if entry["at"] is not None and (
+                    cluster[field] is None
+                    or (entry["at"] < cluster[field]
+                        if field == "first_at"
+                        else entry["at"] > cluster[field])):
+                cluster[field] = entry["at"]
+    out = []
+    for (source, kind, status, route, outcome), c in sorted(
+            clusters.items(), key=lambda kv: str(kv[0])):
+        # Infrastructure failures enter the pool and are counted, but
+        # are never presented as a capability gap to learn from.
+        if kind in INFRA_KINDS or status in INFRA_STATUSES:
+            continue
+        if outcome == "verified":
+            minimum = config.experience_verified_min_count
+        elif outcome in ("unanswered", "failure"):
+            minimum = config.experience_failure_min_count
+        else:
+            minimum = config.experience_min_count
+        if c["count"] < minimum:
+            continue
+        score = (_EXPERIENCE_WEIGHT[outcome]
+                 + min(c["count"], 30) / 10)
+        cluster_key = (f"experience:{source}:{kind}:{status}:"
+                       f"{route}:{outcome}")
+        evidence = {
+            "count": c["count"], "source": source, "kind": kind,
+            "status": status, "route": route, "outcome": outcome,
+            "window_days": config.window_days,
+            "first_at": c["first_at"].isoformat() if c["first_at"] else None,
+            "last_at": c["last_at"].isoformat() if c["last_at"] else None,
+            "evidence_bucket": c["count"] // config.refire_min_new_evidence,
+        }
+        what = {"unanswered": "対話で答えられなかった記録",
+                "failure": "失敗の記録",
+                "verified": "後で正しいと確認できた情報",
+                "success": "成功の記録",
+                "neutral": "日常活動の記録"}[outcome]
+        label = (f"{what}（{source}/{kind}"
+                 f"{'/' + status if status else ''}）: {c['count']}件")
+        experience = (
+            f"経験プールの集計（結論ではない）: {what}が{c['count']}件"
+            f"蓄積している（{source}、種類{kind}"
+            f"{'、状態' + status if status else ''}）。"
+            "ここから何を学べるか、学ぶ価値があるかは未判定。"
+            "候補を出すことは必須ではない。")
+        out.append(_candidate("experience", cluster_key, score, minimum,
+                              evidence, label, experience))
+    out.sort(key=lambda c: -c["score"])
+    return out
+
+
 def scan(sessions, skills=None, interests=None, claims=None, *,
+         experiences=None,
          moment=None, config: Config = Config(),
          known_candidate_ids=frozenset(), mode=None) -> dict:
     """One deterministic scan. Returns new candidates plus a summary
     record (the summary is evidence even when nothing fires)."""
     moment = moment or datetime.now(timezone.utc)
     normalised = normalise_sessions(list(sessions)[:config.max_sessions_scanned])
+    # The experience pool takes everything: explicit records from every
+    # source table, plus every session-journal entry (search, PC
+    # operation, success, failure, daily activity inside sessions).
+    pool = normalise_experiences(experiences)
+    pool += normalise_experiences({"session_journal": [
+        {"kind": e["kind"], "status": e["status"],
+         "capability": e["capability"],
+         "at": e["at"].isoformat() if e["at"] else None}
+        for s_ in normalised for e in s_["entries"]]})
     candidates = (
-        failure_candidates(normalised, moment, config)
+        experience_candidates(pool, moment, config)
+        + failure_candidates(normalised, moment, config)
         + costly_success_candidates(normalised, moment, config)
         + compression_candidates(skills or {}, config)
         + progress_candidates(normalised, moment, config)
@@ -722,6 +924,7 @@ def scan(sessions, skills=None, interests=None, claims=None, *,
         "candidates_found": len(candidates),
         "candidates_new": len(fresh),
         "by_signal_type": dict(Counter(c["signal_type"] for c in fresh)),
+        "experience_pool": experience_pool_summary(pool),
     }
     return {"candidates": fresh, "summary": summary}
 
@@ -965,8 +1168,9 @@ SIGNAL_GUIDE = (
 
 
 LEARNING_CANDIDATE_GUIDE = (
-    "learning_task_candidatesは、自分の構造化ログで繰り返された失敗の集計から"
-    "作られた学習課題の候補であり、命令ではない。各候補の根拠（失敗の種類・"
+    "learning_task_candidatesは、自分の全経験（対話・検索・成功・失敗・"
+    "日常活動、後で正しいと確認できた情報を含む）の集計から"
+    "作られた学習課題の候補であり、命令ではない。各候補の根拠（記録の種類・"
     "回数・セッション数）を見て、操作の不足として切り出せるものがあれば"
     "prepare_learningを選べる。その場合learning_taskの下書きとして候補の根拠を"
     "引用できるが、課題の中身（何を学ぶか・採点条件）は自分で決めること。"
@@ -977,14 +1181,16 @@ LEARNING_CANDIDATE_GUIDE = (
 # Signal types that describe a repeated shortfall in EVA's own activity.
 # Curiosity/compression candidates are exploration topics, not failure
 # evidence, so they are not presented as learning-task candidates.
-LEARNING_CANDIDATE_TYPES = {"failure", "costly_success", "progress"}
+LEARNING_CANDIDATE_TYPES = {"failure", "costly_success", "progress",
+                            "experience"}
 
 
 def _evidence_summary(evidence) -> dict:
     evidence = evidence if isinstance(evidence, dict) else {}
     keys = ("count", "sessions", "family_attempts", "failure_rate",
             "unresolved_ratio", "mean_cost_calls", "window_days",
-            "first_at", "last_at")
+            "first_at", "last_at", "source", "kind", "status", "route",
+            "outcome")
     return {k: evidence[k] for k in keys if evidence.get(k) is not None}
 
 
