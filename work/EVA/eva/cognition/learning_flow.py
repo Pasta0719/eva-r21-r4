@@ -162,9 +162,12 @@ def composite_guide(packet_value):
     return ("既存スキルを部品として組み合わせた複合課題の候補がある"
             "（composite_candidates）。既定の次行動は、prepare_learningで"
             "複合課題を提案すること。既存スキル1つで解ける単体課題は、"
-            "learning_task.single_reasonに単体でなければならない理由を"
-            "書いた場合だけ受理される。理由が書かれていない単体提案は"
-            "受理されない。理由を書けば単体も通る。単体をやるごとに"
+            "learning_task.single_reasonに、提示された複合候補では"
+            "解けないことを説明した場合だけ受理される。材料不足は"
+            "その上で書いてよいが、材料不足だけでは通らない。"
+            "前に書いた理由と同じ・似た理由も通らない。"
+            "理由が書かれていない単体提案は受理されない。"
+            "複合では解けないことを説明すれば単体も通る。単体をやるごとに"
             "複合の勧めは強くなり、必要な理由も具体的になる。"
             "命令ではなく既定であり、何を学ぶかは自分で決める。"
             "日常の思考や対話を止めるものではない。")
@@ -274,16 +277,115 @@ def _reason_clauses(reason):
             if len(part.strip()) >= 4]
 
 
-def single_reason_check(task, attempt):
-    """Whether a single-skill proposal carries a written reason.
+# Words that, in a clause about the composite side, say the composite
+# route falls short for this task.  Broad shortfall vocabulary, not
+# stock sentences: any wording that actually states a shortfall of
+# the composite candidate counts, in Japanese or English.
+_COMPOSITE_SHORTFALL = (
+    "解け", "でき", "届か", "落ち", "失", "保て", "残せ", "表せ",
+    "扱え", "判定でき", "区別でき", "不足", "欠け", "ならない",
+    "無理", "困難", "限界", "崩れ", "混ざ", "潰れ", "消え",
+    "cannot", "can\'t", "unable", "fails", "fail to", "missing",
+    "loses", "drops", "cannot preserve",
+)
+_COMPOSITE_REFERENCE = ("複合", "組み合わせ", "組合せ", "composite",
+                        "既存スキル", "既存能力")
 
-    The gate is on writing the reason, not on choosing single: with a
-    reason the single proposal passes, without one it is not accepted,
-    so the choice is write-or-switch-to-composite.  Each further
-    single attempt requires a more specific reason (more substance,
-    more distinct points), checked mechanically by length and clause
-    count rather than by matching stock phrases, so any wording that
-    actually says more passes.
+
+def _explains_composite_shortfall(reason, store=None):
+    """The reason explains why the presented composite cannot solve it.
+
+    A material-shortage note alone (the stock sentence EVA reused)
+    does not pass: some clause must talk about the composite side --
+    the word for it, or a presented candidate's skill by name -- and
+    state what falls short there.  Material shortage may be written
+    on top of that explanation.  When no composite candidate exists
+    at all there is nothing to explain against, so this part is
+    waived and single is not banned by an impossible requirement.
+    """
+    references = list(_COMPOSITE_REFERENCE)
+    if store is not None:
+        candidates = composite_candidates(store, limit=12)
+        if not candidates:
+            return True
+        for candidate in candidates:
+            references.extend(candidate["skills"])
+            references.append(candidate["shape"])
+    for clause in _reason_clauses(reason) or [reason]:
+        lowered = clause.lower()
+        if (any(ref and ref.lower() in lowered for ref in references)
+                and any(mark in lowered
+                        for mark in _COMPOSITE_SHORTFALL)):
+            return True
+    return False
+
+
+def _normalize_reason(reason):
+    return re.sub(r"[\s、。．.!！?？;；,，・:：/／()（）「」『』\[\]]+",
+                  "", str(reason or "").lower())
+
+
+def _reason_similarity(first, second):
+    """Character-trigram overlap of two reasons, 0..1."""
+    a, b = _normalize_reason(first), _normalize_reason(second)
+    if not a or not b:
+        return 0.0
+    if a == b or a in b or b in a:
+        return 1.0
+    def grams(text):
+        if len(text) < 3:
+            return {text}
+        return {text[i:i + 3] for i in range(len(text) - 2)}
+    ga, gb = grams(a), grams(b)
+    return len(ga & gb) / len(ga | gb)
+
+
+# At or above this overlap a reason counts as the same reason reused,
+# even with a few words swapped.  A genuinely new explanation of a
+# different shortfall stays well below it.
+REASON_REUSE_SIMILARITY = 0.55
+
+
+def prior_single_reasons(store, row):
+    """Reasons of accepted single proposals, across sessions.
+
+    Only accepted proposals count: a returned reason may be revised
+    and expanded, but a reason that already bought a single proposal
+    cannot buy another one, in the same or a similar wording.
+    """
+    reasons = []
+    journals = [(row or {}).get("journal") or []]
+    if store is not None:
+        try:
+            for _key, other in store.rows("operational", 200,
+                                          kind="cognition_session"):
+                if other.get("id") != (row or {}).get("id"):
+                    journals.append(other.get("journal") or [])
+        except Exception:
+            pass
+    for journal in journals:
+        for entry in journal:
+            if entry.get("kind") != "learning_preparation":
+                continue
+            reason = str((entry.get("task") or {}).get(
+                "single_reason") or "").strip()
+            if reason:
+                reasons.append(reason)
+    return reasons
+
+
+def single_reason_check(task, attempt, store=None, row=None):
+    """Whether a single-skill proposal carries an acceptable reason.
+
+    The gate is on explaining, not on choosing single: the reason
+    must explain why the presented composite candidate cannot solve
+    this task (material shortage may be added on top, but alone it
+    does not pass), it must not reuse a reason that already bought
+    an earlier single proposal in the same or a similar wording,
+    and each further single attempt requires a more specific reason
+    (more substance, more distinct points).  With such a reason the
+    single proposal passes; without one it is not accepted, so the
+    choice is explain-or-switch-to-composite.
     """
     task = task or {}
     reason = " ".join(str(task.get("single_reason") or "").split())
@@ -293,6 +395,11 @@ def single_reason_check(task, attempt):
     for field in ("operation", "criterion", "dataset"):
         other = " ".join(str(task.get(field) or "").split())
         if other and (reason == other or reason in other):
+            return False
+    if not _explains_composite_shortfall(reason, store):
+        return False
+    for prior in prior_single_reasons(store, row):
+        if _reason_similarity(reason, prior) >= REASON_REUSE_SIMILARITY:
             return False
     clauses = _reason_clauses(reason)
     if attempt >= 4:
@@ -337,21 +444,25 @@ def single_return_feedback(store, row, task, covered):
     detail = ("この課題は既存能力「" + str(covered["description"]) +
               "」で既にできる単体課題である。"
               "理由が書かれていない単体提案は受理しない。"
-              "learning_task.single_reasonに単体でなければならない理由を書くこと。"
-              "書けば単体も通る。書くか、複合課題に切り替えるか、"
-              "どちらかを選ぶこと。")
+              "learning_task.single_reasonに、提示された複合候補では"
+              "解けないことを説明すること。材料不足はその上で書いて"
+              "よいが、材料不足だけでは通らない。前に書いた理由と"
+              "同じ・似た理由も通らないので、この複合候補とこの課題に"
+              "即して新しく書くこと。説明できれば単体も通る。"
+              "説明するか、複合課題に切り替えるか、どちらかを選ぶこと。")
     detail += recommendation["detail"]
     if attempt >= 4:
         detail += (f"同じ形の単体提案は{attempt}回目である。"
-                   "理由は、複合課題では解けない根拠と、既存能力との違いと、"
-                   "単体で得られる新しい能力の3点を具体的に書くこと。"
-                   "理由が書けないなら複合課題を提案すること。")
+                   "説明は、提示された複合候補では解けない根拠と、"
+                   "既存能力との違いと、単体で得られる新しい能力の"
+                   "3点を具体的に書くこと。"
+                   "説明できないなら複合課題を提案すること。")
     elif attempt >= 2:
         detail += (f"同じ形の単体提案は{attempt}回目である。"
-                   "理由は、複合課題では解けない根拠を添えて"
+                   "説明は、提示された複合候補では解けない根拠を添えて"
                    "具体的に書くこと。")
     else:
-        detail += "理由は一文で書くこと。"
+        detail += "説明は一文で書くこと。"
     detail += "命令ではなく、何を学ぶかは自分で決める。"
     return {"detail": detail, "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}

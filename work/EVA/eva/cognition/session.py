@@ -4026,13 +4026,15 @@ async def _reason(app,row):
         single_attempt=None
         if covered:=(already_covered(store,task)
                      or single_skill_covered(store,task)):
-            # Single is not banned: with a written reason it passes.
-            # Without one it is not accepted, so the choice is write
-            # the reason or switch to a composite task.  Every single
+            # Single is not banned: explaining why the presented
+            # composite candidate cannot solve it passes (material
+            # shortage alone, or a reused reason, does not).  Without
+            # that explanation it is not accepted, so the choice is
+            # explain or switch to a composite task.  Every single
             # attempt strengthens the composite recommendation and
             # the reason required next time.
             single_attempt=single_attempt_count(store,row,task)+1
-            if not single_reason_check(task,single_attempt):
+            if not single_reason_check(task,single_attempt,store,row):
                 feedback=single_return_feedback(store,row,task,covered)
                 return record(store,row,"no_progress",
                               status="already_covered_by_inherited_skill",

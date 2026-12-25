@@ -42,7 +42,7 @@ def test_first_return_shows_one_concrete_composite_candidate():
     assert fb["composite_candidate"]["skills"] == [
         SKILLS["s1"]["description"], SKILLS["s2"]["description"]]
     assert "複合候補を1つ示す" in fb["detail"]
-    assert "単体でなければならない理由を書く" in fb["detail"]
+    assert "複合候補では解けないことを説明すること" in fb["detail"]
     assert "一文" in fb["detail"]
     assert "命令ではなく" in fb["detail"]
 
@@ -52,7 +52,7 @@ def test_repeat_escalates_reason_requirement():
     fb = lf.single_return_feedback(FakeStore(), row, TASK, COVERED)
     assert fb["repeat_count"] == 2
     assert "2回目" in fb["detail"]
-    assert "複合課題では解けない根拠" in fb["detail"]
+    assert "複合候補では解けない根拠" in fb["detail"]
 
     row = {"id": "a", "journal": [_returned()] * 3}
     fb = lf.single_return_feedback(FakeStore(), row, TASK, COVERED)

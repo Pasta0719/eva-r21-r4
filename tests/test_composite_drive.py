@@ -30,7 +30,7 @@ def test_composite_guide_makes_composite_the_default():
     # accepted, with one it passes.
     assert "single_reason" in guide
     assert "理由が書かれていない単体提案は受理されない" in guide
-    assert "理由を書けば単体も通る" in guide
+    assert "説明すれば単体も通る" in guide
     # Steering, not forcing: EVA still decides, daily thinking stays.
     assert "命令ではなく既定" in guide
     assert "何を学ぶかは自分で決める" in guide

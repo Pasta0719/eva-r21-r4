@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "work", "EVA"))
 from eva.cognition import learning_flow as lf
 from test_single_cost import FakeStore, TASK, COVERED, _returned
 
-SHORT = "この教材では単体の正確さが先に要るためである"
+SHORT = "複合では条件が落ちて解けないため単体が要る"
 MID = ("複合では途中の変換で条件が落ちて解けない。"
        "既存能力は別教材でしか確かめていないため、まず単体で確かめる")
 LONG = ("複合では途中の変換で条件が落ちて解けない根拠がある。"
@@ -22,7 +22,7 @@ def test_no_reason_single_is_not_accepted():
     fb = lf.single_return_feedback(FakeStore(), {"id": "a", "journal": []},
                                    TASK, COVERED)
     assert "理由が書かれていない単体提案は受理しない" in fb["detail"]
-    assert "書けば単体も通る" in fb["detail"]
+    assert "説明できれば単体も通る" in fb["detail"]
     assert "single_reason" in fb["detail"]
 
 
