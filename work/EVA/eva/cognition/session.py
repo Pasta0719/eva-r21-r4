@@ -515,6 +515,10 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         instructions.append(drive)
+    from .learning_flow import learn_ready_guide
+    ready_guide=learn_ready_guide(packet.get("learning_ready"))
+    if ready_guide and "learn" in menu:
+        instructions.append(ready_guide)
     return "\n".join(instructions)
 
 
@@ -1422,7 +1426,11 @@ def next_session(app):
     # Restore admission receipts for old DBs whose pending request otherwise
     # gets redispatched forever as if it were a runnable session.
     base=None
+    from .learning_flow import MAX_RESUMES_PER_SCAN
+    _resumed=0
     for state in ("waiting","paused","switched"):
+        if _resumed>=MAX_RESUMES_PER_SCAN:
+            break
         for _,old in store.rows("operational",200,kind=KIND,state=state):
             if autonomous and old.get("reason") in {"research_unresolved","scoped_approval_pending","scoped_approval_denied","scoped_owner_grant_observed","legacy_human_dependency_removed"}:
                 continue
@@ -1449,7 +1457,12 @@ def next_session(app):
                 save(store,old,state="ready",stage="reason",pending=None,reason_calls=0,
                      action_calls=0,failures=0,learning_admission=True,
                      learning_admission_scope=scope)
-                break
+                # Resume every session whose material arrived, up to a
+                # bounded cap: one-per-scan left ready sessions queued
+                # behind each other while proposals kept piling up.
+                _resumed+=1
+                if _resumed>=MAX_RESUMES_PER_SCAN:
+                    break
     for key,old in ([] if autonomous else dialogue_threads(store)):
         seed=old["seed"]
         if seed["table"] in {"inquiry_threads","research_followup", *center.TABLES} and not store.get(
@@ -2364,7 +2377,7 @@ _DROPPABLE_PACKET_FIELDS=(
     "parked","approval_options","social_state","approved_public_topic",
     "search_error_feedback","citation_feedback",
     "evaluation_access","pending_search_review",
-    "specialists","training_catalogue","learning_drive","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
+    "specialists","training_catalogue","learning_drive","learning_ready","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","recent_outcomes","variables","batch_inputs",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
 
@@ -2619,6 +2632,10 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         select_instructions.append(drive)
+    from .learning_flow import learn_ready_guide
+    ready_guide=learn_ready_guide(packet.get("learning_ready"))
+    if ready_guide and "learn" in menu:
+        select_instructions.append(ready_guide)
     # The same failure feedback the complete/full stages explain must
     # reach selection, or selection only sees raw packet fields (which
     # budget packing drops first) and defaults to retrying recall.
@@ -3253,6 +3270,12 @@ async def _reason(app,row):
             "人に聞く場合は判定条件の確認か、未使用の隔離評価セットの登録に限る。非公開の評価入力や正解を求めない。")
     if choices:
         menu.append("learn")
+        if prep:
+            # Material for this session's own proposal has arrived:
+            # learn is the default next action, like prepare_learning
+            # under candidate backlog. Steering, not forcing.
+            from .learning_flow import learn_ready_packet
+            packet["learning_ready"]=learn_ready_packet(choices)
     if not autonomous and notice_available(app):
         menu.append("share")
         if not getattr(app, "daily", None) and not dialogue_threads(store,active_only=True):
@@ -3294,7 +3317,10 @@ async def _reason(app,row):
     # Substantive options first, exits last: menu order is presentation,
     # and pc_operate/prepare_learning must not sit behind wait/finish.
     _drive=bool((packet.get("learning_drive") or {}).get("default_next_action"))
-    _menu_order=(["prepare_learning","recall","calculate","learn","public"]
+    _learn_ready=bool((packet.get("learning_ready") or {}).get("default_next_action")=="learn")
+    _menu_order=(["learn","prepare_learning","recall","calculate","public"]
+                 if _learn_ready else
+                 ["prepare_learning","recall","calculate","learn","public"]
                  if _drive else
                  ["recall","calculate","prepare_learning","learn","public"])
     _menu_order+=["pc_operate","branch","resume","share","ask","social",
@@ -3487,6 +3513,10 @@ async def _reason(app,row):
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         instructions+=drive
+    from .learning_flow import learn_ready_guide
+    ready_guide=learn_ready_guide(packet.get("learning_ready"))
+    if ready_guide and "learn" in menu:
+        instructions+=ready_guide
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
     instructions+=session_prompt.SELF_REWRITE_GUIDE
@@ -3953,6 +3983,21 @@ async def _reason(app,row):
                               status="equivalent_learning_preparation",
                               action=action,
                               detail="同一課題は公開originが無いため要求を作れない。recallで公開資料の根拠を取るか、提供元の到着を待つか、別課題を提案する。")
+        from .learning_flow import already_covered, duplicate_proposal
+        if covered:=already_covered(store,task):
+            return record(store,row,"no_progress",
+                          status="already_covered_by_inherited_skill",
+                          action=action,
+                          detail=("この課題は既存能力「"+str(covered["description"])+
+                                  "」で既にできる。同じ形を学び直しても新しい能力にはならない。"
+                                  "既存能力を使って解ける別の課題か、まだできない形の課題を提案すること。"))
+        if duplicate:=duplicate_proposal(store,row,task,KIND):
+            return record(store,row,"no_progress",
+                          status="equivalent_learning_preparation",
+                          action=action,
+                          detail=("同じ教材・同じ形の学習提案が既に"+str(duplicate["count"])+
+                                  "件進行中である。重複提案は1件に束ねる。"
+                                  "材料到着と学習の完了を待つか、別の教材・別の形の課題を提案すること。"))
         if str(task.get("method") or "").strip():
             # EVA may write in a new learning method. Registration makes it
             # a candidate compared on evidence; it is not adopted by claim.
