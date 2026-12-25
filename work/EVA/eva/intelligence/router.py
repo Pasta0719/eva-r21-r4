@@ -46,6 +46,11 @@ class Router:
         self.protected = {}
         self.busy_endpoints = {}
         self.foreground_endpoint_priority = False
+        # Interactive (dialogue) requests currently submitted or
+        # running.  While any exist, background learning inference
+        # does not start, and running background inference is
+        # preempted (requeued, not lost) so dialogue goes first.
+        self.interactive_active = 0
         # Bounded wait for a reconnecting local model on interactive
         # requests; background work never waits here (discovery
         # retries and cognition resumes when the route appears).
@@ -151,7 +156,12 @@ class Router:
                 if future.cancelled():
                     waiting = None
                     continue
-                if request.priority > 2 and self.jobs:
+                if request.priority > 2 and (self.jobs
+                        or getattr(self, "interactive_active", 0)):
+                    # Background learning waits while dialogue is
+                    # queued or running, and while any job holds a
+                    # slot: starting it would only queue it at the
+                    # single endpoint ahead of the next dialogue.
                     self.queue.put_nowait((request.priority, next(self.order), request, future, handler))
                     waiting = None
                     await asyncio.sleep(.08)
@@ -202,6 +212,9 @@ class Router:
         if self.closing:
             raise InferenceUnavailable("推論サービスは終了処理中です")
         interactive = request.priority <= 2
+        if interactive:
+            self.interactive_active = \
+                getattr(self, "interactive_active", 0) + 1
         if not interactive and self.queue.qsize() >= 63:
             raise InferenceUnavailable("背景推論の待機上限に達しました")
         if self.service is None or self.service.done():
@@ -210,21 +223,27 @@ class Router:
         try:
             self.queue.put_nowait((request.priority, next(self.order), request, future, handler))
         except asyncio.QueueFull as exc:
+            if interactive:
+                self.interactive_active -= 1
             raise InferenceUnavailable("推論待機列が満杯です") from exc
         self.enqueued[request.request_id]=monotonic()
         publish(self.store,"inference_queued",request_id=request.request_id,task=request.task_type,
                 reason="scheduler",queue_depth=self.queue.qsize())
         if interactive:
             foreground = self._policy(request)[1] if self.foreground_endpoint_priority else None
-            for key, running in self.running_requests.items():
+            for key, running in list(self.running_requests.items()):
                 shared = foreground is not None and foreground == self._policy(running)[1]
                 if not shared and len(self.jobs) < self.resources.budget().inference_workers:
                     continue
-                if running.priority > 2 and key not in self.preempted and key not in self.protected:
+                if running.priority > 2 and key not in self.preempted:
+                    # Dialogue first: stop every background learning
+                    # inference sharing the endpoint (parallel lanes
+                    # can hold several), including one already
+                    # generating.  Preempted work is requeued by
+                    # _complete, not lost; it resumes after dialogue.
                     self.preempted.add(key)
                     # Yield first so that the task's cancellation handler is installed.
                     asyncio.get_running_loop().call_soon(self.jobs[key].cancel)
-                    break
         try:
             return await future
         except asyncio.CancelledError:
@@ -233,6 +252,9 @@ class Router:
                     reason="caller_cancelled")
             raise
         finally:
+            if interactive:
+                self.interactive_active = max(
+                    0, getattr(self, "interactive_active", 1) - 1)
             self.enqueued.pop(request.request_id,None)
             retire(self.store,request.request_id)
 

@@ -27,6 +27,10 @@ _WEATHER_SPLIT = re.compile(
     r"てんき|てんこう|よほう|こうすい|きおん")
 
 
+# Whole conversation-lookup budget (search + candidate reading).
+LOOKUP_BUDGET_SECONDS = 60
+
+
 def _weather_intent(text):
     return bool(WEATHER.search(text)
                 or _WEATHER_KANA.search(normalize_kana(text)))
@@ -2541,7 +2545,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     scratch = getattr(app, "scratch", None)
     edge_profile = (str(scratch) + "/eva-edge-profile") if scratch else None
     try:
-        async with asyncio.timeout(30):
+        # Whole-lookup budget, widened 2026-12-25 from 30s: reading
+        # several candidates across three engines (20/14/14s) plus
+        # the guarded fallback does not fit in 30s, and the official
+        # page timed out unread.  Bounded at 60s so a lookup still
+        # ends; pages already read survive a timeout below.
+        async with asyncio.timeout(LOOKUP_BUDGET_SECONDS):
             for variant in variants if not pages else ():
                 try:
                     found = await browser_web.discover(
@@ -2570,15 +2579,22 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                     # and let the next paraphrase look for the page
                     # that actually carries the attribute.
     except (httpx.HTTPError, TimeoutError, OSError, ValueError) as error:
-        trace.stage("retrieval", "public_lookup_unavailable", provider="web",
-                    error_type=type(last_error or error).__name__,
+        if not pages:
+            trace.stage("retrieval", "public_lookup_unavailable", provider="web",
+                        error_type=type(last_error or error).__name__,
+                        candidate_failures=candidate_failures[:12])
+            if explicit:
+                code = browser_web.failure_reason(last_error or error)
+                return (_fetch_failure_message(
+                            candidate_failures or [(None, code)], terms),
+                        "public_lookup_unavailable")
+            return unavailable
+        # The budget ran out after some pages were read: keep the
+        # material and let synthesis answer from it instead of
+        # discarding readable sources for a timeout.
+        trace.stage("retrieval", "public_lookup_budget_exhausted",
+                    provider="web", source_count=len(pages),
                     candidate_failures=candidate_failures[:12])
-        if explicit:
-            code = browser_web.failure_reason(last_error or error)
-            return (_fetch_failure_message(
-                        candidate_failures or [(None, code)], terms),
-                    "public_lookup_unavailable")
-        return unavailable
     # Pages carrying the asked-for attribute lead: material merged
     # across variants can hold an encyclopedia page first and the
     # official hours page fourth, outside the excerpt cap.

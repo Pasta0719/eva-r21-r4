@@ -68,10 +68,17 @@ MOJEEK_HOST = "www.mojeek.com"
 # is exactly what this order measures on the real machine.
 ENGINE_HOSTS = {"brave": BRAVE_HOST, "mojeek": MOJEEK_HOST,
                 "bing": BING_HOST}
-# Per-engine reading budget inside one discover() chain: the
-# caller's whole lookup is about 30 seconds, so three engines at
-# the old single-engine 20 seconds would starve the fallback.
-ENGINE_BUDGET_SECONDS = {"brave": 12.0, "mojeek": 8.0, "bing": 8.0}
+# Per-engine reading budget inside one discover() chain.  Widened
+# 2026-12-25: at 12/8/8 the official page reached the candidate
+# list but its display timed out before it could be read
+# (くら寿司 営業時間), and the caller's whole lookup budget is
+# now 60 seconds, so each engine can afford to open and read
+# several candidates.  Still bounded per engine, so one slow
+# engine cannot eat the whole lookup.
+ENGINE_BUDGET_SECONDS = {"brave": 20.0, "mojeek": 14.0, "bing": 14.0}
+# One candidate page's display allowance.  Official operator
+# pages are often slow first loads; 7 seconds cut them off.
+CANDIDATE_GOTO_SECONDS = 12.0
 # One investigation, one Bing query: variants tried seconds later by
 # the caller hit this interval and fall through to the guarded chain
 # instead of re-querying Bing with reworded terms.
@@ -926,8 +933,9 @@ async def _read_candidate(page, url, fallback_title, permitted,
         if on_failure is not None:
             on_failure(urlsplit(url).hostname, "web_candidate_timeout")
         return None
-    goto_timeout = 7000 if remaining is None \
-        else int(min(7.0, remaining) * 1000)
+    goto_timeout = int(CANDIDATE_GOTO_SECONDS * 1000) \
+        if remaining is None \
+        else int(min(CANDIDATE_GOTO_SECONDS, remaining) * 1000)
     response = await page.goto(url, wait_until="domcontentloaded",
                                timeout=goto_timeout)
     check(permitted)
