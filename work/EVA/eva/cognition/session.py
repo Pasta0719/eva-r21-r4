@@ -4020,15 +4020,20 @@ async def _reason(app,row):
                               action=action,
                               detail="同一課題は公開originが無いため要求を作れない。recallで公開資料の根拠を取るか、提供元の到着を待つか、別課題を提案する。")
         from .learning_flow import (already_covered, duplicate_proposal,
+                                    single_return_feedback,
                                     single_skill_covered)
         if covered:=(already_covered(store,task)
                      or single_skill_covered(store,task)):
+            feedback=single_return_feedback(store,row,task,covered)
             return record(store,row,"no_progress",
                           status="already_covered_by_inherited_skill",
                           action=action,
-                          detail=("この課題は既存能力「"+str(covered["description"])+
-                                  "」で既にできる。同じ形を学び直しても新しい能力にはならない。"
-                                  "既存能力を使って解ける別の課題か、まだできない形の課題を提案すること。"))
+                          task_shape=[str(task.get("dataset") or ""),
+                                      str(task.get("input_type") or ""),
+                                      str(task.get("output_type") or "")],
+                          repeat_count=feedback["repeat_count"],
+                          composite_candidate=feedback["composite_candidate"],
+                          detail=feedback["detail"])
         if duplicate:=duplicate_proposal(store,row,task,KIND):
             return record(store,row,"no_progress",
                           status="equivalent_learning_preparation",

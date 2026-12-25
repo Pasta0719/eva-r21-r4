@@ -198,3 +198,74 @@ def single_skill_covered(store, task):
             return {"skill_id": skill["skill_id"],
                     "description": skill["description"]}
     return None
+
+
+def single_return_count(store, row, task):
+    """How many times this input/output shape was already returned.
+
+    Counts prior ``already_covered_by_inherited_skill`` journal entries
+    with the same shape across sessions (this session included once),
+    so repeating the same single-skill proposal gets more expensive
+    instead of resetting every session.
+    """
+    shape = (str((task or {}).get("input_type") or "").strip(),
+             str((task or {}).get("output_type") or "").strip())
+    if not all(shape):
+        return 0
+    journals = [row.get("journal") or []]
+    try:
+        for _key, other in store.rows("operational", 200,
+                                      kind="cognition_session"):
+            if other.get("id") != row.get("id"):
+                journals.append(other.get("journal") or [])
+    except Exception:
+        pass
+    count = 0
+    for journal in journals:
+        for entry in journal:
+            if entry.get("status") != "already_covered_by_inherited_skill":
+                continue
+            entry_shape = entry.get("task_shape") or []
+            if tuple(str(v) for v in entry_shape[-2:]) == shape:
+                count += 1
+    return count
+
+
+def single_return_feedback(store, row, task, covered):
+    """Return message for a single-skill proposal, with escalating cost.
+
+    Shows one concrete composite candidate and asks EVA to either
+    propose it or write why the task must stay single-skill.  The more
+    often the same shape is returned, the more specific that reason
+    must be, so repeating the same proposal stops paying off.  This is
+    cost design, not a command: what to learn stays EVA's decision and
+    daily thinking is not stopped.
+    """
+    repeat = single_return_count(store, row, task) + 1
+    candidates = composite_candidates(store, limit=12)
+    candidate = (candidates[(repeat - 1) % len(candidates)]
+                 if candidates else None)
+    detail = ("この課題は既存能力「" + str(covered["description"]) +
+              "」で既にできる。同じ形を学び直しても新しい能力にはならない。")
+    if candidate:
+        detail += ("複合候補を1つ示す:「" + "」の後に「".join(
+            candidate["skills"]) + "」を使う課題（" + candidate["shape"] +
+            "）。これをprepare_learningで提案するか、"
+            "単体でなければならない理由を書くか、どちらかを選ぶこと。")
+    else:
+        detail += ("既存能力を使って解ける別の課題か、まだできない形の課題を"
+                   "提案するか、単体でなければならない理由を書くこと。")
+    if repeat >= 4:
+        detail += (f"同じ形の単体提案の返却は{repeat}回目である。"
+                   "単体でなければならない理由は、複合課題では解けない根拠と、"
+                   "既存能力との違いと、単体で得られる新しい能力の3点を"
+                   "具体的に書くこと。理由が書けないなら複合課題を提案すること。")
+    elif repeat >= 2:
+        detail += (f"同じ形の単体提案の返却は{repeat}回目である。"
+                   "単体でなければならない理由は、複合課題では解けない根拠を"
+                   "添えて具体的に書くこと。")
+    else:
+        detail += "単体でなければならない理由は一文で書くこと。"
+    detail += "命令ではなく、何を学ぶかは自分で決める。"
+    return {"detail": detail, "repeat_count": repeat,
+            "composite_candidate": candidate}
