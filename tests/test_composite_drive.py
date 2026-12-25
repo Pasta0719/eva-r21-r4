@@ -26,8 +26,11 @@ def test_composite_guide_makes_composite_the_default():
     assert "既定の次行動は" in guide
     assert "prepare_learning" in guide
     assert "複合課題を提案" in guide
-    # Choosing single/other needs a one-sentence reason.
-    assert "一文で記す" in guide
+    # Choosing single needs a written reason; without one it is not
+    # accepted, with one it passes.
+    assert "single_reason" in guide
+    assert "理由が書かれていない単体提案は受理されない" in guide
+    assert "理由を書けば単体も通る" in guide
     # Steering, not forcing: EVA still decides, daily thinking stays.
     assert "命令ではなく既定" in guide
     assert "何を学ぶかは自分で決める" in guide

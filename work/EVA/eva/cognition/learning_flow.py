@@ -11,6 +11,8 @@ independent evaluation.
 """
 from __future__ import annotations
 
+import re
+
 # Sessions resumed per scan when evaluation material has arrived.
 # One-per-scan left dozens of ready sessions waiting behind each other;
 # the cap keeps a single scan bounded.
@@ -159,9 +161,11 @@ def composite_guide(packet_value):
         return ""
     return ("既存スキルを部品として組み合わせた複合課題の候補がある"
             "（composite_candidates）。既定の次行動は、prepare_learningで"
-            "複合課題を提案すること。既存スキル1つで解ける課題は"
-            "新しい能力にならない。単体課題や別の行動を選ぶ場合は、"
-            "なぜ今複合課題よりそれが先かを一文で記すこと。"
+            "複合課題を提案すること。既存スキル1つで解ける単体課題は、"
+            "learning_task.single_reasonに単体でなければならない理由を"
+            "書いた場合だけ受理される。理由が書かれていない単体提案は"
+            "受理されない。理由を書けば単体も通る。単体をやるごとに"
+            "複合の勧めは強くなり、必要な理由も具体的になる。"
             "命令ではなく既定であり、何を学ぶかは自分で決める。"
             "日常の思考や対話を止めるものではない。")
 
@@ -231,41 +235,123 @@ def single_return_count(store, row, task):
     return count
 
 
-def single_return_feedback(store, row, task, covered):
-    """Return message for a single-skill proposal, with escalating cost.
+def single_attempt_count(store, row, task):
+    """Prior single-skill attempts of this shape, returned or accepted.
 
-    Shows one concrete composite candidate and asks EVA to either
-    propose it or write why the task must stay single-skill.  The more
-    often the same shape is returned, the more specific that reason
-    must be, so repeating the same proposal stops paying off.  This is
-    cost design, not a command: what to learn stays EVA's decision and
-    daily thinking is not stopped.
+    Returned proposals and accepted single proposals (carrying a
+    ``single_reason``) both count, across sessions, so every single
+    attempt -- not only every return -- makes the composite
+    recommendation and the required reason stronger next time.
     """
-    repeat = single_return_count(store, row, task) + 1
+    shape = (str((task or {}).get("input_type") or "").strip(),
+             str((task or {}).get("output_type") or "").strip())
+    if not all(shape):
+        return 0
+    count = single_return_count(store, row, task)
+    journals = [row.get("journal") or []]
+    try:
+        for _key, other in store.rows("operational", 200,
+                                      kind="cognition_session"):
+            if other.get("id") != row.get("id"):
+                journals.append(other.get("journal") or [])
+    except Exception:
+        pass
+    for journal in journals:
+        for entry in journal:
+            if entry.get("kind") != "learning_preparation":
+                continue
+            proposed = entry.get("task") or {}
+            if not str(proposed.get("single_reason") or "").strip():
+                continue
+            if (str(proposed.get("input_type") or "").strip(),
+                    str(proposed.get("output_type") or "").strip()) == shape:
+                count += 1
+    return count
+
+
+def _reason_clauses(reason):
+    return [part for part in re.split(r"[。．.!！?？;；、,\n]+", reason)
+            if len(part.strip()) >= 4]
+
+
+def single_reason_check(task, attempt):
+    """Whether a single-skill proposal carries a written reason.
+
+    The gate is on writing the reason, not on choosing single: with a
+    reason the single proposal passes, without one it is not accepted,
+    so the choice is write-or-switch-to-composite.  Each further
+    single attempt requires a more specific reason (more substance,
+    more distinct points), checked mechanically by length and clause
+    count rather than by matching stock phrases, so any wording that
+    actually says more passes.
+    """
+    task = task or {}
+    reason = " ".join(str(task.get("single_reason") or "").split())
+    if not reason:
+        return False
+    # Restating the task itself is not a reason for staying single.
+    for field in ("operation", "criterion", "dataset"):
+        other = " ".join(str(task.get(field) or "").split())
+        if other and (reason == other or reason in other):
+            return False
+    clauses = _reason_clauses(reason)
+    if attempt >= 4:
+        return len(reason) >= 60 and len(clauses) >= 3
+    if attempt >= 2:
+        return len(reason) >= 30 and len(clauses) >= 2
+    return len(reason) >= 8
+
+
+def composite_recommendation(store, attempt):
+    """Escalating composite recommendation shown on each single attempt."""
     candidates = composite_candidates(store, limit=12)
-    candidate = (candidates[(repeat - 1) % len(candidates)]
+    candidate = (candidates[(attempt - 1) % len(candidates)]
                  if candidates else None)
-    detail = ("この課題は既存能力「" + str(covered["description"]) +
-              "」で既にできる。同じ形を学び直しても新しい能力にはならない。")
+    if attempt >= 4:
+        strength = ("複合課題を強く勧める。単体を続けるほど、"
+                    "組み合わせでしか得られない能力が先送りになる。")
+    elif attempt >= 2:
+        strength = "複合課題を勧める。単体より組み合わせの方が新しい能力になる。"
+    else:
+        strength = "複合課題も候補である。"
+    detail = strength
     if candidate:
         detail += ("複合候補を1つ示す:「" + "」の後に「".join(
             candidate["skills"]) + "」を使う課題（" + candidate["shape"] +
-            "）。これをprepare_learningで提案するか、"
-            "単体でなければならない理由を書くか、どちらかを選ぶこと。")
+            "）。")
+    return {"detail": detail, "composite_candidate": candidate}
+
+
+def single_return_feedback(store, row, task, covered):
+    """Return message for a single proposal without a written reason.
+
+    Shows one concrete composite candidate, states the two choices
+    (write the reason in ``learning_task.single_reason`` and the
+    single proposal passes, or switch to composite), and escalates
+    both the recommendation and the required reason with every
+    single attempt.  Single itself is not banned: what to learn
+    stays EVA's decision and daily thinking is not stopped.
+    """
+    attempt = single_attempt_count(store, row, task) + 1
+    recommendation = composite_recommendation(store, attempt)
+    detail = ("この課題は既存能力「" + str(covered["description"]) +
+              "」で既にできる単体課題である。"
+              "理由が書かれていない単体提案は受理しない。"
+              "learning_task.single_reasonに単体でなければならない理由を書くこと。"
+              "書けば単体も通る。書くか、複合課題に切り替えるか、"
+              "どちらかを選ぶこと。")
+    detail += recommendation["detail"]
+    if attempt >= 4:
+        detail += (f"同じ形の単体提案は{attempt}回目である。"
+                   "理由は、複合課題では解けない根拠と、既存能力との違いと、"
+                   "単体で得られる新しい能力の3点を具体的に書くこと。"
+                   "理由が書けないなら複合課題を提案すること。")
+    elif attempt >= 2:
+        detail += (f"同じ形の単体提案は{attempt}回目である。"
+                   "理由は、複合課題では解けない根拠を添えて"
+                   "具体的に書くこと。")
     else:
-        detail += ("既存能力を使って解ける別の課題か、まだできない形の課題を"
-                   "提案するか、単体でなければならない理由を書くこと。")
-    if repeat >= 4:
-        detail += (f"同じ形の単体提案の返却は{repeat}回目である。"
-                   "単体でなければならない理由は、複合課題では解けない根拠と、"
-                   "既存能力との違いと、単体で得られる新しい能力の3点を"
-                   "具体的に書くこと。理由が書けないなら複合課題を提案すること。")
-    elif repeat >= 2:
-        detail += (f"同じ形の単体提案の返却は{repeat}回目である。"
-                   "単体でなければならない理由は、複合課題では解けない根拠を"
-                   "添えて具体的に書くこと。")
-    else:
-        detail += "単体でなければならない理由は一文で書くこと。"
+        detail += "理由は一文で書くこと。"
     detail += "命令ではなく、何を学ぶかは自分で決める。"
-    return {"detail": detail, "repeat_count": repeat,
-            "composite_candidate": candidate}
+    return {"detail": detail, "repeat_count": attempt,
+            "composite_candidate": recommendation["composite_candidate"]}

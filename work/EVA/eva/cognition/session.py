@@ -57,7 +57,7 @@ BATCH_ARGUMENT = object_schema(id=STR(8),first={"type":"integer","minimum":1,"ma
 ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
     input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(1000),
-    method=STR(4000))
+    method=STR(4000), single_reason=STR(600))
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
@@ -4019,21 +4019,30 @@ async def _reason(app,row):
                               status="equivalent_learning_preparation",
                               action=action,
                               detail="同一課題は公開originが無いため要求を作れない。recallで公開資料の根拠を取るか、提供元の到着を待つか、別課題を提案する。")
-        from .learning_flow import (already_covered, duplicate_proposal,
-                                    single_return_feedback,
+        from .learning_flow import (already_covered, composite_recommendation,
+                                    duplicate_proposal, single_attempt_count,
+                                    single_reason_check, single_return_feedback,
                                     single_skill_covered)
+        single_attempt=None
         if covered:=(already_covered(store,task)
                      or single_skill_covered(store,task)):
-            feedback=single_return_feedback(store,row,task,covered)
-            return record(store,row,"no_progress",
-                          status="already_covered_by_inherited_skill",
-                          action=action,
-                          task_shape=[str(task.get("dataset") or ""),
-                                      str(task.get("input_type") or ""),
-                                      str(task.get("output_type") or "")],
-                          repeat_count=feedback["repeat_count"],
-                          composite_candidate=feedback["composite_candidate"],
-                          detail=feedback["detail"])
+            # Single is not banned: with a written reason it passes.
+            # Without one it is not accepted, so the choice is write
+            # the reason or switch to a composite task.  Every single
+            # attempt strengthens the composite recommendation and
+            # the reason required next time.
+            single_attempt=single_attempt_count(store,row,task)+1
+            if not single_reason_check(task,single_attempt):
+                feedback=single_return_feedback(store,row,task,covered)
+                return record(store,row,"no_progress",
+                              status="already_covered_by_inherited_skill",
+                              action=action,
+                              task_shape=[str(task.get("dataset") or ""),
+                                          str(task.get("input_type") or ""),
+                                          str(task.get("output_type") or "")],
+                              repeat_count=feedback["repeat_count"],
+                              composite_candidate=feedback["composite_candidate"],
+                              detail=feedback["detail"])
         if duplicate:=duplicate_proposal(store,row,task,KIND):
             return record(store,row,"no_progress",
                           status="equivalent_learning_preparation",
@@ -4056,7 +4065,14 @@ async def _reason(app,row):
                  "cluster_key":row["seed"].get("cluster_key")})
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
                        missing=plan["missing"],provenance=provenance,model=model,
-                       prefilled_fields=prefilled_fields)
+                       prefilled_fields=prefilled_fields,
+                       **({"single_attempt":single_attempt,
+                           "detail":composite_recommendation(
+                               store,single_attempt)["detail"]+
+                           "理由が書かれたので単体提案を受理した。"
+                           "次回は複合をさらに強く勧め、理由も"
+                           "より具体的に要る。"}
+                          if single_attempt else {}))
             # Record why independent supply will or will not accept this
             # triple, so non-acceptance is visible next session instead of
             # silent waiting. Acceptance itself stays with the independent
