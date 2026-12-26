@@ -105,6 +105,19 @@ def test_call_only_skill_takes_called_shape():
     assert record["status"] == "verified", record
 
 
+def test_compare_join_skill_verified():
+    # Generation-4 shape: strip(research_compare_join(input)).
+    skill = _skill(
+        "s-join", "資料間の条件一致・分岐の列挙 [combination]",
+        {"input_type": "texts", "output_type": "text",
+         "ast": node("strip", "text",
+                     node("research_compare_join", "text",
+                          node("input", "texts")))})
+    record = verify_skill(skill, {})
+    assert record["kind"] == "compare_join"
+    assert record["status"] == "verified", record
+
+
 def test_text_lengths_verified():
     program = {"input_type": "texts", "output_type": "num",
                "ast": node("sum", "num",

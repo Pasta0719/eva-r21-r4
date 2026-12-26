@@ -151,6 +151,8 @@ def skill_kind(skill, programs=None):
     if "general_missing" in ops and (
             "research_compare" in ops or "call" in ops):
         return "chain_missing_compare"
+    if "research_compare_join" in ops:
+        return "compare_join"
     if "research_compare" in ops or "research_compare_text" in ops:
         return "compare"
     if "general_missing" in ops:
@@ -161,6 +163,8 @@ def skill_kind(skill, programs=None):
         return "contradict"
     if "general_claims" in ops or "general_summarize" in ops:
         return "claims"
+    if "research_extract_join" in ops:
+        return "extract_join"
     if "research_extract" in ops or "research_extract_text" in ops:
         return "extract"
     if "text_len" in ops and "sum" in ops:
@@ -356,8 +360,17 @@ def _lengths_case(dataset, offset):
             "dataset": dataset["id"], "source_url": dataset["source_url"]}
 
 
+def _joined(builder):
+    def build(dataset, offset):
+        case = builder(dataset, offset)
+        return {**case, "expected": " ".join(case["expected"])}
+    return build
+
+
 _BUILDERS = {
     "compare": _compare_case,
+    "compare_join": _joined(_compare_case),
+    "extract_join": _joined(_extract_case),
     "missing": _missing_case,
     "chain_missing_compare": _chain_case,
     "claims": _claims_case,
