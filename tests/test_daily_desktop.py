@@ -47,7 +47,7 @@ def test_public_only_discovery_and_revocation(tmp_path):
             await public_lane.step(root, http, "one", clock=lambda: 151)
             assert len(calls) == 1
             await public_lane.step(root, http, "one", clock=lambda: 220)
-            assert len(calls) == 2 and "query.bibliographic=river+sediment" in calls[1]
+            assert len(calls) == 2 and "query=river+sediment" in calls[1]
             assert all("private-canary" not in call for call in calls)
             public_lane.publish(permission, {"epoch": None})
             await public_lane.step(root, http, "one", clock=lambda: 999)

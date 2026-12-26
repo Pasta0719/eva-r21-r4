@@ -899,6 +899,14 @@ def completion_instructions(action, packet, comparing, attachment):
         lines.append("隔離評価と原文の閲覧は別。キャッシュは未再計測。")
     if packet.get("execution_feedback"):
         lines.append("失敗や推定を実測扱いしない。")
+    lines.append("公開資料で埋める不足がある時は、targetに対象名、"
+                 "search_queryに自分で考えた検索語を書いてよい"
+                 "（学習材料の不足でも同じ。空なら対象＋不足から機械的に作られる）。")
+    if packet.get("pending_reranker_review"):
+        lines.append("pending_reranker_reviewは機械判定で境界に置かれた資料。"
+                     "原文を読み、不足に関係あるかrelevance_verdict"
+                     "（relevant/unrelated）と資料の原文引用で判定する。"
+                     "対象・年が違う近接ミスはunrelated。判定が充足を決める。")
     if packet.get("pending_search_review"):
         lines.append("検索結果の原文で進展と不足を確認。")
         if packet["pending_search_review"].get("public_term_partition"):

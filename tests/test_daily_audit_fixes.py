@@ -29,7 +29,7 @@ def test_audit_repeat_cannot_drain_scheduler_or_multiply_rows(tmp_path):
         app = EVA(path / "eva.db", path / "experiments", daily=daily)
         calls = []
         def catalogue(query):
-            calls.append(query.url.params.get("query.bibliographic"))
+            calls.append(query.url.params.get("query"))
             return response(SAMPLE[:1])
         try:
             daily.permit(True)

@@ -14,6 +14,7 @@ dependencies = [
   "mss>=9,<11", "opencv-python-headless>=4.10,<5", "sounddevice>=0.5,<1",
   "pywin32>=306; sys_platform == 'win32'", "psutil>=6,<8", "nvidia-ml-py>=12",
   "cryptography>=42,<53", "fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "websockets>=15,<17",
+  "onnxruntime==1.32.0", "tokenizers==0.22.2",
 ]
 
 [project.optional-dependencies]

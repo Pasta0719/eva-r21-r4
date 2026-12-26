@@ -21,6 +21,21 @@
 
 公開検索は `-PublicResearch` の指定だけで、Crossref・Wikipedia・arXivと一般Web検索（既定はDuckDuckGo→日本語Wikipedia→Wibyの順。Bing・Yahoo! JAPAN・Braveはrobots.txtが自動取得を許可していないため使わない）がすべて有効になります。絞る場合は `-PublicProvider Crossref,Wikipedia` のように明示し、検索先を変える場合は `-WebFrontend` で承認済みHTTPS検索ページを指定します。公開側の実行、検索語、取得資料は受領済みの公開情報と公開側の時間・履歴から決まります。私的な対話や独立資料は検索ワーカーに渡しません。各提供元とも固定宛先の読み取りのみです。この別プロセスは同じOSユーザーで動きます。
 
+## 関連判定（リランカー）
+
+取得資料は、意図（対象＋不足項目）との関連をローカルの cross-encoder（mmarco-mMiniLMv2-L12-H384-v1 公式ONNX quint8 AVX2）で判定してから充足に数えます。関連あり（sigmoid 0.50以上）だけが充足・連想種・意図紐付け取り込みに使われ、境界（0.02以上0.50未満）は充足保留でEVAの判定待ちに入り、無関係（0.02未満）は充足にも連想種にも意図紐付けにも使われません（切り離した蓄積のみ）。モデルが無い・読めない・timeoutの判定不能時は充足にせず、蓄積と連想検索は続け、状態表示に理由が出ます。話題が近い別対象・別年の近接ミスは関連ありを通ることがあるため、対象・年の一致確認は別に必要です。
+
+モデル配置（保存データはDドライブ）:
+
+```powershell
+$env:EVA_RERANKER_MODEL_PATH = 'D:\EVA\models\reranker\mmarco-mMiniLMv2-L12-H384-v1\model_quint8_avx2.onnx'
+$env:EVA_RERANKER_TOKENIZER_PATH = 'D:\EVA\models\reranker\mmarco-mMiniLMv2-L12-H384-v1\tokenizer.json'
+# 任意: $env:EVA_RERANKER_THRESHOLD_HIGH = '0.50'; $env:EVA_RERANKER_THRESHOLD_LOW = '0.02'
+.\Start-Daily.ps1 -PublicResearch
+```
+
+依存は `onnxruntime==1.32.0` と `tokenizers==0.22.2`（`work\EVA\pyproject.toml` に固定済み。較正時の版）。環境変数は公開レーンの子プロセスへ継承されます。
+
 ## 独立評価資料の受け入れ
 
 通常の公開研究が根拠を引用し、学習不足と計画を形成したとき、プロファイルに `evaluation-requests.json` が現れます。適格な資料が届くまで該当の研究だけを保留します。他の研究や対話は継続できます。

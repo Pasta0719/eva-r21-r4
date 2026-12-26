@@ -25,7 +25,7 @@ import psutil
 from .kernel import CognitiveEvent, digest, elapsed, now, uid
 from .lifecycle import LifecycleLog
 from .research import SENTENCE
-from .research import public_intent
+from .research import public_intent, reranker, reranker_review
 from .research.public_lane import (DEFAULT_PROVIDERS, DEFAULT_WEB_FRONTEND, PROVIDERS,
                                    material_id, provider_state, publish, read, source_url)
 
@@ -138,6 +138,37 @@ def evaluation_status_messages(evaluation):
             messages.append(
                 "評価資料の受領で失敗があり、自動で再試行します。"
                 f"会話と学習は進みます（{reason}）")
+    return messages
+
+
+def reranker_status_messages(public):
+    """Visible reranker state: unavailable judging and held reviews.
+
+    Unavailable never fills an intent, so its presence must be
+    readable on screen -- what is stopped (intent filling) and what
+    continues (accumulation, association discovery) -- not a silent
+    stall.  Boundary reviews waiting for EVA are shown with counts.
+    """
+    if not isinstance(public, dict):
+        return []
+    messages = []
+    state = public.get("reranker")
+    if isinstance(state, dict) and state.get("state") in {
+            "unavailable", "unconfigured"}:
+        messages.append(
+            "関連判定（リランカー）が使えないため、検索意図の充足は"
+            "保留されています。資料の蓄積と連想検索は続きます"
+            f"（{state.get('reason') or state.get('state')}）")
+    review = public.get("reranker_review")
+    if isinstance(review, dict):
+        if review.get("pending"):
+            messages.append(
+                f"境界資料{review['pending']}件がEVAの関連判定待ちです"
+                "（判定までは充足になりません）")
+        if review.get("overflow"):
+            messages.append(
+                f"境界資料{review['overflow']}件は判定待ち上限のため"
+                "保留記録のみで、充足には使われていません")
     return messages
 
 def profile(directory):
@@ -425,7 +456,8 @@ class Daily:
                 store,
                 origin="public_learning_gap" if activity == "learn"
                 else "public_source",
-                query=row.get("search_query"), target=target,
+                query=row.get("search_query"),
+                target=row.get("target") or target,
                 gap=gap or row.get("question"),
                 question=row.get("question") or row.get("hypothesis"),
                 goal=(goals[0].get("description") if goals
@@ -454,9 +486,13 @@ class Daily:
             source_ids.extend(self._public_event_sources(store, event))
             if not source_ids or evaluation_refs(store, source_ids):
                 continue
+            # EVA's own search_query/target from her session plan win
+            # over mechanical derivation: a learning-material gap is
+            # exactly where she knows what wording would find it.
             candidate = self._intent_candidate(
-                store, origin="public_learning_gap", query="",
-                target=seed.get("label") or (
+                store, origin="public_learning_gap",
+                query=reasoning.get("search_query") or "",
+                target=reasoning.get("target") or seed.get("label") or (
                     self._public_source(store, source_ids[0]) or {}
                 ).get("title", ""),
                 gap=missing,
@@ -487,8 +523,10 @@ class Daily:
             if not source_ids or goals is None:
                 continue
             candidate = self._intent_candidate(
-                store, origin="public_source", query="",
-                target=concept_target(item.get("concept_ids")) or (
+                store, origin="public_source",
+                query=item.get("search_query") or "",
+                target=item.get("target")
+                or concept_target(item.get("concept_ids")) or (
                     self._public_source(store, source_ids[0]) or {}
                 ).get("title", ""),
                 gap=question, question=question,
@@ -597,6 +635,9 @@ class Daily:
                 and now_ts - self._intent_published_at < 30:
             return read(self.public / public_intent.QUEUE_FILE).get(
                 "intents", [])
+        # Boundary reviews past their deadline close without
+        # filling; the intent simply keeps searching.
+        reranker_review.expire(app.store, now_ts=now_ts)
         intents = self._intent_feedback(
             app, self.harvest_public_intents(app, now_ts=now_ts))
         queue = {"format": public_intent.FORMAT, "epoch": self.epoch,
@@ -667,7 +708,29 @@ class Daily:
                            if self.epoch else 0,
                            "providers": {name: {k: v for k, v in read(provider_state(self.public, name)).items()
                                                if k in {"status", "error", "next", "empty_streak"}}
-                                         for name in self.public_providers} if self.epoch else {}}}
+                                         for name in self.public_providers} if self.epoch else {},
+                           "reranker": self._reranker_status(),
+                           "reranker_review": reranker_review.status(store)}}
+
+    def _reranker_status(self):
+        """Worst lane-reported judging state, else local config.
+
+        The lane processes do the judging; their state files carry
+        the last summary.  Before any lane step, the main process's
+        own configuration view (env paths set or not) is the honest
+        answer.
+        """
+        worst = None
+        for name in self.public_providers:
+            state = read(provider_state(self.public, name)).get(
+                "reranker")
+            if isinstance(state, dict) and state.get("state") in {
+                    "unavailable", "unconfigured"}:
+                worst = state
+                break
+            if isinstance(state, dict) and state.get("state") == "ready":
+                worst = worst or state
+        return worst or reranker.status()
 
     def backup_allowed(self, app):
         # The storage budget is a growth target, not a reason to stop
@@ -764,7 +827,22 @@ class Daily:
         receipt = "daily-research:" + group["id"]
         if store.get("operational", receipt):
             return
-        sources, claims, known = [], [], 0
+        # Intent identity first: whether a row may tie to the intent
+        # depends on it, and on the row's reranker verdict.
+        intent_id = group.get("intent_id")
+        intent_question = group.get("intent_question")
+        intent = intent_id if isinstance(intent_id, str) \
+            and re.fullmatch(r"[0-9a-f]{64}", intent_id) \
+            and group.get("intent_origin") in public_intent.PUBLIC_ORIGINS \
+            and isinstance(intent_question, str) \
+            and 0 < len(intent_question) <= 400 else None
+
+        def text_field(name):
+            value = group.get(name)
+            return value if isinstance(value, str) else ""
+
+        sources, claims, valid_rows = [], [], []
+        boundary_rows, detached = [], []
         with store.local_experience(), store.transaction():
             for row in (group.get("sources") if isinstance(group.get("sources"), list) else [])[:5]:
                 if not isinstance(row, dict):
@@ -779,15 +857,34 @@ class Daily:
                         or row.get("coverage") not in {"abstract", "metadata", "extract"}
                         or row.get("url") != url):
                     continue
+                verdict = reranker.verdict_of(row)
+                if verdict is None and intent:
+                    # An intent batch without verdicts (pre-reranker
+                    # batch, hand-edited file) is unavailable, never
+                    # a pass: accumulation continues, filling does not.
+                    verdict = {"band": reranker.UNAVAILABLE,
+                               "score": None, "reason": "unjudged_batch"}
+                    row = {**row, "reranker": verdict}
+                band = verdict["band"] if verdict else None
+                valid_rows.append(row)
                 key = digest([row["url"], abstract])
                 existing = store.get("research_sources", key)
-                if existing:
-                    known += 1
+                # Claims and the tied event are for relevant rows,
+                # unjudged association/bootstrap rows, and
+                # unavailable association rows: judging being down
+                # holds intent filling, but intent-free association
+                # discovery continues as before.  Boundary and
+                # unrelated rows, and unavailable intent rows,
+                # accumulate detached: stored and searchable, tied
+                # to no intent, seeding no association, filling
+                # nothing.
+                tied = band == reranker.RELEVANT or band is None or (
+                    band == reranker.UNAVAILABLE and not intent)
                 if not existing:
                     provenance = {"source_id": key, "url": row["url"], "provider": provider,
                                   "retrieved_at": row["retrieved_at"], "scope": row["coverage"]}
                     citations = []
-                    if row["coverage"] in {"abstract", "extract"}:
+                    if tied and row["coverage"] in {"abstract", "extract"}:
                         passages = [s.strip() for s in SENTENCE.split(abstract) if 20 <= len(s.strip()) <= 420]
                         if not passages:
                             passages = [abstract[:400]]
@@ -797,19 +894,31 @@ class Daily:
                                 provenance=provenance, evidence=passage, scope=provider + "の引用", compare=False))
                     store.put("research_sources", key, {**row, **provenance, "claim_ids": citations,
                                                        "query": group.get("query") if isinstance(group.get("query"), str) else "", "daily_public": True,
-                                                       "public_material": material_id(row)})
+                                                       "public_material": material_id(row),
+                                                       **({"intent_id": intent} if intent and tied else {}),
+                                                       "reranker_band": band,
+                                                       "near_miss_limit": reranker.NEAR_MISS_NOTE})
                     store.episode("research_source", title + "\n" + abstract[:2800], provenance, key=key)
-                    sources.append(key)
-                    claims.extend(citations)
-            # Intent material is tied back to EVA's original question;
-            # only title-association material gets the templated one.
-            intent_id = group.get("intent_id")
-            intent_question = group.get("intent_question")
-            intent = intent_id if isinstance(intent_id, str) \
-                and re.fullmatch(r"[0-9a-f]{64}", intent_id) \
-                and group.get("intent_origin") in public_intent.PUBLIC_ORIGINS \
-                and isinstance(intent_question, str) \
-                and 0 < len(intent_question) <= 400 else None
+                    if tied:
+                        sources.append(key)
+                        claims.extend(citations)
+                    else:
+                        detached.append(key)
+                if intent and band == reranker.BOUNDARY:
+                    boundary_rows.append((key, row))
+            # Boundary rows wait for EVA's verdict (bounded queue,
+            # expiry, lower dispatch priority); overflow is recorded
+            # and visible, and fills nothing either way.
+            queued, overflow = ([], [])
+            if intent and boundary_rows:
+                queued, overflow = reranker_review.queue(
+                    store, intent_id=intent,
+                    intent_origin=group["intent_origin"],
+                    question=intent_question,
+                    target=text_field("intent_target"),
+                    gap=text_field("intent_gap"),
+                    goal=text_field("intent_goal"),
+                    rows=boundary_rows)
             if sources:
                 raw_query = group.get("query")
                 query = raw_query.strip() if isinstance(raw_query, str) else ""
@@ -819,39 +928,61 @@ class Daily:
                 content = {"question": question,
                     "source_ids": sources, "claim_ids": claims,
                     "public_search_witness": {"scope": group.get("question_scope"),
-                                              "evidence": group.get("query_evidence", [])}}
+                                              "evidence": group.get("query_evidence", [])},
+                    "reranker": {"counts": reranker.band_counts(valid_rows),
+                                 "scores": [(reranker.verdict_of(row) or {}).get("score")
+                                            for row in valid_rows],
+                                 "near_miss_limit": reranker.NEAR_MISS_NOTE}}
                 if intent:
                     content.update(
                         intent_id=intent,
                         intent_origin=group["intent_origin"],
-                        intent_goal=group.get("intent_goal")
-                        if isinstance(group.get("intent_goal"), str) else "",
-                        intent_gap=group.get("intent_gap")
-                        if isinstance(group.get("intent_gap"), str) else "")
+                        intent_goal=text_field("intent_goal"),
+                        intent_target=text_field("intent_target"),
+                        intent_gap=text_field("intent_gap"))
                 store.emit(CognitiveEvent("research", "research_followup", content,
                     related_memory_ids=sources,
                     provenance={"provider": store.get("research_sources", sources[0])["provider"],
                                 "public_batch": group["id"],
                                 **({"intent_id": intent} if intent else {})}))
-                store.put("operational", receipt, {"sources": sources, "at": now()})
-            else:
-                # Every source was already known or invalid: still
-                # record receipt, or this batch is rescanned (and
-                # revalidated row by row) every cycle forever.
-                store.put("operational", receipt,
-                          {"sources": [], "at": now(),
-                           "status": "no_new_sources"})
-            if intent and (sources or known):
-                # The gap received material (new, or already held from
-                # another provider): the intent leaves the queue at
-                # the next publish instead of being searched again.
-                # An all-invalid batch fills nothing.
+            # Receipt always, or this batch is rescanned every cycle.
+            store.put("operational", receipt,
+                      {"sources": sources, "detached_sources": detached,
+                       "boundary_queued": queued,
+                       "boundary_overflow": overflow,
+                       "reranker_counts": reranker.band_counts(valid_rows),
+                       "at": now()})
+            if intent and reranker.filled(valid_rows):
+                # The identical filled condition the lane applied:
+                # at least one relevant row (new, or already held
+                # from another provider).  Boundary holds for EVA,
+                # unrelated/unavailable leave the intent queued for
+                # the next reformulation or another provider.
                 key = "public-intent:" + intent
                 record = store.get("operational", key, {})
                 if record.get("state") != "filled":
                     store.put("operational", key, {
                         **record, "kind": "public_intent",
-                        "state": "filled", "at": now()})
+                        "state": "filled", "at": now(),
+                        "filled_by": "reranker_relevant",
+                        "reranker_scores": [
+                            (reranker.verdict_of(row) or {}).get("score")
+                            for row in valid_rows],
+                        "near_miss_limit": reranker.NEAR_MISS_NOTE})
+            elif intent and valid_rows and all(
+                    (reranker.verdict_of(row) or {}).get("band")
+                    == reranker.UNAVAILABLE for row in valid_rows):
+                # Judging unavailable: record why filling is held on
+                # the intent itself, so the stall is readable where
+                # the intent lives, not only in lane state.
+                key = "public-intent:" + intent
+                record = store.get("operational", key, {})
+                if record and record.get("state") == "queued":
+                    store.put("operational", key, {
+                        **record, "reranker_unavailable": {
+                            "reason": (reranker.verdict_of(valid_rows[0])
+                                       or {}).get("reason"),
+                            "at": now()}})
         if sources:
             app.activity_sleep.set()
 

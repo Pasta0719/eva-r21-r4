@@ -33,6 +33,7 @@ import re
 import time
 
 from ..kernel import digest
+from .reranker import subject_phrase
 
 QUEUE_FILE = "intents.json"
 FORMAT = "eva-public-intents/1"
@@ -145,9 +146,13 @@ def dedupe(intents):
 
 
 def _gap_terms(intent):
+    # Subject phrase first: templated question phrasing and generic
+    # gap nouns （対象・期間・指標・原文・不足…) describe the empty
+    # slot, not the subject, and sending them to a provider is what
+    # returned unrelated material for a well-formed intent.
     target_terms = {t.casefold() for t in _TERMS.findall(intent["target"])}
     terms = []
-    for term in _TERMS.findall(_QUESTION_TAIL.sub("", intent["gap"])):
+    for term in _TERMS.findall(subject_phrase(intent["gap"])):
         if term.casefold() not in target_terms and term not in terms:
             terms.append(term)
     return terms
@@ -173,14 +178,15 @@ def query_variants(intent):
 
     add(intent["query"])
     gap_terms = _gap_terms(intent)
-    if intent["target"] and gap_terms:
-        add(intent["target"] + " " + " ".join(gap_terms[:4]))
-    if intent["target"] and intent["gap"]:
-        add(intent["target"] + " " + intent["gap"][:80])
+    target = subject_phrase(intent["target"]) or intent["target"]
+    if target and gap_terms:
+        add(target + " " + " ".join(gap_terms[:4]))
+    if target and intent["gap"]:
+        add(target + " " + subject_phrase(intent["gap"], limit=80))
     if gap_terms:
         add(" ".join(gap_terms[:5]))
-    add(intent["target"])
-    add(_QUESTION_TAIL.sub("", intent["question"])[:120])
+    add(target)
+    add(subject_phrase(intent["question"], limit=120))
     return variants[:MAX_ATTEMPTS]
 
 

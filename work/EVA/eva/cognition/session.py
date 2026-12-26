@@ -2486,7 +2486,7 @@ _DROPPABLE_PACKET_FIELDS=(
     "pc_operation",
     "parked","approval_options","social_state","approved_public_topic",
     "search_error_feedback","citation_feedback",
-    "evaluation_access","pending_search_review",
+    "evaluation_access","pending_search_review","pending_reranker_review",
     "specialists","training_catalogue","learning_drive","learning_ready","learning_task_candidates","document_catalogue","memories","material_discovery","datasets","variables","batch_inputs",
     # Composite candidates/draft and the return-reason outcomes are
     # what the writing stage decides with; they yield only after
@@ -2857,7 +2857,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             # was continuing from.
             core={"current_eva","session","available_actions","citation_mode","budget_phase",
                   "earlier_understanding","sources","memories",
-                  "search_error_feedback","citation_feedback","pending_search_review",
+                  "search_error_feedback","citation_feedback","pending_search_review","pending_reranker_review",
                   "human_reply","dataset_identity","scoped_results",
                   "self_rewrite_context","pc_last_result","pc_operation",
                   "continuation_context","parent_learning_result","self_structure"}
@@ -3177,6 +3177,15 @@ async def _reason(app,row):
         packet,cards=packet_for(app,row,refs)
     if execution_feedback:=session_calculation.feedback(row["journal"]):
         packet["execution_feedback"]=execution_feedback
+    # Boundary-band material held by the reranker: EVA's verdict
+    # (relevance_verdict + citation) decides filled vs unrelated.
+    # The packet carries the score and the near-miss limit so the
+    # judgement is made knowing what the machine score cannot say.
+    if row["seed"]["table"]=="research_followup":
+        _event=store.get("events",row["seed"].get("record",""),{})
+        _review=(_event.get("content") or {}).get("reranker_review")
+        if isinstance(_review,dict) and _review.get("review_id"):
+            packet["pending_reranker_review"]=_review
     feedback=None
     if row["seed"]["table"]==observation_experience.KIND:
         feedback=observation_experience.read(store,row["seed"]["record"])
@@ -3538,6 +3547,16 @@ async def _reason(app,row):
         schema["properties"]["dataset_relation"]={"enum":["same","distinct","uncertain"]}
         schema["required"]=[*schema["required"],"dataset_relation"]
     schema["properties"]["resume_id"]=STR(8)
+    # EVA's own search wording and target naming, optional on every
+    # plan: when a gap needs public material (learning-material
+    # shortage included) she can write the search_query herself and
+    # name the target, instead of the lane deriving both mechanically
+    # from the seed label and the missing text.  Empty means derive.
+    schema["properties"]["search_query"]=STR(160)
+    schema["properties"]["target"]=STR(120)
+    if packet.get("pending_reranker_review"):
+        schema["properties"]["relevance_verdict"]={
+            "enum":["relevant","unrelated"]}
     if not autonomous:
         schema["properties"]["human_message"]=STR(370)
     if "social" in menu:
@@ -3936,6 +3955,9 @@ async def _reason(app,row):
     candidate={k:plan[k] for k in ("understanding","hypothesis","question","goal","missing","reason")}
     if plan.get("evaluation_plan"):
         candidate["evaluation_plan"]=plan["evaluation_plan"]
+    for _field in ("search_query","target"):
+        if isinstance(plan.get(_field),str) and plan[_field].strip():
+            candidate[_field]=plan[_field].strip()
     # Record meaningful but unbound language as a proposal, never as knowledge.
     row=record(store,row,"interpretation",status=grounded_status,action=plan.get("action"),
                model=model,provenance=support,citation=citation,citation_previous=citation_previous,
@@ -4075,6 +4097,30 @@ async def _reason(app,row):
                  **({"continuation_identity_reconciled":True} if comparison else {}))
     memory.receipt(store,row["id"]+":"+str(row["reason_calls"]),"activity",cards,
                    supplied=offered.get("memories",set()),mode="cognition_session")
+    # Boundary review verdict: only EVA's grounded judgement closes
+    # it.  The citation must bind to the held material itself; a
+    # bare label, or a quote from another source, leaves the review
+    # pending (and the intent unfilled) rather than deciding.
+    _review=packet.get("pending_reranker_review") or {}
+    if _review.get("review_id") and plan.get("relevance_verdict") in {"relevant","unrelated"}:
+        from ..research import reranker_review
+        _record=store.get("operational",reranker_review.PREFIX+_review["review_id"],{})
+        _cited=(support or {}).get("ref",{}).get("document_id")
+        if support and _cited==_record.get("source_id"):
+            _applied=reranker_review.apply_verdict(
+                store,_review["review_id"],plan["relevance_verdict"],
+                citation={"bound_id":support["bound_id"],
+                          "quote":support["quote"],
+                          "source_id":_cited})
+            row=record(store,row,"reranker_verdict",
+                       status="applied" if _applied else "not_applied",
+                       review_id=_review["review_id"],
+                       verdict=plan["relevance_verdict"])
+        else:
+            row=record(store,row,"reranker_verdict",
+                       status="citation_not_bound_to_held_material",
+                       review_id=_review["review_id"],
+                       verdict=plan["relevance_verdict"])
     action=plan["action"]
     if is_learning_followup and action not in menu:
         return stop(app,row,"paused","learning_followup_action_not_permitted")

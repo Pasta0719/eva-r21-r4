@@ -27,7 +27,7 @@ import httpx
 import psutil
 
 from ..kernel import digest, now
-from . import browser_web, public_intent
+from . import browser_web, public_intent, reranker
 
 ENDPOINT = "https://api.crossref.org/works"
 WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
@@ -129,9 +129,15 @@ def source(item):
         return None
     doi = doi.casefold()
     body = clean(item.get("abstract"), 4600)
-    return {"title": name, "doi": doi, "url": "https://doi.org/" + quote(doi, safe="/._-()"),
+    row = {"title": name, "doi": doi, "url": "https://doi.org/" + quote(doi, safe="/._-()"),
             "body": body or name, "provider": "Crossref",
             "coverage": "abstract" if body else "metadata", "retrieved_at": now()}
+    score = item.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        # Provider relevance, recorded for diagnosis; the fill
+        # decision is the local reranker's, not Crossref's score.
+        row["provider_score"] = round(float(score), 6)
+    return row
 
 
 def source_url(provider, item):
@@ -197,8 +203,13 @@ async def download(http, url, params, permitted, allowed_media, headers=None):
 
 async def catalogue(http, *, query=None, permitted, provider="Crossref"):
     if provider == "Crossref":
-        args = ({"query.bibliographic": query, "rows": 5} if query else {"sample": 8})
-        args.update(filter="type:journal-article,has-abstract:true", select="DOI,title,abstract")
+        # General query, not query.bibliographic: the intent is a
+        # topic/gap, not a citation to match, and bibliographic
+        # matching returned unrelated journal articles for it.
+        # Crossref's own relevance score is fetched and recorded.
+        args = ({"query": query, "rows": 5} if query else {"sample": 8})
+        args.update(filter="type:journal-article,has-abstract:true",
+                    select="DOI,title,abstract,score")
         data = json.loads(await download(http, ENDPOINT, args, permitted, {"application/json"}))
         return [row for item in data["message"]["items"][:12] if (row := source(item))]
     if provider == "Wikipedia":
@@ -238,7 +249,12 @@ async def catalogue(http, *, query=None, permitted, provider="Crossref"):
             if terms else f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]"
     else:
         expression = f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]"
-    body = await download(http, ARXIV, {"search_query": expression, "max_results": 5, "sortBy": "submittedDate"},
+    # A query search ranks by relevance; only the no-query recent
+    # sweep is date-ordered (date order buried on-topic older work
+    # under unrelated new submissions).
+    sort = ({"sortBy": "relevance", "sortOrder": "descending"} if query
+            else {"sortBy": "submittedDate", "sortOrder": "descending"})
+    body = await download(http, ARXIV, {"search_query": expression, "max_results": 5, **sort},
                           permitted, {"application/atom+xml", "application/xml", "text/xml"})
     if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
         raise ValueError("public_provider_xml_declarations")
@@ -334,6 +350,11 @@ def _seeded_frontier(root, epoch, frontier):
                 if not isinstance(row, dict) \
                         or not isinstance(row.get("title"), str):
                     continue
+                # Unrelated/boundary rows are not association seeds
+                # on any channel, borrowed or own.
+                if (reranker.verdict_of(row) or {}).get("band") \
+                        in {reranker.UNRELATED, reranker.BOUNDARY}:
+                    continue
                 key = (row.get("title"), row.get("url"))
                 if key not in seen:
                     seen.add(key)
@@ -381,7 +402,7 @@ def _intent_attempts(state, intents):
 
 
 async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
-               web_frontend=None, edge_profile_dir=None):
+               web_frontend=None, edge_profile_dir=None, judge_scorer=None):
     def permitted():
         grant = read(root / "permission.json")
         return grant.get("epoch") == epoch and provider in grant.get("providers", ["Crossref"])
@@ -483,6 +504,24 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
             rows = await catalogue(http, query=query, permitted=permitted, provider=provider)
         if not permitted():
             return
+        # Relevance judging, before anything counts as filling or
+        # seeding: an intent's rows are judged against EVA's
+        # target+gap, association rows against the query's subject
+        # phrase.  The no-query bootstrap sweep has no intent to
+        # judge against and stays unjudged discovery.  Judging runs
+        # off the event loop; unavailable/timeout annotates every
+        # row unavailable (never a silent pass).
+        judge_summary = None
+        if rows and (intent or query):
+            judged_text = reranker.intent_text(
+                target=intent["target"], gap=intent["gap"],
+                question=intent["question"], query=query) if intent \
+                else reranker.subject_phrase(query) or query
+            judge_summary = await asyncio.to_thread(
+                reranker.judge_rows, judged_text, rows,
+                scorer=judge_scorer)
+            if not permitted():
+                return
         seen = dict.fromkeys(state.get("seen_material", []))
         if not seen:
             for batch in state.get("batches", []):
@@ -496,37 +535,63 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
                 fresh.append(row)
                 seen[key] = None
         receipts = state.get("batches", [])
-        if fresh:
+        # A relevant/boundary row this lane has seen before still has
+        # to reach ingestion (fill / EVA review); fresh-only batches
+        # would leave the intent queued until exhaustion even though
+        # the material is already held.
+        batch_rows = fresh or ([row for row in rows
+                                if (reranker.verdict_of(row) or {})
+                                .get("band") in {reranker.RELEVANT,
+                                                 reranker.BOUNDARY}][:5]
+                               if intent else [])
+        if batch_rows:
             if intent:
                 # Material carries its intent back: ingestion asks
                 # EVA's original question, not a templated one.
                 group = {"epoch": epoch, "query": query, "at": now(),
-                         "sources": fresh, "question_scope": "intent_gap",
+                         "sources": batch_rows, "question_scope": "intent_gap",
                          "query_evidence": [],
                          "intent_id": intent["id"],
                          "intent_origin": intent["origin"],
                          "intent_question": intent["question"],
                          "intent_goal": intent["goal"],
-                         "intent_gap": intent["gap"]}
+                         "intent_target": intent["target"],
+                         "intent_gap": intent["gap"],
+                         "reranker": judge_summary}
             else:
                 roots = [material_id(row) for row in frontier if
                          set(TERMS.findall(query)) & set(TERMS.findall(row["title"].casefold()))]
                 gap = "compare_scope" if len(roots) > 1 else "seek_independent_context"
-                group = {"epoch": epoch, "query": query, "at": now(), "sources": fresh,
-                         "question_scope": gap, "query_evidence": roots}
+                group = {"epoch": epoch, "query": query, "at": now(), "sources": batch_rows,
+                         "question_scope": gap, "query_evidence": roots,
+                         "reranker": judge_summary}
             receipts = [*receipts, {**group, "id": digest(group)}][-WINDOW:]
         if intent:
             # Count the attempt only once the provider answered: a
             # parked/errored fetch (except path) must not spend one
             # of the intent's reformulations.
             record = intent_attempts.get(intent["id"], {"attempts": 0})
+            # The shared filled condition (reranker.filled): only a
+            # relevant row fills.  Boundary holds for EVA's verdict,
+            # unrelated/unavailable leave the intent queued for the
+            # next reformulation or another provider.  Ingestion
+            # applies the identical predicate to the batch rows.
             intent_attempts[intent["id"]] = {
                 "attempts": min(public_intent.MAX_ATTEMPTS,
                                 max(record["attempts"], selected[2] + 1)),
-                "filled": bool(fresh) or bool(record.get("filled"))}
+                "filled": reranker.filled(rows)
+                or bool(record.get("filled"))}
         misses = 0 if fresh else min(12, state.get("empty_streak", 0) + 1)
         seen_queries = [*state.get("attempted_queries", state.get("queries", [])), *([query] if query else [])]
-        next_frontier = fresh if fresh else frontier
+        # Association seeds: relevant rows only.  Unrelated rows
+        # never seed, boundary rows wait for EVA's verdict, and
+        # unavailable/unjudged rows keep discovery moving (judging
+        # being down must not stop association search).
+        seed_rows = [row for row in fresh
+                     if (reranker.verdict_of(row) or {}).get("band")
+                     in {reranker.RELEVANT, reranker.UNAVAILABLE}
+                     or reranker.verdict_of(row) is None]
+        next_frontier = seed_rows if seed_rows else frontier
         # An intent that returned nothing rotates to the next intent
         # at the normal interval; exponential empty backoff is for
         # title association running dry, not for a queue with work.
@@ -542,6 +607,7 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
                         "parked_epoch": epoch if exhausted and misses >= 3 else None,
                         "parked_until": clock() + MAX_BACKOFF if exhausted and misses >= 3 else 0,
                         "queries": [*state.get("queries", []), *([query] if query else [])][-WINDOW:],
+                        "reranker": judge_summary or reranker.status(),
                         "batches": receipts, "status": "read" if fresh else "no_new_evidence"})
     except (PermissionError, httpx.HTTPError, ValueError, KeyError, TypeError, OSError) as exc:
         if permitted():

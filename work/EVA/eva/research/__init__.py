@@ -22,6 +22,7 @@ from ..intelligence.backends import InferenceRequest, InferenceUnavailable, Prom
 from ..intelligence.prompt_budget import Packet
 from ..kernel import CognitiveEvent, digest, elapsed, now, uid, unit
 from ..memory import Knowledge, words
+from . import reranker
 
 CLAIM = object_schema(**{name: {"type": "string", "maxLength": limit} for name, limit in {
     "subject": 72, "predicate": 65, "value": 200, "evidence": 250, "scope": 130}.items()})
@@ -255,9 +256,11 @@ class Research:
                 for page in json.loads(raw).get("query", {}).get("pages", []) if page.get("title")]
 
     async def _crossref(self, query):
+        # General query (topic/gap), not bibliographic matching;
+        # Crossref's relevance score is recorded per row.
         raw, _ = await self.fetch("https://api.crossref.org/works", params={
-            "query.bibliographic": query, "rows": 4, "filter": "has-abstract:true",
-            "select": "DOI,title,abstract,URL,publisher",
+            "query": query, "rows": 4, "filter": "has-abstract:true",
+            "select": "DOI,title,abstract,URL,publisher,score",
         })
         result = []
         for work in json.loads(raw).get("message", {}).get("items", []):
@@ -267,15 +270,24 @@ class Research:
             result.append({"url": "https://doi.org/" + quote(work["DOI"], safe="/._-()"),
                  "title": work["title"][0], "body": abstract, "provider": "Crossref", "publisher": work.get("publisher"),
                  "doi": work["DOI"], "document_kind": "abstract" if abstract.strip() else "bibliographic",
-                 "coverage": "abstract" if abstract.strip() else "metadata"})
+                 "coverage": "abstract" if abstract.strip() else "metadata",
+                 **({"provider_score": round(float(work["score"]), 6)}
+                    if isinstance(work.get("score"), (int, float))
+                    and not isinstance(work.get("score"), bool) else {})})
         return result
 
     async def _arxiv(self, query, scope):
         # Opt-in public abstracts only. No private context, arbitrary URL or
         # downloaded code is passed into or executed by this connector.
+        # Term-wise AND ranked by relevance, not an exact-phrase
+        # search in submission order.
+        terms = [term.strip(' "') for term in query.split() if term.strip(' "')]
+        expression = " AND ".join(f'all:"{term}"' for term in terms) \
+            or 'all:"' + query.replace('"', ' ') + '"'
         raw, _ = await self.fetch("https://export.arxiv.org/api/query", params={
-            "search_query": 'all:"' + query.replace('"', ' ') + '"',
+            "search_query": expression,
             "start": 0, "max_results": 3,
+            "sortBy": "relevance", "sortOrder": "descending",
         }, atom=True, arxiv_scope=scope)
         raw = raw.decode("utf-8-sig")
         if re.search(r"<!\s*(?:DOCTYPE|ENTITY)", raw, re.I):
@@ -389,6 +401,22 @@ class Research:
             self._check_owner_scope()
             self.store.put("operational", "research", {"last_request": now(), "topic": query, "provider_errors": errors})
 
+        # Relevance judging against the topic/gap, same bands as the
+        # public lane.  Unrelated rows accumulate detached and take
+        # no part in results, claims or criterion verification;
+        # boundary rows are held out of results for EVA's reading
+        # (reported in the result, never counted as filling);
+        # unavailable judging keeps accumulation/discovery moving
+        # but cannot verify a criterion.
+        judge_summary = None
+        if sources and not url:
+            judge_summary = await asyncio.to_thread(
+                reranker.judge_rows,
+                reranker.intent_text(question=topic, query=query),
+                sources,
+                scorer=getattr(self, "reranker_scorer", None))
+        held_sources = {"boundary": [], "unrelated": []}
+
         # The bounded per-source ledger preserves which effects came from
         # arXiv. A revoked provider is not evidence about unaffected ones.
         processed = []
@@ -412,6 +440,22 @@ class Research:
             source_attempts += 1
             provenance = {"url": source["url"], "provider": source["provider"],
                           "retrieved_at": now(), "source_id": key}
+            band = (reranker.verdict_of(source) or {}).get("band")
+            if band in held_sources:
+                held_sources[band].append(key)
+                if not self.store.get("research_sources", key):
+                    with self.store.transaction():
+                        self.store.put("research_sources", key, {
+                            **source, **provenance, "query": query,
+                            "claim_ids": [], "reranker_band": band,
+                            "near_miss_limit": reranker.NEAR_MISS_NOTE,
+                            **({"_local_experience": True}
+                               if owner_scope else {})})
+                        self.store.episode(
+                            "research_source",
+                            source["title"] + "\n" + source["body"][:3000],
+                            provenance, key=key)
+                continue
             if existing := self.store.get("research_sources", key):
                 processed.append(_ReadSource(key, is_arxiv, existing.get("claim_ids", [])))
                 continue
@@ -544,7 +588,15 @@ class Research:
             return {**binding, "gain": gain, "quality": quality, "sources": results, "claims": list(claim_rows),
                     "conflicting": conflicting, "corroborated": corroborated, "provider_errors": errors,
                     "result_evidence_ids": evidence_ids, "decisive": decisive,
-                    "criterion_verified": bool(reviewed["criterion_met"] and decisive),
+                    # Unavailable judging never verifies a criterion;
+                    # boundary/unrelated rows are already out of
+                    # results, so they cannot verify one either.
+                    "criterion_verified": bool(reviewed["criterion_met"] and decisive
+                                               and (judge_summary is None
+                                                    or judge_summary["state"] == "ready")),
+                    "reranker": judge_summary,
+                    "boundary_sources": held_sources["boundary"],
+                    "unrelated_sources": held_sources["unrelated"],
                     "knowledge_ids": sorted(novel), "understanding_pairs": [list(pair) for pair, info in reviewed["pairs"].items() if info["verdict"] == "corroborates"]}
 
     async def _extract(self, query, source, skill_context=None, *, arxiv_scope=None):

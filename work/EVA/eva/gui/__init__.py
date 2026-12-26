@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from ..app import EVA
 from ..conversation import ordered
-from ..daily import evaluation_status_messages
+from ..daily import evaluation_status_messages, reranker_status_messages
 from ..distributed import Peer, Replica, serve_job
 from ..intelligence.benchmark import benchmark
 from ..kernel import digest, uid
@@ -1624,6 +1624,8 @@ class Window(QMainWindow):
                 problems.append("バックアップが容量待ちです")
             problems.extend(evaluation_status_messages(
                 as_mapping(daily.get("evaluation"))))
+            problems.extend(reranker_status_messages(
+                as_mapping(daily.get("public"))))
             for loop, reason in as_mapping(daily.get("loop_errors")).items():
                 problems.append(f"{loop}でエラー: {reason}")
             selfcheck = as_mapping(daily.get("selfcheck"))

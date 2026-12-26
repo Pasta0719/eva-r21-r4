@@ -110,7 +110,8 @@ def _step(root, rows, clock):
     async def go():
         async with httpx.AsyncClient(
                 transport=httpx.MockTransport(handle)) as http:
-            await lane.step(root, http, EPOCH, clock=lambda: clock)
+            await lane.step(root, http, EPOCH, clock=lambda: clock,
+                            judge_scorer=lambda _t, docs: [0.9] * len(docs))
 
     asyncio.run(go())
     return calls
@@ -269,9 +270,12 @@ def test_ingest_uses_original_question_and_fills_intent(tmp_path):
         source = _public_source(app)
         _thought(app, "public", evidence_ids=[source])
         intent = daily.publish_public_intents(app, force=True)[0]
+        judged = lane.source(SAMPLE[0])
+        judged["reranker"] = {"band": "relevant", "score": 0.9,
+                              "reason": ""}
         group = {"epoch": daily.epoch, "query": intent["query"],
                  "at": "2026-01-01",
-                 "sources": [lane.source(SAMPLE[0])],
+                 "sources": [judged],
                  "question_scope": "intent_gap", "query_evidence": [],
                  "intent_id": intent["id"],
                  "intent_origin": intent["origin"],
@@ -334,7 +338,8 @@ def test_web_lane_intent_keeps_visible_minimized_form(tmp_path, monkeypatch):
                     lambda req: response(SAMPLE))) as http:
             await lane.step(tmp_path, http, EPOCH, provider="Web",
                             clock=time.time,
-                            edge_profile_dir=str(tmp_path / "profile"))
+                            edge_profile_dir=str(tmp_path / "profile"),
+                            judge_scorer=lambda _t, docs: [0.9] * len(docs))
 
     asyncio.run(go())
     assert calls[0][0] == "quantum dot emission efficiency temperature"
