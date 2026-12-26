@@ -67,10 +67,19 @@ def _recorded_local_transition(store, child, parent):
     """Every post-install edge needs a matching durable local transition."""
     prior, generation = parent.get("generation"), child.get("generation")
     if (type(prior) is not int or prior < 1 or type(generation) is not int
-            or generation != prior + 1):
+            or generation not in (prior, prior + 1)):
         return False
     created = child.get("created_at")
     history = store.get("generation_history", child["genome_id"])
+    # Provisional adoption keeps the generation; certification
+    # (and method/graph adoption) raises it by one.  The recorded
+    # transition must match the step actually taken.
+    if isinstance(history, dict):
+        transition = history.get("transition")
+        if transition == "provisional" and generation != prior:
+            return False
+        if transition == "certified" and generation != prior + 1:
+            return False
     return (type(created) is str and bool(created)
             and type(history) is dict and history.get("_local_experience") is True
             and history.get("status") == "adopted"

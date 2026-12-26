@@ -258,7 +258,9 @@ def test_signed_real_worker_verdict_commits_same_candidate_atomically_and_surviv
     cold = Store(path)
     try:
         assert cold.identity()["id"] == yes[1]["owner"]
-        assert cold.genome()["generation"] == before["generation"] + 1
+        # Provisional adoption does not raise the generation;
+        # certification does.
+        assert cold.genome()["generation"] == before["generation"]
         assert not cold.rows("experiments", 10)
         skill_id, = cold.genome()["inherited_skill_ids"]
         skill = cold.get("skills", skill_id)
@@ -365,7 +367,7 @@ def test_second_cold_adoption_retests_first_only_from_evaluator_vault(tmp_path, 
     cold = Store(reader_path)
     try:
         assert cold.identity()["id"] == learner_id
-        assert cold.genome()["generation"] == genesis + 2
+        assert cold.genome()["generation"] == genesis
         skills = [cold.get("skills", key) for key in cold.genome()["inherited_skill_ids"]]
         assert [item["protected_regression_ref"] for item in skills] == refs
         assert skills[1]["dependencies"] == [skills[0]["id"]]

@@ -684,6 +684,7 @@ class Daily:
                 "stage": stage, "identity": store.identity()["id"], "generation": store.genome()["generation"],
                 "skills": len(store.genome()["inherited_skill_ids"]),
                 "skills_practical": self._practical_counts(store),
+                "skills_certification": self._certification_counts(store),
                 "activity": store.get("operational", "activity_dispatch", {}).get("decision"),
                 "backup": self.backup_status,
                 "backup_at": getattr(self, "backup_at", None),
@@ -1028,6 +1029,14 @@ class Daily:
                 f"{type(exc).__name__}: {exc}"[:300]
 
     @staticmethod
+    def _certification_counts(store):
+        try:
+            from .learning.certification import certification_counts
+            return certification_counts(store)
+        except Exception:
+            return None
+
+    @staticmethod
     def _practical_counts(store):
         try:
             from .learning.practical_verification import practical_counts
@@ -1054,6 +1063,22 @@ class Daily:
         while not app.closed:
             try:
                 checked = verify_unverified(app.store)
+                # Certification re-audit: provisional skills are
+                # judged on the five gates; only a certified
+                # capability raises the generation and counts as
+                # a part.  Undetermined (evidence missing) stays
+                # open for the next sweep.
+                from .learning.certification import certify_sweep
+                judged = certify_sweep(app.store)
+                certified = [skill_id for skill_id, record
+                             in judged.items()
+                             if record.get("status") == "certified"]
+                if certified:
+                    app.store.episode(
+                        "observation",
+                        "能力として認定しました: "
+                        + "、".join(certified),
+                        {"origin": "certification"})
                 if checked:
                     app.store.episode(
                         "observation",

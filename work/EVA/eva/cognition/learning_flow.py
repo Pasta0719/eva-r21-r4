@@ -226,6 +226,10 @@ def inherited_skills(store):
                          generation if isinstance(generation, int)
                          and not isinstance(generation, bool)
                          else None)}
+            from ..learning.certification import (
+                certification_status, is_certified)
+            entry["certification_status"] = certification_status(skill)
+            entry["certified"] = is_certified(skill)
             entry["form_acts"] = skill_form_acts(entry)
             entry["act"] = _skill_act(entry)
             skills.append(entry)
@@ -372,8 +376,12 @@ def composite_candidates(store, limit=3):
     # multi-stage skill is not entered here by its first act alone;
     # that would name it as a part of a form it does not perform.
     # It enters whole, as a three-stage part below.
+    # Only a certified capability counts as a part.  Provisional,
+    # undetermined and rejected skills are not presented as parts:
+    # using one would be single, not composite (proposal_parts).
     singles = [skill for skill in skills
-               if len(skill.get("form_acts") or []) == 1]
+               if skill.get("certified")
+               and len(skill.get("form_acts") or []) == 1]
     for first in singles:
         for second in singles:
             if first["skill_id"] == second["skill_id"]:
@@ -413,7 +421,8 @@ def composite_candidates(store, limit=3):
     for skill in skills:
         form = list(skill.get("form_acts") or [])
         generation = skill.get("generation_acquired")
-        if len(form) != 2 or not isinstance(generation, int) \
+        if not skill.get("certified") or len(form) != 2 \
+                or not isinstance(generation, int) \
                 or generation < 7:
             continue
         for new_act in unacquired:
@@ -741,7 +750,10 @@ def composite_guide(packet_value):
             "1つ足した3段の候補（part_skill_idに部品スキルのID、"
             "part_formにその形）も含まれる。部品として数えられるのは、"
             "part_skill_idsに挙げたスキルの形がcriterionの鎖の中に"
-            "そのまま連続して入っている場合だけである。"
+            "そのまま連続して入っている場合だけである。部品として"
+            "数えられるのは能力として認定されたスキルだけで、"
+            "暫定・未認定のスキルを部品に挙げても複合にはならず"
+            "単体として扱われる。"
             "untrodden_map（未踏地図）には所有行為・未獲得行為・"
             "試行済み形・返却された失敗形が順位付けなしで並ぶ。"
             "目録は上限ではない:目録にない行為を自分で名指しして"
@@ -1229,7 +1241,15 @@ def proposal_parts(store, task, acceptance=None):
         return any(acts[index:index + len(form)] == form
                    for index in range(len(acts) - len(form) + 1))
 
-    binding = [skill for skill in skills if binds(skill)]
+    # An uncertified part does not make a proposal composite:
+    # only certified capabilities bind as parts.  Naming an
+    # uncertified skill is reported so the return reason can say
+    # why it counted as single.
+    binding = [skill for skill in skills
+               if skill.get("certified") and binds(skill)]
+    uncertified_binding = [skill for skill in skills
+                           if not skill.get("certified")
+                           and binds(skill)]
     named = [str(value) for value in task.get("part_skill_ids") or []
              if isinstance(value, str)]
     if named:
@@ -1241,10 +1261,16 @@ def proposal_parts(store, task, acceptance=None):
                      if any(skill["skill_id"] == skill_id
                             for skill in binding)]
         return {"bound": bool(acts and bound_ids), "acts": acts,
-                "part_skill_ids": bound_ids}
+                "part_skill_ids": bound_ids,
+                "uncertified_part_skill_ids": [
+                    skill_id for skill_id in named
+                    if any(skill["skill_id"] == skill_id
+                           for skill in uncertified_binding)]}
     bound_ids = [skill["skill_id"] for skill in binding]
     return {"bound": bool(acts and bound_ids), "acts": acts,
-            "part_skill_ids": bound_ids}
+            "part_skill_ids": bound_ids,
+            "uncertified_part_skill_ids": [
+                skill["skill_id"] for skill in uncertified_binding]}
 
 
 def pair_knownness_rates(store):
@@ -1325,6 +1351,15 @@ def old_known_combination(store, task, acceptance=None,
                 <= OLD_PART_GENERATION_MAX)
            for skill in named):
         return None
+    # Uncertified parts do not form a composite at all; such a
+    # proposal is single and is judged by noncumulative_task.
+    if any(not skill.get("certified") for skill in skills
+           if skill.get("act") in acts):
+        # Only when no certified skill performs these acts.
+        if not all(any(skill.get("certified")
+                       and skill.get("act") == act
+                       for skill in skills) for act in acts):
+            return None
     parts = []
     for act in acts:
         # A part performing this act is a skill whose whole form
@@ -1456,7 +1491,15 @@ def noncumulative_task(store, task, acceptance=None):
     task = task or {}
     candidates = composite_candidates(store, limit=12)
     if not any(candidate.get("criterion_form")
-               for candidate in candidates):
+               for candidate in candidates) \
+            and not inherited_skills(store):
+        # No skills at all: nothing to be composite with, and no
+        # uncertified part is being passed off as composite.
+        # When skills exist but none is certified, a proposal
+        # using one is single and still needs its reason; the
+        # reason check waives naming a candidate that does not
+        # exist, so the first certified capability stays reachable
+        # by a reasoned single proposal.
         return None
     if acceptance is None:
         try:
@@ -1472,6 +1515,8 @@ def noncumulative_task(store, task, acceptance=None):
     primitive = primitive_only_task(store, task, acceptance)
     return {"description": str(task.get("criterion") or "学習課題"),
             "noncumulative": True,
+            "uncertified_part_skill_ids":
+                parts.get("uncertified_part_skill_ids") or [],
             "primitive_only": bool(primitive),
             "effective_shape": list(effective_shape(task, acceptance)),
             "canonical_criterion": _canonical_criterion(
@@ -1732,7 +1777,8 @@ def single_burden_decay(store):
     if store is None:
         return 0
     generations = {skill["skill_id"]: skill.get("generation_acquired")
-                   for skill in inherited_skills(store)}
+                   for skill in inherited_skills(store)
+                   if skill.get("certified")}
     try:
         rows = store.rows("learning_results", 200)
     except Exception:
@@ -2023,6 +2069,11 @@ def noncumulative_return_feedback(store, row, task, covered):
                "形が新しくても、モデルが元からできる範囲の手順を"
                "覚えるだけでは、身につけた能力を使って次の能力を取る"
                "累積成長にはならないため、提案の段階で返す。")
+    elif covered.get("uncertified_part_skill_ids"):
+        why = ("この課題が部品に挙げた既存スキルはまだ能力として"
+               "認定されていないため、複合としては数えず単体として"
+               "扱う。認定された能力だけが部品になる。単体で学ぶ"
+               "理由を書くか、認定済み部品を使う複合に変えること。")
     else:
         why = ("この課題は既存スキルを部品として使っていない。"
                "宣言や形の新しさだけでは部品使用にならず、採用されても"

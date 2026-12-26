@@ -67,7 +67,11 @@ class Store:
         self._results = results or []
 
     def get(self, table, key, default=None):
-        return self._skills.get(key, default)
+        skill = self._skills.get(key, default)
+        # Fixture skills stand for certified capabilities (parts).
+        return ({**skill, "certification": {"status": "certified", "generation_counted": True}}
+                if isinstance(skill, dict) and table == "skills"
+                and "certification" not in skill else skill)
 
     def genome(self):
         return {"inherited_skill_ids": list(self._skills)}

@@ -1149,7 +1149,8 @@ class Evolution:
                                     or not result["repeatable"] or not result["all_examples_matched"]
                                     or not result["independent_replay"]):
                                 raise ValueError("typed_method_independent_candidate_unverified")
-                            generation = self._adopt(genome, task, candidate, accepted_typed.method_id, typed_method=True)
+                            generation = self._adopt(genome, task, candidate, accepted_typed.method_id, typed_method=True,
+                                    evidence={k: learning.get(k) for k in ("capability_claim", "model_baseline", "skill_precheck", "holdout_score") if learning.get(k) is not None})
                             trace_key = "typed-method-acquisition:" + key
                             self.store.put("operational",trace_key,
                                 {**self.store.get("operational",trace_key),"status":"adopted","generation":generation})
@@ -1157,7 +1158,8 @@ class Evolution:
                         else:
                             if automatic_teacher is not None or source_check is not None:
                                 method=record_method(self.store,task,chosen_method,True,attempts,outcome,admit_recipe=False)
-                            generation = self._adopt(genome, task, candidate, method)
+                            generation = self._adopt(genome, task, candidate, method,
+                                    evidence={k: learning.get(k) for k in ("capability_claim", "model_baseline", "skill_precheck", "holdout_score") if learning.get(k) is not None})
                         from ..learning.recipe_origin import registered_adoption
                         registered_adoption(self.store,task,outcome.get("recipe"),candidate,recipes)
                         if accepted_typed is None:
@@ -1266,17 +1268,19 @@ class Evolution:
                 return False
         return True
 
-    def _adopt(self, previous, task, candidate, method, *, typed_method=False):
+    def _adopt(self, previous, task, candidate, method, *, typed_method=False, evidence=None):
         experiment = self.store.get("experiments", candidate["experiment_ids"][0], {})
         if not experiment.get("passed") or not candidate["compatibility"]:
             raise ValueError("独立評価に合格していません")
         return self._commit_capability(previous, task, candidate, method, typed_method=typed_method,
             score_value=experiment["score"] if task.key in POLICY_SLOTS else None,
             regression={"regression_inputs": experiment["inputs"],
-                        "regression_outputs": experiment["outputs"]})
+                        "regression_outputs": experiment["outputs"]},
+            evidence=evidence)
 
     def _commit_capability(self, previous, task, candidate, method, *, typed_method=False,
-                           score_value=None, regression, protected=False, observed_at=None):
+                           score_value=None, regression, protected=False, observed_at=None,
+                           evidence=None):
         """Shared persistence, not authorization; caller must verify evidence and own transaction."""
         from ..cognition import MODULES
         from ..memory.genome_scope import local_only
@@ -1294,7 +1298,11 @@ class Evolution:
         skill_id,identity_scope = for_adoption(self.store,task.key,executable,private)
         if protected and self.store.get("skills", skill_id) is not None:
             raise PermissionError("daily_protected_skill_already_registered")
-        generation = previous["generation"] + 1
+        # Provisional adoption: the skill is registered but is not
+        # yet a certified capability, so the generation does not
+        # rise here.  Certification (learning/certification.py)
+        # raises it once, when the five gates pass.
+        generation = previous["generation"]
         graph = {key: list(value) for key, value in previous["cognitive_graph"].items()}
         if any(name not in MODULES for route in graph.values() for name in route):
             raise ValueError("認知機構の接続先が無効です")
@@ -1329,6 +1337,10 @@ class Evolution:
             # separate gate, confirmed by the daily sweep.  Until then
             # the skill is 採用済み・実用未確認, never 実用確認済み.
             "practical_verification": {"status": "unverified"},
+            "certification": {"status": "provisional",
+                              "generation_counted": False},
+            **({"certification_evidence": evidence}
+               if evidence else {}),
             **({"_local_experience":True} if private else {}),
             **({"skill_identity_scope":identity_scope} if identity_scope else {}),
         })
@@ -1337,6 +1349,7 @@ class Evolution:
             raise RuntimeError("DNAの親世代が更新されています")
         self.store.put("generation_history", target, {
             "previous": previous["genome_id"], "generation": generation, "status": "adopted",
+            "transition": "provisional",
             "created_at": genome["created_at"], "candidate": candidate["id"], "skills": [skill_id],
             **({"_local_experience":True} if private else {}),
         })

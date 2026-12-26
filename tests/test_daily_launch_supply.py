@@ -309,7 +309,9 @@ def test_launch_cli_supplies_adopts_and_reopens(tmp_path, research):
             print("EVALUATOR_ISSUED_ONCE_FOR_ORIGINAL_REQUEST")
             adopted = wait_for(proc, status_path, lambda r: r.get("stage") == "running" and r.get("skills") == 1)
             assert adopted["identity"] == initial["identity"]
-            assert adopted["generation"] > initial["generation"]
+            # Provisional adoption: skill registered, generation unchanged
+            # until certification.
+            assert adopted["generation"] == initial["generation"]
             closed = stop(proc, adopted)
             before = closed_genome()
             assert before["identity"] == closed["identity"] and before["generation"] == closed["generation"]

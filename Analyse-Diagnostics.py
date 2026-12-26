@@ -856,6 +856,33 @@ def aggregate_dsl(path, since=None):
         "status": _counter_dict(practical_status_counts),
         "skills": practical_skills,
     }
+    # Certification: provisional skills are not capabilities and
+    # do not count as parts; only certified ones do.  A missing
+    # record is provisional (un-audited), never certified.
+    certification_counts = _counter()
+    certification_skills = []
+    for skill_id in sorted(corpus):
+        row = corpus[skill_id]
+        record = row.get("certification")
+        status = (record.get("status")
+                  if isinstance(record, dict) else None)
+        if status not in ("certified", "rejected", "undetermined"):
+            status = "provisional"
+        certification_counts[status] += 1
+        certification_skills.append({
+            "id": skill_id, "task": row.get("task"),
+            "status": status,
+            "gates": ({name: gate.get("status")
+                       for name, gate in
+                       (record.get("gates") or {}).items()}
+                      if isinstance(record, dict) else None),
+            "generation_certified": (
+                record.get("generation_certified")
+                if isinstance(record, dict) else None)})
+    certification = {
+        "status": _counter_dict(certification_counts),
+        "skills": certification_skills,
+    }
 
     return {
         "schema": "eva-dsl-retro/1",
@@ -917,6 +944,7 @@ def aggregate_dsl(path, since=None):
         },
         "compression": compression,
         "practical_verification": practical_verification,
+        "certification": certification,
         "missingness": {
             "learning_results": _field_presence(
                 episodes, ("status", "reason", "attempts", "holdout_score",
