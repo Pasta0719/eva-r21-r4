@@ -364,8 +364,10 @@ def failure_candidates(sessions, moment, config: Config) -> list[dict]:
         if score < threshold:
             continue
         cluster_key = f"failure:{kind}:{status}:{family}"
+        origin = failure_origin_of(kind=kind, status=status)
         evidence = {
             "count": c["count"], "sessions": n_sessions,
+            **({"origin": origin} if origin else {}),
             "session_ids": sorted(s for s in c["sessions"] if s)[:10],
             "family_attempts": attempts, "failure_rate": round(rate, 4),
             "unresolved_ratio": round(unresolved_ratio, 4),
@@ -385,13 +387,18 @@ def failure_candidates(sessions, moment, config: Config) -> list[dict]:
             f"未解決セッション割合は{unresolved_ratio:.0%}、同種試行中の失敗割合は"
             f"{rate:.0%}。共通する不足があるか、単なる偶然か、信号の誤検知かは"
             "未判定。候補を出すことは必須ではない。")
-        out.append(_candidate("failure", cluster_key, score, threshold,
-                              evidence, label, experience,
-                              diversity={
-                                  "seed_tables": sorted(c["seed_tables"]),
-                                  "novelty": 1.0 if len(c["seed_tables"]) > 1
-                                             else 0.5,
-                              }))
+        candidate = _candidate("failure", cluster_key, score, threshold,
+                               evidence, label, experience,
+                               diversity={
+                                   "seed_tables": sorted(c["seed_tables"]),
+                                   "novelty": 1.0 if len(c["seed_tables"]) > 1
+                                              else 0.5,
+                               })
+        if origin in FAILURE_ORIGINS:
+            candidate["failure_origin"] = origin
+            candidate["prevention_reflection"] = prevention_reflection(
+                origin)
+        out.append(candidate)
     return out
 
 
@@ -745,9 +752,94 @@ EXPERIENCE_FAILURE_STATUSES = FAILURE_STATUSES | PC_FAILURE_STATUSES | {
 EXPERIENCE_SUCCESS_STATUSES = SUCCESS_STATUSES | PC_SUCCESS_STATUSES | {
     "processed", "done", "completed", "success", "records_retrieved"}
 
+# Failure origins: three concrete shortfalls that can start a new act,
+# presented with the same weight as document-derived material (a
+# later-verified document needs one confirmation and weighs 3.0; see
+# experience_candidates).  The origin names where the shortfall was
+# observed, never what to learn: EVA writes that itself, including
+# which act would have prevented the failure (prevention_action).
+FAILURE_ORIGINS = ("practical_miss", "dialogue_unanswered",
+                   "search_failure")
+# Dialogue that could not be answered.  reply_failed alone is excluded:
+# it also covers inference/budget outages (infrastructure), so it stays
+# generic unanswered material needing repetition, not a named origin.
+DIALOGUE_UNANSWERED_STATUSES = {"unanswered", "clarification",
+                                "no_supported_answer",
+                                "unsupported_number"}
+# Search that came back empty-handed.  web_* codes are the dialogue /
+# public-lane retrieval failure codes; hosts and queries are dropped.
+SEARCH_FAILURE_STATUSES = {
+    "web_no_relevant_page", "web_no_attribute_page",
+    "web_edge_search_failed", "web_candidate_timeout",
+    "web_candidate_failures", "search_failed", "no_search_results",
+    "retrieval_failed"}
+SEARCH_KINDS = {"retrieval", "search", "web_search", "public_lookup"}
+# Trace phases that are infrastructure, not a capability shortfall.
+TRACE_INFRA_STATUSES = {"not_generated", "input_budget",
+                        "generation_limit", "not_reached"}
+
+
+def _is_search_failure(kind, status) -> bool:
+    if status in SEARCH_FAILURE_STATUSES:
+        return True
+    if isinstance(status, str) and status.startswith("web_"):
+        return True
+    return kind in SEARCH_KINDS and bool(status) and status not in (
+        EXPERIENCE_SUCCESS_STATUSES | VERIFIED_STATUSES)
+
+
+def failure_origin_of(kind=None, status=None, outcome=None,
+                      source=None, cluster_key=None,
+                      evidence=None) -> str | None:
+    """Which failure origin a record/candidate came from, or None.
+
+    Structured fields only.  Practical misses are recognised by their
+    cluster/evidence markers (they are minted outside the pool);
+    dialogue/search origins by kind/status/outcome."""
+    evidence = evidence if isinstance(evidence, dict) else {}
+    origin = evidence.get("origin") or evidence.get("failure_origin")
+    if origin in FAILURE_ORIGINS:
+        return origin
+    if (str(cluster_key or "").startswith("practical_miss:")
+            or evidence.get("kind") == "practical_miss"
+            or evidence.get("outcome") == "missed_on_real_data"
+            or kind == "practical_miss"):
+        return "practical_miss"
+    kind = kind or evidence.get("kind")
+    status = status or evidence.get("status")
+    outcome = outcome or evidence.get("outcome")
+    if outcome == "search_failure" or _is_search_failure(kind, status):
+        return "search_failure"
+    if status in DIALOGUE_UNANSWERED_STATUSES or (
+            outcome == "unanswered"
+            and status in DIALOGUE_UNANSWERED_STATUSES):
+        return "dialogue_unanswered"
+    return None
+
+
+def prevention_reflection(origin) -> dict:
+    """The field EVA fills in itself: which act would have prevented
+    this failure.  A prompt and a field name only -- the mechanism
+    supplies no conclusion about what to learn, and leaving it empty
+    (偶然・誤検知) is a legitimate judgement."""
+    return {
+        "field": "prevention_action",
+        "failure_origin": origin,
+        "prompt": (
+            "この失敗は、どの行為があれば防げたかを自分の言葉で書く欄。"
+            "prepare_learningを選ぶ場合はlearning_taskの"
+            "prevention_actionに書ける。防げた行為が思いつかない、"
+            "偶然や誤検知だと思う場合は、その理由を書いて候補を"
+            "選ばなくてよい。何を学ぶかの結論は与えられていない。"),
+        "required": False,
+    }
+
 
 def _experience_outcome(row: dict) -> str:
     status = row.get("status") or row.get("state") or row.get("reason")
+    kind = row.get("kind") or row.get("event_type") or row.get("type")
+    if _is_search_failure(kind, status):
+        return "search_failure"
     if row.get("reply_failed") or status in UNANSWERED_STATUSES:
         return "unanswered"
     if status in VERIFIED_STATUSES or row.get("verified") is True:
@@ -782,6 +874,69 @@ def normalise_experiences(rows_by_source) -> list[dict]:
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
+            # Dialogue traces nest their outcome in phases; the top
+            # level carries no kind/status, so without this projection
+            # a search failure or an unanswered turn inside a trace
+            # entered the pool as neutral and could never be mined.
+            # Only structured codes survive: candidate-failure hosts
+            # and all wording are dropped.
+            phases = row.get("phases")
+            if isinstance(phases, dict):
+                before = len(out)
+                at = _parse_time(row.get("at") or row.get("timestamp")
+                                 or row.get("created_at"))
+                retrieval = phases.get("retrieval") or {}
+                if isinstance(retrieval, dict):
+                    codes = []
+                    for item in retrieval.get("candidate_failures") or []:
+                        code = (item[1] if isinstance(item, (list, tuple))
+                                and len(item) > 1 else item)
+                        if isinstance(code, str) and code not in codes:
+                            codes.append(code)
+                    for code in codes:
+                        out.append({
+                            "source": str(source), "kind": "retrieval",
+                            "status": code, "route": "web",
+                            "outcome": "search_failure", "at": at,
+                            "origin": "search_failure"})
+                    support = retrieval.get("answer_support")
+                    if support in DIALOGUE_UNANSWERED_STATUSES:
+                        out.append({
+                            "source": str(source), "kind": "dialogue",
+                            "status": support, "route": "web",
+                            "outcome": "unanswered", "at": at,
+                            "origin": "dialogue_unanswered"})
+                    elif (not codes and _is_search_failure(
+                            "retrieval", retrieval.get("status"))):
+                        out.append({
+                            "source": str(source), "kind": "retrieval",
+                            "status": str(retrieval.get("status")),
+                            "route": "web",
+                            "outcome": "search_failure", "at": at,
+                            "origin": "search_failure"})
+                response = phases.get("response") or {}
+                if isinstance(response, dict):
+                    status = response.get("status")
+                    # One turn, one dialogue-origin entry: the
+                    # retrieval support code already recorded it.
+                    already = any(
+                        e.get("origin") == "dialogue_unanswered"
+                        for e in out[before:])
+                    if status in DIALOGUE_UNANSWERED_STATUSES \
+                            and not already:
+                        out.append({
+                            "source": str(source), "kind": "dialogue",
+                            "status": status, "route": "",
+                            "outcome": "unanswered", "at": at,
+                            "origin": "dialogue_unanswered"})
+                    elif status in TRACE_INFRA_STATUSES:
+                        out.append({
+                            "source": str(source), "kind": "dialogue",
+                            "status": status, "route": "",
+                            "outcome": "infra_failure", "at": at,
+                            "origin": None})
+                if len(out) > before:
+                    continue
             provenance = row.get("provenance") or {}
             if not isinstance(provenance, dict):
                 provenance = {}
@@ -793,10 +948,14 @@ def normalise_experiences(rows_by_source) -> list[dict]:
                      or row.get("capability")
                      or provenance.get("route")
                      or provenance.get("model") or "")
+            outcome = _experience_outcome(row)
             out.append({
                 "source": str(source), "kind": str(kind),
                 "status": str(status), "route": str(route),
-                "outcome": _experience_outcome(row),
+                "outcome": outcome,
+                "origin": failure_origin_of(
+                    kind=str(kind), status=str(status), outcome=outcome,
+                    source=str(source)),
                 "at": _parse_time(row.get("at") or row.get("timestamp")
                                   or row.get("created_at")),
             })
@@ -804,8 +963,13 @@ def normalise_experiences(rows_by_source) -> list[dict]:
 
 
 # Priority weights: what most deserves to become learning first.
+# Failure-origin clusters are re-weighted to the verified-document
+# weight (3.0) in experience_candidates: same weight as documents,
+# neither buried under them nor inflated above them.
 _EXPERIENCE_WEIGHT = {"unanswered": 4.0, "failure": 3.5,
+                      "search_failure": 3.0,
                       "verified": 3.0, "success": 1.0, "neutral": 0.5}
+DOCUMENT_WEIGHT = _EXPERIENCE_WEIGHT["verified"]
 
 
 def experience_pool_summary(experiences) -> dict:
@@ -837,7 +1001,10 @@ def experience_candidates(experiences, moment, config: Config) -> list[dict]:
                 entry["at"], start, moment):
             continue
         key = (entry["source"], entry["kind"], entry["status"],
-               entry["route"], entry["outcome"])
+               entry["route"], entry["outcome"],
+               entry.get("origin") or failure_origin_of(
+                   kind=entry["kind"], status=entry["status"],
+                   outcome=entry["outcome"], source=entry["source"]))
         cluster = clusters.setdefault(key, {
             "count": 0, "first_at": entry["at"], "last_at": entry["at"]})
         cluster["count"] += 1
@@ -849,13 +1016,20 @@ def experience_candidates(experiences, moment, config: Config) -> list[dict]:
                         else entry["at"] > cluster[field])):
                 cluster[field] = entry["at"]
     out = []
-    for (source, kind, status, route, outcome), c in sorted(
+    for (source, kind, status, route, outcome, origin), c in sorted(
             clusters.items(), key=lambda kv: str(kv[0])):
         # Infrastructure failures enter the pool and are counted, but
         # are never presented as a capability gap to learn from.
         if kind in INFRA_KINDS or status in INFRA_STATUSES:
             continue
-        if outcome == "verified":
+        if outcome == "infra_failure":
+            continue
+        if origin in FAILURE_ORIGINS:
+            # Same bar as a later-verified document: one concrete
+            # shortfall is enough to be presented.  Clustering by
+            # structured code bounds how many such candidates exist.
+            minimum = config.experience_verified_min_count
+        elif outcome == "verified":
             minimum = config.experience_verified_min_count
         elif outcome in ("unanswered", "failure"):
             minimum = config.experience_failure_min_count
@@ -863,20 +1037,27 @@ def experience_candidates(experiences, moment, config: Config) -> list[dict]:
             minimum = config.experience_min_count
         if c["count"] < minimum:
             continue
-        score = (_EXPERIENCE_WEIGHT[outcome]
-                 + min(c["count"], 30) / 10)
+        weight = (DOCUMENT_WEIGHT if origin in FAILURE_ORIGINS
+                  else _EXPERIENCE_WEIGHT[outcome])
+        score = weight + min(c["count"], 30) / 10
         cluster_key = (f"experience:{source}:{kind}:{status}:"
                        f"{route}:{outcome}")
         evidence = {
             "count": c["count"], "source": source, "kind": kind,
             "status": status, "route": route, "outcome": outcome,
+            **({"origin": origin} if origin else {}),
             "window_days": config.window_days,
             "first_at": c["first_at"].isoformat() if c["first_at"] else None,
             "last_at": c["last_at"].isoformat() if c["last_at"] else None,
             "evidence_bucket": c["count"] // config.candidate_bucket_evidence,
         }
-        what = {"unanswered": "対話で答えられなかった記録",
+        what = {"practical_miss": "実資料テストの空振りの記録",
+                "dialogue_unanswered": "対話で答えられなかった記録",
+                "search_failure": "検索で答えに届かなかった記録"}.get(
+                    origin) or {
+                "unanswered": "対話で答えられなかった記録",
                 "failure": "失敗の記録",
+                "search_failure": "検索で答えに届かなかった記録",
                 "verified": "後で正しいと確認できた情報",
                 "success": "成功の記録",
                 "neutral": "日常活動の記録"}[outcome]
@@ -888,8 +1069,13 @@ def experience_candidates(experiences, moment, config: Config) -> list[dict]:
             f"{'、状態' + status if status else ''}）。"
             "ここから何を学べるか、学ぶ価値があるかは未判定。"
             "候補を出すことは必須ではない。")
-        out.append(_candidate("experience", cluster_key, score, minimum,
-                              evidence, label, experience))
+        candidate = _candidate("experience", cluster_key, score, minimum,
+                               evidence, label, experience)
+        if origin in FAILURE_ORIGINS:
+            candidate["failure_origin"] = origin
+            candidate["prevention_reflection"] = prevention_reflection(
+                origin)
+        out.append(candidate)
     out.sort(key=lambda c: -c["score"])
     return out
 
@@ -974,13 +1160,21 @@ def seed_for(candidate: dict) -> dict:
     an independent-material request anchored only by a hash of this
     candidate (see independent_material.request signal_anchor)."""
     evidence = candidate.get("evidence") or {}
+    origin = (candidate.get("failure_origin")
+              or failure_origin_of(
+                  cluster_key=candidate.get("cluster_key"),
+                  evidence=evidence))
+    experience = candidate.get("experience")
     return {
         "table": SEED_TABLE,
         "record": candidate["id"],
         "content": digest([candidate["cluster_key"],
                            evidence.get("evidence_bucket", 0)]),
         "label": candidate["label"],
-        "experience": candidate["experience"],
+        "experience": experience if isinstance(experience, str) else "",
+        **({"failure_origin": origin,
+            "prevention_reflection": prevention_reflection(origin)}
+           if origin in FAILURE_ORIGINS else {}),
         "refs": [],
         "depth": 0,
         "signal_type": candidate["signal_type"],
@@ -1052,7 +1246,9 @@ def superseded_pending(candidates) -> list[dict]:
 # the same event, so learning from one must be able to close the
 # other instead of leaving a duplicate pending forever. Matching is
 # deterministic and structured only: identical (kind, status) on a
-# failure candidate and a failure/unanswered experience candidate.
+# failure candidate and a failure/unanswered/search-failure
+# experience candidate (failure-origin experiences carry the
+# search_failure outcome).
 # No semantic judgement is made here.
 
 def event_signature(candidate):
@@ -1065,7 +1261,8 @@ def event_signature(candidate):
             return (parts[1], parts[2])
         kind, status = evidence.get("kind"), evidence.get("status")
     elif candidate.get("signal_type") == "experience":
-        if evidence.get("outcome") not in ("failure", "unanswered"):
+        if evidence.get("outcome") not in (
+                "failure", "unanswered", "search_failure"):
             return None
         kind, status = evidence.get("kind"), evidence.get("status")
     else:
@@ -1388,6 +1585,12 @@ LEARNING_CANDIDATE_GUIDE = (
     "記録され結果が候補に残る）。課題の中身（何を学ぶか・採点条件）は自分で決めること。"
     "知識の不足ならrecall/検索でよい。候補を選ばないことも正常であり、"
     "日常の思考に学習課題の出力を強制するものではない。"
+    "failure_originが付いた候補（実資料テストの空振り・対話で答えられ"
+    "なかったこと・検索失敗）は文書由来の候補と同じ重みで提示される。"
+    "その場合はprevention_reflectionの欄に、どの行為があればその失敗を"
+    "防げたかを自分の言葉で書ける（prepare_learningではlearning_taskの"
+    "prevention_action）。防げた行為が無い・偶然だと思うなら選ばなくて"
+    "よい。何を学ぶかの結論は与えられていない。"
 )
 
 # Signal types that describe a repeated shortfall in EVA's own activity.
@@ -1402,7 +1605,8 @@ def _evidence_summary(evidence) -> dict:
     keys = ("count", "sessions", "family_attempts", "failure_rate",
             "unresolved_ratio", "mean_cost_calls", "window_days",
             "first_at", "last_at", "source", "kind", "status", "route",
-            "outcome", "skill_id", "skill_task")
+            "outcome", "origin", "skill_id", "skill_task", "passed",
+            "cases", "score", "stages")
     return {k: evidence[k] for k in keys if evidence.get(k) is not None}
 
 
@@ -1414,7 +1618,11 @@ def candidate_presentation(candidate: dict, moment=None) -> dict:
     moment = moment or datetime.now(timezone.utc)
     created = _parse_time(candidate.get("created_at"))
     last_shown = _parse_time(candidate.get("last_presented_at"))
-    return {
+    origin = (candidate.get("failure_origin")
+              or failure_origin_of(
+                  cluster_key=candidate.get("cluster_key"),
+                  evidence=candidate.get("evidence")))
+    shown = {
         "candidate_id": candidate.get("id"),
         "signal_type": candidate.get("signal_type"),
         "cluster_key": candidate.get("cluster_key"),
@@ -1434,6 +1642,13 @@ def candidate_presentation(candidate: dict, moment=None) -> dict:
             "このcandidate_idを書ける（任意）。課題の中身は自分で決める。"),
         "choice": "optional_not_mandatory",
     }
+    if origin in FAILURE_ORIGINS:
+        shown["failure_origin"] = origin
+        shown["prevention_reflection"] = (
+            candidate.get("prevention_reflection")
+            if isinstance(candidate.get("prevention_reflection"), dict)
+            else prevention_reflection(origin))
+    return shown
 
 
 # When this many learning candidates are waiting, learning preparation
@@ -1540,17 +1755,77 @@ def learning_drive_guide(backlog) -> str:
               "できることが増え、候補も減る。")
 
 
-def _select_presented(pending, limit, moment):
-    """Top few with rotation: rank slot, longest-waiting slot, kind slot.
+def _candidate_failure_origin(row):
+    origin = (row.get("failure_origin")
+              or failure_origin_of(
+                  cluster_key=row.get("cluster_key"),
+                  evidence=row.get("evidence")))
+    return origin if origin in FAILURE_ORIGINS else None
 
-    Slot 1 is the best presentation rank. Slot 2 is the candidate that
-    has waited longest without being presented (oldest pending first),
-    so coverage of pending actually rises. Slot 3 prefers a signal
-    type not already shown, so failure clusters cannot fill every
-    slot while experience/costly/progress candidates never appear.
-    Remaining slots (limit > 3) fill by rank."""
+
+def _select_presented(pending, limit, moment):
+    """Top few with rotation, failure origins at the same weight.
+
+    When failure-origin candidates are waiting, presentation is
+    round-robin across groups -- the three failure origins and
+    everything else (document-derived included) -- so a pile of
+    same-group candidates cannot bury a failure origin, and a
+    failure origin cannot bury the rest: each group gets one slot
+    per round.  Inside a group, candidates keep presentation-rank
+    order (score, age, shown-but-not-chosen penalty), so rotation
+    still moves shown candidates aside; inside the "other" group
+    the queue after the strongest is longest-waiting first, then a
+    signal type not yet queued, then rank, so the oldest pending
+    and other kinds still surface in later rounds.
+
+    With no failure origin waiting, the rotation slots apply as
+    before: slot 1 is the best presentation rank, slot 2 the
+    candidate that has waited longest without being presented
+    (oldest pending first), so coverage of pending actually
+    rises, and slot 3 prefers a signal type not already shown, so
+    failure clusters cannot fill every slot while
+    experience/costly/progress candidates never appear.  Remaining
+    slots (limit > 3) fill by rank."""
     if limit <= 0 or not pending:
         return []
+    if any(_candidate_failure_origin(row) for row in pending):
+        groups: dict[str, list[dict]] = {origin: [] for origin in
+                                         FAILURE_ORIGINS}
+        groups["other"] = []
+        for row in pending:  # already presentation-rank sorted
+            groups[_candidate_failure_origin(row) or "other"].append(row)
+        other = groups["other"]
+        if len(other) > 1:
+            waiting = sorted(other, key=lambda r: (
+                _presentation_count(r),
+                r.get("last_presented_at") or "",
+                r.get("created_at") or "9999",
+                -_presentation_rank(r, moment),
+                r.get("cluster_key") or ""))
+            queue = [other[0]]
+            for row in waiting:
+                if all(row["id"] != queued["id"] for queued in queue):
+                    queue.append(row)
+                    break
+            shown_types = {row.get("signal_type") for row in queue}
+            for row in other:
+                if row.get("signal_type") not in shown_types and all(
+                        row["id"] != queued["id"] for queued in queue):
+                    queue.append(row)
+                    break
+            queue.extend(row for row in other if all(
+                row["id"] != queued["id"] for queued in queue))
+            groups["other"] = queue
+        picked = []
+        while len(picked) < limit:
+            progressed = False
+            for name in (*FAILURE_ORIGINS, "other"):
+                if groups[name] and len(picked) < limit:
+                    picked.append(groups[name].pop(0))
+                    progressed = True
+            if not progressed:
+                break
+        return picked
     chosen: list[dict] = []
 
     def take(row):
@@ -1596,7 +1871,14 @@ def learning_task_candidates(store, limit: int = 3,
     set without recording a second presentation. Superseded buckets,
     clusters already learning, and non-learning signal types are
     excluded; infrastructure failures are never mined, so they cannot
-    appear here."""
+    appear here.
+
+    Failure-origin candidates (practical-verification misses,
+    unanswered dialogue, search failures) are presented at the same
+    weight as document-derived ones: selection is round-robin across
+    the three origins and everything else (see _select_presented),
+    so neither side can bury the other.  That is the same weight in
+    the packet, not just in the score."""
     moment = moment or datetime.now(timezone.utc)
     pending = _pending_learning_rows(store, exclude_id, moment)
     if session_id:
@@ -1605,8 +1887,13 @@ def learning_task_candidates(store, limit: int = 3,
                           and e.get("session_id") == session_id
                           for e in row.get("presentations") or [])]
         if already:
+            group_order = {origin: index for index, origin in
+                           enumerate(FAILURE_ORIGINS)}
             already.sort(key=lambda r: (
-                -_presentation_rank(r, moment), r.get("cluster_key") or ""))
+                group_order.get(_candidate_failure_origin(r),
+                                len(FAILURE_ORIGINS)),
+                -_presentation_rank(r, moment),
+                r.get("cluster_key") or ""))
             return [candidate_presentation(row, moment)
                     for row in already[:limit]]
     chosen = _select_presented(pending, limit, moment)
@@ -1646,7 +1933,11 @@ def is_signal_seed(seed) -> bool:
 def presentation(seed: dict) -> dict:
     """Packet projection for a signal session: what this is, where it
     came from, and that EVA may choose or decline it."""
-    return {
+    origin = (seed.get("failure_origin")
+              or failure_origin_of(
+                  cluster_key=seed.get("cluster_key"),
+                  evidence=seed.get("evidence_summary")))
+    shown = {
         "track": "exploration",
         "signal_type": seed.get("signal_type"),
         "cluster_key": seed.get("cluster_key"),
@@ -1666,6 +1957,13 @@ def presentation(seed: dict) -> dict:
             "失敗集計を引用できる。課題の中身は自分で決める。"),
         "choice": SIGNAL_GUIDE,
     }
+    if origin in FAILURE_ORIGINS:
+        shown["failure_origin"] = origin
+        shown["prevention_reflection"] = (
+            seed.get("prevention_reflection")
+            if isinstance(seed.get("prevention_reflection"), dict)
+            else prevention_reflection(origin))
+    return shown
 
 
 

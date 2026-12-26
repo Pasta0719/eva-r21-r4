@@ -361,9 +361,34 @@ class Evolution:
         # learning: the post-search holdout coverage check remains
         # the backstop.
         skill_precheck = None
-        if experiential and compatible and automatic_teacher is None:
+        # Ordered pairs that could chain into this task's shape, for
+        # behavioural-knownness measurement only.  A pair reproducing
+        # every probe answer is never a return reason (that
+        # combination is the composite capability to acquire); it
+        # only records how known the combination already is, for
+        # candidate presentation order and reason-burden strength.
+        _chain_pairs = []
+        if experiential and automatic_teacher is None:
+            def _generation(ident):
+                value = (self.store.get("skills", ident, {}) or {}).get(
+                    "generation_acquired")
+                return value if type(value) is int else -1
+            _chain_pairs = sorted(
+                ((first, second) for first, first_item in skills.items()
+                 for second, second_item in skills.items()
+                 if first != second
+                 and first_item["input_type"] == task.input_type
+                 and first_item["output_type"] == second_item["input_type"]
+                 and second_item["output_type"] == task.output_type),
+                key=lambda pair: (-max(_generation(pair[0]),
+                                       _generation(pair[1])),
+                                  pair))[:12]
+        if experiential and (compatible or _chain_pairs) \
+                and automatic_teacher is None:
             from ..learning.skill_precheck import (
+                combination_knownness as _combination_knownness,
                 covered_by as _precheck_covered_by,
+                knownness as _knownness,
                 probe_pairs as _precheck_pairs,
                 record as _precheck_record)
             try:
@@ -371,20 +396,67 @@ class Evolution:
                 _inputs = [pair[0] for pair in _pairs]
                 _expected = [pair[1] for pair in _pairs]
                 from ..dsl import MAX_BATCH_EXECUTIONS as _MAX_BATCH
-                _width = min(12, _MAX_BATCH // max(1, len(_inputs)))
-                _programs = list(compatible.values())
-                _entries = []
-                for _offset in range(0, len(_programs), _width):
-                    _entries.extend(await evaluate_worker(
-                        _programs[_offset:_offset + _width], _inputs,
-                        skills, self.lab.scratch, **guarded))
+                _width = max(1, min(12, _MAX_BATCH // max(1, len(_inputs))))
+                async def _run(programs, inputs):
+                    entries = []
+                    for _offset in range(0, len(programs), _width):
+                        entries.extend(await evaluate_worker(
+                            programs[_offset:_offset + _width], inputs,
+                            skills, self.lab.scratch, **guarded))
+                    return entries
+                _entries = await _run(list(compatible.values()), _inputs)
                 check_source()
+                _single_outputs = [
+                    (ident, entry.get("outputs"))
+                    for ident, entry in zip(compatible, _entries)]
                 _covered = _precheck_covered_by(
-                    [(ident, entry.get("outputs"))
-                     for ident, entry in zip(compatible, _entries)],
-                    _expected)
+                    _single_outputs, _expected)
+                _knownness = {
+                    "single_best_rate": _knownness(
+                        _single_outputs, _expected),
+                    "combination_best_rate": None,
+                    "combination_exact_pairs": [],
+                    "pair_rates": [], "pairs_checked": 0,
+                    "scope": "measurement_only_never_returns_task"}
+                if not _covered and _chain_pairs:
+                    # Actually chain: second skill on first outputs.
+                    # Failure here only leaves knownness unmeasured;
+                    # it never blocks learning or changes the
+                    # single-skill return condition above.
+                    try:
+                        _first_ids = list(dict.fromkeys(
+                            first for first, _second in _chain_pairs))
+                        _first_entries = await _run(
+                            [skills[ident] for ident in _first_ids],
+                            _inputs)
+                        check_source()
+                        _first_outputs = {
+                            ident: entry.get("outputs")
+                            for ident, entry in zip(
+                                _first_ids, _first_entries)}
+                        _chain_outputs = []
+                        for _first, _second in _chain_pairs:
+                            _stage = _first_outputs.get(_first)
+                            if not isinstance(_stage, list) or \
+                                    len(_stage) != len(_inputs):
+                                continue
+                            _second_entries = await _run(
+                                [skills[_second]], _stage)
+                            check_source()
+                            _chain_outputs.append(
+                                ((_first, _second),
+                                 _second_entries[0].get("outputs")
+                                 if _second_entries else None))
+                        _knownness.update(_combination_knownness(
+                            _chain_outputs, _expected))
+                    except ReadDenied:
+                        raise
+                    except Exception as exc:
+                        _knownness["combination_status"] = (
+                            "unmeasured:" + type(exc).__name__)
                 skill_precheck = _precheck_record(
-                    _source, len(_pairs), _covered, len(compatible))
+                    _source, len(_pairs), _covered, len(compatible),
+                    knownness_record=_knownness)
             except ReadDenied:
                 raise
             except Exception as exc:

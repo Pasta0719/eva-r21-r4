@@ -118,7 +118,7 @@ def formal_protected_task(task):
 # smaller hidden cap.
 EXPERIENCE_BRIEF_LIMITS = dict(dataset=64, criterion=160, operation=160,
                                collection=1000, method=4000,
-                               single_reason=600)
+                               single_reason=600, prevention_action=600)
 
 
 def normalize_experience_brief(brief):
@@ -238,6 +238,8 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
     # composite/single judgement, so a small-operation or
     # part-free task bypassed the steering entirely.
     from .learning_flow import (noncumulative_return_feedback,
+                                old_known_reason_check,
+                                old_known_return_feedback,
                                 same_form_return_feedback,
                                 single_attempt_count,
                                 single_reason_check, single_skill_covered)
@@ -250,11 +252,20 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
         # Same owned form cannot be explained through: evaluation
         # would only report "already able".  A different form,
         # single with a reason or composite, passes as before.
-        if covered.get("same_form") or not single_reason_check(
-                task, attempt, store, {"id": "", "journal": []}):
+        _reason_ok = (old_known_reason_check(
+                          task, covered, store,
+                          {"id": "", "journal": []})
+                      if covered.get("old_known_combination")
+                      else single_reason_check(
+                          task, attempt, store,
+                          {"id": "", "journal": []}))
+        if covered.get("same_form") or not _reason_ok:
             feedback = same_form_return_feedback(
                 store, {"id": "", "journal": []}, task, covered) \
                 if covered.get("same_form") else \
+                old_known_return_feedback(
+                    store, {"id": "", "journal": []}, task, covered) \
+                if covered.get("old_known_combination") else \
                 noncumulative_return_feedback(
                     store, {"id": "", "journal": []}, task, covered) \
                 if covered.get("noncumulative") else None
@@ -420,6 +431,64 @@ def request(store, row, task, missing, *, protected=False, signal_anchor=None):
     return identifier
 
 
+def supply_reason_text(reason, acceptance=None) -> str:
+    """Plain-language reason supply cannot serve a proposal, for EVA.
+
+    Returned in the session journal (recent_outcomes summary) whenever
+    a request is held, so an unknown-evaluability proposal accepted
+    into the exploration lane never waits in silence: EVA reads why,
+    and that rewriting the task or late material can revive it.  The
+    reason code stays alongside; this text adds no material, inputs,
+    or answers, and relaxes no acceptance criterion."""
+    detail = ""
+    if isinstance(acceptance, dict) and acceptance.get("reason"):
+        detail = str(acceptance["reason"])
+    known = {
+        "criterion_triple_outside_approved_references":
+            "この課題の形（採点条件と入出力の型の組み合わせ）は、"
+            "独立評価側が今のところ材料を作れる範囲の外にあるため、"
+            "供給できない。",
+        "independent_material_wait_limit_exceeded":
+            "独立評価側の材料が期限内に届かなかったため、待ちを"
+            "止めた。要求自体は残っており、遅れて届けば再開する。",
+        "independent_material_expired":
+            "届いた材料の期限が切れたため供給できない。"
+            "要求自体は残っており、再供給されれば再開する。",
+        "no_approved_match":
+            "独立評価側に、この課題に合う承認済みの材料の型が"
+            "無いため供給できない。",
+        "matching_reference_unavailable":
+            "この課題に合う参照材料が今は使えないため供給できない。",
+        "generated_domain_unavailable":
+            "この領域の材料を独立評価側が生成できないため"
+            "供給できない。",
+        "input_generation_exhausted":
+            "独立評価側がこの課題の入力を作り切れなかったため"
+            "供給できない。",
+        "screening_failed":
+            "独立評価側の審査を通らなかったため供給できない。",
+        "insufficient_evidence":
+            "材料を作る根拠が不足しているため供給できない。",
+        "review_required":
+            "独立評価側の審査が必要なため、今は供給できない。",
+        "invalid_request":
+            "要求の形が独立評価側で受理できないため供給できない。",
+    }
+    text = known.get(reason)
+    if text is None:
+        if isinstance(reason, str) and reason.startswith(
+                "supply_authorization_missing"):
+            text = ("独立評価側にこの種類の課題を供給する許可が"
+                    "まだ無いため供給できない。")
+        else:
+            text = (f"独立評価側が供給できないと返した（理由コード: "
+                    f"{reason}）。")
+    if detail and detail not in text:
+        text = f"{text} {detail}"
+    return (text + "課題の書き方を変えて再提案するか、材料の到着を"
+            "待つか、別の課題を選べる。評価基準が緩んだわけではない。")
+
+
 def session_reason(store, identifier):
     """Waiting reason for a request: held when supply cannot accept it."""
     wants = store.get("operational", REQUEST + ":" + identifier, {})
@@ -454,6 +523,7 @@ def hold_request(store, wants, reason, *, at=None, rejection=None):
             current = session.record(
                 store, current, "independent_material_held",
                 status=reason, request=wants["id"],
+                summary=supply_reason_text(reason),
                 **({"detail": rejection["detail"]}
                    if rejection and rejection.get("detail") else {}),
                 **({"accepted_forms": rejection["accepted_forms"]}
@@ -950,7 +1020,9 @@ def refresh(app):
             if current.get("independent_request") == row["id"]:
                 current = session.record(
                     store, current, "independent_material_held",
-                    status="independent_material_expired")
+                    status="independent_material_expired",
+                    summary=supply_reason_text(
+                        "independent_material_expired"))
                 session.save(store, current, state="waiting",
                              reason=HELD_REASON)
         app.activity_sleep.set()

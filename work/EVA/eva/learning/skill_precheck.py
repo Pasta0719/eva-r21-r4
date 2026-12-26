@@ -18,6 +18,17 @@ matches never return a task, so a genuinely new capability is not
 stopped by a near miss.  Only aggregates are recorded; probe inputs
 and answers never enter EVA-visible records.
 
+Behavioural knownness (担当B): the same probe run also measures how
+much of the task inherited skills already reproduce behaviourally --
+the best single-skill exact rate and, by actually chaining ordered
+skill pairs (first skill's outputs feeding the second), the best
+two-skill combination exact rate.  This is measurement only: it
+never returns a task (the single-skill all-exact condition above is
+unchanged), and it is recorded as aggregates (rates and skill ids)
+so candidate presentation order and reason-burden strength can use
+how known a combination already is, instead of judging novelty by
+wording alone.
+
 This check sits in front of candidate search.  The post-search
 holdout coverage check in Evolution stays as the backstop for tasks
 whose kind has no probe and whose training material a skill only
@@ -216,8 +227,58 @@ def covered_by(outputs_by_skill, expected):
                     for got, want in zip(outputs, expected))]
 
 
-def record(source, cases, covered, checked):
+def _exact_rate(outputs, expected):
+    if not isinstance(outputs, list) or len(outputs) != len(expected) \
+            or not expected:
+        return None
+    return sum(1 for got, want in zip(outputs, expected)
+               if exact_match(got, want)) / len(expected)
+
+
+def knownness(outputs_by_skill, expected):
+    """Best single-skill behavioural knownness, 0..1 (or None).
+
+    Fraction of probe answers the best inherited skill reproduces
+    exactly.  Measurement only; the return condition stays
+    all-exact by one skill (see covered_by).
+    """
+    rates = [rate for _skill_id, outputs in outputs_by_skill
+             if (rate := _exact_rate(outputs, expected)) is not None]
+    return max(rates) if rates else None
+
+
+def combination_knownness(chain_outputs, expected):
+    """Behavioural knownness of ordered two-skill combinations.
+
+    ``chain_outputs`` is [((first_id, second_id), outputs), ...]
+    where outputs came from actually running the second skill on
+    the first skill's outputs for the probe inputs.  Returns the
+    aggregate record: best rate, every pair's rate, and the pairs
+    reproducing every probe answer.  An exact combination is known
+    behaviour, not a return reason: acquiring that combination as
+    one capability is exactly the composite growth being steered
+    toward, so this only feeds presentation order and the strength
+    of the reason burden for old-parts-only combinations.
+    """
+    pair_rates = []
+    for pair, outputs in chain_outputs:
+        rate = _exact_rate(outputs, expected)
+        if rate is None:
+            continue
+        pair_rates.append([pair[0], pair[1], rate])
     return {
+        "combination_best_rate": (
+            max((rate for _a, _b, rate in pair_rates), default=None)),
+        "combination_exact_pairs": [
+            [first, second] for first, second, rate in pair_rates
+            if rate == 1.0],
+        "pair_rates": pair_rates,
+        "pairs_checked": len(pair_rates),
+    }
+
+
+def record(source, cases, covered, checked, knownness_record=None):
+    row = {
         "kind": "skill_precheck",
         "status": "already_covered" if covered else "not_covered",
         "probe_source": source,
@@ -227,3 +288,8 @@ def record(source, cases, covered, checked):
         "scope": "single_inherited_skill_exact_on_all_probe_cases",
         "at": now(),
     }
+    if knownness_record is not None:
+        # Aggregates only: rates and skill ids, never probe inputs
+        # or answers.
+        row["behavioral_knownness"] = knownness_record
+    return row

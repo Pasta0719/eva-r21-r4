@@ -20,6 +20,21 @@ MAX_RESUMES_PER_SCAN = 12
 
 _ACTIVE_STATES = ("waiting", "ready", "paused", "switched")
 
+# Reason burden for old-parts-only known x known combinations
+# (担当B).  Skills acquired up to generation 6 are the pre-cumulative
+# stock (generations 2 and 5 among them): recombining only those
+# parts, with no newer skill and no not-yet-owned act, is the shape
+# that kept being proposed instead of building on what was just
+# acquired, and a record of using only those old parts does not
+# count as proof of cumulative growth.  Such a proposal must explain
+# why the known x known combination is necessary.  Using a skill
+# acquired at generation 7 or later as a part, or including an act
+# EVA does not own yet, is exempt -- that is the growth direction
+# being steered toward.  A part whose generation is unrecorded is
+# not positively old, so it does not trigger the burden.
+OLD_PART_GENERATION_MAX = 6
+NEW_PART_GENERATION_MIN = 7
+
 
 def proposal_shape(task):
     """The shape two proposals must share to count as the same proposal."""
@@ -194,12 +209,23 @@ def inherited_skills(store):
     for skill_id in skill_ids:
         skill = store.get("skills", skill_id, {}) or {}
         if skill.get("input_type") and skill.get("output_type"):
+            generation = skill.get("generation_acquired")
             entry = {"skill_id": skill_id,
                      "description": skill.get("description")
                      or skill.get("task") or skill_id,
                      "task": skill.get("task") or "",
                      "input_type": skill["input_type"],
-                     "output_type": skill["output_type"]}
+                     "output_type": skill["output_type"],
+                     # Adoption generation, when recorded.  A part
+                     # taken from generation 7 onward is what a
+                     # three-stage candidate may claim as cumulative
+                     # reuse; older parts (generations 2 and 5 on the
+                     # real machine) are never counted as that proof,
+                     # and an unrecorded generation proves nothing.
+                     "generation_acquired": (
+                         generation if isinstance(generation, int)
+                         and not isinstance(generation, bool)
+                         else None)}
             entry["form_acts"] = skill_form_acts(entry)
             entry["act"] = _skill_act(entry)
             skills.append(entry)
@@ -227,209 +253,416 @@ def _skill_act(skill):
     return None
 
 
-def _chain_form(first, second):
-    """Writable two-step criterion for a skill pair, or (None, why).
+def owned_acts(skills):
+    """Every act an inherited skill performs, in any stage.
 
-    Supply builds two-step document material for ``A→B`` when the
-    chain is not degenerate (one act alone does not reproduce it).
-    Showing the exact form lets EVA write a composite task that is
-    actually supplied as two steps; for a degenerate pair, valid
-    second acts for the first skill are named instead.  Form only:
-    whether to learn it stays EVA's decision.
+    A two-stage skill ``A→B`` owns both A and B: presenting B as a
+    not-yet-owned act because only the first stage was read would
+    steer EVA back into a form it already has.
     """
-    first_act, second_act = _skill_act(first), _skill_act(second)
-    if not first_act or not second_act:
-        return None, None
+    owned = set()
+    for skill in skills:
+        owned.update(skill.get("form_acts") or [])
+        if skill.get("act"):
+            owned.add(skill["act"])
+    return owned
+
+
+def _writable_form(acts):
+    """Criterion wording supply accepts for this act chain, or None.
+
+    Adjacent identical acts, type mismatches, over-long chains and
+    degenerate chains (one act alone reproduces them) are returned
+    at acceptance, so a candidate in such a form is not choosable
+    and must not be presented as one.
+    """
     try:
-        from .criterion_general import (
-            DOCUMENT_ACTS, chain_nondegenerate)
+        from .criterion_general import chain_from_wording
     except Exception:
-        return None, None
-    if chain_nondegenerate([first_act, second_act]):
-        return (f"{DOCUMENT_ACTS[first_act][0]}→"
-                f"{DOCUMENT_ACTS[second_act][0]}"), None
-    alternatives = [
-        f"{DOCUMENT_ACTS[first_act][0]}→{DOCUMENT_ACTS[act][0]}"
-        for act in DOCUMENT_ACTS
-        if act != first_act
-        and chain_nondegenerate([first_act, act])][:3]
-    note = ("この組み合わせでは2段材料を供給できない（型が合わないか、"
-            "単体で再現できるか、答えが定数になる）。")
-    if alternatives:
-        note += ("前段の後に付けられる書き方の例: "
-                 + "、".join(alternatives) + "。")
-    return None, note
+        return None
+    form = form_name(acts)
+    found, error = chain_from_wording(form)
+    if error or list(found or []) != list(acts):
+        return None
+    return form
+
+
+def _candidate(acts, labels, skill_ids, skills_by_id, new_act=None,
+               part_skill=None):
+    """One presented candidate, or None when its form is unwritable."""
+    form = _writable_form(acts)
+    if not form:
+        return None
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+        types = [DOCUMENT_ACTS[acts[0]][1]] + [
+            DOCUMENT_ACTS[act][2] for act in acts]
+    except Exception:
+        return None
+    candidate = {
+        "skills": labels,
+        "skill_ids": list(skill_ids),
+        "acts": list(acts),
+        "form_acts": list(acts),
+        "input_type": types[0],
+        "output_type": types[-1],
+        "shape": " -> ".join(types),
+        "same_shape_single_skill": next(
+            (skill["description"] for skill in skills_by_id.values()
+             if (skill["input_type"], skill["output_type"]) == (
+                 types[0], types[-1])), None),
+        "criterion_form": form,
+        "stages": len(acts),
+        "includes_unacquired_act": new_act is not None,
+    }
+    if new_act is not None:
+        candidate["new_act"] = new_act
+    if part_skill is not None:
+        # The whole adopted skill is the part, not one of its acts:
+        # its form appears in the chain unchanged and its id is the
+        # id a proposal must name for the part binding to count.
+        candidate["part_skill_id"] = part_skill["skill_id"]
+        candidate["part_form"] = form_name(part_skill["form_acts"])
+        candidate["part_generation"] = part_skill.get(
+            "generation_acquired")
+    return candidate
 
 
 def composite_candidates(store, limit=3):
-    """Chainable skill pairs as choosable composite-task candidates.
+    """Choosable composite-task candidates, new acts first.
 
-    Cumulative growth cannot happen on tasks one skill already solves:
-    the reuse candidate is never needed.  A composite task -- skill A's
-    output feeding skill B -- is the shape where using an existing
-    skill is necessary.  Candidates are evidence and shape only; what
-    to learn stays EVA's decision and choosing one is never forced.
+    Cumulative growth cannot happen on tasks one skill already
+    solves: the reuse candidate is never needed.  A composite task
+    -- an existing skill used as a part, feeding or fed by another
+    act -- is the shape where using an existing skill is necessary.
+
+    Presentation allocation (steering only; return conditions and
+    the independent evaluation are unchanged): of the presented
+    slots, candidates including a not-yet-owned act take at least
+    two of every three and known-act x known-act candidates at
+    most one of every three, whenever that many new-act candidates
+    exist.  When fewer new-act candidates exist than the
+    allocation needs, the remaining slots fill with known x known
+    rather than presenting nothing -- an allocation cannot invent
+    candidates.  Duplicate forms and forms acceptance would return
+    (adjacent identical acts, type mismatch, degenerate, over-long)
+    are not presented at all, and neither is a form an inherited
+    skill already owns.  What to learn stays EVA's decision and
+    choosing a candidate is never forced; single with a reason
+    passes as before.
     """
-    # Typed adapters the candidate search itself uses between skills
-    # (e.g. split: text -> texts), so a texts->text skill can feed
-    # another texts->text skill through split.
-    adapters = {("text", "texts"): "split",
-                ("texts", "text"): "first_text",
-                ("text", "num"): "text_len",
-                ("texts", "num"): "list_len"}
     skills = inherited_skills(store)
+    skills_by_id = {skill["skill_id"]: skill for skill in skills}
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        DOCUMENT_ACTS = {}
+    owned = owned_acts(skills)
+    unacquired = [act for act in DOCUMENT_ACTS if act not in owned]
+    owned_forms = {tuple(skill["form_acts"]) for skill in skills
+                   if len(skill.get("form_acts") or []) >= 2}
     candidates = []
-    for first in skills:
-        for second in skills:
+
+    def add(candidate):
+        if candidate is not None and tuple(
+                candidate["form_acts"]) not in owned_forms:
+            candidates.append(candidate)
+
+    # Known act x known act: two single-act skills chained.  A
+    # multi-stage skill is not entered here by its first act alone;
+    # that would name it as a part of a form it does not perform.
+    # It enters whole, as a three-stage part below.
+    singles = [skill for skill in skills
+               if len(skill.get("form_acts") or []) == 1]
+    for first in singles:
+        for second in singles:
             if first["skill_id"] == second["skill_id"]:
                 continue
-            adapter = adapters.get(
-                (first["output_type"], second["input_type"]))
-            if first["output_type"] != second["input_type"] and not adapter:
+            acts = [first["form_acts"][0], second["form_acts"][0]]
+            if acts[0] == acts[1]:
                 continue
-            middle = (f" -> {adapter} -> {second['input_type']}"
-                      if adapter else "")
-            # Visible before writing: if one inherited skill already
-            # has this pair's overall shape, a proposal that only
-            # declares the combination will be returned at proposal
-            # time (the supplied material would be a single kind that
-            # skill reproduces).  Naming it here lets EVA write a
-            # genuinely two-step criterion instead of discovering it
-            # after evaluation.
-            same_shape = next(
-                (skill["description"] for skill in skills
-                 if (skill["input_type"], skill["output_type"]) == (
-                     first["input_type"], second["output_type"])), None)
-            form, form_note = _chain_form(first, second)
-            candidate = {
-                "skills": [first["description"], second["description"]],
-                "skill_ids": [first["skill_id"], second["skill_id"]],
-                "acts": [first.get("act"), second.get("act")],
-                "input_type": first["input_type"],
-                "output_type": second["output_type"],
-                "shape": (f"{first['input_type']} -> {first['output_type']}"
-                          f"{middle} -> {second['output_type']}"),
-                "same_shape_single_skill": same_shape,
-            }
-            if form:
-                # The exact criterion wording supply accepts as a
-                # two-step document task for this pair.
-                candidate["criterion_form"] = form
-            if form_note:
-                candidate["criterion_form_note"] = form_note
-            candidates.append(candidate)
+            add(_candidate(
+                acts, [first["description"], second["description"]],
+                [first["skill_id"], second["skill_id"]], skills_by_id))
+
     # Existing skill x act EVA does not own yet.  Candidates used to
     # be existing x existing only, so every choosable form was a
     # recombination of acts already owned and the genuinely new
-    # acts (contradiction, grounded claims, extraction-and-order,
-    # ...) were never presented as a writable form -- only named in
-    # a fixed guide example.  A chain with one owned act as a part
-    # and one new act is part-bound, supplyable when nondegenerate,
-    # and is where a new capability can actually come from.
-    try:
-        from .criterion_general import DOCUMENT_ACTS, chain_nondegenerate
-    except Exception:
-        DOCUMENT_ACTS, chain_nondegenerate = {}, None
-    owned_acts = {skill["act"] for skill in skills if skill.get("act")}
-    known_forms = {tuple(_form_acts_from_text(c.get("criterion_form")))
-                   for c in candidates if c.get("criterion_form")}
+    # acts were never presented as a writable form.  A chain with
+    # one owned act as a part and one new act is part-bound,
+    # supplyable when nondegenerate, and is where a new capability
+    # can actually come from.
+    for skill in singles:
+        act = skill["form_acts"][0]
+        for new_act in unacquired:
+            label = DOCUMENT_ACTS[new_act][0] + "（まだ持っていない行為）"
+            add(_candidate(
+                [act, new_act], [skill["description"], label],
+                [skill["skill_id"]], skills_by_id, new_act=new_act))
+            add(_candidate(
+                [new_act, act], [label, skill["description"]],
+                [skill["skill_id"]], skills_by_id, new_act=new_act))
+
+    # Three-stage candidates: a two-stage skill adopted from
+    # generation 7 onward, used whole as a part, plus one
+    # not-yet-owned act before or after it.  This is the presented
+    # route by which a skill that was itself taken by reusing a
+    # part becomes the part for the next capability.  A part from
+    # an older generation, or with no recorded generation, is not
+    # presented this way and never counts as cumulative proof.
     for skill in skills:
-        act = skill.get("act")
-        if not act or act not in DOCUMENT_ACTS:
+        form = list(skill.get("form_acts") or [])
+        generation = skill.get("generation_acquired")
+        if len(form) != 2 or not isinstance(generation, int) \
+                or generation < 7:
             continue
-        for new_act, (new_name, new_src, new_dst) in (
-                DOCUMENT_ACTS.items()):
-            if new_act in owned_acts or new_act == act:
-                continue
-            for acts in ((act, new_act), (new_act, act)):
-                if acts in known_forms:
-                    continue
-                if DOCUMENT_ACTS[acts[0]][2] != DOCUMENT_ACTS[acts[1]][1]:
-                    continue
-                if chain_nondegenerate and not chain_nondegenerate(
-                        list(acts)):
-                    continue
-                known_forms.add(acts)
-                names = [DOCUMENT_ACTS[a][0] for a in acts]
-                labels = [
-                    skill["description"] if a == act
-                    else DOCUMENT_ACTS[a][0] + "（まだ持っていない行為）"
-                    for a in acts]
-                candidates.append({
-                    "skills": labels,
-                    "skill_ids": [skill["skill_id"]],
-                    "acts": list(acts),
-                    "input_type": DOCUMENT_ACTS[acts[0]][1],
-                    "output_type": DOCUMENT_ACTS[acts[1]][2],
-                    "shape": (f"{DOCUMENT_ACTS[acts[0]][1]} -> "
-                              f"{DOCUMENT_ACTS[acts[0]][2]} -> "
-                              f"{DOCUMENT_ACTS[acts[1]][2]}"),
-                    "same_shape_single_skill": next(
-                        (s["description"] for s in skills
-                         if (s["input_type"], s["output_type"]) == (
-                             DOCUMENT_ACTS[acts[0]][1],
-                             DOCUMENT_ACTS[acts[1]][2])), None),
-                    "criterion_form": "→".join(names),
-                    "new_act": new_act,
-                })
-    # A pair whose two-step form an inherited skill already has as
-    # its own form is not a new capability: proposing it is
-    # reproduced by that skill however the dataset is named (real
-    # machine 2026-12-27, generation 7).  Do not present it as a
-    # candidate at all; the choosable options must be forms EVA
-    # does not already own.
-    owned_forms = {tuple(skill["form_acts"]) for skill in skills
-                   if len(skill.get("form_acts") or []) >= 2}
-    candidates = [
-        candidate for candidate in candidates
-        if tuple(_form_acts_from_text(
-            candidate.get("criterion_form"))) not in owned_forms]
+        for new_act in unacquired:
+            label = DOCUMENT_ACTS[new_act][0] + "（まだ持っていない行為）"
+            add(_candidate(
+                form + [new_act], [skill["description"], label],
+                [skill["skill_id"]], skills_by_id, new_act=new_act,
+                part_skill=skill))
+            add(_candidate(
+                [new_act] + form, [label, skill["description"]],
+                [skill["skill_id"]], skills_by_id, new_act=new_act,
+                part_skill=skill))
+
+    # One candidate per form.  The same form reached through
+    # different part skills is one choice wearing several names;
+    # keep the part from the latest recorded generation, so the id
+    # presented is the strongest part claim the form can carry.
+    by_form = {}
+    for candidate in candidates:
+        key = tuple(candidate["form_acts"])
+        generations = [
+            skills_by_id[skill_id].get("generation_acquired")
+            for skill_id in candidate["skill_ids"]
+            if skill_id in skills_by_id]
+        rank = max([value for value in generations
+                    if isinstance(value, int)] or [-1])
+        if key not in by_form or rank > by_form[key][0]:
+            by_form[key] = (rank, candidate)
+    candidates = [candidate for _rank, candidate in by_form.values()]
+
     # Forms proposed again and again go behind forms not yet tried:
     # the same deterministic top candidate every session is how the
     # same shape kept being proposed.  Counting recent proposals
     # (not results) rotates presentation toward new shapes without
     # forbidding any shape.
     recent = recent_form_counts(store)
+    knownness_rates = pair_knownness_rates(store)
+    generations = {skill["skill_id"]: skill.get("generation_acquired")
+                   for skill in skills}
     for candidate in candidates:
-        acts = tuple(_form_acts_from_text(
-            candidate.get("criterion_form")))
-        candidate["form_acts"] = list(acts)
-        candidate["recent_uses"] = recent.get(acts, 0)
-    # Pairs whose two-step form can actually be supplied come first,
-    # so the candidate EVA reads first is one it can write and send.
-    # Within that, least-recently-proposed forms first, interleaved
-    # by first skill: three candidates all starting from the same
-    # skill are one choice wearing three names, and the options
-    # must actually be choosable.
-    ordered = sorted(
-        enumerate(candidates),
-        key=lambda item: ("criterion_form" not in item[1],
-                          item[1]["recent_uses"], item[0]))
-    # Greedy diversity on the presented head: distinct first
-    # skills and distinct forms first, deferred ones fill after.
-    # Three candidates sharing a first skill are one choice
-    # wearing three names.
-    selected, deferred = [], []
+        candidate["recent_uses"] = recent.get(
+            tuple(candidate["form_acts"]), 0)
+        part_generations = [generations.get(skill_id)
+                            for skill_id in candidate["skill_ids"]]
+        candidate["part_generations"] = part_generations
+        # Reason burden only for old-parts-only known x known: a
+        # part acquired at generation 7 or later, or a
+        # not-yet-owned act, exempts.  An unrecorded generation is
+        # not positively old and does not trigger it.
+        candidate["reason_burden"] = (
+            "old_known_combination"
+            if not candidate["includes_unacquired_act"]
+            and not candidate.get("new_act")
+            and len(part_generations) >= 2
+            and all(type(gen) is int
+                    and gen <= OLD_PART_GENERATION_MAX
+                    for gen in part_generations)
+            else None)
+        # Behavioural knownness measured by actually chaining this
+        # pair on probe inputs in earlier prechecks (aggregate rate
+        # only; None = unmeasured, never treated as known).  It
+        # orders presentation and strengthens the reason burden;
+        # it never returns a task by itself.
+        candidate["knownness_rate"] = knownness_rates.get(
+            tuple(candidate["skill_ids"]))
+
+    def order_key(item):
+        index, candidate = item
+        # Exempt combinations before burdened old x old ones, and
+        # combinations behaviourally less known before ones
+        # already reproduced by chaining (unmeasured sits in the
+        # middle: absence of measurement is not knownness), then
+        # least-recently-proposed forms first.  Nothing is
+        # forbidden; this is presentation order only.
+        return (bool(candidate.get("reason_burden")),
+                candidate["knownness_rate"]
+                if candidate.get("knownness_rate") is not None
+                else 0.5,
+                candidate["recent_uses"], index)
+
+    ordered = [candidate for _index, candidate in sorted(
+        enumerate(candidates), key=order_key)]
+    new_candidates = [candidate for candidate in ordered
+                      if candidate["includes_unacquired_act"]]
+    known_candidates = [candidate for candidate in ordered
+                        if not candidate["includes_unacquired_act"]]
+    known_cap = limit // 3 if limit >= 3 else 0
+    # The cap binds only when enough new-act candidates exist to
+    # fill the rest of the presented slots; otherwise known x
+    # known fills what new acts cannot.  When it binds, the known
+    # slots are actually filled from the known pool (exempt
+    # first, then burdened) rather than letting new-act
+    # candidates crowd burdened combinations out of a long list
+    # entirely: burdened is presented behind exempt, not hidden.
+    cap_binds = len(new_candidates) >= max(0, limit - known_cap)
+    if cap_binds:
+        known_target = min(len(known_candidates), known_cap)
+    else:
+        known_target = min(len(known_candidates),
+                           max(0, limit - len(new_candidates)))
+    new_target = min(len(new_candidates),
+                     max(0, limit - known_target))
+
+    selected = []
     used_first, used_forms, used_acts = set(), set(), set()
-    for _index, candidate in ordered:
-        if len(selected) >= limit:
-            deferred.append(candidate)
-            continue
-        first = candidate["skills"][0]
-        form = tuple(candidate["form_acts"])
-        # Also defer a form whose acts are all already on the head:
-        # A->B, B->A and C->A are one neighbourhood, not three
-        # different directions to choose from.
-        if first in used_first or (form and form in used_forms) \
-                or (form and set(form) <= used_acts):
-            deferred.append(candidate)
-            continue
+
+    def take(candidate):
         selected.append(candidate)
-        used_first.add(first)
-        if form:
-            used_forms.add(form)
-            used_acts.update(form)
-    return (selected + deferred)[:limit]
+        used_first.add(candidate["skills"][0])
+        used_forms.add(tuple(candidate["form_acts"]))
+        used_acts.update(candidate["form_acts"])
+
+    def select_from(pool, target):
+        # Greedy diversity: distinct first entries and distinct
+        # forms first, deferred ones fill after.  Three candidates
+        # sharing a first entry are one choice wearing three
+        # names, and a form whose acts are all already presented
+        # is the same neighbourhood, not a new direction.  A
+        # burdened candidate never takes a slot while an exempt
+        # candidate from the same pool is only diversity-deferred.
+        start = len(selected)
+        deferred = []
+        for candidate in pool:
+            if len(selected) - start >= target:
+                break
+            form = tuple(candidate["form_acts"])
+            if candidate["skills"][0] in used_first \
+                    or form in used_forms \
+                    or set(form) <= used_acts:
+                deferred.append(candidate)
+                continue
+            if candidate.get("reason_burden") and any(
+                    not other.get("reason_burden")
+                    for other in deferred):
+                deferred.append(candidate)
+                continue
+            take(candidate)
+        for candidate in deferred:
+            if len(selected) - start >= target:
+                break
+            if tuple(candidate["form_acts"]) in used_forms:
+                continue
+            take(candidate)
+
+    select_from(new_candidates, new_target)
+    select_from(known_candidates, known_target)
+    # A three-stage candidate, when one exists, is always among
+    # the presented slots: it is the route by which a skill taken
+    # by reusing a part becomes the next part, and diversity
+    # deferral must not bury it behind two-stage forms.  It
+    # replaces the last selected new-act candidate, so the
+    # allocation above is unchanged.
+    if limit >= 3 and selected and not any(
+            candidate.get("stages") == 3 for candidate in selected):
+        three = next((candidate for candidate in ordered
+                      if candidate.get("stages") == 3
+                      and candidate not in selected), None)
+        if three is not None:
+            replace = max(
+                (index for index, candidate in enumerate(selected)
+                 if candidate["includes_unacquired_act"]),
+                default=len(selected) - 1)
+            selected[replace] = three
+    # Presentation order: new-act candidates head the list, so
+    # the first form read -- and the draft default -- is one that
+    # can grow; then exempt known x known, then burdened old x
+    # old, each by behavioural knownness low to high and then by
+    # least-recently proposed.
+    selected.sort(key=lambda candidate: (
+        not candidate["includes_unacquired_act"],
+        bool(candidate.get("reason_burden")),
+        candidate["knownness_rate"]
+        if candidate.get("knownness_rate") is not None else 0.5,
+        candidate["recent_uses"]))
+    return selected[:limit]
+
+
+def untrodden_map(store):
+    """Map of owned, unacquired, tried and returned act forms.
+
+    Evidence for choosing, with no ranking and no recommendation:
+    acts are listed in catalogue order, forms in name order, and
+    counts are facts about the record, not a score.  The catalogue
+    is not a ceiling -- the map carries an explicit field for
+    naming an act that is not in it, in EVA's own words.  What to
+    learn stays EVA's decision; single with a reason passes as
+    before, and acceptance and evaluation stay independent.
+    """
+    skills = inherited_skills(store)
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        DOCUMENT_ACTS = {}
+    owned = owned_acts(skills)
+    owned_entries = []
+    for act, (name, _src, _dst) in DOCUMENT_ACTS.items():
+        if act not in owned:
+            continue
+        owned_entries.append({
+            "act": act, "name": name,
+            "skill_ids": [skill["skill_id"] for skill in skills
+                          if act in (skill.get("form_acts") or [])
+                          or skill.get("act") == act]})
+    unacquired_entries = [
+        {"act": act, "name": name,
+         "input_type": src, "output_type": dst}
+        for act, (name, src, dst) in DOCUMENT_ACTS.items()
+        if act not in owned]
+    tried, failed = {}, {}
+    try:
+        rows = store.rows("operational", 200, kind="cognition_session")
+    except Exception:
+        rows = []
+    for _key, row in rows or []:
+        for entry in row.get("journal") or []:
+            if entry.get("kind") == "learning_preparation":
+                acts = tuple(proposal_form_acts(
+                    entry.get("task") or {}))
+                if acts:
+                    tried[acts] = tried.get(acts, 0) + 1
+            elif entry.get("status") == (
+                    "already_covered_by_inherited_skill"):
+                acts = tuple(entry.get("form_acts") or [])
+                if acts:
+                    failed[acts] = failed.get(acts, 0) + 1
+
+    def form_entries(counts):
+        return [{"form": form_name(acts), "form_acts": list(acts),
+                 "count": counts[acts]}
+                for acts in sorted(counts, key=form_name)]
+
+    return {
+        "owned_acts": owned_entries,
+        "unacquired_acts": unacquired_entries,
+        "tried_forms": form_entries(tried)[:24],
+        # Forms returned at proposal time.  This is the failure the
+        # record carries a form for; it is not a claim about
+        # evaluation outcomes, which are recorded elsewhere.
+        "failed_forms": form_entries(failed)[:24],
+        "self_named_act": "",
+        "note": ("未踏地図。順位付けも推奨もない:所有行為・未獲得行為・"
+                 "試行済み形・返却された失敗形を並べただけであり、"
+                 "どれを選ぶかはEVAの判断である。目録は上限ではない。"
+                 "目録にない行為を自分で名指ししてよい:その場合は"
+                 "self_named_actに自分の言葉で行為を書き、"
+                 "learning_taskのoperation/criterionにも同じ言葉で"
+                 "書くこと。受理と評価は独立側が決める。単体は理由を"
+                 "説明すれば通る。命令ではなく既定の提示である。"),
+    }
 
 
 def recent_form_counts(store):
@@ -500,9 +733,20 @@ def composite_guide(packet_value):
             "付きで保持される。候補のcriterion_formが書ける形）。"
             "既に持っている能力と同じ形の提案は、データセット名を"
             "変えても形は同じで新しい能力にならないため、提案の"
-            "段階で返される。候補には既存スキルとまだ持っていない"
-            "行為の組み合わせも含まれるので、前段か後段を変えた"
-            "違う形を選ぶこと。"
+            "段階で返される。候補の枠は、まだ持っていない行為を含む"
+            "候補が最低2件、既知の行為同士の組み合わせは最大1件に"
+            "割り当てられている（新しい行為の候補が足りる場合）。"
+            "下書き（composite_draft）の既定も新しい行為入りの候補で"
+            "ある。2段の既存スキルをそのまま部品にして新しい行為を"
+            "1つ足した3段の候補（part_skill_idに部品スキルのID、"
+            "part_formにその形）も含まれる。部品として数えられるのは、"
+            "part_skill_idsに挙げたスキルの形がcriterionの鎖の中に"
+            "そのまま連続して入っている場合だけである。"
+            "untrodden_map（未踏地図）には所有行為・未獲得行為・"
+            "試行済み形・返却された失敗形が順位付けなしで並ぶ。"
+            "目録は上限ではない:目録にない行為を自分で名指しして"
+            "よく、その場合はuntrodden_mapのself_named_actと"
+            "learning_taskのoperation/criterionに自分の言葉で書くこと。"
             "全体の形がどの既存スキルとも違う"
             "課題も返されない。ただし小操作（文字数・合計・整列などの"
             "基本操作）だけの単体・合成は、既存スキルを部品として"
@@ -512,58 +756,89 @@ def composite_guide(packet_value):
             "ない。"
             "複合では解けないことを説明すれば単体も通る。単体をやるごとに"
             "複合の勧めは強くなり、必要な理由も具体的になる。"
+            "ただし直近の採用に複合があれば単体の理由は簡易でよい"
+            "（負担は一方通行に重くならない）。既知の行為同士の複合でも、"
+            "部品が世代6以前の古いスキルだけの場合は、なぜ既知の"
+            "組み合わせでなければならないかをsingle_reasonに説明する"
+            "こと。部品に世代7以降のスキルを使う場合と、まだ持って"
+            "いない行為を含む場合はその理由は要らない。"
             "命令ではなく既定であり、何を学ぶかは自分で決める。"
             "日常の思考や対話を止めるものではない。")
 
 
 def _first_candidate(packet_value):
-    """First composite candidate from a list, packet dict, or draft."""
+    """Head composite candidate from a list, packet dict, or draft.
+
+    A candidate including a not-yet-owned act heads the
+    presentation whenever one is listed, so the candidate read
+    first is one that can grow.
+    """
+    def head(listed):
+        return next(
+            (c for c in listed if isinstance(c, dict)
+             and (c.get("includes_unacquired_act") or c.get("new_act"))),
+            listed[0] if listed else None)
+
     if isinstance(packet_value, dict):
         if packet_value.get("skills"):
             return packet_value
         for key in ("composite_candidates", "candidates"):
             value = packet_value.get(key)
             if isinstance(value, list) and value:
-                return value[0]
+                return head(value)
         draft = packet_value.get("composite_draft")
         if isinstance(draft, dict):
             return draft.get("composite_candidate") or draft
         return None
     if isinstance(packet_value, list) and packet_value:
-        return packet_value[0]
+        return head(packet_value)
     return None
 
 
 def composite_draft(packet_value, intent=""):
     """Editable composite-task draft, as easy to send as the single draft.
 
-    Form only: the two existing skills, their chain shape, and the
+    Form only: the part skill, its chain shape, and the
     declaration wording that makes the proposal recognisable as
-    composite.  Dataset and what the combined task should achieve
-    stay EVA's decision -- the intent text, when present, is EVA's
-    own stated gap, and every field may be edited before sending.
-    Nothing is submitted by showing it.
+    composite.  The default draft is a candidate including a
+    not-yet-owned act whenever one is presented, so confirming the
+    draft as shown grows instead of recombining owned acts.
+    Dataset and what the combined task should achieve stay EVA's
+    decision -- the intent text, when present, is EVA's own stated
+    gap, and every field may be edited before sending.  Nothing is
+    submitted by showing it.
     """
     candidate = _first_candidate(packet_value)
-    if isinstance(packet_value, list):
-        writable = next((c for c in packet_value
-                         if isinstance(c, dict)
-                         and c.get("criterion_form")), None)
-        if writable is not None:
-            candidate = writable
-    elif isinstance(packet_value, dict):
-        listed = packet_value.get("composite_candidates") or []
-        writable = next((c for c in listed
-                         if isinstance(c, dict)
-                         and c.get("criterion_form")), None)
-        if writable is not None:
-            candidate = writable
+    listed = packet_value if isinstance(packet_value, list) else (
+        (packet_value or {}).get("composite_candidates") or []
+        if isinstance(packet_value, dict) else [])
+    writable = [c for c in listed
+                if isinstance(c, dict) and c.get("criterion_form")]
+    if writable:
+        candidate = next(
+            (c for c in writable
+             if c.get("includes_unacquired_act") or c.get("new_act")),
+            writable[0])
     if not candidate or not candidate.get("skills"):
         return None
     first, second = (list(candidate["skills"]) + ["", ""])[:2]
     intent = " ".join(str(intent or "").split())
     acts = candidate.get("acts") or []
-    if candidate.get("new_act") and acts \
+    if candidate.get("part_form"):
+        # Three-stage draft: the adopted two-stage skill whole as
+        # the part (named by its id in part_skill_ids), plus the
+        # not-yet-owned act.  The part's own form stays unchanged
+        # inside the chain.
+        part_label = first if acts and acts[-1] == candidate.get(
+            "new_act") else second
+        new_label = second if part_label == first else first
+        order = ("の後に" if part_label == first else "の前に")
+        operation = (
+            f"既存スキル「{part_label}」"
+            f"（形「{candidate['part_form']}」をそのまま部品として使う）"
+            f"{order}まだ持っていない行為「{new_label}」を組み合わせ、"
+            "前段の出力を後段の入力にして3段の課題を解く")
+    elif candidate.get("new_act") and acts \
             and acts[0] == candidate["new_act"]:
         operation = (f"まだ持っていない行為「{first}」の後に"
                      f"既存スキル「{second}」を組み合わせ、"
@@ -575,9 +850,9 @@ def composite_draft(packet_value, intent=""):
     else:
         operation = (f"既存スキル「{first}」の後に「{second}」を組み合わせ、"
                      "前段の出力を後段の入力にして課題を解く")
-    # When supply can build two-step material for this pair, the
-    # draft criterion is that exact form, so the draft is sendable
-    # as a composite instead of only declaring one.
+    # When supply can build chained material for this candidate,
+    # the draft criterion is that exact form, so the draft is
+    # sendable as a composite instead of only declaring one.
     criterion = candidate.get("criterion_form") or (
         f"複合課題:「{first}」と「{second}」の組み合わせで、"
         + (intent[:80] if intent else "不足を解消できるか")
@@ -605,13 +880,20 @@ def composite_draft(packet_value, intent=""):
                  "単体の種類に写像されると、供給材料も単体になり、その"
                  "スキルで再現できるため提案段階で返される。"
                  + (f"criterionの「{candidate['criterion_form']}」は"
-                    "供給可能な2段の形で、前段の出力行だけが後段の"
+                    f"供給可能な{candidate.get('stages') or 2}段の形で、"
+                    "前段の出力行だけが後段の"
                     "入力になる。このまま送れるし、書き換えてもよい。"
                     if candidate.get("criterion_form") else
                     (candidate.get("criterion_form_note") or "")
                     + "criterionを→でつないだ2段以上の合成かspec/1の"
                     "式に書き直し、前段の出力が後段の入力になり最終の"
                     "答えが前段だけでは決まらない形にすること。")
+                 + ("この候補は部品が世代6以前の古いスキルだけの"
+                    "既知×既知なので、送る場合はsingle_reasonに"
+                    "なぜ既知の組み合わせでなければならないかを"
+                    "説明すること。世代7以降の部品か未獲得行為を"
+                    "含む形に変えればその理由は要らない。"
+                    if candidate.get("reason_burden") else "")
                  + "単体を選ぶ場合はsingle_reasonに複合では解けない"
                  "ことを説明する。"),
     }
@@ -657,11 +939,21 @@ def composite_writing_guide(packet_value):
             + "」と同じである。複合と宣言しスキル名を書くだけでは、"
             "criterionは単体の種類に写像され、供給材料も単体になって"
             "そのスキルが再現できるため、提案段階で返される。")
+    if candidate.get("part_form"):
+        lines.append(
+            "この候補は3段である:既存スキル（形「"
+            + str(candidate["part_form"])
+            + "」）をそのまま部品として使い、新しい行為を1つ足す。"
+            "learning_task.part_skill_idsに部品スキルのID「"
+            + str(candidate.get("part_skill_id") or "")
+            + "」を挙げること。部品として数えられるのは、その形が"
+            "criterionの鎖の中にそのまま連続して入っている場合だけ"
+            "である。")
     if candidate.get("criterion_form"):
         lines.append(
             "この候補はcriterionに「" + candidate["criterion_form"]
-            + "」と書けば、前段の出力行だけが後段の入力になる2段材料"
-            "が供給される。")
+            + "」と書けば、前段の出力行だけが後段の入力になる"
+            + f"{candidate.get('stages') or 2}段材料が供給される。")
     elif candidate.get("criterion_form_note"):
         lines.append(candidate["criterion_form_note"])
     lines.append(
@@ -897,12 +1189,19 @@ def proposal_parts(store, task, acceptance=None):
     """Existing skills this proposal actually binds as parts.
 
     A proposal is part-bound when its criterion is a document-act
-    chain that includes an act an inherited skill performs, so the
-    supplied two-step material's stages correspond to that skill.
-    Naming part_skill_ids alone does not bind anything: the named
-    skills must be inherited and their acts must appear in the
-    chain.  Declaration wording, a new type shape, and a chain of
-    small operations bind no part.
+    chain in which an inherited skill's whole form appears
+    unchanged, as a contiguous run of stages, so the supplied
+    material's stages correspond to that skill used as a part.
+    For a single-act skill that is its act appearing in the chain;
+    for a two-stage skill both of its acts must appear adjacent
+    and in order -- naming that skill for a chain containing only
+    its first act binds nothing, because the skill as adopted is
+    not what the chain performs.  Naming part_skill_ids alone
+    does not bind anything either: a named id counts only when it
+    is inherited and its form matches the chain this way, and
+    only named ids that match are recorded as the intended parts.
+    Declaration wording, a new type shape, and a chain of small
+    operations bind no part.
     """
     task = task or {}
     skills = inherited_skills(store)
@@ -921,19 +1220,149 @@ def proposal_parts(store, task, acceptance=None):
                     break
     except Exception:
         acts = []
-    act_skills = [skill for skill in skills
-                  if skill.get("act") and skill["act"] in acts]
+    def binds(skill):
+        form = list(skill.get("form_acts") or [])
+        if not form and skill.get("act"):
+            form = [skill["act"]]
+        if not form or len(form) > len(acts):
+            return False
+        return any(acts[index:index + len(form)] == form
+                   for index in range(len(acts) - len(form) + 1))
+
+    binding = [skill for skill in skills if binds(skill)]
     named = [str(value) for value in task.get("part_skill_ids") or []
              if isinstance(value, str)]
-    named_skills = [skill for skill in skills
-                    if skill["skill_id"] in named]
-    if named and not any(skill in act_skills
-                         for skill in named_skills):
-        # Named parts that the chain does not use bind nothing.
-        return {"bound": False, "acts": acts, "part_skill_ids": []}
-    bound_ids = [skill["skill_id"] for skill in act_skills]
+    if named:
+        # Id agreement: only the named skills whose whole form the
+        # chain actually contains are the parts.  A named id that
+        # does not match, or is not inherited, binds nothing, and
+        # unnamed binding skills are not claimed as intended parts.
+        bound_ids = [skill_id for skill_id in named
+                     if any(skill["skill_id"] == skill_id
+                            for skill in binding)]
+        return {"bound": bool(acts and bound_ids), "acts": acts,
+                "part_skill_ids": bound_ids}
+    bound_ids = [skill["skill_id"] for skill in binding]
     return {"bound": bool(acts and bound_ids), "acts": acts,
             "part_skill_ids": bound_ids}
+
+
+def pair_knownness_rates(store):
+    """Measured behavioural knownness per ordered skill pair.
+
+    Reads the aggregate rates recorded by the pre-learning check
+    (skill_precheck.behavioral_knownness.pair_rates: the pair was
+    actually chained on probe inputs and this fraction of probe
+    answers was reproduced exactly).  Probe inputs and answers are
+    never in those records.  The highest measured rate per pair is
+    kept.  Unmeasured pairs are absent, not zero and not known.
+    Used for candidate presentation order and reason-burden
+    strength only; never as a return gate.
+    """
+    rates = {}
+    if store is None:
+        return rates
+    try:
+        rows = store.rows("learning_results", 200)
+    except Exception:
+        return rates
+    for _key, row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        knownness = ((row.get("skill_precheck") or {})
+                     .get("behavioral_knownness") or {})
+        for entry in knownness.get("pair_rates") or []:
+            if not (isinstance(entry, (list, tuple))
+                    and len(entry) == 3
+                    and isinstance(entry[2], (int, float))):
+                continue
+            pair = (str(entry[0]), str(entry[1]))
+            rates[pair] = max(rates.get(pair, 0.0), float(entry[2]))
+    return rates
+
+
+def old_known_combination(store, task, acceptance=None,
+                          check_acceptance=True):
+    """Known x known composite whose parts are all old skills.
+
+    Structural judgement, not wording: the proposal's act form has
+    at least two acts, every act is performed by an inherited skill
+    (no not-yet-owned act), and for every act every inherited skill
+    performing it was acquired at generation
+    OLD_PART_GENERATION_MAX or earlier.  Using a generation-7-or-
+    later part, including a new act, or a part with unrecorded
+    generation exempts the proposal.  Such a proposal is not
+    banned: it passes with a reason explaining why the known x
+    known combination is necessary (old_known_reason_check), the
+    same explain-or-switch shape as single.  A form already owned
+    is judged earlier by same_form_covered and never reaches here.
+    """
+    task = task or {}
+    if check_acceptance and acceptance is None:
+        try:
+            from .session_prompt import criterion_acceptance
+            acceptance = criterion_acceptance(task)
+        except Exception:
+            acceptance = None
+    if check_acceptance and acceptance is not None and \
+            acceptance.get("status") != "criterion_triple_authorized":
+        return None
+    acts = proposal_form_acts(task, acceptance)
+    if len(acts) < 2:
+        return None
+    skills = inherited_skills(store)
+    # A part the proposal actually names, acquired at generation 7
+    # or later (or with unrecorded generation), exempts it: that
+    # is the candidate EVA was shown, and presentation and gate
+    # must agree.
+    named = [skill for skill in skills
+             if skill["skill_id"] in {
+                 str(value) for value in
+                 task.get("part_skill_ids") or []}
+             and skill.get("act") in acts]
+    if any(not (type(skill.get("generation_acquired")) is int
+                and skill["generation_acquired"]
+                <= OLD_PART_GENERATION_MAX)
+           for skill in named):
+        return None
+    parts = []
+    for act in acts:
+        # A part performing this act is a skill whose whole form
+        # is that act; a composite skill merely starting with the
+        # act does not perform it alone.  Only when no such skill
+        # exists does a composite containing the act count as the
+        # (known) way EVA owns it.
+        options = [skill for skill in skills
+                   if list(skill.get("form_acts") or []) == [act]]
+        if not options:
+            options = [skill for skill in skills
+                       if act in (skill.get("form_acts") or [])]
+        if not options:
+            return None  # a not-yet-owned act: exempt
+        if any(not (type(skill.get("generation_acquired")) is int
+                    and skill["generation_acquired"]
+                    <= OLD_PART_GENERATION_MAX)
+               for skill in options):
+            return None  # a newer (or unrecorded) part can be used
+        parts.append(max(options,
+                         key=lambda skill:
+                         skill["generation_acquired"]))
+    part_ids = [skill["skill_id"] for skill in parts]
+    return {"description": form_name(acts),
+            "old_known_combination": True,
+            "form_acts": list(acts),
+            "form": form_name(acts),
+            "part_skill_ids": part_ids,
+            "part_descriptions": [skill["description"]
+                                  for skill in parts],
+            "part_generations": [skill["generation_acquired"]
+                                 for skill in parts],
+            "knownness_rate": pair_knownness_rates(store).get(
+                tuple(part_ids)),
+            "effective_shape": list(
+                effective_shape(task, acceptance)),
+            "canonical_criterion": _canonical_criterion(
+                task, acceptance)}
 
 
 def proposal_form_acts(task, acceptance=None):
@@ -1070,6 +1499,13 @@ def single_skill_covered(store, task, acceptance=None):
     covered = composite_single_solvable(store, task, acceptance)
     if covered:
         return covered
+    # A real composite of only old parts still binds parts, so
+    # noncumulative_task would pass it silently; the reason burden
+    # for old x old known combinations applies instead.  Newer
+    # parts and new acts are exempt inside the check.
+    covered = old_known_combination(store, task, acceptance)
+    if covered:
+        return covered
     covered = noncumulative_task(store, task, acceptance)
     if covered:
         return covered
@@ -1146,11 +1582,21 @@ def single_attempt_count(store, row, task):
         for entry in journal:
             if entry.get("status") == (
                     "already_covered_by_inherited_skill"):
+                # An old x old combination return is not a single
+                # attempt and must not escalate the single burden.
+                if entry.get("return_kind") == (
+                        "old_known_combination"):
+                    continue
                 count += 1
             elif entry.get("kind") == "learning_preparation":
                 proposed = entry.get("task") or {}
-                if str(proposed.get("single_reason") or "").strip():
-                    count += 1
+                if not str(proposed.get("single_reason")
+                           or "").strip():
+                    continue
+                if store is not None and old_known_combination(
+                        store, proposed, check_acceptance=False):
+                    continue
+                count += 1
     return count
 
 
@@ -1197,6 +1643,14 @@ def _explains_composite_shortfall(reason, store=None):
             references.extend(candidate["skills"])
             if candidate.get("criterion_form"):
                 references.append(candidate["criterion_form"])
+        # Every inherited skill is a possible composite part, so a
+        # reason naming one and stating its shortfall explains
+        # against the composite route even when that skill's own
+        # chains are not among the presented candidates (their
+        # forms may be unwritable).  Presentation filtering must
+        # not silently tighten the single-reason return condition.
+        references.extend(skill["description"]
+                          for skill in inherited_skills(store))
     for clause in _reason_clauses(reason) or [reason]:
         lowered = clause.lower()
         if (any(ref and ref.lower() in lowered for ref in references)
@@ -1260,6 +1714,125 @@ def prior_single_reasons(store, row):
     return reasons
 
 
+def single_burden_decay(store):
+    """How much recent composite adoptions lighten the single burden.
+
+    The single-reason escalation used to be a one-way ratchet:
+    every single attempt made the next reason harder forever, even
+    after composite growth resumed.  Now the most recent adoptions
+    count the other way: among the latest three adopted results,
+    each adoption that actually used at least two inherited skills
+    as parts including a generation-7-or-later part lightens the
+    required single reason by one step.  An adoption using only
+    old (generation <= 6) parts does not count -- that record is
+    not proof of cumulative growth -- and neither does a single
+    adoption, so the decay expires as newer adoptions arrive
+    instead of accumulating without bound.
+    """
+    if store is None:
+        return 0
+    generations = {skill["skill_id"]: skill.get("generation_acquired")
+                   for skill in inherited_skills(store)}
+    try:
+        rows = store.rows("learning_results", 200)
+    except Exception:
+        return 0
+    adopted = []
+    for _key, row in rows or []:
+        if not isinstance(row, dict) \
+                or row.get("status") != "adopted":
+            continue
+        used = row.get("used_skills")
+        if not isinstance(used, list):
+            continue
+        adopted.append(used)
+        if len(adopted) >= 3:
+            break
+    decay = 0
+    for used in adopted:
+        if len(used) < 2:
+            continue
+        if any(type(generations.get(str(skill_id))) is int
+               and generations[str(skill_id)]
+               >= NEW_PART_GENERATION_MIN
+               for skill_id in used):
+            decay += 1
+    return decay
+
+
+def effective_single_attempt(attempt, store=None):
+    """Single-attempt escalation after recent-composite decay."""
+    return max(1, int(attempt or 1) - single_burden_decay(store))
+
+
+# Broad necessity vocabulary for the old x old reason: the reason
+# must say why this known combination is necessary (or what a
+# newer part / new act would fall short on), in any wording.  The
+# burden trigger itself is structural (part generations and acts);
+# this only checks the explanation actually addresses necessity,
+# mirroring the composite-shortfall check for single.
+_OLD_KNOWN_NECESSITY = (
+    "必要", "でなければ", "なければならない", "でないと",
+    "置き換え", "代わり", "新しい行為", "未獲得", "世代",
+    "解け", "でき", "届か", "不足", "欠け", "失", "保て",
+    "残せ", "表せ", "扱え", "区別でき", "判定でき", "限界",
+    "cannot", "must", "necessary", "instead", "missing",
+    "fails", "unable",
+)
+
+
+def old_known_reason_check(task, covered, store=None, row=None):
+    """Whether an old x old combination carries its reason.
+
+    The reason (written in single_reason, the proposal's reason
+    field) must reference a part or the form and explain why the
+    known x known combination is necessary -- why a generation-7-
+    or-later part or a not-yet-owned act does not serve instead.
+    It must not restate the task or reuse a reason that already
+    bought an earlier proposal.  Strength follows behavioural
+    knownness: when chaining these parts already reproduces most
+    probe answers, a more specific reason (more substance, more
+    distinct points) is required; unmeasured or low knownness
+    keeps the reason simple.  With such a reason the proposal
+    passes; the combination itself is never banned.
+    """
+    task = task or {}
+    covered = covered or {}
+    reason = " ".join(str(task.get("single_reason") or "").split())
+    if not reason:
+        return False
+    for field in ("operation", "criterion", "dataset"):
+        other = " ".join(str(task.get(field) or "").split())
+        if other and (reason == other or reason in other):
+            return False
+    references = list(covered.get("part_descriptions") or [])
+    if covered.get("form"):
+        references.append(covered["form"])
+    references.extend(form_name([act])
+                      for act in covered.get("form_acts") or [])
+    explained = False
+    for clause in _reason_clauses(reason) or [reason]:
+        lowered = clause.lower()
+        if (any(ref and ref.lower() in lowered
+                for ref in references)
+                and any(mark in lowered
+                        for mark in _OLD_KNOWN_NECESSITY)):
+            explained = True
+            break
+    if not explained:
+        return False
+    for prior in prior_single_reasons(store, row):
+        if _reason_similarity(reason, prior) >= REASON_REUSE_SIMILARITY:
+            return False
+    rate = covered.get("knownness_rate")
+    if rate is None and store is not None:
+        rate = pair_knownness_rates(store).get(
+            tuple(covered.get("part_skill_ids") or []))
+    if isinstance(rate, (int, float)) and rate >= 0.8:
+        return len(reason) >= 30 and len(_reason_clauses(reason)) >= 2
+    return len(reason) >= 8
+
+
 def single_reason_check(task, attempt, store=None, row=None):
     """Whether a single-skill proposal carries an acceptable reason.
 
@@ -1288,6 +1861,9 @@ def single_reason_check(task, attempt, store=None, row=None):
         if _reason_similarity(reason, prior) >= REASON_REUSE_SIMILARITY:
             return False
     clauses = _reason_clauses(reason)
+    # Recent composite adoptions decay the escalation, so the
+    # burden is not a one-way ratchet (see single_burden_decay).
+    attempt = effective_single_attempt(attempt, store)
     if attempt >= 4:
         return len(reason) >= 60 and len(clauses) >= 3
     if attempt >= 2:
@@ -1326,7 +1902,8 @@ def single_return_feedback(store, row, task, covered):
     stays EVA's decision and daily thinking is not stopped.
     """
     attempt = single_attempt_count(store, row, task) + 1
-    recommendation = composite_recommendation(store, attempt)
+    effective = effective_single_attempt(attempt, store)
+    recommendation = composite_recommendation(store, effective)
     detail = ("この課題は既存能力「" + str(covered["description"]) +
               "」で既にできる単体課題である。"
               "理由が書かれていない単体提案は受理しない。"
@@ -1337,13 +1914,16 @@ def single_return_feedback(store, row, task, covered):
               "即して新しく書くこと。説明できれば単体も通る。"
               "説明するか、複合課題に切り替えるか、どちらかを選ぶこと。")
     detail += recommendation["detail"]
-    if attempt >= 4:
+    if effective < attempt:
+        detail += ("直近の採用に複合があるため、単体の理由負担は"
+                   "軽くなっている。説明は簡易でよい。")
+    if effective >= 4:
         detail += (f"同じ形の単体提案は{attempt}回目である。"
                    "説明は、提示された複合候補では解けない根拠と、"
                    "既存能力との違いと、単体で得られる新しい能力の"
                    "3点を具体的に書くこと。"
                    "説明できないなら複合課題を提案すること。")
-    elif attempt >= 2:
+    elif effective >= 2:
         detail += (f"同じ形の単体提案は{attempt}回目である。"
                    "説明は、提示された複合候補では解けない根拠を添えて"
                    "具体的に書くこと。")
@@ -1471,6 +2051,67 @@ def noncumulative_return_feedback(store, row, task, covered):
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}
+
+
+def old_known_return_feedback(store, row, task, covered):
+    """Return message for an old-parts-only known x known composite.
+
+    Honest about why: the combination itself is not banned and may
+    be exactly right, but every part is a generation-6-or-earlier
+    skill and no new act is included, so adopting it would record
+    reuse of only the old stock, not cumulative growth on what was
+    acquired since.  The ways through: explain in single_reason
+    why this known combination is necessary (why a newer part or
+    a not-yet-owned act does not serve), or switch a part to a
+    generation-7-or-later skill / include a new act, which needs
+    no such reason.  When chaining these parts already reproduces
+    most probe answers behaviourally, that is stated and the
+    reason must be more specific.
+    """
+    candidates = [c for c in composite_candidates(store, limit=12)
+                  if c.get("criterion_form")
+                  and not c.get("reason_burden")]
+    exempt = candidates[0] if candidates else None
+    parts = "」「".join(covered.get("part_descriptions") or [])
+    generations = "・".join(
+        f"世代{gen}" for gen in covered.get("part_generations") or [])
+    rate = covered.get("knownness_rate")
+    known = ""
+    if isinstance(rate, (int, float)):
+        known = (f"この部品の組み合わせは、試し入力で既に"
+                 f"{rate:.0%}の答えを再現できることが測れている。"
+                 + ("既にできる組み合わせに近いため、理由は根拠を"
+                    "添えて具体的に書くこと。"
+                    if rate >= 0.8 else ""))
+    detail = ("既知の行為同士の複合提案を返却する。形「"
+              + str(covered.get("form") or "")
+              + "」の部品「" + parts + "」は" + generations
+              + "の古いスキルだけで、世代7以降のスキルも、まだ"
+              "持っていない行為も含んでいない。このまま採用されても、"
+              "古い部品を使った記録にはなっても、身につけた能力を"
+              "使って次の能力を取る累積成長の証明にはならないため、"
+              "提案の段階で理由を求める。組み合わせ自体は禁止では"
+              "ない:learning_task.single_reasonに、部品名を挙げて、"
+              "なぜ既知の組み合わせでなければならないか（世代7以降の"
+              "部品や未獲得行為ではなぜ足りないか）を新しく説明すれば"
+              "この提案も通る。前に書いた理由と同じ・似た理由は"
+              "通らない。部品の片方を世代7以降のスキルに変えるか、"
+              "まだ持っていない行為を含む形にすれば、その理由は"
+              "要らない"
+              + (f"（理由の要らない候補の形:「"
+                 f"{exempt['criterion_form']}」）" if exempt else "")
+              + "。" + known
+              + "命令ではなく、何を学ぶかは自分で決める。"
+              "日常の思考や対話を止めるものではない。")
+    summary = ("古い部品だけの既知×既知の複合を返却: 形「"
+               + str(covered.get("form") or "") + "」の部品は"
+               + generations + "だけで、累積成長の証明にならない。"
+               "single_reasonになぜ既知の組み合わせでなければ"
+               "ならないかを新しく説明するか、世代7以降の部品か"
+               "未獲得行為を含む形に変えること（その場合は理由不要）。")
+    return {"detail": detail, "summary": summary[:320],
+            "repeat_count": 1,
+            "composite_candidate": exempt}
 
 
 def same_form_return_feedback(store, row, task, covered):

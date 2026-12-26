@@ -18,10 +18,23 @@ Quality guardrails, so this does not make EVA worse:
 - Dialogue takes priority: no new lane starts while chat is pending.
 - Adoption still requires the independent evaluation; nothing here
   changes criteria, conclusions, or approvals.
+- One lane is reserved for exploration: a proposal whose evaluability
+  is unknown (signal/experience seed, or a learning task the supply
+  side has not authorised) is accepted into that lane instead of
+  competing with ordinary learning for every slot, and if supply
+  cannot serve it the reason is recorded back to EVA (see
+  independent_material.supply_reason_text).  The reservation only
+  binds while an exploration session is actually waiting -- with none
+  waiting, ordinary learning may use every lane, so nothing idles.
+  Exploration itself is capped at the one reserved lane, so it cannot
+  starve ordinary learning either.  When the failure guard shrinks
+  the limit to one, no extra lane (exploration included) starts:
+  not making EVA worse outranks exploration.
 """
 from __future__ import annotations
 
 MAX_LANES = 3
+EXPLORATION_RESERVED_LANES = 1
 # Failure-rate window: at/above this share of recent journal entries
 # being format/technical failures, extra lanes close.
 FAILURE_RATE_LIMIT = 0.35
@@ -41,6 +54,31 @@ def is_learning_session(row):
         return True
     return any(e.get("kind") in ("learning_preparation", "learning_task_acceptance")
                for e in row.get("journal") or [])
+
+
+def is_exploration_session(row):
+    """A learning session whose evaluability is not yet established.
+
+    Signal/experience seeds are exploration by construction; a
+    prepared task the supply side has not authorised
+    (learning_task_acceptance present and not authorised) is exactly
+    the unknown-evaluability proposal the reserved lane exists for.
+    A session with no acceptance record yet but an exploration seed
+    still counts; an ordinary authorised task does not."""
+    if not row:
+        return False
+    seed = row.get("seed") or {}
+    if seed.get("track") == "exploration":
+        return True
+    if seed.get("table") == "signal_candidate":
+        return True
+    if seed.get("failure_origin"):
+        return True
+    acceptance = row.get("learning_task_acceptance") or {}
+    status = acceptance.get("status")
+    if status and status != "criterion_triple_authorized":
+        return True
+    return False
 
 
 def proposal_shape(row):
@@ -79,8 +117,23 @@ def recent_journal_kinds(store, kind, limit_rows=40):
     return kinds
 
 
-def pick_lane_session(rows, running_ids, running_shapes):
-    """First ready learning session not duplicating a running lane."""
+def pick_lane_session(rows, running_ids, running_shapes, *,
+                      limit=MAX_LANES, running_total=None,
+                      running_exploration=0):
+    """First ready learning session not duplicating a running lane.
+
+    Exploration reservation: while an exploration session waits and
+    none is running, ordinary sessions may fill at most
+    ``limit - EXPLORATION_RESERVED_LANES`` lanes, so the last slot
+    stays open for exploration even if ordinary sessions are listed
+    first.  Exploration sessions run in at most the reserved lane.
+    With no exploration waiting, ordinary sessions may use all lanes.
+    ``running_total`` counts every running session lane (primary
+    included); it defaults to the running-id count for older callers.
+    """
+    if running_total is None:
+        running_total = len(running_ids or ())
+    eligible = []
     for row in rows:
         if row.get("state") != "ready" or row.get("id") in running_ids:
             continue
@@ -90,6 +143,19 @@ def pick_lane_session(rows, running_ids, running_shapes):
             continue
         shape = proposal_shape(row)
         if shape[0] and shape in running_shapes:
+            continue
+        eligible.append(row)
+    exploration_waiting = any(is_exploration_session(r) for r in eligible)
+    ordinary_running = max(0, running_total - running_exploration)
+    for row in eligible:
+        if is_exploration_session(row):
+            if running_exploration >= EXPLORATION_RESERVED_LANES:
+                continue
+        elif (exploration_waiting and not running_exploration
+              and limit >= 2
+              and ordinary_running >= limit - EXPLORATION_RESERVED_LANES):
+            # Keep the reserved slot open; an exploration row later
+            # in the list still gets picked in this same call.
             continue
         return row
     return None

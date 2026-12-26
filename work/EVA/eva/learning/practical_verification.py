@@ -1329,20 +1329,35 @@ def _miss_candidate(store, skill, record):
             return None
     candidate_id = "signal-candidate:" + digest(
         ["practical_miss", skill.get("id"), record.get("at")])
+    from ..cognition.signal_adapter import prevention_reflection
     candidate = {
         "id": candidate_id, "kind": "signal_candidate",
         "signal_type": "experience", "cluster_key": cluster,
-        "score": 5.0, "threshold": 1.0,
+        # Same weight as a later-verified document candidate
+        # (signal_adapter.DOCUMENT_WEIGHT + count/10), not inflated:
+        # presentation round-robin gives it its slot either way.
+        "score": 3.1, "threshold": 1.0,
+        "failure_origin": "practical_miss",
+        "prevention_reflection": prevention_reflection("practical_miss"),
         "evidence": {"count": 1, "kind": "practical_miss",
+                     "origin": "practical_miss",
+                     "source": "practical_verification",
                      "status": record.get("status"),
                      "skill_id": skill.get("id"),
                      "skill_task": skill.get("task"),
                      "stages": record.get("stages"),
+                     "passed": record.get("passed"),
+                     "cases": record.get("cases"),
+                     "score": record.get("score"),
                      "judge_version": record.get("judge_version"),
                      "outcome": "missed_on_real_data"},
         "label": (f"実資料で空振りしたスキル: {skill.get('task')}"
                   f"（{record.get('passed')}/{record.get('cases')}）"),
-        "experience": {"source": "practical_verification"},
+        "experience": (
+            "実資料テストの集計（結論ではない）: 採用済みスキルが"
+            f"実資料{record.get('cases')}件中{record.get('passed')}件しか"
+            "通らなかった。どの行為があれば防げたか、何を学ぶかは"
+            "未判定。候補を出すことは必須ではない。"),
         "state": "pending", "created_at": now(),
     }
     store.put("operational", candidate_id, candidate)

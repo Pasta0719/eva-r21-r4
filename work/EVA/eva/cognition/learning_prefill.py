@@ -11,7 +11,8 @@ the same criterion_acceptance the executor records after submission.
 from __future__ import annotations
 
 LIMITS = dict(dataset=64, operation=160, criterion=160,
-              collection=1000, method=4000, single_reason=600)
+              collection=1000, method=4000, single_reason=600,
+              prevention_action=600)
 COLLECTION_DEFAULT = "独立評価側の供給を待つ"
 
 

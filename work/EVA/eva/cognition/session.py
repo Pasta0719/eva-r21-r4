@@ -58,6 +58,7 @@ ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
     input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(1000),
     method=STR(4000), single_reason=STR(600),
+    prevention_action=STR(600),
     part_skill_ids=array_schema(STR(64), 3),
     # Optional declaration of which presented learning candidate(s)
     # this task is learning from (signal_adapter.validate_candidate_ids
@@ -2328,8 +2329,10 @@ def _pending_learning_candidates(app,seed,session_id=None):
     try:
         exclude=(seed.get("signal_candidate_id") or seed.get("record")
                  if signal_adapter.is_signal_seed(seed) else None)
+        # Four slots: one per failure origin plus one for everything
+        # else (document-derived included), round-robin in the adapter.
         return signal_adapter.learning_task_candidates(
-            app.store,exclude_id=exclude,session_id=session_id)
+            app.store,limit=4,exclude_id=exclude,session_id=session_id)
     except Exception:
         return []
 
@@ -2341,6 +2344,16 @@ def _composite_candidates(app):
         return composite_candidates(app.store)
     except Exception:
         return []
+
+
+def _untrodden_map(app):
+    """Owned/unacquired/tried/returned acts, unranked. Fail open."""
+    try:
+        from .learning_flow import untrodden_map
+        value = untrodden_map(app.store)
+        return value if value.get("owned_acts") else None
+    except Exception:
+        return None
 
 
 def _learning_backlog(app,seed):
@@ -2433,6 +2446,8 @@ def packet_for(app,row,refs,*,include_memories=True):
          **({"composite_candidates":_composite}
             if (_composite:=_composite_candidates(app))
             else {}),
+         **({"untrodden_map":_map}
+            if (_map:=_untrodden_map(app)) else {}),
          **({"learning_drive":_backlog}
             if (_backlog:=_learning_backlog(app,seed))
             and _backlog.get("pending_candidates") else {}),
@@ -2476,7 +2491,7 @@ _DROPPABLE_PACKET_FIELDS=(
     # Composite candidates/draft and the return-reason outcomes are
     # what the writing stage decides with; they yield only after
     # evidence-adjacent sections, not before them.
-    "pc_exploration_candidates",
+    "pc_exploration_candidates","untrodden_map",
     "composite_candidates","composite_draft","learning_draft","recent_outcomes",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
@@ -2853,7 +2868,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                 # repeating single proposals it could not read back.
                 core|={"learning_preparation","evaluation_access","learning_task_candidates",
                        "composite_candidates","composite_draft","learning_draft",
-                       "recent_outcomes"}
+                       "untrodden_map","recent_outcomes"}
             if action=="pc_operate":
                 # The exploration candidates are what this stage
                 # writes the pc_request from; dropping them under
@@ -4172,6 +4187,8 @@ async def _reason(app,row):
                                     declared_composite, duplicate_proposal,
                                     inherited_skills,
                                     noncumulative_return_feedback,
+                                    old_known_reason_check,
+                                    old_known_return_feedback,
                                     proposal_parts, same_form_covered,
                                     same_form_return_feedback,
                                     single_attempt_count,
@@ -4204,11 +4221,22 @@ async def _reason(app,row):
             # that one skill already solves gets its own concrete
             # reason and the two-step writing form instead.
             single_attempt=single_attempt_count(store,row,task)+1
-            if covered.get("same_form") or not single_reason_check(
-                    task,single_attempt,store,row):
+            # Old-parts-only known x known composite: its own
+            # reason (why the known combination is necessary), not
+            # the single reason; newer parts / new acts are exempt
+            # inside single_skill_covered and never reach here.
+            _reason_ok=(old_known_reason_check(
+                            task,covered,store,row)
+                        if covered.get("old_known_combination")
+                        else single_reason_check(
+                            task,single_attempt,store,row))
+            if covered.get("same_form") or not _reason_ok:
                 feedback=(same_form_return_feedback(
                               store,row,task,covered)
                           if covered.get("same_form")
+                          else old_known_return_feedback(
+                              store,row,task,covered)
+                          if covered.get("old_known_combination")
                           else noncumulative_return_feedback(
                               store,row,task,covered)
                           if covered.get("noncumulative")
@@ -4221,6 +4249,11 @@ async def _reason(app,row):
                                  covered.get("skill_id") or "inherited_skill")
                 return record(store,row,"no_progress",
                               status="already_covered_by_inherited_skill",
+                              return_kind=(
+                                  "old_known_combination"
+                                  if covered.get(
+                                      "old_known_combination")
+                                  else "single"),
                               action=action,
                               form_acts=covered.get("form_acts") or [],
                               task_shape=[str(task.get("dataset") or ""),
@@ -4263,9 +4296,12 @@ async def _reason(app,row):
                        **({"single_attempt":single_attempt,
                            "detail":composite_recommendation(
                                store,single_attempt)["detail"]+
-                           "理由が書かれたので単体提案を受理した。"
-                           "次回は複合をさらに強く勧め、理由も"
-                           "より具体的に要る。"}
+                           ("理由が書かれたので、古い部品だけの"
+                            "既知×既知の複合提案を受理した。"
+                            if covered.get("old_known_combination")
+                            else "理由が書かれたので単体提案を"
+                            "受理した。次回は複合をさらに強く"
+                            "勧め、理由もより具体的に要る。")}
                           if single_attempt else {}))
             # Record why independent supply will or will not accept this
             # triple, so non-acceptance is visible next session instead of
@@ -4286,7 +4322,9 @@ async def _reason(app,row):
                         "origin_source_ids":[ref["document_id"]]})
             if getattr(app,"daily",None) is not None and (
                     row["seed"].get("origin_source_ids") or signal_seed):
-                from .independent_material import HELD_REASON, request, session_reason
+                from .independent_material import (HELD_REASON, request,
+                                                   session_reason,
+                                                   supply_reason_text)
                 anchor=None
                 if signal_seed and not row["seed"].get("origin_source_ids"):
                     candidate=store.get("operational",row["seed"].get("signal_candidate_id") or "",{})
@@ -4318,7 +4356,9 @@ async def _reason(app,row):
                         # material can still revive this session.
                         row=record(store,row,"independent_material_held",
                                    status=acceptance["status"],request=identifier,
-                                   acceptance=acceptance)
+                                   acceptance=acceptance,
+                                   summary=supply_reason_text(
+                                       acceptance["status"], acceptance))
                         candidate_result("supply_held",acceptance["status"])
                     else:
                         candidate_result("supply_waiting",identifier)

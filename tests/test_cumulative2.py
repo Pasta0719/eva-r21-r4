@@ -30,14 +30,15 @@ class FakeStore:
 def test_composite_candidates_chainable_pairs_only():
     store = FakeStore(SKILLS)
     candidates = lf.composite_candidates(store, limit=12)
-    # texts->text skills chain with each other; nums->num chains with none.
+    # nums->num chains with none.
     assert candidates
-    # Existing x existing pairs chain through split; existing x
-    # not-yet-owned-act candidates are presented alongside them.
-    pairs = [c for c in candidates if len(c["skill_ids"]) == 2]
-    assert pairs
-    assert all(c["shape"] == "texts -> text -> split -> texts -> text" for c in pairs)
+    # Only writable forms are presented: the compare -> procedure
+    # pair's chain form is a type mismatch acceptance would
+    # return, so it is no longer presented as a candidate, and
+    # existing x not-yet-owned-act candidates carry the head.
+    assert all(c.get("criterion_form") for c in candidates)
     assert all(len(c["skills"]) == 2 for c in candidates)
+    assert any(c.get("new_act") for c in candidates)
     assert lf.composite_candidates(FakeStore({"s3": SKILLS["s3"]})) == []
     assert "命令ではなく" in lf.composite_guide(candidates)
     assert lf.composite_guide([]) == ""

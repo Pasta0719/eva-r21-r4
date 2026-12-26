@@ -133,7 +133,9 @@ def _prepare_learning_guide():
         "式はx入力でadd/sub/mul/div/mod/abs/lt/eq/and/or/not/if/map/fold等を型が合う形で"
         "（例:spec/1:eq(mod(x,2),0)）。定数化・そのまま返す式は不受理。"
         "上限:dataset64・operation160・criterion160・collection1000・method4000字。"
-        "必須criterion/input_type/output_type、他は省略可。")
+        "必須criterion/input_type/output_type、他は省略可。"
+        "失敗起点の候補ではprevention_action（どの行為があれば防げたか、任意600字）も書ける。"
+        "評価可能性が不明な提案も受理され、供給できなければ理由が返る。")
     return "".join(parts)
 
 
@@ -842,6 +844,7 @@ def stage_packet(packet, phase, action=None):
             out.pop("learning_task_candidates", None)
             out.pop("composite_candidates", None)
             out.pop("composite_draft", None)
+            out.pop("untrodden_map", None)
             out.pop("learning_draft", None)
         if action != "public":
             out.pop("approved_public_topic", None)

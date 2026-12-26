@@ -158,6 +158,7 @@ class EVA:
         self.supervisors = set()
         self.workers = {}
         self._lane_rows = {}
+        self._lane_exploration = set()
         self.sensor_tasks = {}
         self.sensor_clocks = {}
         self.tick_count = 0
@@ -860,6 +861,10 @@ class EVA:
                             "turn_id":row["id"],"stage":row["stage"],"selection":row.get("dispatch_selection"),"at":now()})
                         self._lane_rows["cognition_session"]=(
                             row["id"],learning_parallel.proposal_shape(row))
+                        if learning_parallel.is_exploration_session(row):
+                            if not hasattr(self,"_lane_exploration"):
+                                self._lane_exploration=set()
+                            self._lane_exploration.add("cognition_session")
                         self._activity_task("cognition_session",self._run_cognition_session(row))
                     elif not method_started:
                         pending=[] if self._autonomous_research else session.dialogue_threads(self.store,active_only=True)
@@ -894,7 +899,9 @@ class EVA:
         Inference stays serialized per endpoint, so quality is produced
         exactly as before; lanes only overlap waiting.  No lane starts
         while dialogue is pending, duplicates a running session/shape,
-        or runs while recent format/technical failures are high.
+        or runs while recent format/technical failures are high.  One
+        lane is reserved for exploration (unknown-evaluability
+        proposals) while one waits; see learning_parallel.
         """
         if self.chat_pending or self.deliberation_lock.locked():
             return
@@ -914,7 +921,11 @@ class EVA:
             rows = [row for _key, row in self.store.rows(
                 "operational", 200, kind=session.KIND, state="ready")]
             row = learning_parallel.pick_lane_session(
-                rows, running_ids, running_shapes)
+                rows, running_ids, running_shapes, limit=limit,
+                running_total=len(self._session_lane_names()),
+                running_exploration=len(
+                    getattr(self,"_lane_exploration",set())
+                    & set(self._session_lane_names())))
             if not row:
                 return
             lane = 2
@@ -923,6 +934,10 @@ class EVA:
             name = f"cognition_session:{lane}"
             self._lane_rows[name] = (
                 row["id"], learning_parallel.proposal_shape(row))
+            if learning_parallel.is_exploration_session(row):
+                if not hasattr(self,"_lane_exploration"):
+                    self._lane_exploration=set()
+                self._lane_exploration.add(name)
             self._activity_task(name, self._run_cognition_session(row))
 
     def _capture_method_cost_admission(self):
@@ -1078,6 +1093,7 @@ class EVA:
         def remove(done):
             self.workers.pop(name, None)
             self._lane_rows.pop(name, None)
+            getattr(self,"_lane_exploration",set()).discard(name)
             if name=="cognition_session" or name.startswith("cognition_session:"):
                 # Wake only after the completed worker no longer occupies the slot.
                 self.activity_sleep.set()

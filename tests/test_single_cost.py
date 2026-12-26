@@ -39,8 +39,13 @@ def test_first_return_shows_one_concrete_composite_candidate():
     row = {"id": "a", "journal": []}
     fb = lf.single_return_feedback(FakeStore(), row, TASK, COVERED)
     assert fb["repeat_count"] == 1
-    assert fb["composite_candidate"]["skills"] == [
-        SKILLS["s1"]["description"], SKILLS["s2"]["description"]]
+    # The concrete candidate shown is a writable form including a
+    # not-yet-owned act; the known x known pair's chain form is a
+    # type mismatch acceptance would return, so it is not shown.
+    assert fb["composite_candidate"]["skills"][0] == \
+        SKILLS["s1"]["description"]
+    assert fb["composite_candidate"]["includes_unacquired_act"]
+    assert fb["composite_candidate"]["criterion_form"]
     assert "複合候補を1つ示す" in fb["detail"]
     assert "複合候補では解けないことを説明すること" in fb["detail"]
     assert "一文" in fb["detail"]
