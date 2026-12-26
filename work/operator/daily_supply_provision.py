@@ -34,7 +34,7 @@ from daily_evaluation_supply import (
 from daily_material_author import REFERENCES
 from daily_supply_review import AUTO_REVIEW_FORMAT, AUTO_REVIEW_SCOPE
 
-SPLITS = ("training", "holdout", "replay")
+SPLITS = ("training", "holdout", "replay", "comparison")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIRS = ("inbox", "issuer", "issuer/pool", "issuer/records",
         "reviewer", "reviewer/drafts", "reviewer/reviewed", "public", "tools")
@@ -100,16 +100,19 @@ def _create_policy(root, references):
 
 def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
                      authorize_spec=False,
-                     authorize_research=False, authorize_general=False):
+                     authorize_research=False, authorize_general=False,
+                     authorize_comparison=False):
     """Expand references to all implemented kinds and authorize the full
     composition grammar; banks stay untouched."""
     target = sorted(REFERENCES)
+    comparison_missing = "comparison" not in (policy.get("banks") or {})
     if (sorted(policy.get("references") or []) == target
             and not composition_drift(policy)
             and not (authorize_paraphrase and paraphrase_drift(policy))
             and not (authorize_spec and spec_drift(policy))
             and not (authorize_research and research_drift(policy))
-            and not (authorize_general and general_drift(policy))):
+            and not (authorize_general and general_drift(policy))
+            and not (authorize_comparison and comparison_missing)):
         return policy, False, None
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     backup = policy_path.with_name(
@@ -122,6 +125,24 @@ def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
     write_new(backup, policy_path.read_bytes())
     synced = {**policy, "references": target,
               "composition": dict(FULL_COMPOSITION)}
+    if authorize_comparison and comparison_missing:
+        # A fourth, separately seeded bank: the blind comparison
+        # split the daily-growth attribution replays with and
+        # without the prior skill.  Without it every composite
+        # adoption stayed unmeasured
+        # (independent_comparison_missing).  Existing banks and
+        # their seeds are untouched.
+        bank = {"split": "comparison", "seed": os.urandom(32).hex(),
+                "origin": "generated-bank-comparison-v1"}
+        bank_path = root / "issuer" / "records" / "comparison.json"
+        if bank_path.exists():
+            raise SystemExit(
+                "comparison bank exists but policy does not name it; "
+                f"inspect manually: {bank_path}")
+        write_new(bank_path, canonical(bank).encode())
+        synced["banks"] = {**policy["banks"],
+                           "comparison": {"file": "comparison.json",
+                                          "sha256": digest(bank)}}
     if authorize_paraphrase:
         synced["paraphrase"] = dict(FULL_PARAPHRASE)
     if authorize_spec:
@@ -141,6 +162,7 @@ def _sync_references(root, policy_path, policy, *, authorize_paraphrase=False,
 def provision(root, *, references=None, sync_references=False,
               authorize_paraphrase=False, authorize_spec=False,
               authorize_research=False, authorize_general=False,
+              authorize_comparison=False,
               authorize_auto_review=False,
               profile=None, repo_root=None):
     """Create/fill the evaluator layout under ``root``; returns a report dict
@@ -197,13 +219,15 @@ def provision(root, *, references=None, sync_references=False,
                 "existing policy invalid (" + ", ".join(problems) +
                 f"); left unchanged: {policy_path}")
         if (sync_references or authorize_paraphrase or authorize_spec
-                or authorize_research or authorize_general):
+                or authorize_research or authorize_general
+                or authorize_comparison):
             policy, policy_synced, backup = _sync_references(
                 root, policy_path, policy,
                 authorize_paraphrase=authorize_paraphrase,
                 authorize_spec=authorize_spec,
                 authorize_research=authorize_research,
-                authorize_general=authorize_general)
+                authorize_general=authorize_general,
+                authorize_comparison=authorize_comparison)
     else:
         policy = _create_policy(
             root, list(references) if references else sorted(REFERENCES))
@@ -270,6 +294,7 @@ def provision(root, *, references=None, sync_references=False,
         "research_drift": research_drift(policy),
         "general_authoring": policy.get("general_authoring"),
         "general_drift": general_drift(policy),
+        "comparison_bank": "comparison" in (policy.get("banks") or {}),
         "policy_created": policy_created,
         "policy_synced": policy_synced,
         "policy_backup": str(backup) if backup else None,
@@ -310,6 +335,13 @@ def main(argv=None):
                              "(unseen prose worlds; explicit scope "
                              "widening, banks unchanged, previous "
                              "policy backed up)")
+    parser.add_argument("--authorize-comparison", action="store_true",
+                        help="add the blind comparison bank to an "
+                             "existing policy so composite adoptions "
+                             "get a with/without prior-skill "
+                             "contribution measurement (explicit scope "
+                             "widening; existing banks unchanged, "
+                             "previous policy backed up)")
     parser.add_argument("--authorize-auto-review", action="store_true",
                         help="authorize the separate auto-reviewer resident "
                              "to sign generated drafts that pass the full "
@@ -335,6 +367,7 @@ def main(argv=None):
                        authorize_spec=args.authorize_spec or args.authorize_all,
                        authorize_research=args.authorize_research or args.authorize_all,
                        authorize_general=args.authorize_general or args.authorize_all,
+                       authorize_comparison=args.authorize_comparison or args.authorize_all,
                        authorize_auto_review=args.authorize_auto_review or args.authorize_all,
                        profile=args.profile)
     print(json.dumps(report, ensure_ascii=False, indent=2))

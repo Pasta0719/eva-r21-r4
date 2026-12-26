@@ -1128,7 +1128,16 @@ def prepare(root, policy_path, pin, request):
     seen, wire = set(exposure["seen"]), set(exposure["literal_fields"])
     material, origins, records, occupied = {}, {}, {}, set()
     spec = {key: policy[key] for key in (*FIELDS, "context")}
-    for split in SPLITS:
+    # The comparison split, when the domain generated one, is a
+    # fourth blind unseen split: same checks as holdout (distinct
+    # origin, disjoint inputs, exposure screening, recomputed
+    # answers), carried beside the material so the learner-side
+    # attribution can replay acquisition with and without the
+    # prior skill on identical unseen cases.  It is labelled
+    # "holdout" in its table, as the receiver requires.
+    splits = (*SPLITS, "comparison") if "comparison" in (
+        policy.get("records") or {}) else SPLITS
+    for split in splits:
         data, file_sha = exact(root, policy["records"][split])
         origin = data["origin"]
         if (data.get("format") != "eva-daily-evaluator-records/1" or data.get("split") != split or
@@ -1144,19 +1153,29 @@ def prepare(root, policy_path, pin, request):
                 raise ValueError("input_overlap_or_exposure")
             occupied.add(fingerprint)
             rows.append([raw] if split == "replay" else [raw, expected])
-        table = {"format": "eva-observed-examples/1", "schema": spec, "split": split, "rows": rows}
+        table = {"format": "eva-observed-examples/1", "schema": spec,
+                 "split": "holdout" if split == "comparison" else split,
+                 "rows": rows}
         if not parse_table(canonical(table)):
             raise ValueError("material_schema_invalid")
         origins[split], records[split], material[split] = origin, file_sha, table
     Task(policy_digest, spec["criterion"], spec["input_type"], spec["output_type"],
          material["training"]["rows"], material["holdout"]["rows"]).validate()
+    comparison = None
+    if "comparison" in material:
+        comparison = {"data": material.pop("comparison"),
+                      "provenance": origins.pop("comparison")}
     item = {"research_anchors": request["research_sources"], "provenance": origins,
+            **({"comparison": comparison} if comparison else {}),
             **({"signal_anchor": request["signal_anchor"]}
                if request.get("signal_anchor") else {}),
             "non_exposure_attested": False, "exposure_check": CHECK, "material": material}
     receipt = {"request": request["request"], "policy_sha256": policy_digest,
                "exposure_inventory_sha256": exposure_sha, "source_sha256": records, "state": "unsigned",
-               "rows": {key: len(table["rows"]) for key, table in material.items()},
+               "rows": {**{key: len(table["rows"])
+                           for key, table in material.items()},
+                        **({"comparison": len(comparison["data"]["rows"])}
+                           if comparison else {})},
                "candidate_sha256": hashlib.sha256(canonical(item).encode()).hexdigest()}
     return item, receipt
 

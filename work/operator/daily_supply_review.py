@@ -204,6 +204,42 @@ def check_draft(envelope, request):
                 else:
                     if answer != row[1]:
                         problems.append(f"{split}_answer_mismatch")
+    comparison = draft.get("comparison")
+    if comparison is not None:
+        # The blind comparison split is signed material too: its
+        # origin must be a fourth distinct provenance, its table a
+        # holdout-labelled table of the same triple, answers
+        # recomputed, inputs disjoint from every other split.
+        origin = str((comparison or {}).get("provenance", "")
+                     ).strip().casefold() \
+            if isinstance(comparison, dict) else ""
+        if len(origin) < 8 or origin in origins:
+            problems.append("comparison_provenance_not_distinct")
+        table = (comparison or {}).get("data") or {} \
+            if isinstance(comparison, dict) else {}
+        schema = table.get("schema") or {}
+        triple = (schema.get("criterion"), schema.get("input_type"),
+                  schema.get("output_type"))
+        if table.get("split") != "holdout" \
+                or triple != reference_triple(ref):
+            problems.append("comparison_schema_or_split")
+        rows = table.get("rows") or []
+        if not isinstance(rows, list) or len(rows) != 8:
+            problems.append(
+                f"comparison_row_count_{len(rows) if isinstance(rows, list) else 'invalid'}")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, list) or len(row) != 2:
+                    problems.append("comparison_row_shape")
+                    continue
+                seen_inputs.append(canonical(row[0]))
+                try:
+                    answer = reference(row[0], ref)
+                except (ValueError, TypeError, KeyError):
+                    problems.append("comparison_answer_uncomputable")
+                else:
+                    if answer != row[1]:
+                        problems.append("comparison_answer_mismatch")
     if len(set(seen_inputs)) != len(seen_inputs):
         problems.append("inputs_overlap_across_splits")
     return problems
@@ -232,6 +268,10 @@ def auto_review_problems(root, envelope, request, profile=None):
     receipt = envelope.get("receipt") or {}
     rows = {split: len((material.get(split) or {}).get("rows") or [])
             for split in SPLITS}
+    comparison = draft.get("comparison")
+    if isinstance(comparison, dict):
+        rows["comparison"] = len(
+            ((comparison.get("data") or {}).get("rows")) or [])
     if receipt.get("request") != request \
             or receipt.get("state") != "unsigned" \
             or receipt.get("rows") != rows:
@@ -243,8 +283,12 @@ def auto_review_problems(root, envelope, request, profile=None):
     triple = reference_triple(envelope.get("reference"))
     from eva.cognition.daily_wire_exposure import typed_atoms
     atoms = {}
-    for split in SPLITS:
-        split_rows = (material.get(split) or {}).get("rows") or []
+    review_splits = (*SPLITS, "comparison") \
+        if isinstance(comparison, dict) else SPLITS
+    for split in review_splits:
+        split_rows = (((comparison.get("data") or {}).get("rows"))
+                      if split == "comparison"
+                      else (material.get(split) or {}).get("rows")) or []
         try:
             atoms[split] = set().union(
                 *(typed_atoms(row[0]) for row in split_rows
@@ -263,9 +307,13 @@ def auto_review_problems(root, envelope, request, profile=None):
         elif len(counts) < 3 or (counts and max(counts.values()) > 6):
             problems.append(f"{split}_answers_not_diverse")
     if atoms.get("training") & (atoms.get("holdout", set())
-                                 | atoms.get("replay", set())):
+                                 | atoms.get("replay", set())
+                                 | atoms.get("comparison", set())):
         problems.append("protected_atoms_overlap_training")
     if atoms.get("holdout") & atoms.get("replay", set()):
+        problems.append("protected_atoms_overlap_splits")
+    if atoms.get("comparison", set()) & (atoms.get("holdout", set())
+                                         | atoms.get("replay", set())):
         problems.append("protected_atoms_overlap_splits")
     # Standing authorization and pinned, distinct keys.  Automatic
     # signing without the operator's explicit standing grant is

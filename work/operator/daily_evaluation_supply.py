@@ -1256,6 +1256,12 @@ def _existing_draft(draft_dir, row, ref, exposure, reserved_check):
                         return False, "draft_material_invalid", candidate
                 elif len(entry) != 2 or reference(entry[0], ref) != entry[1]:
                     return False, "draft_answers_invalid", candidate
+        if "comparison" in item:
+            rows = item["comparison"]["data"]["rows"]
+            if len(rows) != 8 or any(
+                    len(entry) != 2 or reference(entry[0], ref) != entry[1]
+                    for entry in rows):
+                return False, "draft_answers_invalid", candidate
         if not _draft_exposure_clear(item, exposure):
             return False, "draft_exposure_stale", candidate
         if reserved_check is not None and reserved_check(fingerprints):

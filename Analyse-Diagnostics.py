@@ -744,6 +744,16 @@ def aggregate_dsl(path, since=None):
         claim = row.get("capability_claim")
         if isinstance(claim, dict) and row.get("status") == "adopted":
             capability_claim[_key(claim.get("claim") or None)] += 1
+    # Prior-skill contribution: with vs without the inherited skill
+    # on identical blind comparison cases, per composite adoption.
+    contribution_status = _counter()
+    contributions = []
+    for row in rows_of("operational", windowed=True):
+        if row.get("kind") != "daily-growth-attribution":
+            continue
+        contribution_status[_key(row.get("status") or None)] += 1
+        if isinstance(row.get("contribution"), (int, float)):
+            contributions.append(row["contribution"])
     classifiable = sum(n for c, n in episode_outcome.items()
                        if not c.endswith("_unseparated")
                        and not c.startswith("unclassifiable"))
@@ -832,6 +842,16 @@ def aggregate_dsl(path, since=None):
             "model_baseline_classification": _counter_dict(
                 baseline_classification),
             "adopted_capability_claim": _counter_dict(capability_claim),
+            "prior_skill_contribution": {
+                "status": _counter_dict(contribution_status),
+                "measured": len(contributions),
+                "mean_contribution": (round(sum(contributions)
+                                            / len(contributions), 4)
+                                      if contributions else None),
+                "positive": sum(1 for c in contributions if c > 0),
+                "zero": sum(1 for c in contributions if c == 0),
+                "negative": sum(1 for c in contributions if c < 0),
+            },
             "note": ("search_no_fit here still mixes budget, generator "
                      "and expression causes; rejected_zero_unseparated "
                      "mixes search failure with zero-score candidates"),

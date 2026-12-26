@@ -119,6 +119,12 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
     async def arm(skills):
         history = []
         total = 0
+        # Exact rate on the same blind comparison cases, from the
+        # first frontier program this arm produced (chosen by the
+        # training frontier order, never by blind outcomes, so the
+        # comparison cannot select its own winner).  Replaced by the
+        # rate of a holdout-exact program when one is found.
+        blind_rate = None
         for index, strategy in enumerate(schedule):
             check()
             # The without-prior arm may run past the recorded prefix;
@@ -158,7 +164,18 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
                 if training_only and first[0].get("error"):
                     raise ValueError("protected_counterfactual_unavailable")
                 if training_only and first[0].get("outputs")!=held_truth:
-                    return history,total,digest(proposed),False,[],nodes(proposed)
+                    return history,total,digest(proposed),False,[],nodes(proposed),None
+                if blind_rate is None and not training_only:
+                    inputs, labels = map(list, zip(*blind))
+                    probe = await evaluate_worker([proposed], inputs, skills, scratch,
+                                                  record_calls=True, **guard)
+                    if probe[0].get("error"):
+                        blind_rate = 0.0
+                    else:
+                        outputs = probe[0].get("outputs") or []
+                        blind_rate = (sum(1 for got, want in zip(outputs, labels)
+                                          if got == want) / len(labels)
+                                      if labels else None)
                 if first[0].get("outputs") == held_truth:
                     inputs, labels = map(list, zip(*blind))
                     once = await evaluate_worker([proposed], inputs, skills, scratch,
@@ -167,10 +184,15 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
                                                   record_calls=True, **guard)
                     if once != again or once[0].get("error"):
                         raise ValueError("counterfactual_replay_unstable")
+                    outputs = once[0].get("outputs") or []
+                    rate = (sum(1 for got, want in zip(outputs, labels)
+                                if got == want) / len(labels)
+                            if labels else None)
                     return (history, total, digest(proposed),
                             once[0].get("outputs") == labels,
-                            once[0].get("called_skills", []), nodes(proposed))
-        return history, total, None, None, [], 0
+                            once[0].get("called_skills", []), nodes(proposed),
+                            rate)
+        return history, total, None, None, [], 0, blind_rate
 
     try:
         factual = await arm(with_a)
@@ -188,8 +210,17 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
         absent_key = (absent[1], len(absent[0]) - 1, absent[5])
         verdict = ("positive" if absent[3] is not True or factual_key < absent_key else
                    "tie" if factual_key == absent_key else "negative")
+        with_rate = factual[6]
+        without_rate = absent[6] if absent[6] is not None else 0.0
+        contribution = (round(with_rate - without_rate, 4)
+                        if with_rate is not None else None)
         return save(status=verdict, reason="exact_independent_cases_then_attempts_stage_program_size",
                     prior_skill=a,
+                    with_skill_exact_rate=(round(with_rate, 4)
+                                           if with_rate is not None else None),
+                    without_skill_exact_rate=round(without_rate, 4),
+                    contribution=contribution,
+                    contribution_scope="same_blind_comparison_cases_reacquisition_with_vs_without_prior_skill",
                     factual_attempts=factual[1], absent_attempts=absent[1], absent_exact=absent[3],
                     factual_program_nodes=factual[5], absent_program_nodes=absent[5],
                     factual_stage=factual[0][-1]["strategy"] if factual[0] else None,

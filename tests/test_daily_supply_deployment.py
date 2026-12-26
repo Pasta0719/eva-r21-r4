@@ -63,16 +63,16 @@ def test_provision_subset_drift_and_sync_preserves_banks(tmp_path):
         split: (root / f"issuer/records/{split}.json").read_bytes()
         for split in ("training", "holdout", "replay")}
     policy_before = json.loads(
-        (root / "issuer/policy-standing.json").read_text())
+        (root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     synced = provision(root, sync_references=True)
     assert synced["policy_synced"] is True
     assert synced["authorized_references"] == sorted(REFERENCES)
     assert synced["missing_references"] == []
     backup = Path(synced["policy_backup"])
-    assert json.loads(backup.read_text())["references"] == [
+    assert json.loads(backup.read_text(encoding="utf-8"))["references"] == [
         "absolute/1", "sum/1"]
     policy_after = json.loads(
-        (root / "issuer/policy-standing.json").read_text())
+        (root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     assert policy_after["banks"] == policy_before["banks"]
     for split, data in banks_before.items():
         assert (root / f"issuer/records/{split}.json").read_bytes() == data
@@ -102,19 +102,19 @@ def test_provision_leaves_invalid_existing_policy_unchanged(tmp_path):
     root = tmp_path / "EVA-Eval"
     provision(root, references=["absolute/1"])
     policy_path = root / "issuer/policy-standing.json"
-    policy = json.loads(policy_path.read_text())
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
     policy["references"] = ["no-such-kind/1"]
     policy_path.write_text(canonical(policy), encoding="utf8")
     with pytest.raises(SystemExit, match="existing policy invalid"):
         provision(root, sync_references=True)
-    assert json.loads(policy_path.read_text())["references"] == [
+    assert json.loads(policy_path.read_text(encoding="utf-8"))["references"] == [
         "no-such-kind/1"]
 
 
 def test_validate_standing_policy_shared_criteria(tmp_path):
     root = tmp_path / "EVA-Eval"
     provision(root, references=["absolute/1"])
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     records = root / "issuer/records"
     assert validate_standing_policy(policy, records) == []
     assert "policy_references_unknown" in validate_standing_policy(
@@ -146,7 +146,7 @@ def row_for(criterion="絶対値", input_type="num", output_type="num"):
 def test_supply_reason_is_policy_aware(tmp_path):
     root = tmp_path / "EVA-Eval"
     provision(root, references=["sum/1"])
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     row = row_for()
     # Implemented but not authorized by the deployed policy: held, not an
     # indefinite no_approved_match wait.
@@ -161,7 +161,7 @@ def test_supply_reason_is_policy_aware(tmp_path):
         "evaluation_wire_unavailable_or_overlap"
     # Authorized kind: ordinary shortage reason.
     provision(root, sync_references=True)
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     assert supply_reason(row, policies=[policy]) == "no_approved_match"
     # Unimplemented triple: outside regardless of policy.
     unknown = row_for(criterion="論述の質")
@@ -192,7 +192,7 @@ def emit_setup(tmp_path, root, row):
 def test_review_signing_requires_phrase_then_supply_issues(tmp_path):
     root = tmp_path / "EVA-Eval"
     provision(root, references=["absolute/1"])
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     row = row_for()
     requests, ledger = emit_setup(tmp_path, root, row)
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -232,7 +232,7 @@ def test_review_signing_requires_phrase_then_supply_issues(tmp_path):
 def test_check_draft_detects_tampered_answer(tmp_path):
     root = tmp_path / "EVA-Eval"
     provision(root, references=["absolute/1"])
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     row = row_for()
     requests, ledger = emit_setup(tmp_path, root, row)
     emit(requests, root / "issuer/pool", root / "inbox", ledger,
@@ -241,7 +241,7 @@ def test_check_draft_detects_tampered_answer(tmp_path):
          draft_dir=root / "reviewer/drafts")
     ledger.close()
     envelope = json.loads(
-        (root / "reviewer/drafts" / (row["id"] + ".draft.json")).read_text())
+        (root / "reviewer/drafts" / (row["id"] + ".draft.json")).read_text(encoding="utf-8"))
     assert check_draft(envelope, row["id"]) == []
     envelope["draft"]["material"]["holdout"]["rows"][0][1] += 1
     problems = check_draft(envelope, row["id"])
@@ -281,7 +281,7 @@ def test_policy_watcher_reloads_sync_and_keeps_old_on_error(tmp_path):
     domains, error = watcher.poll()
     assert error is None
     assert domains[0][0]["references"] == sorted(REFERENCES)
-    policy = json.loads(policy_path.read_text())
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
     policy["references"] = ["bogus/1"]
     policy_path.write_text(canonical(policy), encoding="utf8")
     domains, error = watcher.poll()
