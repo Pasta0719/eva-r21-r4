@@ -59,6 +59,11 @@ class Evolution:
         self.store = store
         self.lab = Laboratory(store, scratch, resources)
         self.approved_learning_revision = None
+        # Optional pre-learning model-alone baseline hook, installed by
+        # the app (it owns model inference).  Absent in tests and in
+        # protected embeddings; absence records no baseline rather
+        # than blocking learning.
+        self.model_baseline_measure = None
 
     def inherited(self) -> dict:
         return {key: self.store.get("skills", key)["executable_representation"]
@@ -269,6 +274,30 @@ class Evolution:
             learned_key=teacher_dispatch.outcome_key(automatic_teacher)
         else:
             learned_key="learned:"+task.key
+
+        # Pre-learning baseline: the bare model on unseen inputs,
+        # before any candidate search.  Measurement only -- it never
+        # gates learning and never touches evaluation criteria.
+        model_baseline = None
+        _measure = getattr(self, "model_baseline_measure", None)
+        if callable(_measure) and automatic_teacher is None \
+                and not task.key.startswith("policy:"):
+            try:
+                model_baseline = await _measure(task)
+            except Exception as exc:
+                model_baseline = {"status": "unmeasured",
+                                  "reason": type(exc).__name__,
+                                  "classification": "unmeasured",
+                                  "exact_rate": None, "at": now()}
+            check_source()
+        from ..learning.model_baseline import capability_claim
+
+        def baseline_fields(post_score, adopted):
+            if model_baseline is None:
+                return {}
+            return {"model_baseline": model_baseline,
+                    "capability_claim": capability_claim(
+                        model_baseline, post_score, adopted)}
 
         def attempts_so_far():
             return self.store.get("operational",learned_key,{}).get("attempts",0)
@@ -527,6 +556,7 @@ class Evolution:
             def stop_unmeasured(reason, attempts):
                 trace["holdout_eligibility"] = reason
                 refused = {"task":task.key,"status":"rejected","reason":"independent_recipe_"+reason,
+                           **baseline_fields(None, False),
                            "holdout_score":None,"recipe_policy":trace,"method":strategy,
                            "attempts":attempts,"recorded_at":now()}
                 with guarded_commit():
@@ -586,6 +616,7 @@ class Evolution:
                         result = {"status":"rejected","reason":"already_covered_by_inherited_skill","holdout_score":1.,
                                   "outcome_kind":"already_covered",
                                   "used_skills":covered_by,
+                                  **baseline_fields(1., False),
                                   "recipe_policy":trace}
                         # Preserve the existing admission decision. A coverage
                         # receipt is stricter: exact, repeated, and unseen in the
@@ -651,6 +682,7 @@ class Evolution:
                                             "outcome_kind":"already_covered",
                                             "method":chosen_method,
                                             "used_skills":used_skills,
+                                            **baseline_fields(1., False),
                                             "holdout_score":1.,"attempts":attempts,
                                             "recorded_at":now()})
                         return result
@@ -676,6 +708,8 @@ class Evolution:
                     check_pending_nomination()
                     method_trial.update(features=strategy_inputs(task,bool(diagnostic_recipes),False),family=task.features)
             outcome = {"holdout_score": best_outcome[0] if best_outcome else 0.,
+                       **({"model_baseline": model_baseline}
+                          if model_baseline is not None else {}),
                        **({"used_skills": best_outcome[1]} if best_outcome else {}),
                        "comparison_without_inherited": comparison,
                        # With-skill vs without-skill on the same
@@ -910,6 +944,8 @@ class Evolution:
                     learning = {"task": task.key,
                                 "method": ("typed_proposal" if accepted_typed is not None else chosen_method),
                                 "attempts": (accepted_typed.attempts if accepted_typed is not None else attempts), **outcome,
+                                **baseline_fields(outcome.get("holdout_score"),
+                                                  accepted is not None),
                                 "status": "validated" if accepted else "rejected", "recorded_at": now()}
                     result_id = uid()
                     if source_check is None or not accepted:
@@ -1005,6 +1041,7 @@ class Evolution:
                            {"text": task.description, "gain": 0.0}, uncertainty=.81, confidence=.95,
                            provenance={"private": not task.key.startswith("lab:"), "local_document": experiential}))
         return {"status": "rejected", "task": task.key,
+                **baseline_fields(outcome.get("holdout_score", 0.), False),
                 "holdout_score": outcome.get("holdout_score", 0.),
                 "recipe_policy":trace,**({"component_revision":component_trace} if component_trace else {}),
                 # Only emitted after this ordinary search finished. A worker

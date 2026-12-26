@@ -471,6 +471,21 @@ class ExperienceLearning:
                     observed = self._evaluation(key)
                 current_score = (result.get("holdout_score")
                                  if not from_session or observed or result.get("inherited_holdout") else None)
+                # Baseline/claim travel with the result; on a cached
+                # result, recover them from the recorded learning row
+                # for this task instead of dropping the distinction.
+                baseline_record = result.get("model_baseline")
+                claim_record = result.get("capability_claim")
+                if baseline_record is None:
+                    for _, prior in self.store.rows("learning_results", 24,
+                                                    task=key):
+                        if prior.get("model_baseline") is not None:
+                            baseline_record = prior["model_baseline"]
+                            claim_record = prior.get("capability_claim")
+                            break
+                baseline_row = ({"model_baseline": baseline_record,
+                                 "capability_claim": claim_record}
+                                if baseline_record is not None else {})
                 skill = next((s for ident in reversed(self.store.genome()["inherited_skill_ids"])
                               if (s:=self.store.get("skills",ident,{})).get("task")==key), None)
                 if result["status"] != "adopted" or not skill:
@@ -479,6 +494,7 @@ class ExperienceLearning:
                                 "no_candidate_reached_independent_evaluation" if row.get("evaluation_work") else
                                 "holdout_or_regression_failed")
                     return self._save(row,"rejected", reason=result.get("reason",fallback),
+                                      **baseline_row,
                                       holdout_score=current_score, evaluation=observed,
                                       inherited_holdout=result.get("inherited_holdout") if not existing else None,
                                       acquisition_method_trial=result.get("acquisition_method_trial"),
@@ -490,6 +506,7 @@ class ExperienceLearning:
                     proof = await assess(self, task, reserved(self.store, ticket), inherited_before, skill, source_check)
                     row = {**row, "daily_growth_attribution": proof}
                 row = self._save(row,"replaying", skill_id=skill["id"], reason="holdout_and_regression_passed",
+                                 **baseline_row,
                                  holdout_score=current_score, evaluation=observed,
                                       acquisition_method_trial=result.get("acquisition_method_trial"),
                                  **({"component_revision":result["component_revision"]} if "component_revision" in result else {}))

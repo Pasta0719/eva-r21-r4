@@ -168,6 +168,12 @@ class EVA:
         self.resumed = False
         self.worker_lock = asyncio.Lock()
         self.experience_learning = ExperienceLearning(self.store, self.deliberation, self.evolution, self.worker_lock)
+        # Pre-learning model-alone baseline: measured by evolution
+        # before each task is learned, using bare model inference.
+        from .learning.model_baseline import cached_measure
+        async def _model_baseline(task):
+            return await cached_measure(self.store, self.deliberation, task)
+        self.evolution.model_baseline_measure = _model_baseline
         self.chat_lock = asyncio.Lock()
         self.chat_pending = set()
         self.topology_runtime_epoch = 0

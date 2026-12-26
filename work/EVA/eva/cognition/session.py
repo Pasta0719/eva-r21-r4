@@ -4996,10 +4996,14 @@ async def _execute_plan(app,row):
             return outcome(app,current,"technical_failure",learned["reason"],learning_id=ident)
         if learned["state"] not in {"applied","adopted"}:
             return outcome(app,current,"evaluation_failure" if provenance["status"]=="fresh_independent_holdout" else "execution_failure",learned["reason"],learning_id=ident,
-                           evaluation=learned.get("evaluation"),component_revision=learned.get("component_revision"),**binding)
+                           evaluation=learned.get("evaluation"),component_revision=learned.get("component_revision"),
+                           model_baseline=learned.get("model_baseline"),
+                           capability_claim=learned.get("capability_claim"),**binding)
         return outcome(app,current,"skill_result",learned["state"],learning_id=ident,
                        skill_ids=[learned.get("skill_id")],application=learned.get("result"),
                        evaluation=learned.get("evaluation"),method_trial=learned.get("acquisition_method_trial"),
+                       model_baseline=learned.get("model_baseline"),
+                       capability_claim=learned.get("capability_claim"),
                        component_revision=learned.get("component_revision"),
                        effect_status="isolated_holdout_and_replay_not_field_effect",**binding)
     except ReadDenied:

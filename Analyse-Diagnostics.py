@@ -732,6 +732,18 @@ def aggregate_dsl(path, since=None):
             episode_detail[f"{category}:{_key(detail)}"] += 1
         if isinstance(row.get("attempts"), (int, float)) and row["attempts"] >= 40:
             attempts_at_budget += 1
+    # Pre-learning model-alone baseline: was the adopted capability
+    # already within the bare model, or beyond it?
+    baseline_classification = _counter()
+    capability_claim = _counter()
+    for row in episodes:
+        baseline = row.get("model_baseline")
+        if isinstance(baseline, dict):
+            baseline_classification[_key(
+                baseline.get("classification") or None)] += 1
+        claim = row.get("capability_claim")
+        if isinstance(claim, dict) and row.get("status") == "adopted":
+            capability_claim[_key(claim.get("claim") or None)] += 1
     classifiable = sum(n for c, n in episode_outcome.items()
                        if not c.endswith("_unseparated")
                        and not c.startswith("unclassifiable"))
@@ -817,6 +829,9 @@ def aggregate_dsl(path, since=None):
             "classifiable_rate": (round(classifiable / len(episodes), 4)
                                   if episodes else None),
             "expression_proof_episodes": proof_episodes,
+            "model_baseline_classification": _counter_dict(
+                baseline_classification),
+            "adopted_capability_claim": _counter_dict(capability_claim),
             "note": ("search_no_fit here still mixes budget, generator "
                      "and expression causes; rejected_zero_unseparated "
                      "mixes search failure with zero-score candidates"),
@@ -841,7 +856,8 @@ def aggregate_dsl(path, since=None):
         "missingness": {
             "learning_results": _field_presence(
                 episodes, ("status", "reason", "attempts", "holdout_score",
-                           "used_skills", "recorded_at")),
+                           "used_skills", "recorded_at", "model_baseline",
+                           "capability_claim")),
             "evolution_candidates": _field_presence(
                 candidates, ("status", "measured_results", "proposed_structure",
                              "target_capability")),
