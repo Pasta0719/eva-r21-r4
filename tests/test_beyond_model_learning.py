@@ -134,3 +134,23 @@ def test_guides_no_longer_example_primitive_chain():
         session_prompt.PREPARE_LEARNING_GUIDE)
     assert "小操作だけの合成は既存スキル複合ではなく" in (
         session_prompt.PREPARE_LEARNING_GUIDE)
+
+
+def test_nomination_requires_composed_for_bound_composite():
+    from eva.cognition.daily_training_nomination import select_candidate
+    primitive = {"train_score": 1.0,
+                 "program": {"ast": {"op": "sum", "args": []}}}
+    composed = {"train_score": 1.0,
+                "program": {"ast": {"op": "general_contradict",
+                                    "args": [{"op": "call",
+                                              "skill": "s1"}]}}}
+    bare_call = {"train_score": 1.0,
+                 "program": {"ast": {"op": "call", "skill": "s1"}}}
+    # Bound composite: primitive and bare-call fits do not nominate.
+    assert select_candidate(
+        [primitive, bare_call], require_composed=True) is None
+    assert select_candidate(
+        [primitive, composed], require_composed=True) is composed
+    # Single route unchanged, but reuse wins a tie.
+    assert select_candidate([primitive, composed]) is composed
+    assert select_candidate([primitive]) is primitive

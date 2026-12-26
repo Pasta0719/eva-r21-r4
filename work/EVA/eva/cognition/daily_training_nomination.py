@@ -83,6 +83,47 @@ def session_outcome(store, session):
             "holdout_passed", "prior_capabilities_preserved") if key in result}
 
 
+def _candidate_ops(program):
+    ops = set()
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("op"):
+                ops.add(node["op"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+    walk((program or {}).get("ast") or {})
+    return ops
+
+
+def select_candidate(candidates, require_composed=False):
+    """Best training candidate, preferring skill reuse on ties.
+
+    A bound composite task (its chain includes an inherited
+    skill's act) may only nominate a candidate that actually
+    calls an inherited skill as part of a composition -- not a
+    bare call, and not a primitive-only program that reproduces
+    the stages with mechanism operations.  Otherwise the
+    adoption record would claim a composite while used_skills
+    stayed empty, which is how generation 6 was adopted.
+    Single tasks keep the ordinary route; on a train-score tie a
+    composed candidate wins over a primitive one.
+    """
+    pool = list(candidates or [])
+    if require_composed:
+        pool = [item for item in pool
+                if "call" in _candidate_ops(item.get("program"))
+                and (item.get("program") or {}).get("ast", {}).get(
+                    "op") != "call"]
+    if not pool:
+        return None
+    return max(pool, key=lambda item: (
+        item["train_score"],
+        "call" in _candidate_ops(item.get("program"))))
+
+
 class TrainingInbox:
     """Process authenticated training-only files; evaluation runs elsewhere."""
     def __init__(self, inbox, pin):
@@ -184,6 +225,10 @@ class TrainingInbox:
                        else str(exc)[:120]})
                 continue
             from ..evolution import stagnation
+            from .learning_flow import proposal_parts
+            require_composed = proposal_parts(
+                s, {"criterion": visible.description,
+                    "operation": ""})["bound"]
             stagnant = stagnation([item for _, item in s.rows("history", 12)])
             compatible = any(skill["input_type"] == visible.input_type for skill in skills.values())
             # The selected method is executed as declared: every stage,
@@ -214,8 +259,8 @@ class TrainingInbox:
                     synthesize, visible, search_skills, strategy, budget,
                     recipes,
                     method_spec if method_id.startswith("method:") else None)
-                best = max(candidates, key=lambda item: item["train_score"],
-                           default=None)
+                best = select_candidate(
+                    candidates, require_composed=require_composed)
                 # With-skill vs without-skill on this frontier; kept
                 # at the top level so the recorded stage shape the
                 # matched replay reproduces stays unchanged.
@@ -252,6 +297,12 @@ class TrainingInbox:
                                                                    if method_id.startswith("method:") else None),
                                                     "stagnant": stagnant,
                                                     "reuse_comparison": comparison,
+                                                    "require_composed": require_composed,
+                                                    "primitive_only_fit": any(
+                                                        item["train_score"] >= .999
+                                                        and "call" not in _candidate_ops(
+                                                            item.get("program"))
+                                                        for item in candidates),
                                                     "skipped_stages": skipped_stages,
                                                     "training": digest(visible.training), "available_in_order": list(search_skills),
                                                     "milliseconds": round((time.monotonic() - began) * 1000)},
