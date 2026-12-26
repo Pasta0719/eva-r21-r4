@@ -1146,6 +1146,10 @@ class Evolution:
             "training_examples": task.training, "evaluation_results": candidate["experiment_ids"],
             **regression,
             "generation_acquired": generation, "local_examples":task.key in BOOLEAN_POLICIES or task.key.startswith("experience:"),
+            # Symbol proof adopted it; practical (real-data) use is a
+            # separate gate, confirmed by the daily sweep.  Until then
+            # the skill is 採用済み・実用未確認, never 実用確認済み.
+            "practical_verification": {"status": "unverified"},
             **({"_local_experience":True} if private else {}),
             **({"skill_identity_scope":identity_scope} if identity_scope else {}),
         })

@@ -1190,7 +1190,7 @@ def _evidence_summary(evidence) -> dict:
     keys = ("count", "sessions", "family_attempts", "failure_rate",
             "unresolved_ratio", "mean_cost_calls", "window_days",
             "first_at", "last_at", "source", "kind", "status", "route",
-            "outcome")
+            "outcome", "skill_id", "skill_task")
     return {k: evidence[k] for k in keys if evidence.get(k) is not None}
 
 

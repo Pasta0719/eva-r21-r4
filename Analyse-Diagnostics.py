@@ -817,6 +817,27 @@ def aggregate_dsl(path, since=None):
     compression = _compression(corpus, basis)
     compression["skills_table_total"] = len(all_skills)
     compression["genome_generation_max"] = generation
+    # Practical (real-data) verification, separate from the symbol
+    # adoption proof: a skill with no record is unverified, never
+    # counted as practically verified.
+    practical_status_counts = _counter()
+    practical_skills = []
+    for skill_id in sorted(corpus):
+        row = corpus[skill_id]
+        record = row.get("practical_verification")
+        status = (record.get("status")
+                  if isinstance(record, dict) else None)
+        if status not in ("verified", "missed", "unmeasured"):
+            status = "unverified"
+        practical_status_counts[status] += 1
+        practical_skills.append({
+            "id": skill_id, "task": row.get("task"), "status": status,
+            "score": record.get("score") if isinstance(record, dict)
+            else None})
+    practical_verification = {
+        "status": _counter_dict(practical_status_counts),
+        "skills": practical_skills,
+    }
 
     return {
         "schema": "eva-dsl-retro/1",
@@ -873,6 +894,7 @@ def aggregate_dsl(path, since=None):
             "training_no_fit": operational_status.get("training_no_fit", 0),
         },
         "compression": compression,
+        "practical_verification": practical_verification,
         "missingness": {
             "learning_results": _field_presence(
                 episodes, ("status", "reason", "attempts", "holdout_score",
@@ -886,7 +908,7 @@ def aggregate_dsl(path, since=None):
             "skills": _field_presence(
                 list(all_skills.values()),
                 ("executable_representation", "dependencies", "task",
-                 "generation_acquired")),
+                 "generation_acquired", "practical_verification")),
         },
         "thresholds": {
             "trigger_a_proven_expression_limit": {

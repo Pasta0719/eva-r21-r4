@@ -289,6 +289,7 @@ class Daily:
         return {"format": "eva-daily/1", "instance": self.instance, "pid": os.getpid(), "at": now(),
                 "stage": stage, "identity": store.identity()["id"], "generation": store.genome()["generation"],
                 "skills": len(store.genome()["inherited_skill_ids"]),
+                "skills_practical": self._practical_counts(store),
                 "activity": store.get("operational", "activity_dispatch", {}).get("decision"),
                 "backup": self.backup_status,
                 "backup_at": getattr(self, "backup_at", None),
@@ -505,6 +506,45 @@ class Daily:
         except Exception as exc:
             self.loop_errors["selfcheck"] = \
                 f"{type(exc).__name__}: {exc}"[:300]
+
+    @staticmethod
+    def _practical_counts(store):
+        try:
+            from .learning.practical_verification import practical_counts
+            return practical_counts(store)
+        except Exception:
+            return None
+
+    async def practical_verification(self, app):
+        """Confirm adopted skills on real data, immediately and then
+        as new ones arrive.
+
+        Adoption proof (unseen symbol test) is unchanged; this is the
+        second gate.  Skills adopted before the gate existed have no
+        record, which reads as unverified, so the first sweep after a
+        start confirms all of them at once.  A miss returns to the
+        learning candidates inside verify_unverified.  Failure here
+        is recorded, never fatal to the daily loop.
+        """
+        from .learning.practical_verification import verify_unverified
+        while not app.closed:
+            try:
+                checked = verify_unverified(app.store)
+                if checked:
+                    app.store.episode(
+                        "observation",
+                        "実資料確認を行いました: " + "、".join(
+                            f"{record['status']} {record.get('passed')}"
+                            f"/{record.get('cases')}"
+                            for record in checked.values()),
+                        {"origin": "practical_verification"})
+                self.loop_errors.pop("practical_verification", None)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.loop_errors["practical_verification"] = (
+                    f"{type(exc).__name__}: {exc}"[:300])
+            await asyncio.sleep(600)
 
     async def run(self, app):
         self.epoch = None

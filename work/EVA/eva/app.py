@@ -287,6 +287,7 @@ class EVA:
             self._spawn("daily_public", self.daily.run, self)
             self._spawn("daily_evaluation_inbox", self.daily.material_inbox, self)
             self._spawn("daily_selfcheck", self.daily.selfcheck, self)
+            self._spawn("daily_practical", self.daily.practical_verification, self)
 
     def owner_authenticated_reads(self):
         """Return segregated (request, owner) channels to this embedding host.
