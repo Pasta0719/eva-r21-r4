@@ -91,6 +91,20 @@ def test_chain_missing_compare_verified_with_part_skill():
     assert record["status"] == "verified", record
 
 
+def test_call_only_skill_takes_called_shape():
+    # Generation-4 shape: a skill that only calls the earlier
+    # compare skill is a compare skill for practical purposes.
+    wrapper = _skill(
+        "s-wrapper", "資料間の条件一致・分岐の列挙 [combination]",
+        {"input_type": "texts", "output_type": "texts",
+         "ast": node("call", "texts", node("input", "texts"),
+                     skill="s-compare")})
+    programs = {"s-compare": COMPARE["executable_representation"]}
+    record = verify_skill(wrapper, programs)
+    assert record["kind"] == "compare"
+    assert record["status"] == "verified", record
+
+
 def test_text_lengths_verified():
     program = {"input_type": "texts", "output_type": "num",
                "ast": node("sum", "num",

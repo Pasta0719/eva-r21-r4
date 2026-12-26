@@ -125,20 +125,28 @@ PROCEDURE_CASES = (
 )
 
 
-def _ops(ast):
+def _ops(ast, programs=None, seen=()):
     found = set()
     if isinstance(ast, dict):
         if isinstance(ast.get("op"), str):
             found.add(ast["op"])
         for arg in ast.get("args", []) or []:
-            found |= _ops(arg)
+            found |= _ops(arg, programs, seen)
+        # A skill that only calls an earlier skill (the generation-4
+        # compare skill calls the generation-2 one) has the called
+        # skill's shape; resolve through the call.
+        if ast.get("op") == "call" and programs:
+            key = ast.get("skill")
+            if key in programs and key not in seen:
+                found |= _ops(programs[key].get("ast"), programs,
+                              (*seen, key))
     return found
 
 
-def skill_kind(skill):
+def skill_kind(skill, programs=None):
     """Which real-data case family a skill belongs to, or None."""
     program = skill.get("executable_representation") or {}
-    ops = _ops(program.get("ast"))
+    ops = _ops(program.get("ast"), programs)
     task = str(skill.get("task") or "")
     if "general_missing" in ops and (
             "research_compare" in ops or "call" in ops):
@@ -396,9 +404,9 @@ def seen_source_urls(store):
     return urls
 
 
-def build_cases(skill, *, seen_urls=(), count=4):
+def build_cases(skill, *, seen_urls=(), count=4, programs=None):
     """Real-data cases for one skill; [] when no builder fits."""
-    kind = skill_kind(skill)
+    kind = skill_kind(skill, programs)
     if kind is None:
         return kind, []
     if kind == "procedure":
@@ -423,7 +431,8 @@ def verify_skill(skill, skills_by_id, *, seen_urls=()):
     answers stay out of the record (aggregate only), matching the
     baseline/contribution recording rule.
     """
-    kind, cases = build_cases(skill, seen_urls=seen_urls)
+    kind, cases = build_cases(skill, seen_urls=seen_urls,
+                              programs=skills_by_id)
     if not cases:
         return {"status": STATUS_UNMEASURED, "kind": kind,
                 "cases": 0, "passed": 0, "score": None,
@@ -511,7 +520,8 @@ def verify_unverified(store, *, limit=None):
         skill = skills.get(skill_id)
         if skill is None:
             continue
-        if practical_status(skill) != STATUS_UNVERIFIED:
+        if practical_status(skill) not in (STATUS_UNVERIFIED,
+                                           STATUS_UNMEASURED):
             continue
         record = verify_skill(skill, programs, seen_urls=seen)
         updated = {**skill, "practical_verification": {
