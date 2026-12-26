@@ -249,11 +249,13 @@ def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     assert record["overall"] == "pass", record["checks"]
     by_id = {c["id"]: c for c in record["checks"]}
     # FX: the reference rate is stated with its publication date
-    # and source; the refused current-value look is noted, and the
-    # search terms it used are in the record's trace/answer.
+    # and source.  The self-check does not search for the current
+    # value; the record splits 基準レート合格 / 現在値未確認.
     assert "1ドルは161.76円" in by_id["fx"]["answer"]
     assert "Frankfurter" in by_id["fx"]["answer"]
-    assert "現在値確認" in by_id["fx"]["reason"]
+    assert "基準レート合格" in by_id["fx"]["reason"]
+    assert "現在値未確認" in by_id["fx"]["reason"]
+    assert not any("ドル円" in query for query in searched)
     assert by_id["fx"]["sources"][0]["source_name"].startswith(
         "Frankfurter")
     # Weather: tomorrow's JMA forecast for the known region, with
@@ -262,7 +264,8 @@ def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     assert by_id["weather"]["question"] == "練馬区の明日の天気はどう？"
     assert by_id["weather"]["sources"][0]["source_name"] == "気象庁"
     # News: category headlines survive the Google refusal and are
-    # relevant by category, with publisher names as sources.
+    # narrowed to the topic (the NHK description names プロ野球),
+    # with publisher names as sources.
     assert "菅野智之" in by_id["news"]["answer"]
     assert by_id["news"]["sources"]
     # No facility opening-hours question is asked at startup.
@@ -275,7 +278,10 @@ def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
 
 def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
     # Deterministic fallbacks carry every route: the JMA forecast
-    # text and the headlines themselves (no 野球 in either title).
+    # text and the headlines themselves.  The 阪神 headline shares
+    # no piece with the seed headline and names no topic in its
+    # (absent) description, so topic narrowing drops it honestly
+    # instead of passing the whole sports pool through.
     record, _searched, _app = _run(
         tmp_path, monkeypatch, weather=dict(STALE_REGION),
         model_down=True)
@@ -283,7 +289,7 @@ def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
     by_id = {c["id"]: c for c in record["checks"]}
     assert by_id["weather"]["route"] == "public_lookup_jma"
     assert by_id["news"]["route"] == "public_lookup_news_feed"
-    assert "阪神" in by_id["news"]["answer"]
+    assert "菅野智之" in by_id["news"]["answer"]
 
 
 def test_no_known_region_records_the_clarifications(tmp_path, monkeypatch):

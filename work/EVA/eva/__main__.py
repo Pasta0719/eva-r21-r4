@@ -301,6 +301,13 @@ def main():
                 if stale_lock_removable(pid, hostname) \
                         and lock.removeStaleLockFile() and lock.tryLock(0):
                     holder = None  # stale lock from a crashed EVA; proceed
+                    if args.daily:
+                        from .lifecycle import LifecycleLog
+                        LifecycleLog(args.data_dir).record(
+                            "stale_lock_removed",
+                            route="single_instance_lock",
+                            detail={"previous_pid": pid,
+                                    "hostname": hostname})
         except Exception:
             holder = holder or ""
         if holder is not None:
@@ -308,6 +315,14 @@ def main():
                        f"保存先: {args.data_dir}。"
                        "二重起動はしません。止める場合は Stop-Daily.ps1、"
                        "状態確認は Status-Daily.ps1 を使ってください。")
+            if args.daily:
+                # A refused second start is part of the lifecycle
+                # story ("why didn't it come up?"); append-only, so
+                # writing beside the running instance is safe.
+                from .lifecycle import LifecycleLog
+                LifecycleLog(args.data_dir).record(
+                    "start_refused", route="single_instance_lock",
+                    reason=message)
             if args.headless_seconds is not None or args.daily:
                 print(message, file=sys.stderr)
             else:
@@ -342,7 +357,28 @@ def main():
             for outcome in outcomes:
                 print("EVA_DAILY_VERDICT_" + outcome["status"].upper(), flush=True)
         if args.headless_seconds is not None:
-            asyncio.run(headless(database, args.experiment_dir, args.headless_seconds))
+            from .kernel import uid
+            from .lifecycle import LifecycleLog, record_start
+            lifecycle = LifecycleLog(args.data_dir, uid())
+            record_start(lifecycle, route="headless",
+                         detail={"seconds": args.headless_seconds})
+            complete = False
+            try:
+                asyncio.run(headless(database, args.experiment_dir,
+                                     args.headless_seconds))
+                complete = True
+                lifecycle.record("stop_requested",
+                                 route="headless_duration")
+            except KeyboardInterrupt:
+                lifecycle.record("stop_requested",
+                                 route="keyboard_interrupt")
+                return 0
+            finally:
+                lifecycle.record("shutdown_completed",
+                                 route="headless_close",
+                                 detail={"complete": complete})
+                lifecycle.record("exit_completed", route="headless_exit",
+                                 detail={"exit_code": 0})
             return 0
         from .gui import run_gui
         if args.daily:

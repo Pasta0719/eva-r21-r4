@@ -2053,20 +2053,66 @@ def _relevant_pages(pages, terms):
     return kept
 
 
+_NEWS_TOPIC_FILLER = {"ニュース", "見出し", "最新", "情報"}
+_NEWS_GENERIC_BIGRAMS = {
+    "今日", "明日", "昨日", "今年", "日本", "発表", "最新", "情報",
+    "午前", "午後", "記者", "会見", "速報", "話題",
+}
+_NEWS_CONTENT_RUN = re.compile(r"[一-龯々]{2,}|[ァ-ヶー]{2,}|[A-Za-z0-9]{2,}")
+
+
+def _headline_topic_pairs(pages, headline_items, terms):
+    """Narrow a category pool to the asked topic.
+
+    The category feed is only the candidate pool （スポーツ): a
+    wrestling headline from it is not baseball news.  A headline
+    is on-topic when its title or description names the topic
+    （プロ野球の巨人は… -- the headline itself need not say 野球),
+    or when it shares a distinctive piece with such a seed
+    headline, so related words （巨人, 阪神…) are widened from the
+    headlines actually read instead of a fixed list.  Asking for
+    the category itself （スポーツのニュース) keeps the pool.
+    With no seed, only ordinarily relevant pages survive, and the
+    caller says honestly that nothing on-topic was obtained.
+    """
+    topic_words = [word for word in (terms or "").split()
+                   if word not in _NEWS_TOPIC_FILLER
+                   and not re.fullmatch(r"\d+年\d+月\d+日", word)]
+    pairs = list(zip(pages, headline_items))
+    if not topic_words:
+        return pairs
+    category = news_feed.category_for_terms(terms)
+    if category is not None and all(
+            news_feed.is_category_label(word, category)
+            for word in topic_words):
+        return pairs
+    def haystack(pair):
+        page, item = pair
+        return f"{page[1]} {page[2]} {item.get('description') or ''}"
+    seeds = [pair for pair in pairs
+             if any(word in haystack(pair) for word in topic_words)]
+    if not seeds:
+        return [pair for pair in pairs
+                if _relevant_pages([pair[0]], terms)]
+    related = set()
+    for page, _item in seeds:
+        for run in _NEWS_CONTENT_RUN.findall(page[1]):
+            for index in range(len(run) - 1):
+                bigram = run[index:index + 2]
+                if bigram not in _NEWS_GENERIC_BIGRAMS and not any(
+                        bigram in word for word in topic_words):
+                    related.add(bigram)
+    return [pair for pair in pairs
+            if pair in seeds
+            or any(bigram in haystack(pair) for bigram in related)]
+
+
 def _filter_relevant(pages, headline_items, terms, candidate_failures):
     """Drop obtained-but-irrelevant pages, keeping items in step."""
     if not pages:
         return pages, headline_items
     if headline_items and len(headline_items) == len(pages):
-        # A category feed's items are topical by the publisher's
-        # own classification: a sports headline about 巨人 need not
-        # contain the word 野球, and requiring it dropped exactly
-        # the headlines the category route exists to return.
-        category = news_feed.category_for_terms(terms)
-        pairs = [(page, item) for page, item in zip(pages, headline_items)
-                 if (category is not None
-                     and item.get("category") == category)
-                 or _relevant_pages([page], terms)]
+        pairs = _headline_topic_pairs(pages, headline_items, terms)
         filtered = [page for page, _item in pairs]
         items = [item for _page, item in pairs]
     else:
@@ -2265,7 +2311,9 @@ def _headline_fallback(items, provenance, instant=None):
                         "source_name": publisher,
                         "published_at": published.isoformat()
                         if published is not None else "",
-                        "retrieved_at": now(), "excerpt": item["title"]})
+                        "retrieved_at": now(),
+                     "excerpt": (item.get("description")
+                                 or item["title"])[:300]})
     provenance["dialogue_web_sources"] = sources
     current = all(
         item.get("published") is not None
@@ -2715,6 +2763,16 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             excerpts, provenance,
             reasons.get(disposition, "確かな答えにまとめられませんでした"),
             candidate_failures, terms)
+    # Carry the read page text beside the verified quote: topic
+    # judging downstream (the self-check) needs the description
+    # that names the topic （プロ野球の巨人は…), which the quote
+    # alone may not contain.
+    by_url = {row["url"]: row.get("text") or ""
+              for row in excerpts.values()}
+    for source in sources:
+        page_text = by_url.get(source.get("url"), "")
+        if page_text:
+            source["context_excerpt"] = page_text[:300]
     provenance["dialogue_web_sources"] = sources
     return answer, model
 
@@ -3091,6 +3149,11 @@ async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
     time travel with the answer through provenance.  A failed check
     is reported with its reason, not handed back to the owner.
     """
+    if str(turn).startswith("selfcheck:"):
+        # The startup self-check proves the reference-rate route;
+        # searching for the current value there only spends the
+        # engines' pacing budget and worsens their restrictions.
+        return fx_answer
     if not re.search(
             r"現時点|現在値|リアルタイム|今この瞬間|いまこの瞬間|"
             r"最新のレート|今のレート|現在のレート|今いくら",

@@ -280,10 +280,36 @@ if ($SelfRewriteRoot) {
         throw "Self-rewrite pre-start verification failed; EVA not started. Inspect with self_rewrite_operator.py verify-startup."
     }
 }
+# Append-only lifecycle record: the launch request from here, and
+# the process exit code when Python returns.  If Python is killed
+# or crashes, EVA's own exit_completed line never lands, but this
+# launcher line (with the exit code) still does.  Best-effort: a
+# logging failure must not block the start.
+function Add-LifecycleEntry([hashtable]$Entry) {
+    if (-not (Test-Path -LiteralPath $Profile -PathType Container)) { return }
+    try {
+        $Entry.format = "eva-lifecycle/1"
+        $Entry.at = [DateTimeOffset]::UtcNow.ToString("o")
+        $Entry.pid = $PID
+        $line = $Entry | ConvertTo-Json -Compress
+        [IO.File]::AppendAllText((Join-Path $Profile "lifecycle.jsonl"),
+            $line + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {
+        Write-Warning "Could not append to lifecycle.jsonl: $($_.Exception.Message)"
+    }
+}
+if (Test-Path -LiteralPath $Profile -PathType Container) {
+    Add-LifecycleEntry @{ event = "start_requested"; instance = $null
+        route = "start_daily_ps1"
+        source = "$env:USERNAME@$env:COMPUTERNAME (Start-Daily.ps1)" }
+}
 Push-Location -LiteralPath $PSScriptRoot
 try {
     & $Python @arguments
-    exit $LASTEXITCODE
+    $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location
 }
+Add-LifecycleEntry @{ event = "launcher_exit"; instance = $null
+    route = "start_daily_ps1"; detail = @{ exit_code = $exitCode } }
+exit $exitCode

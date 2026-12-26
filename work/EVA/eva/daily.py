@@ -1,4 +1,12 @@
-"""Windows desktop operating profile and one-way public research ingress."""
+"""Windows desktop operating profile and public research ingress.
+
+Ingress is material returning from the public lane.  The one outbound
+addition is the intent queue (``public/intents.json``): EVA's own
+goal/gap/question/search_query, but only for intents verified here as
+public-origin (see ``eva.research.public_intent``).  Dialogue/private
+intents stay on the dialogue search path and evaluation-vault
+intents never enter the queue.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -10,11 +18,14 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 
 import psutil
 
 from .kernel import CognitiveEvent, digest, elapsed, now, uid
+from .lifecycle import LifecycleLog
 from .research import SENTENCE
+from .research import public_intent
 from .research.public_lane import (DEFAULT_PROVIDERS, DEFAULT_WEB_FRONTEND, PROVIDERS,
                                    material_id, provider_state, publish, read, source_url)
 
@@ -177,6 +188,11 @@ class Daily:
         from .research.jma_dialogue import ForecastReader
         self.dialogue_forecast = ForecastReader()
         self.instance = uid()
+        # Append-only start/stop/exit record for this profile.
+        # Creating the object writes nothing; run_gui records the
+        # start (after classifying the previous exit) so offline
+        # tools and tests constructing Daily stay side-effect free.
+        self.lifecycle = LifecycleLog(self.directory, self.instance)
         self.epoch = None
         self.worker = None
         self.restart_after = 0.
@@ -187,6 +203,8 @@ class Daily:
         self.loop_errors = {}
         self.selfcheck_state = None
         self._forecast_warmed = False
+        self._intent_published_at = 0.
+        self._intent_epoch = None
         if protected_training_inbox is not None and evaluation_inbox is not None:
             raise ValueError("評価用データ受領と学習用データ専用受領は併用できません。")
         self.inbox = None
@@ -276,9 +294,328 @@ class Daily:
         if bool(self.epoch) != enabled:
             self.epoch = uid() if enabled else None
             publish(self.public / "permission.json", {"epoch": self.epoch, "providers": self.public_providers})
+            if not enabled:
+                # Revocation empties the queue too: no intent may be
+                # searched under a grant that no longer exists.
+                publish(self.public / public_intent.QUEUE_FILE,
+                        {"format": public_intent.FORMAT, "epoch": None,
+                         "intents": []})
+                self._intent_epoch = None
+
+    # -- purposeful public intents -------------------------------------
+    # Producer side of eva.research.public_intent.  Classification is
+    # fail-closed and needs positive public evidence, not merely the
+    # absence of a private flag: a thought/session/question flows
+    # only when it is explicitly non-private AND tied to material the
+    # public lane itself fetched (daily_public research_sources).
+    # Dialogue-derived and evaluation-vault material cannot produce
+    # that tie, so it stays off this queue by construction.
+
+    def _public_source(self, store, key):
+        if not isinstance(key, str):
+            return None
+        row = store.get("research_sources", key, {})
+        if row.get("daily_public") is True and row.get("private") is not True \
+                and not row.get("_local_experience") \
+                and isinstance(row.get("url"), str) \
+                and row["url"].startswith("https://"):
+            return row
+        return None
+
+    def _public_event_sources(self, store, event):
+        """Public source ids behind a research event, or []."""
+        if not isinstance(event, dict) or event.get("source") != "research" \
+                or event.get("event_type") not in {
+                    "research_followup", "research_result"} \
+                or event.get("_local_experience"):
+            return []
+        provenance = event.get("provenance") or {}
+        if provenance.get("private") or provenance.get("local_document"):
+            return []
+        content = event.get("content") or {}
+        ids = [*(content.get("source_ids") or []),
+               *(event.get("related_memory_ids") or [])]
+        return [key for key in dict.fromkeys(ids)
+                if self._public_source(store, key)]
+
+    def _intent_candidate(self, store, *, origin, query, target, gap,
+                          question, goal, priority, source_ids):
+        intent = public_intent.make_intent(
+            origin=origin, query=query or "", target=target or "",
+            gap=gap or "", question=question or "", goal=goal or "",
+            created_at=0)
+        if intent is None:
+            return None
+        return {"priority": priority if isinstance(priority, (int, float))
+                else 0., "intent": intent,
+                "source_ids": list(dict.fromkeys(source_ids))[:6]}
+
+    def _harvest_intent_candidates(self, app):
+        store = app.store
+        if self.protected_training is not None:
+            # Protected/evaluation profile: nothing flows to the
+            # public lane from here, ever.
+            return []
+        from .perception.documents import evaluation_provenance, evaluation_refs
+        candidates = []
+
+        def concept_target(ids):
+            names = [store.get("concepts", key, {}).get("name")
+                     for key in (ids or [])[:2]]
+            return " ".join(name for name in names
+                            if isinstance(name, str) and name)
+
+        def goals_ok(goal_ids):
+            goals = []
+            for key in goal_ids or []:
+                goal = store.get("goals", key, {})
+                if not goal or goal.get("private") is not False \
+                        or goal.get("status") == "abandoned":
+                    return None
+                goals.append(goal)
+            return goals
+
+        # 1. EVA's own research/learn thoughts: question and
+        #    search_query are already hers; only the wiring was
+        #    missing.  Other activities flow only when she wrote a
+        #    search_query for them.
+        for _key, row in store.rows("thoughts", 120, status="candidate"):
+            activity = row.get("proposed_activity")
+            if activity not in {"research", "learn"} \
+                    and not row.get("search_query"):
+                continue
+            if row.get("private") is not False:
+                continue
+            contributions = row.get("contributions") or []
+            if any(isinstance(item, dict) and item.get("private")
+                   for item in contributions):
+                continue
+            if evaluation_provenance(store, row.get("provenance")) \
+                    or evaluation_refs(store, row.get("evidence_ids")):
+                continue
+            goals = goals_ok(row.get("goal_ids"))
+            if goals is None:
+                continue
+            source_ids = []
+            for key in row.get("evidence_ids") or []:
+                if self._public_source(store, key):
+                    source_ids.append(key)
+                else:
+                    claim = store.get("knowledge_claims", key, {})
+                    sid = (claim.get("provenance") or {}).get("source_id")
+                    if self._public_source(store, sid) \
+                            and not (claim.get("provenance") or {}).get("private") \
+                            and not claim.get("_local_experience"):
+                        source_ids.append(sid)
+            for key in row.get("triggering_event_ids") or []:
+                source_ids.extend(self._public_event_sources(
+                    store, store.get("events", key, {})))
+            if not source_ids and row.get("resume_origin") \
+                    != "verified_public_question":
+                continue
+            gap = row.get("missing") or row.get("gap") or next(
+                (item.get("missing") or item.get("gap")
+                 for item in contributions if isinstance(item, dict)
+                 and (item.get("missing") or item.get("gap"))), "")
+            target = concept_target(row.get("concept_ids")) or (
+                self._public_source(store, source_ids[0]) or {}
+            ).get("title", "") if source_ids else concept_target(
+                row.get("concept_ids"))
+            candidate = self._intent_candidate(
+                store,
+                origin="public_learning_gap" if activity == "learn"
+                else "public_source",
+                query=row.get("search_query"), target=target,
+                gap=gap or row.get("question"),
+                question=row.get("question") or row.get("hypothesis"),
+                goal=(goals[0].get("description") if goals
+                      else row.get("hypothesis")),
+                priority=row.get("priority", 0.), source_ids=source_ids)
+            if candidate:
+                candidates.append(candidate)
+
+        # 2. Learning sessions seeded by public material whose
+        #    reasoning records a gap (learning-material shortage).
+        #    Sessions seeded by dialogue, documents or evaluation
+        #    material have a different seed table and never match.
+        for _key, row in store.rows("operational", 200,
+                                    kind="cognition_session"):
+            seed = row.get("seed") or {}
+            if seed.get("table") != "research_followup" \
+                    or row.get("state") not in {"ready", "waiting", "paused"}:
+                continue
+            reasoning = row.get("reasoning") or {}
+            missing = reasoning.get("missing")
+            if not missing:
+                continue
+            source_ids = [key for key in seed.get("origin_source_ids") or []
+                          if self._public_source(store, key)]
+            event = store.get("events", seed.get("record", ""), {})
+            source_ids.extend(self._public_event_sources(store, event))
+            if not source_ids or evaluation_refs(store, source_ids):
+                continue
+            candidate = self._intent_candidate(
+                store, origin="public_learning_gap", query="",
+                target=seed.get("label") or (
+                    self._public_source(store, source_ids[0]) or {}
+                ).get("title", ""),
+                gap=missing,
+                question=reasoning.get("question") or seed.get("label"),
+                goal=reasoning.get("goal"), priority=.3,
+                source_ids=source_ids)
+            if candidate:
+                candidates.append(candidate)
+
+        # 3. Unresolved questions EVA wrote on public material.
+        #    The templated ingest question and intent-derived
+        #    follow-ups are excluded, so title association cannot
+        #    launder itself into a purposeful intent and an intent
+        #    cannot re-queue itself through its own material.
+        workspace = store.get("operational", "workspace", {})
+        for item in (workspace.get("unresolved_questions") or [])[-25:]:
+            if not isinstance(item, dict) or item.get("resolved_at"):
+                continue
+            event = store.get("events", item.get("event_id", ""), {})
+            content = event.get("content") or {}
+            question = item.get("question")
+            if content.get("intent_id") or not isinstance(question, str) \
+                    or "資料どうしは、条件や結論がどこで一致するか" in question \
+                    or question.startswith("取得した公開資料には"):
+                continue
+            source_ids = self._public_event_sources(store, event)
+            goals = goals_ok(item.get("goal_ids"))
+            if not source_ids or goals is None:
+                continue
+            candidate = self._intent_candidate(
+                store, origin="public_source", query="",
+                target=concept_target(item.get("concept_ids")) or (
+                    self._public_source(store, source_ids[0]) or {}
+                ).get("title", ""),
+                gap=question, question=question,
+                goal=goals[0].get("description") if goals else "",
+                priority=.1, source_ids=source_ids)
+            if candidate:
+                candidates.append(candidate)
+        return candidates
+
+    def harvest_public_intents(self, app, *, now_ts=None):
+        """Queued intents in order, registry-filtered.
+
+        The registry (operational ``public-intent:<id>``) pins
+        first-seen time for expiry and remembers filled/exhausted
+        intents so they are not re-queued; EVA rewriting the query
+        or question mints a new id and flows again.
+        """
+        now_ts = time.time() if now_ts is None else now_ts
+        store = app.store
+        ordered = sorted(self._harvest_intent_candidates(app),
+                         key=lambda item: -item["priority"])
+        intents, seen = [], set()
+        for candidate in ordered:
+            intent = candidate["intent"]
+            if intent["id"] in seen:
+                continue
+            seen.add(intent["id"])
+            key = "public-intent:" + intent["id"]
+            record = store.get("operational", key, {})
+            if record.get("state") in {"filled", "exhausted", "expired"}:
+                continue
+            first_seen = record.get("first_seen")
+            if not isinstance(first_seen, (int, float)):
+                first_seen = now_ts
+                store.put("operational", key, {
+                    "kind": "public_intent", "state": "queued",
+                    "first_seen": first_seen, "origin": intent["origin"],
+                    "question": intent["question"],
+                    "source_ids": candidate["source_ids"], "at": now()})
+            if now_ts - first_seen > public_intent.TTL_SECONDS:
+                store.put("operational", key, {
+                    **record, "kind": "public_intent", "state": "expired",
+                    "first_seen": first_seen, "at": now()})
+                continue
+            intents.append({**intent, "created_at": first_seen,
+                            "expires_at": first_seen
+                            + public_intent.TTL_SECONDS})
+            if len(intents) >= public_intent.MAX_QUEUE:
+                break
+        return public_intent.dedupe(intents)
+
+    def _intent_feedback(self, app, intents):
+        """Repeated-search feedback for exhausted intents.
+
+        When every enabled provider has spent its reformulations
+        without new material, the intent leaves the queue and EVA is
+        told -- same shape as the dialogue-side repeated-search
+        feedback -- so she can rewrite the search_query herself or
+        turn the gap into a learning task.  Searching is not banned;
+        the identical intent simply stops being re-run.
+        """
+        if not intents:
+            return intents
+        attempts = [read(provider_state(self.public, name)).get(
+                        "intent_attempts") or {}
+                    for name in self.public_providers]
+        spent = set(public_intent.exhausted(intents, attempts))
+        if not spent:
+            return intents
+        store = app.store
+        for intent in intents:
+            if intent["id"] not in spent:
+                continue
+            key = "public-intent:" + intent["id"]
+            record = store.get("operational", key, {})
+            if record.get("state") == "exhausted":
+                continue
+            store.put("operational", key, {
+                **record, "kind": "public_intent", "state": "exhausted",
+                "at": now()})
+            variants = public_intent.query_variants(intent)
+            note = (f"前にも調べた: 同じ不足を検索語を変えて"
+                    f"{len(variants)}回調べたが新しい公開資料は"
+                    f"得られなかった（{' / '.join(variants)}）。"
+                    "調べるだけでは不足は減らない。学習準備"
+                    "（prepare_learning）で課題にして学ぶか、"
+                    "続けるなら新しいsearch_queryを書くこと。")
+            source_ids = [sid for sid in record.get("source_ids") or []
+                          if self._public_source(store, sid)]
+            store.emit(CognitiveEvent(
+                "research", "research_followup",
+                {"question": intent["question"],
+                 "source_ids": source_ids, "claim_ids": [],
+                 "intent_id": intent["id"], "intent_feedback": True,
+                 "repeat_feedback": note},
+                related_memory_ids=source_ids,
+                provenance={"public_intent_feedback": intent["id"]}))
+        return [intent for intent in intents if intent["id"] not in spent]
+
+    def publish_public_intents(self, app, *, force=False, now_ts=None):
+        """Write the intent queue for the lane (throttled, on change)."""
+        now_ts = time.time() if now_ts is None else now_ts
+        if not self.epoch or self.protected_training is not None:
+            return []
+        if not force and self._intent_epoch == self.epoch \
+                and now_ts - self._intent_published_at < 30:
+            return read(self.public / public_intent.QUEUE_FILE).get(
+                "intents", [])
+        intents = self._intent_feedback(
+            app, self.harvest_public_intents(app, now_ts=now_ts))
+        queue = {"format": public_intent.FORMAT, "epoch": self.epoch,
+                 "intents": intents}
+        if read(self.public / public_intent.QUEUE_FILE) != queue:
+            publish(self.public / public_intent.QUEUE_FILE, queue)
+        self._intent_published_at = now_ts
+        self._intent_epoch = self.epoch
+        return intents
+
+    def stop_request(self):
+        """The stop-file request addressed to this instance, or
+        None.  Carries the optional reason/requester Stop-Daily.ps1
+        recorded, so the lifecycle log can say who asked and why."""
+        request = read(self.directory / "daily-stop.json")
+        return request if request.get("instance") == self.instance else None
 
     def stopped_requested(self):
-        return read(self.directory / "daily-stop.json").get("instance") == self.instance
+        return self.stop_request() is not None
 
     def status(self, app, stage):
         store = app.store
@@ -323,6 +660,8 @@ class Daily:
                               if row.get("enabled")]),
                 "public": {"enabled": bool(self.epoch), "status": latest.get("status") if self.epoch else "disabled",
                            "error": latest.get("error") if self.epoch else None,
+                           "intents": len(read(self.public / public_intent.QUEUE_FILE).get("intents", []))
+                           if self.epoch else 0,
                            "providers": {name: {k: v for k, v in read(provider_state(self.public, name)).items()
                                                if k in {"status", "error", "next", "empty_streak"}}
                                          for name in self.public_providers} if self.epoch else {}}}
@@ -422,7 +761,7 @@ class Daily:
         receipt = "daily-research:" + group["id"]
         if store.get("operational", receipt):
             return
-        sources, claims = [], []
+        sources, claims, known = [], [], 0
         with store.local_experience(), store.transaction():
             for row in (group.get("sources") if isinstance(group.get("sources"), list) else [])[:5]:
                 if not isinstance(row, dict):
@@ -439,6 +778,8 @@ class Daily:
                     continue
                 key = digest([row["url"], abstract])
                 existing = store.get("research_sources", key)
+                if existing:
+                    known += 1
                 if not existing:
                     provenance = {"source_id": key, "url": row["url"], "provider": provider,
                                   "retrieved_at": row["retrieved_at"], "scope": row["coverage"]}
@@ -457,18 +798,38 @@ class Daily:
                     store.episode("research_source", title + "\n" + abstract[:2800], provenance, key=key)
                     sources.append(key)
                     claims.extend(citations)
+            # Intent material is tied back to EVA's original question;
+            # only title-association material gets the templated one.
+            intent_id = group.get("intent_id")
+            intent_question = group.get("intent_question")
+            intent = intent_id if isinstance(intent_id, str) \
+                and re.fullmatch(r"[0-9a-f]{64}", intent_id) \
+                and group.get("intent_origin") in public_intent.PUBLIC_ORIGINS \
+                and isinstance(intent_question, str) \
+                and 0 < len(intent_question) <= 400 else None
             if sources:
                 raw_query = group.get("query")
                 query = raw_query.strip() if isinstance(raw_query, str) else ""
-                question = f"{query} の資料どうしは、条件や結論がどこで一致するか？" if query else (
+                question = intent_question if intent else (
+                    f"{query} の資料どうしは、条件や結論がどこで一致するか？" if query else
                     "取得した公開資料には、どんな共通点や未確認の条件があるか？")
-                store.emit(CognitiveEvent("research", "research_followup", {"question": question,
+                content = {"question": question,
                     "source_ids": sources, "claim_ids": claims,
                     "public_search_witness": {"scope": group.get("question_scope"),
-                                              "evidence": group.get("query_evidence", [])}},
+                                              "evidence": group.get("query_evidence", [])}}
+                if intent:
+                    content.update(
+                        intent_id=intent,
+                        intent_origin=group["intent_origin"],
+                        intent_goal=group.get("intent_goal")
+                        if isinstance(group.get("intent_goal"), str) else "",
+                        intent_gap=group.get("intent_gap")
+                        if isinstance(group.get("intent_gap"), str) else "")
+                store.emit(CognitiveEvent("research", "research_followup", content,
                     related_memory_ids=sources,
                     provenance={"provider": store.get("research_sources", sources[0])["provider"],
-                                "public_batch": group["id"]}))
+                                "public_batch": group["id"],
+                                **({"intent_id": intent} if intent else {})}))
                 store.put("operational", receipt, {"sources": sources, "at": now()})
             else:
                 # Every source was already known or invalid: still
@@ -477,6 +838,17 @@ class Daily:
                 store.put("operational", receipt,
                           {"sources": [], "at": now(),
                            "status": "no_new_sources"})
+            if intent and (sources or known):
+                # The gap received material (new, or already held from
+                # another provider): the intent leaves the queue at
+                # the next publish instead of being searched again.
+                # An all-invalid batch fills nothing.
+                key = "public-intent:" + intent
+                record = store.get("operational", key, {})
+                if record.get("state") != "filled":
+                    store.put("operational", key, {
+                        **record, "kind": "public_intent",
+                        "state": "filled", "at": now()})
         if sources:
             app.activity_sleep.set()
 
@@ -522,9 +894,13 @@ class Daily:
         Adoption proof (unseen symbol test) is unchanged; this is the
         second gate.  Skills adopted before the gate existed have no
         record, which reads as unverified, so the first sweep after a
-        start confirms all of them at once.  A miss returns to the
-        learning candidates inside verify_unverified.  Failure here
-        is recorded, never fatal to the daily loop.
+        start confirms all of them at once.  Skills judged under an
+        older judge version are rechecked in stage order (past
+        missed judgements included); a miss returns to the learning
+        candidates inside verify_unverified, and candidates created
+        by a misjudgement that no longer stands are marked
+        誤判定により無効 there.  Failure here is recorded, never
+        fatal to the daily loop.
         """
         from .learning.practical_verification import verify_unverified
         while not app.closed:
@@ -589,6 +965,12 @@ class Daily:
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
                     if app.resources.storage_available():
+                        try:
+                            with _section(app, "公開検索の意図"):
+                                self.publish_public_intents(app)
+                        except Exception as exc:
+                            self.loop_errors["publish_intents"] = \
+                                f"{type(exc).__name__}: {exc}"[:300]
                         for name in self.public_providers:
                             try:
                                 with _section(app, "公開資料の取り込み"):
@@ -598,6 +980,9 @@ class Daily:
                                 # the others or freeze daily-status.
                                 self.loop_errors[f"ingest:{name}"] = f"{type(exc).__name__}: {exc}"[:300]
                 publish(self.directory / "daily-status.json", self.status(app, "running"))
+                # Bounds last-alive for post-hoc exit classification
+                # (throttled inside; never raises).
+                self.lifecycle.heartbeat()
                 failures = 0
                 self.loop_errors.pop("run", None)
             except asyncio.CancelledError:

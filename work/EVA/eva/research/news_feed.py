@@ -282,6 +282,26 @@ _FEED_CATEGORY = {url: category
                   for url in urls}
 
 
+# Words that name the category itself rather than a topic inside
+# it: スポーツのニュース asks for the pool, 野球のニュース asks
+# for a topic the pool must be narrowed to.
+_CATEGORY_LABELS = {
+    "sports": ("スポーツ",),
+    "business": ("経済", "ビジネス"),
+    "politics": ("政治",),
+    "world": ("国際", "世界", "海外"),
+    "domestic": ("社会", "国内"),
+    "science": ("科学",),
+    "entertainment": ("エンタメ", "芸能", "文化"),
+    "it": ("IT", "テクノロジー"),
+}
+
+
+def is_category_label(word, category):
+    """Whether *word* names *category* itself, not a topic in it."""
+    return word in _CATEGORY_LABELS.get(category, ())
+
+
 def category_for_terms(terms):
     """The news category a topical request names, or None."""
     words = [word for word in (terms or "").split()

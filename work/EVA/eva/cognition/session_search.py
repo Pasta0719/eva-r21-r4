@@ -342,6 +342,53 @@ def fingerprint(action, row, plan, *, search=None, authority=None):
                    sorted({(r["sha256"],r["line"],r["end_line"]) for r in row["refs"]})])
 
 
+def learning_fingerprint(base, row, choices):
+    """Scope a ``learn`` intent to the material it could actually use.
+
+    The base fingerprint is only action + normalized gap + refs, so the
+    same wording chosen before independent material arrived (or before a
+    different dataset group became eligible) collided with the choice
+    made after arrival and was rejected as a repeated intent, even
+    though the executable learning scope had changed.  Folding in the
+    request that supplied the material, the arrival episodes recorded
+    for this session, and the currently eligible dataset groups makes
+    each materially distinct scope a distinct intent, while an
+    unchanged scope keeps one identity and stays subject to the
+    repeated-intent guard.  Only opaque identities and document hashes
+    enter the digest: no examples, labels, or split contents.  True
+    duplicate execution of one dataset remains the executor's
+    execution-key check, not this intent guard.  With no eligible
+    material there is nothing new to scope to, so the base identity
+    (and every other action's identity) is unchanged.
+    """
+    if not choices:
+        return base
+    datasets=[]
+    for key,group in choices.values():
+        spec=group.get("spec") or {}
+        datasets.append([
+            key,
+            group.get("_independent_ticket"),
+            [spec.get(field) for field in
+             ("dataset","criterion","input_type","output_type")],
+            [sorted(entry[1] if isinstance(entry,(list,tuple)) and len(entry)>1
+                    else entry for entry in group.get(split,[]))
+             for split in ("training","holdout","replay")],
+        ])
+    preparation=row.get("learning_preparation") or {}
+    arrivals=[entry.get("datasets") for entry in row.get("journal",[])
+              if entry.get("kind")=="learning_preparation"
+              and entry.get("status")=="eligible_evaluation_sources_arrived"]
+    return digest(["learning_material_scope_v1",base,
+                   row.get("independent_request"),
+                   [preparation.get(field) for field in
+                    ("dataset","criterion","input_type","output_type")],
+                   row.get("learning_admission_scope"),
+                   row.get("registered_scope_resumptions") or [],
+                   arrivals,
+                   sorted(datasets,key=repr)])
+
+
 def content_key(text):
     return digest(normalized(text))
 

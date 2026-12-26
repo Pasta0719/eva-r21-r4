@@ -46,7 +46,8 @@ def run(app, answers):
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
                 bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "出典", "url": "https://example.invalid/x"}]
+                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
+                     "excerpt": "プロ野球の巨人が勝ちました"}]
                 return answers[check["id"]]
         raise AssertionError(bundle.query)
 
@@ -163,7 +164,8 @@ def test_partial_success_is_a_pass_with_the_failure_noted():
         "いまの見出しです。「菅野智之投手が3年ぶりに巨人復帰へ」（NHK）。",
         "public_lookup_news_feed",
         [{"title": "菅野智之投手が3年ぶりに巨人復帰へ",
-          "url": "https://example.invalid/"}])
+          "url": "https://example.invalid/",
+          "excerpt": "プロ野球の巨人は、菅野智之投手が復帰すると発表"}])
     assert ok
     # The same answer without obtained sources proves nothing.
     assert not selfcheck.judge(
@@ -180,7 +182,8 @@ def test_synthesised_topic_news_answer_passes_without_quotes():
     # the route worked.
     sources = [
         {"title": "巨人・阿部前監督が編成担当として球団復帰へ",
-         "url": "https://example.invalid/1", "source_name": "Yahoo!ニュース"},
+         "url": "https://example.invalid/1", "source_name": "Yahoo!ニュース",
+         "excerpt": "プロ野球の巨人で監督を務めた阿部さんが球団に戻る"},
         {"title": "阪神が新外国人選手の獲得を発表",
          "url": "https://example.invalid/2", "source_name": "NHK"},
         {"title": "大谷翔平が自主トレを公開",
@@ -230,8 +233,9 @@ def test_known_region_names_the_weather_question(tmp_path):
         for check in selfcheck.CHECKS:
             if check["id"] in turn:
                 bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "出典", "url": "https://example.invalid/x",
-                     "source_name": "出典元"}]
+                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
+                     "source_name": "出典元",
+                     "excerpt": "プロ野球の巨人が勝ちました"}]
                 return GOOD[check["id"]]
         raise AssertionError(turn)
 
@@ -305,7 +309,8 @@ def test_record_write_failure_does_not_abort_checks(tmp_path):
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
                 bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "出典", "url": "https://example.invalid/x"}]
+                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
+                     "excerpt": "プロ野球の巨人が勝ちました"}]
                 return GOOD[check["id"]]
         raise AssertionError(bundle.query)
 
@@ -333,7 +338,8 @@ def test_hanging_check_times_out_and_rest_still_run(tmp_path):
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
                 bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "出典", "url": "https://example.invalid/x"}]
+                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
+                     "excerpt": "プロ野球の巨人が勝ちました"}]
                 return GOOD[check["id"]]
         raise AssertionError(bundle.query)
 

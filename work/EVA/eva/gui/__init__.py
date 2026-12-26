@@ -27,6 +27,7 @@ from ..daily import evaluation_status_messages
 from ..distributed import Peer, Replica, serve_job
 from ..intelligence.benchmark import benchmark
 from ..kernel import digest, uid
+from ..lifecycle import LifecycleLog, record_start
 from ..learning import Task
 from ..perception import SENSORS, speak
 from ..perception.documents import STATE_LABELS, TEXT_EXT
@@ -253,10 +254,12 @@ class Bridge(QObject):
     stopped = Signal()
     peer_status = Signal(str)
 
-    def __init__(self, db, scratch, *, daily=None):
+    def __init__(self, db, scratch, *, daily=None, lifecycle=None):
         super().__init__()
         self.db, self.scratch = db, scratch
         self.daily = daily
+        self.lifecycle = lifecycle or (
+            daily.lifecycle if daily is not None else None)
         self.loop = None
         self.app = None
         self.stop_signal = None
@@ -281,6 +284,10 @@ class Bridge(QObject):
         try:
             asyncio.run(self._run())
         except Exception as exc:
+            if self.lifecycle is not None:
+                self.lifecycle.record(
+                    "startup_failed", route="bridge_startup",
+                    reason=f"{type(exc).__name__}: {exc}")
             self.failure.emit("startup", f"{type(exc).__name__}: {exc}")
         finally:
             self.stopped.emit()
@@ -335,6 +342,15 @@ class Bridge(QObject):
                     getattr(self.app, "close_errors", []) or [])
             finally:
                 heartbeat.cancel()
+                if self.lifecycle is not None and self.app is not None:
+                    # The save sequence finished (or timed out /
+                    # errored, said plainly in complete/errors).
+                    # Absence of this line after a stop request is
+                    # what marks a hang or kill during shutdown.
+                    self.lifecycle.record(
+                        "shutdown_completed", route="bridge_close",
+                        detail={"complete": not self.close_errors,
+                                "errors": list(self.close_errors)})
 
     async def _heartbeat(self):
         """Publish loop liveness and current activity for the GUI.
@@ -582,7 +598,7 @@ def ask_fields(parent, title, fields):
 
 
 class Window(QMainWindow):
-    def __init__(self, db, scratch, *, daily=None):
+    def __init__(self, db, scratch, *, daily=None, lifecycle=None):
         super().__init__()
         self.setWindowTitle("EVA")
         self.resize(1190, 835)
@@ -621,6 +637,10 @@ class Window(QMainWindow):
         self.observer = None
         self.archive_inspector = None
         self.daily = daily
+        self.lifecycle = lifecycle or (
+            daily.lifecycle if daily is not None
+            else LifecycleLog(Path(db).parent, uid()))
+        self._stop_recorded = False
         self._speech_cursor = None
         self._desktop_voice_turn = None
         self._speech_queue = []
@@ -628,7 +648,8 @@ class Window(QMainWindow):
         self._speech_playing = False
         self._speech_ignore_before = 0
         self._speech_generation = 0
-        self.bridge = Bridge(db, scratch, daily=daily) if daily is not None else Bridge(db, scratch)
+        self.bridge = Bridge(db, scratch, daily=daily,
+                             lifecycle=self.lifecycle)
         self.bridge.ready.connect(self._ready)
         self.bridge.result.connect(self._result)
         self.bridge.failure.connect(self._failure)
@@ -2361,13 +2382,31 @@ class Window(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def _quit(self):
+    def _request_stop(self, route, *, reason=None, source=None):
+        """Append the stop request once, with its route, before any
+        shutdown work starts -- if shutdown then hangs or the
+        process is killed, the request and its origin survive."""
+        if self._stop_recorded:
+            return
+        self._stop_recorded = True
+        self.lifecycle.record("stop_requested", route=route,
+                              reason=reason, source=source)
+
+    def _quit(self, route="gui_quit"):
+        # QAction.triggered passes its checked bool positionally.
+        self._request_stop(route if isinstance(route, str) else "gui_quit")
         self.really_closing = True
         self.close()
 
     def _external_stop(self):
-        if not self.really_closing and self.daily.stopped_requested():
-            self._quit()
+        if self.really_closing:
+            return
+        request = self.daily.stop_request()
+        if request is not None:
+            self._request_stop(
+                "stop_file", reason=request.get("reason"),
+                source=request.get("requested_by") or "daily-stop.json")
+            self._quit(route="stop_file")
 
     def _stopped(self):
         if self.desktop_mascot is not None:
@@ -2392,6 +2431,7 @@ class Window(QMainWindow):
         # The bridge thread died on its own: the window used to keep
         # showing the last snapshot as if EVA were still running.
         self.bridge_dead = True
+        self.lifecycle.record("bridge_died", route="bridge_thread")
         self.refresh_timer.stop()
         self.indicator.setText("● EVAが停止しました")
         self.identity.setText("停止しました")
@@ -2438,11 +2478,21 @@ class Window(QMainWindow):
             # trapping them in a window that may be stuck shutting down.
             # The store is WAL/checkpointed per write, so this risks at
             # most the final backup, not the saved state itself.
+            # Recorded as its own escalation, bypassing the once-only
+            # guard: this is the force-close route, distinct from
+            # the original stop request.
+            self.lifecycle.record("stop_requested",
+                                  route="gui_force_close",
+                                  reason="closed again while saving")
             self.statusBar().showMessage("保存を待たずに終了します")
             self.tray.hide()
             event.accept()
             QApplication.instance().quit()
             return
+        # Window X / OS session close that did not come through
+        # _quit: still a stop request, route gui_close.  No-op if
+        # _quit or the stop file already recorded one.
+        self._request_stop("gui_close")
         self.really_closing = True
         if self.desktop_mascot is not None:
             self.desktop_mascot.close()
@@ -2471,10 +2521,41 @@ def run_gui(database, scratch, *, daily=None):
     qt.setApplicationName("EVA")
     qt.setQuitOnLastWindowClosed(False)
     qt.setStyleSheet(STYLE)
-    window = Window(database, scratch, daily=daily) if daily is not None else Window(database, scratch)
+    lifecycle = (daily.lifecycle if daily is not None
+                 else LifecycleLog(Path(database).parent, uid()))
+    status_at = None
+    if daily is not None:
+        # Read before this run overwrites it: the previous run's
+        # last daily-status timestamp bounds when it was last alive.
+        try:
+            status = json.loads((daily.directory / "daily-status.json")
+                                .read_text(encoding="utf-8"))
+            if isinstance(status, dict):
+                status_at = status.get("at")
+        except (OSError, ValueError):
+            status_at = None
+    record_start(lifecycle,
+                 route="daily_gui" if daily is not None else "gui",
+                 status_at=status_at)
+
+    def about_to_quit():
+        # Qt/OS-initiated quit (session end, external quit) that
+        # never passed through _quit/closeEvent/stop file.
+        if not lifecycle.stop_recorded:
+            lifecycle.record("stop_requested", route="qt_about_to_quit",
+                             source="external")
+
+    qt.aboutToQuit.connect(about_to_quit)
+    window = Window(database, scratch, daily=daily, lifecycle=lifecycle)
     window.show_startup()
     if daily is not None and os.environ.get("EVA_DESKTOP_SPEECH") == "aivis":
         from ..perception.aivis import warm
         warm()
     code = qt.exec()
-    return code or getattr(window, "exit_code", 0)
+    exit_code = code or getattr(window, "exit_code", 0)
+    lifecycle.record("exit_completed", route="gui_exit",
+                     detail={"exit_code": exit_code,
+                             "close_errors": list(
+                                 getattr(window.bridge,
+                                         "close_errors", []) or [])})
+    return exit_code

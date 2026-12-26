@@ -4383,9 +4383,16 @@ async def _reason(app,row):
         except ValueError as error:
             return record(store,row,"method_failure",status=str(error),action=action,**search_contract.diagnostic(error))
     signature=search_contract.fingerprint(action,row,plan,search=conditions,authority=public)
-    if action=="learn" and review and choices:
-        signature=digest(["fresh_learning_revision",signature,
-            sorted(task_key(g,app.experience_learning._examples(g)[0]) for _,g in choices.values())])
+    if action=="learn":
+        # Material arrival, the supplying request, and the eligible
+        # dataset groups are part of what this choice would execute;
+        # without them the same gap wording chosen before supply (or
+        # for an earlier dataset set) blocks learning after supply as
+        # a repeated intent.  Only the learn intent is rescoped: other
+        # actions keep their identity, an unchanged learning scope
+        # keeps its identity, and the executor's dataset execution
+        # key still rejects a true duplicate execution.
+        signature=search_contract.learning_fingerprint(signature,row,choices)
     if action=="learn" and row.get("preview_dataset_rechecked"):
         # Old records/intent hashes stay intact. Real duplicate execution is
         # also checked against the canonical dataset execution key below.

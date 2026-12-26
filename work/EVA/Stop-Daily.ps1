@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Profile = "")
+param([string]$Profile = "", [string]$Reason = "")
 
 $ErrorActionPreference = "Stop"
 # One relative-path rule for every EVA entry point: relative paths
@@ -54,7 +54,10 @@ try {
 } catch { Write-Warning "daily-status.json timestamp is unreadable; writing the stop request anyway." }
 $request = Join-Path $Profile "daily-stop.json"
 $temporary = Join-Path $Profile ("daily-stop-" + [guid]::NewGuid().ToString("N") + ".pending")
-$contents = @{ instance = $state.instance } | ConvertTo-Json -Compress
+$requestedBy = "$env:USERNAME@$env:COMPUTERNAME (Stop-Daily.ps1)"
+$contents = @{ instance = $state.instance; reason = $Reason
+    requested_by = $requestedBy
+    requested_at = [DateTimeOffset]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText($temporary, $contents, [Text.UTF8Encoding]::new($false))
 if (Test-Path -LiteralPath $request) {
     $backup = "$temporary.bak"
@@ -63,4 +66,17 @@ if (Test-Path -LiteralPath $request) {
 } else {
     [IO.File]::Move($temporary, $request)
 }
+# Append the request to the append-only lifecycle record from here
+# too: if EVA is hung or killed before its GUI notices the stop
+# file, this line is the surviving evidence of who asked and why.
+# Best-effort only; a logging failure must not block the stop.
+try {
+    $entry = @{ format = "eva-lifecycle/1"
+        at = [DateTimeOffset]::UtcNow.ToString("o")
+        event = "stop_requested"; instance = $state.instance
+        pid = $PID; route = "stop_file"; reason = $Reason
+        source = $requestedBy } | ConvertTo-Json -Compress
+    [IO.File]::AppendAllText((Join-Path $Profile "lifecycle.jsonl"),
+        $entry + "`n", [Text.UTF8Encoding]::new($false))
+} catch { Write-Warning "Could not append to lifecycle.jsonl: $($_.Exception.Message)" }
 Write-Output "Graceful stop requested. Use Status-Daily.ps1 to check for stage stopped."

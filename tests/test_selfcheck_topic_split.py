@@ -1,0 +1,93 @@
+"""Self-check split judging: FX reference vs current, news topic."""
+from eva import selfcheck
+from eva.cognition.dialogue_web import _filter_relevant
+
+
+def test_fx_reason_splits_reference_and_current():
+    ok, reason = selfcheck.judge(
+        "fx", "1ドルは161.95円です（2026年12月24日公表の基準レート）。",
+        "public_lookup_fx_rate",
+        [{"title": "ドル円相場 161.95", "url": "https://example.invalid/"}])
+    assert ok
+    assert "基準レート合格" in reason and "現在値未確認" in reason
+    # The self-check question itself must not trigger a current-value
+    # search in the dialogue route.
+    fx_question = selfcheck.CHECKS[0]["question"]
+    assert "現時点" not in fx_question and "現在値" not in fx_question
+    assert "基準レート" in fx_question
+
+
+def test_news_wrestling_headlines_do_not_pass_baseball_check():
+    sources = [
+        {"title": "レスリング日本代表が金メダル", "url": "https://e/1",
+         "excerpt": "レスリングの世界選手権で日本代表が優勝した"},
+        {"title": "プロレス興行が満員", "url": "https://e/2",
+         "excerpt": "プロレスの大会が開催された"},
+    ]
+    ok, reason = selfcheck.judge(
+        "news",
+        "いまの見出しです。「レスリング日本代表が金メダル」"
+        "「プロレス興行が満員」。",
+        "public_lookup_news_feed", sources)
+    assert not ok and "話題" in reason
+
+
+def test_news_related_words_widen_from_seed_headlines():
+    # 阪神 headline never says 野球; it survives through the seed
+    # headline whose description names プロ野球 and shares 巨人…
+    # here the shared piece is the seed's own related word set.
+    sources = [
+        {"title": "巨人が勝ちました", "url": "https://e/1",
+         "excerpt": "プロ野球の巨人が勝ちました"},
+        {"title": "巨人の主砲が本塁打", "url": "https://e/2",
+         "excerpt": "主砲が本塁打を放った"},
+    ]
+    ok, _ = selfcheck.judge(
+        "news", "いまの見出しです。「巨人の主砲が本塁打」。",
+        "public_lookup_news_feed", sources)
+    assert ok
+
+
+def _page(title, body):
+    return (f"https://example.invalid/{title}", title, body)
+
+
+def test_category_pool_is_narrowed_to_topic():
+    pages = [
+        _page("菅野智之投手が巨人復帰へ",
+              "菅野智之投手が巨人復帰へ。プロ野球の巨人は発表しました。"),
+        _page("巨人の主砲が本塁打", "巨人の主砲が本塁打を放った。"),
+        _page("レスリング日本代表が金メダル",
+              "レスリングの世界選手権で優勝した。"),
+        _page("競馬の重賞が開催", "競馬の重賞レースが開催された。"),
+    ]
+    items = [{"title": p[1], "url": p[0], "category": "sports",
+              "description": p[2]} for p in pages]
+    failures = []
+    kept_pages, kept_items = _filter_relevant(
+        pages, items, "野球 ニュース", failures)
+    titles = [p[1] for p in kept_pages]
+    assert "菅野智之投手が巨人復帰へ" in titles
+    assert "巨人の主砲が本塁打" in titles
+    assert "レスリング日本代表が金メダル" not in titles
+    assert "競馬の重賞が開催" not in titles
+    assert len(kept_pages) == len(kept_items)
+
+
+def test_category_itself_keeps_the_pool():
+    pages = [_page("レスリング日本代表が金メダル", "優勝した。"),
+             _page("競馬の重賞が開催", "開催された。")]
+    items = [{"title": p[1], "url": p[0], "category": "sports",
+              "description": p[2]} for p in pages]
+    kept, _items = _filter_relevant(pages, items, "スポーツ ニュース", [])
+    assert len(kept) == 2
+
+
+def test_no_seed_means_no_category_pass_through():
+    pages = [_page("レスリング日本代表が金メダル", "優勝した。")]
+    items = [{"title": pages[0][1], "url": pages[0][0],
+              "category": "sports", "description": "優勝した。"}]
+    failures = []
+    kept, kept_items = _filter_relevant(
+        pages, items, "野球 ニュース", failures)
+    assert kept == [] and kept_items == []

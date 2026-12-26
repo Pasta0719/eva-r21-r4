@@ -44,14 +44,16 @@ from .kernel import now
 from .research.public_lane import publish
 
 # The direct-data routes (FX, weather, headline feeds) are the
-# whole check.  The FX question asks for the current value, so
-# when the published reference rate is from an earlier day (the
-# normal case: it is published once per working day) that check
-# also touches the search gate; the pauses between checks keep
-# it outside the gate's minimum interval.
+# whole check.  The FX question asks for the published reference
+# rate, not the current value: a self-check that searches for the
+# current value every startup spends the search engines' pacing
+# budget (and worsens their restrictions) to re-prove a route the
+# reference rate already proves.  The record splits the two --
+# 基準レート合格 / 現在値未確認 -- so "obtained" is never read as
+# "answered the current-value question".
 CHECKS = (
-    {"id": "fx", "label": "明確な為替質問",
-     "question": "現時点のドル円相場を調べて教えて"},
+    {"id": "fx", "label": "為替の基準レート",
+     "question": "ドル円相場の基準レートを調べて教えて"},
     {"id": "weather", "label": "天気",
      "question": "明日の天気はどう？"},
     {"id": "news", "label": "話題ありニュース",
@@ -204,6 +206,36 @@ def _news_answer_matches_sources(text, sources):
     return False
 
 
+def _news_topic_sources(sources, topic="野球"):
+    """Sources that are actually about the asked topic.
+
+    A category feed is only a candidate pool: a sports headline
+    about wrestling is not baseball news, however it was obtained.
+    A source is on-topic when its title or excerpt names the topic
+    （プロ野球の巨人は…), or when it shares a distinctive piece with
+    such a seed source -- related words are widened from the
+    headlines actually read （巨人, 阿部…), not from a fixed list.
+    The answer claiming the topic is not evidence; the sources are.
+    """
+    rows = [row for row in sources or () if isinstance(row, dict)]
+    def haystack(row):
+        return f"{row.get('title') or ''} {row.get('excerpt') or ''}"
+    seeds = [row for row in rows if topic in haystack(row)]
+    if not seeds:
+        return []
+    related = set()
+    for row in seeds:
+        for run in _CONTENT_RUN.findall(str(row.get("title") or "")):
+            for index in range(len(run) - 1):
+                bigram = run[index:index + 2]
+                if bigram not in _NEWS_GENERIC_BIGRAMS \
+                        and bigram not in topic:
+                    related.add(bigram)
+    return [row for row in rows
+            if row in seeds
+            or any(bigram in haystack(row) for bigram in related)]
+
+
 def judge(check_id, answer, route, sources=()):
     """(ok, reason) for one check answer.
 
@@ -228,19 +260,27 @@ def judge(check_id, answer, route, sources=()):
     if check_id == "fx" and re.search(
             r"1ドルは\s*\d+(?:[.,]\d+)?\s*円|ドル.{0,12}\d+(?:[.,]\d+)?\s*円",
             text):
-        # The reference rate was read and stated.  The current-value
-        # confirmation that follows it in the same answer may still
-        # have failed; that is a note, not this check failing.
-        if failed:
-            return True, ("基準レートは取れましたが、公開ページでの"
-                          "現在値確認はできませんでした")
-        return True, ""
+        # The reference rate was read and stated.  Split the record:
+        # reference-rate pass is not current-value confirmation.
+        if "公開ページでも現在値を確認しました" in text:
+            return True, "基準レート合格／現在値確認済み"
+        if failed or "現在値も確認に行きましたが" in text:
+            return True, ("基準レート合格／現在値未確認"
+                          "（公開ページでの現在値確認はできませんでした）")
+        return True, ("基準レート合格／現在値未確認"
+                      "（自己点検では現在値検索をしません）")
     if check_id == "news":
+        # Topic match is part of the check: quoted or synthesised
+        # headlines from the category pool that are not about the
+        # asked topic （野球の質問にレスリングの見出し) are a failure,
+        # not a pass.  Narrowing happens in the route; this is the
+        # record-side guard so the two cannot drift apart.
+        sources = _news_topic_sources(sources)
         if not sources:
             # A news answer with no obtained source proves nothing
             # about the feed/search route, however topical it reads:
             # it could be the model answering from memory.
-            return False, f"出典がありません: {text[:200]}"
+            return False, f"話題に合う出典がありません: {text[:200]}"
         if "「" in text and "」" in text:
             # Headlines themselves, with their sources: a category
             # headline about 巨人 need not contain the word 野球, and
@@ -362,7 +402,10 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
                       else f"{type(exc).__name__}: {exc}"[:300])
         sources = [
             {"title": row.get("title"), "url": row.get("url"),
-             "source_name": row.get("source_name")}
+             "source_name": row.get("source_name"),
+             "excerpt": (str(row.get("excerpt") or "") + " "
+                         + str(row.get("context_excerpt")
+                               or ""))[:600]}
             for row in bundle.provenance.get("dialogue_web_sources", [])
             if isinstance(row, dict)][:5]
         if route and not route.startswith("error:"):

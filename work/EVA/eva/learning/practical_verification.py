@@ -8,35 +8,63 @@ values) before it may be called 実用確認済み (practically verified).
 Both gates passing is what "verified" means here; the symbol proof
 alone leaves a skill 採用済み・実用未確認.
 
+Stage order (judge version 2): a skill is read as the ordered
+pipeline it actually is.  The AST is walked along its data flow --
+``call`` nodes splice the called skill's pipeline in at the position
+of the call -- so ``compare -> extract`` and ``contradict -> missing``
+keep their order and nesting instead of collapsing into one kind by
+priority (version 1 collected the operations as a set; generation 8
+``比較→抽出`` was judged as plain ``比較`` and missed 0/4, and
+generation 9 ``矛盾→不足`` was judged ``不足→比較`` through part
+expansion).  Cases are then built for that exact stage sequence, two
+stages or three or any other combination the pipeline states, with
+no enumerated list of combinations.
+
 How a case is built, without giving the conclusion away:
 
 * The supply side here is a small set of public real-data tables
   (prefectures, countries, chemical elements) with their source URLs.
   A dataset whose source page EVA has already seen in dialogue
   (observed_documents / research_sources) is excluded.
-* Cases render table rows as documents.  Raw prose is first tabulated
-  into fact lines (``tabulate_prose``; a model callable may be passed
-  as the tabulator, otherwise a deterministic prose tabulator reads
-  common Japanese fact phrasings beyond the three mechanism forms),
-  and the skill then computes over the table -- model/mechanism reads,
-  skill calculates.
-* The expected answer is computed from the table structure by the
-  oracle functions below, never by running the skill or the mechanism
-  operations the skill is built from.
+* The first stage receives its native form rendered from a real
+  table (prose fact documents, labelled-field documents, or a native
+  text template).  Raw prose is first tabulated into fact lines
+  (``tabulate_prose``; a model callable may be passed as the
+  tabulator, otherwise a deterministic prose tabulator reads common
+  Japanese fact phrasings beyond the three mechanism forms).
+* The expected answer is computed by the oracle below from the table
+  structure and the meaning of each stage in order -- what a missing
+  line, a contradiction line, an extracted field or a verdict line
+  carries into the next stage is part of that meaning.  The oracle
+  never runs the skill, and never calls the mechanism operations the
+  skill is built from, so a pass is not the skill confirming itself.
 * A miss is recorded and returned to the learning candidates as a
   pending signal candidate, so "cannot use it on real data" becomes
   the next learning task instead of a silent label.
 
+Judgement versioning: every record carries ``JUDGE_VERSION``.  When
+the version changes, skills judged under an older version -- missed
+ones included, verified ones too, since a wrong case can pass as
+easily as fail -- become recheck targets again on the next sweep.
+The previous judgement is kept in the record history, never erased.
+If a skill previously judged ``missed`` is no longer missed on
+recheck, the learning candidates that the misjudgement created are
+kept with their history and marked 誤判定により無効 (invalidated by
+misjudgement); a still-pending one also leaves the pending state so
+it is never chosen.
+
 Honest limits: the tables are real, but the documents are rendered
 from them, and real data can never prove the model had not seen it.
 That is why proof stays with the symbol test and this gate only
-measures practical use.  Skills whose shape has no real-data case
-builder are recorded ``unmeasured``, never ``missed``.
+measures practical use.  A skill whose shape this oracle cannot
+build cases for -- a branching program, an unknown called skill, a
+stage combination whose intermediate form has no defined meaning --
+is recorded ``unmeasured``, never ``missed``.
 """
 from __future__ import annotations
 
-import hashlib
 import re
+from collections import deque
 
 from ..dsl import execute
 from ..kernel import digest, now
@@ -45,6 +73,16 @@ STATUS_UNVERIFIED = "unverified"
 STATUS_VERIFIED = "verified"
 STATUS_MISSED = "missed"
 STATUS_UNMEASURED = "unmeasured"
+
+# Version of the judgement method (case construction + oracle).
+# 1: operations collected as a set, one kind chosen by priority --
+#    stage order and nesting were lost (no version was recorded).
+# 2: ordered stage pipeline, cases and oracle follow the sequence.
+# Bump whenever case construction or the oracle changes meaningfully;
+# records judged under an older version are rechecked, and learning
+# candidates created by a judgement that no longer stands are marked
+# invalidated instead of deleted.
+JUDGE_VERSION = 2
 
 # Public real-data tables.  Values are stable public facts; each
 # dataset names its source so a source EVA already saw in dialogue can
@@ -125,53 +163,224 @@ PROCEDURE_CASES = (
 )
 
 
-def _ops(ast, programs=None, seen=()):
-    found = set()
-    if isinstance(ast, dict):
-        if isinstance(ast.get("op"), str):
-            found.add(ast["op"])
-        for arg in ast.get("args", []) or []:
-            found |= _ops(arg, programs, seen)
-        # A skill that only calls an earlier skill (the generation-4
-        # compare skill calls the generation-2 one) has the called
-        # skill's shape; resolve through the call.
-        if ast.get("op") == "call" and programs:
-            key = ast.get("skill")
-            if key in programs and key not in seen:
-                found |= _ops(programs[key].get("ast"), programs,
-                              (*seen, key))
-    return found
+# ---------------------------------------------------------------------
+# Stage extraction: the ordered pipeline a skill actually performs.
+#
+# A stage is (act, variant): act names mirror the document acts of
+# criterion_general (claims / summarize / infer / explain / verify /
+# contradict / missing / plan / procedure / predict / select /
+# choose / translate / compare / extract); variant is "texts"
+# (texts -> texts), "text" (text -> texts, or text -> text for
+# translate) or "join" (texts -> text, the *_join research ops).
+# Simple one-argument wrappers (strip, split, sort_texts, ...) are
+# adapters: they transform the value between stages and the oracle
+# applies the same transform.  Anything branching (if / map / fold /
+# concat / append_*) is not a stage pipeline; such a shape is
+# unmeasured, not missed.
+_STAGE_OPS = {
+    "research_compare": ("compare", "texts"),
+    "research_compare_text": ("compare", "text"),
+    "research_compare_join": ("compare", "join"),
+    "research_extract": ("extract", "texts"),
+    "research_extract_text": ("extract", "text"),
+    "research_extract_join": ("extract", "join"),
+    **{f"general_{act}": (act, "texts") for act in (
+        "claims", "summarize", "infer", "contradict", "missing",
+        "select")},
+    **{f"general_{act}": (act, "text") for act in (
+        "explain", "verify", "plan", "procedure", "predict",
+        "choose", "translate")},
+}
+
+# adapter op -> (input_type, output_type)
+_ADAPTER_OPS = {
+    "strip": ("text", "text"),
+    "lower": ("text", "text"),
+    "upper": ("text", "text"),
+    "reverse_text": ("text", "text"),
+    "split": ("text", "texts"),
+    "sort_texts": ("texts", "texts"),
+    "reverse_texts": ("texts", "texts"),
+    "first_text": ("texts", "text"),
+    "last_text": ("texts", "text"),
+    "list_len": ("texts", "num"),
+}
+
+# Adapters allowed before the first stage: reordering the input
+# documents, or stripping a text input, keeps the native form the
+# first stage is fed.  Any other pre-stage transform changes the
+# native form in a way this oracle does not model -> unmeasured.
+_PRE_STAGE_ADAPTERS = {"sort_texts", "reverse_texts", "strip"}
+
+
+def _stage_input_type(act, variant):
+    return "text" if variant == "text" else "texts"
+
+
+def _stage_output_type(act, variant):
+    if variant == "join" or act == "translate":
+        return "text"
+    return "texts"
+
+
+def _stage_label(act, variant):
+    if act in ("compare", "extract") and variant in ("join", "text"):
+        return f"{act}_{variant}"
+    return act
+
+
+def _pipeline(ast, programs, seen=(), depth=0):
+    """(items, base) for a pipeline AST, or (None, reason).
+
+    Items are in execution order: ("stage", act, variant) and
+    ("adapter", op).  ``call`` splices the called skill's items in
+    at the call position, after whatever produced its argument, so
+    nesting and order survive expansion.  ``base`` is "input" or
+    "const" (a skill that ignores its input still has stages; the
+    cases then simply will not match its constant answer).
+    """
+    if not isinstance(ast, dict) or depth > 64:
+        return None, "unsupported_shape"
+    op = ast.get("op")
+    args = ast.get("args") or []
+    if op in ("input", "const"):
+        return ([], op) if not args else (None, "unsupported_shape")
+    if op == "call":
+        if len(args) != 1:
+            return None, "unsupported_shape"
+        key = ast.get("skill")
+        if key in seen:
+            return None, "unsupported_shape"
+        if not programs or key not in programs:
+            return None, "unknown_call"
+        head, base = _pipeline(args[0], programs, seen, depth + 1)
+        if head is None:
+            return None, base
+        sub, sub_base = _pipeline(
+            (programs[key] or {}).get("ast"), programs,
+            (*seen, key), depth + 1)
+        if sub is None:
+            return None, sub_base
+        if sub_base == "const" and head:
+            # The called skill ignores its argument, so the head
+            # pipeline's output never reaches its stages; the
+            # spliced order would not be the real data flow.
+            return None, "unsupported_shape"
+        return head + sub, base
+    if op in _STAGE_OPS or op in _ADAPTER_OPS:
+        if len(args) != 1:
+            return None, "unsupported_shape"
+        head, base = _pipeline(args[0], programs, seen, depth + 1)
+        if head is None:
+            return None, base
+        item = (("stage",) + _STAGE_OPS[op] if op in _STAGE_OPS
+                else ("adapter", op))
+        return head + [item], base
+    return None, "unsupported_shape"
+
+
+def _is_text_lengths(ast, programs, seen=()):
+    """sum(map(input, text_len(item))), possibly call-wrapped."""
+    if not isinstance(ast, dict):
+        return False
+    if ast.get("op") == "call":
+        args = ast.get("args") or []
+        key = ast.get("skill")
+        if (len(args) == 1 and args[0].get("op") == "input"
+                and programs and key in programs and key not in seen):
+            return _is_text_lengths(
+                (programs[key] or {}).get("ast"), programs,
+                (*seen, key))
+        return False
+    args = ast.get("args") or []
+    if ast.get("op") != "sum" or len(args) != 1:
+        return False
+    mapped = args[0]
+    if not isinstance(mapped, dict) or mapped.get("op") != "map":
+        return False
+    map_args = mapped.get("args") or []
+    if len(map_args) != 2 or map_args[0].get("op") != "input":
+        return False
+    inner = map_args[1]
+    if not isinstance(inner, dict) or inner.get("op") != "text_len":
+        return False
+    inner_args = inner.get("args") or []
+    return len(inner_args) == 1 and inner_args[0].get("op") == "item"
+
+
+def _skill_plan(skill, programs=None):
+    """Ordered stage plan for one skill, or why there is none.
+
+    Returns {kind, stages, items, base} for a measurable pipeline
+    (kind is the stage sequence, e.g. "contradict+missing"), or
+    {kind: None, stages: [], reason} for a shape with no real-data
+    case builder.  The type flow through the pipeline must line up
+    with the program's declared input/output types; a mismatch is a
+    shape this oracle cannot feed, hence unmeasured, not missed.
+    """
+    program = (skill or {}).get("executable_representation") or {}
+    ast = program.get("ast")
+    if _is_text_lengths(ast, programs):
+        if (program.get("input_type"), program.get("output_type")) \
+                != ("texts", "num"):
+            return {"kind": None, "stages": [],
+                    "reason": "unsupported_shape"}
+        return {"kind": "text_lengths", "stages": ["text_lengths"],
+                "items": [], "base": "input"}
+    items, base = _pipeline(ast, programs)
+    if items is None:
+        return {"kind": None, "stages": [], "reason": base}
+    stages = [(item[1], item[2]) for item in items
+              if item[0] == "stage"]
+    if not stages:
+        return {"kind": None, "stages": [],
+                "reason": "unsupported_shape"}
+    # Type flow: pre-stage adapters, then stages/adapters in order.
+    current = _stage_input_type(*stages[0])
+    seen_stage = False
+    for item in items:
+        if item[0] == "stage":
+            _tag, act, variant = item
+            if _stage_input_type(act, variant) != current:
+                return {"kind": None, "stages": [],
+                        "reason": "unsupported_shape"}
+            current = _stage_output_type(act, variant)
+            seen_stage = True
+        else:
+            _tag, op = item
+            if not seen_stage and op not in _PRE_STAGE_ADAPTERS:
+                return {"kind": None, "stages": [],
+                        "reason": "unsupported_shape"}
+            source, target = _ADAPTER_OPS[op]
+            if source != current:
+                return {"kind": None, "stages": [],
+                        "reason": "unsupported_shape"}
+            current = target
+    if base == "input" and program.get("input_type") not in (
+            None, _stage_input_type(*stages[0])):
+        return {"kind": None, "stages": [],
+                "reason": "unsupported_shape"}
+    if program.get("output_type") not in (None, current):
+        return {"kind": None, "stages": [],
+                "reason": "unsupported_shape"}
+    return {"kind": "+".join(_stage_label(act, variant)
+                             for act, variant in stages),
+            "stages": [act for act, _variant in stages],
+            "items": items, "base": base}
 
 
 def skill_kind(skill, programs=None):
-    """Which real-data case family a skill belongs to, or None."""
-    program = skill.get("executable_representation") or {}
-    ops = _ops(program.get("ast"), programs)
-    task = str(skill.get("task") or "")
-    if "general_missing" in ops and (
-            "research_compare" in ops or "call" in ops):
-        return "chain_missing_compare"
-    if "research_compare_join" in ops:
-        return "compare_join"
-    if "research_compare" in ops or "research_compare_text" in ops:
-        return "compare"
-    if "general_missing" in ops:
-        return "missing"
-    if "general_procedure" in ops:
-        return "procedure"
-    if "general_contradict" in ops:
-        return "contradict"
-    if "general_claims" in ops or "general_summarize" in ops:
-        return "claims"
-    if "research_extract_join" in ops:
-        return "extract_join"
-    if "research_extract" in ops or "research_extract_text" in ops:
-        return "extract"
-    if "text_len" in ops and "sum" in ops:
-        return "text_lengths"
-    if "→" in task and "不足" in task and "一致" in task:
-        return "chain_missing_compare"
-    return None
+    """Stage-sequence kind of a skill (e.g. "compare+extract").
+
+    None when no real-data case builder fits the shape.  Order is
+    the pipeline order; this is never collapsed to a single stage.
+    """
+    return _skill_plan(skill, programs)["kind"]
+
+
+def skill_stages(skill, programs=None):
+    """Ordered act list a skill performs, [] when unmeasurable."""
+    return _skill_plan(skill, programs)["stages"]
 
 
 _PROSE_PATTERNS = (
@@ -219,166 +428,717 @@ def _pick(dataset, offset, count):
     return [rows[(offset + j) % len(rows)] for j in range(count)]
 
 
-def _compare_case(dataset, offset):
-    # Two documents: fields of two real entities.  A label agrees only
-    # when both real values are the same (e.g. same region / currency).
-    (name_a, fields_a), (name_b, fields_b) = _pick(dataset, offset, 2)
-    attrs = dataset["attrs"]
-    docs = [" ".join(f"{attr}={fields[attr]}" for attr in attrs)
-            for fields in (fields_a, fields_b)]
-    expected = [
-        f"{attr}={'一致' if fields_a[attr] == fields_b[attr] else '分岐'}"
-        for attr in attrs]
-    return {"input": docs, "expected": expected,
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
+
+# ---------------------------------------------------------------------
+# Initial real-data worlds, one native form per first stage.
+#
+# The oracle state is structured (fact documents / labelled
+# documents / native text), never the rendered string, so the
+# expected answer is computed from the table structure.  Rendering
+# turns the state into the document(s) the skill receives.
+class _Unsupported(Exception):
+    """The oracle cannot model this shape; record unmeasured."""
 
 
-def _missing_case(dataset, offset):
+def _conflict_value(dataset, attr, current, offset):
+    """A different real value for attr, from another row."""
+    rows = dataset["rows"]
+    for j in range(len(rows)):
+        value = rows[(offset + j) % len(rows)][1][attr]
+        if value != current:
+            return value
+    raise _Unsupported("no_conflict_value")
+
+
+def _fact_world(dataset, offset):
+    """Prose fact documents with omissions and one conflict.
+
+    Three real entities, two attributes.  Each entity omits a
+    different cell (rotating), a second document carries a
+    conflicting real value for one cell, and the head document
+    states the required items and the selection condition/order --
+    rich enough that claims, summarize, contradict, missing and
+    select each have something to bite on, in any order after them.
+    """
+    (name_a, fields_a), (name_b, fields_b), (name_c, fields_c) = \
+        _pick(dataset, offset, 3)
+    attr_x, attr_y = dataset["attrs"]
+    pattern = offset % 3
+    if pattern == 0:
+        doc1 = [(name_a, attr_x, fields_a[attr_x]),
+                (name_a, attr_y, fields_a[attr_y]),
+                (name_b, attr_x, fields_b[attr_x]),
+                (name_c, attr_y, fields_c[attr_y])]
+        conflict = (name_a, attr_x, _conflict_value(
+            dataset, attr_x, fields_a[attr_x], offset + 3))
+    elif pattern == 1:
+        doc1 = [(name_a, attr_x, fields_a[attr_x]),
+                (name_a, attr_y, fields_a[attr_y]),
+                (name_b, attr_y, fields_b[attr_y]),
+                (name_c, attr_x, fields_c[attr_x])]
+        conflict = (name_b, attr_y, _conflict_value(
+            dataset, attr_y, fields_b[attr_y], offset + 3))
+    else:
+        doc1 = [(name_a, attr_x, fields_a[attr_x]),
+                (name_b, attr_x, fields_b[attr_x]),
+                (name_b, attr_y, fields_b[attr_y]),
+                (name_c, attr_y, fields_c[attr_y])]
+        conflict = (name_c, attr_y, _conflict_value(
+            dataset, attr_y, fields_c[attr_y], offset + 3))
+    return {"form": "facts", "docs": [doc1, [conflict]],
+            "required": [attr_x, attr_y],
+            "condition": (attr_x, fields_a[attr_x]),
+            "order_attr": attr_y}
+
+
+def _labelled_world(dataset, offset):
+    """Labelled-field documents with a rotating omitted field."""
     rows = _pick(dataset, offset, 3)
-    attrs = dataset["attrs"]
-    required = list(attrs)
-    present = {}
-    parts = []
-    for index, (entity, fields) in enumerate(rows):
-        present[entity] = set()
-        for attr in attrs:
-            # Each entity omits a different required item in the
-            # document; the value itself stays the real table value
-            # wherever it is present.
-            if index == attrs.index(attr) % 3 and index < len(attrs):
+    attr_x, attr_y = dataset["attrs"]
+    patterns = ((attr_x, attr_y), (attr_x,), (attr_x, attr_y)), \
+        ((attr_x, attr_y), (attr_x, attr_y), (attr_y,)), \
+        ((attr_x,), (attr_x, attr_y), (attr_x, attr_y)), \
+        ((attr_x, attr_y), (attr_y,), (attr_x, attr_y))
+    pattern = patterns[offset % len(patterns)]
+    docs = [[(attr, fields[attr]) for attr in pattern[index]]
+            for index, (_entity, fields) in enumerate(rows)]
+    return {"form": "labelled", "docs": docs}
+
+
+def _text_world(act, dataset, offset):
+    """Native text template for a text-input first stage."""
+    (name_a, fields_a), (name_b, fields_b), (name_c, fields_c) = \
+        _pick(dataset, offset, 3)
+    attr_x, attr_y = dataset["attrs"]
+    if act == "procedure":
+        steps, _label = PROCEDURE_CASES[offset % len(PROCEDURE_CASES)]
+        shuffled = list(reversed(steps)) if offset % 2 else list(steps)
+        text = f"手順は{'、'.join(shuffled)}である。" + "".join(
+            f"{steps[j]}は{steps[j + 1]}より前に行う。"
+            for j in range(len(steps) - 1))
+    elif act == "explain":
+        text = (f"{name_a}が起きると{name_b}が起きる。"
+                f"{name_b}が起きると{name_c}が起きる。"
+                f"質問は{name_c}の原因である。")
+    elif act == "verify":
+        claim = fields_a[attr_x] if offset % 2 == 0 else _conflict_value(
+            dataset, attr_x, fields_a[attr_x], offset + 3)
+        text = (f"{name_a}の{attr_x}は{fields_a[attr_x]}である。"
+                f"{name_a}の{attr_y}は{fields_a[attr_y]}である。"
+                f"主張は{name_a}の{attr_x}が{claim}であること。")
+    elif act == "plan":
+        text = (f"現在は{name_a}である。目標は{name_c}である。"
+                f"行動{attr_x}は{name_a}のときに{name_b}にする。"
+                f"行動{attr_y}は{name_b}のときに{name_c}にする。")
+    elif act == "predict":
+        # Atomic numbers are the real numeric column; the rule adds
+        # another real atomic number to the last history value.
+        numbers = [int(fields[attr_y]) for _name, fields in
+                   _pick(dataset, offset, 3)]
+        step = int(_pick(dataset, offset + 3, 1)[0][1][attr_y])
+        text = (f"履歴は{'、'.join(str(n) for n in numbers)}である。"
+                f"規則は前の値に{step}を加えることである。")
+    elif act == "choose":
+        rows = _pick(dataset, offset, 3)
+        costs = [int(fields[attr_y]) for _name, fields in rows]
+        limit = sorted(costs)[1]
+        text = f"制約は費用が{limit}以下であること。" + "".join(
+            f"案{name}の費用は{int(fields[attr_y])}、"
+            f"効果は{100 - int(fields[attr_y])}である。"
+            for name, fields in rows)
+    elif act == "translate":
+        text = (f"用語対応は{name_a}が{fields_a[attr_x]}、"
+                f"{name_b}が{fields_b[attr_x]}である。"
+                f"文は{name_a} {name_b}である。")
+    else:  # pragma: no cover - guarded by stage table
+        raise _Unsupported(act)
+    return {"form": "text", "text": text}
+
+
+def _initial_state(act, variant, dataset, offset):
+    if act in ("claims", "summarize", "contradict", "missing",
+               "select"):
+        return _fact_world(dataset, offset)
+    if act == "infer":
+        (name_a, _fa), (name_b, _fb), (name_c, _fc) = \
+            _pick(dataset, offset, 3)
+        return {"form": "infer", "known": [name_a],
+                "rules": [(name_a, name_b), (name_b, name_c)]}
+    if act in ("compare", "extract"):
+        return _labelled_world(dataset, offset)
+    return _text_world(act, dataset, offset)
+
+
+def _render_input(state, act, variant, offset):
+    """Structured initial state -> the value the skill receives."""
+    form = state["form"]
+    if form == "facts":
+        docs = []
+        for index, facts in enumerate(state["docs"]):
+            prose = "".join(
+                _sentence(entity, attr, value, offset + index)
+                for entity, attr, value in facts)
+            doc = "".join(tabulate_prose(prose))
+            if index == 0:
+                required, condition = state["required"], \
+                    state["condition"]
+                head = (f"必要な項目は{'、'.join(required)}である。"
+                        f"条件は{condition[0]}が{condition[1]}であること。"
+                        f"並び順は{state['order_attr']}の小さい順。")
+                doc = head + doc
+            docs.append(doc)
+        return docs
+    if form == "labelled":
+        docs = [" ".join(f"{label}={value}" for label, value in fields)
+                for fields in state["docs"]]
+        return " | ".join(docs) if variant == "text" else docs
+    if form == "infer":
+        text = "".join(f"{fact}である。" for fact in state["known"])
+        text += "".join(f"{premise}ならば{conclusion}である。"
+                        for premise, conclusion in state["rules"])
+        return [text]
+    return state["text"]
+
+
+def _apply_pre_stage_adapters(items, state, rendered):
+    """Reorder input documents / strip text before the first stage.
+
+    The permutation is taken from the rendered input the skill
+    receives; only the structured state is permuted (the skill
+    itself applies the adapter to the input), so oracle and skill
+    see the same document order after the adapter.
+    """
+    for item in items:
+        if item[0] == "stage":
+            break
+        op = item[1]
+        if op == "strip" and state["form"] == "text" and \
+                isinstance(rendered, str):
+            state = {**state, "text": state["text"].strip()}
+        elif op in ("sort_texts", "reverse_texts") and \
+                state["form"] in ("facts", "labelled", "infer") and \
+                isinstance(rendered, list):
+            if op == "sort_texts":
+                order = sorted(range(len(rendered)),
+                               key=lambda i: rendered[i])
+            else:
+                order = list(reversed(range(len(rendered))))
+            if state["form"] in ("facts", "labelled"):
+                state = {**state,
+                         "docs": [state["docs"][i] for i in order]}
+        else:
+            raise _Unsupported(op)
+    return state, rendered
+
+
+
+# ---------------------------------------------------------------------
+# Oracle: stage meanings over structured states.
+#
+# After the first stage the value is answer lines.  Each line keeps
+# a semantic tag -- what it carries into a next stage -- because the
+# next stage's meaning is defined over those lines: a missing line
+# says an entity lacks an item, a contradiction line carries both
+# conflicting values, an extracted field names its document, a
+# verdict line carries the judgement, and so on.  The oracle derives
+# the next stage's facts/documents from the tags, from the table
+# structure and stage meanings alone; it never runs the skill or
+# the mechanism operations.
+#
+# Line tags: ("claim", entity, attr, value), ("fact", entity, attr,
+# value), ("missing", entity, attr), ("contradiction", entity,
+# attr, values), ("extract", doc_no, label, value), ("verdict",
+# label, result), ("derived", fact, premise), ("plain",).
+_SENTINELS = ("矛盾なし", "不足なし", "該当なし", "条件が無い",
+              "導ける事実なし", "手順が無い", "順序を決められない",
+              "質問が無い", "原因が無い", "主張が無い", "根拠が無い",
+              "根拠なし", "現在か目標が無い", "到達できない",
+              "規則が無い", "制約が無い", "条件を満たす案が無い",
+              "文が無い", "既に目標", "支持される", "反する")
+
+
+def _lines(pairs):
+    # A line's meaning for the next stage is its form, not the
+    # intent it was built with: a verdict over a label like
+    # "1:地方" reads back as an extracted field, exactly as the
+    # next stage would read it.  Tags are therefore re-derived
+    # from the line text (see _tag_line).
+    return {"form": "lines",
+            "lines": [(text, _tag_line(text)) for text, _tag in pairs]}
+
+
+def _plain_lines(texts):
+    return _lines([(text, ("plain",)) for text in texts])
+
+
+def _state_facts(state):
+    """(facts, question) for a fact act: [(doc, entity, attr, value)].
+
+    Question metadata (required items / selection condition) exists
+    only in the native first-stage form; intermediate lines dropped
+    it, so later stages derive their question from the table the
+    lines carry -- that is part of those stages' meaning.
+    """
+    if state["form"] == "facts":
+        facts = [(index, entity, attr, value)
+                 for index, doc in enumerate(state["docs"])
+                 for entity, attr, value in doc]
+        return facts, state
+    if state["form"] != "lines":
+        raise _Unsupported(state["form"])
+    facts = []
+    for index, (_text, tag) in enumerate(state["lines"]):
+        kind = tag[0]
+        if kind in ("claim", "fact"):
+            facts.append((index, tag[1], tag[2], tag[3]))
+        elif kind == "missing":
+            facts.append((index, tag[1], "不足", tag[2]))
+        elif kind == "contradiction":
+            facts.extend((index, tag[1], tag[2], value)
+                         for value in tag[3])
+        elif kind == "extract":
+            facts.append((index, tag[2], "値", tag[3]))
+            facts.append((index, tag[2], f"資料{tag[1]}", tag[3]))
+        elif kind == "verdict":
+            facts.append((index, tag[1], "判定", tag[2]))
+        elif kind == "derived":
+            facts.append((index, tag[1], "根拠", tag[2]))
+    return facts, None
+
+
+def _state_labelled(state):
+    """Labelled documents for compare/extract.
+
+    Intermediate lines group back into documents (extracted fields
+    by document number, missing/fact/contradiction/derived lines by
+    entity); when any such line is present, lines of other forms
+    contribute no document.  With no intermediate line at all, each
+    line is its own labelled document (a verdict line is one field).
+    """
+    if state["form"] == "labelled":
+        return state["docs"]
+    if state["form"] == "text":
+        # A text input joins documents with " | "; each part is
+        # read as one line form (a lone extracted field groups by
+        # its document number) or, failing that, as labelled tokens.
+        pairs = [(doc.strip(), _tag_line(doc.strip()))
+                 for doc in state["text"].split(" | ")]
+    elif state["form"] == "lines":
+        pairs = state["lines"]
+    else:
+        raise _Unsupported(state["form"])
+    grouped = {}
+    order = []
+    plain_docs = []
+    intermediate = False
+    for text, tag in pairs:
+        kind = tag[0]
+        if kind == "extract":
+            key, field = ("doc", tag[1]), (tag[2], tag[3])
+        elif kind == "missing":
+            key, field = ("entity", tag[1]), (tag[2], "無い")
+        elif kind == "contradiction":
+            key = ("entity", tag[1])
+            field = (tag[2], "≠".join(tag[3]))
+        elif kind in ("claim", "fact"):
+            key, field = ("entity", tag[1]), (tag[2], tag[3])
+        elif kind == "derived":
+            key, field = ("entity", tag[1]), ("根拠", tag[2])
+        else:
+            fields = []
+            for token in text.split():
+                label, sep, value = token.partition("=")
+                if sep and label and value:
+                    fields.append((label, value))
+            plain_docs.append(fields)
+            continue
+        intermediate = True
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(field)
+    if intermediate:
+        return [grouped[key] for key in order]
+    return plain_docs
+
+
+_LINE_PATTERNS = (
+    ("extract", re.compile(r"(\d+):([^\s=|]+)=([^\s=|]+)")),
+    ("missing", re.compile(r"([^\s、。]+)に([^\s、。]+)が無い")),
+    ("contradiction",
+     re.compile(r"([^\s、。：:]+)の([^\s、。：:]+): (.+)")),
+    ("verdict", re.compile(r"([^\s=|]+)=(一致|分岐)")),
+    ("fact", re.compile(
+        r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
+        r"(?:（資料\d+）)?")),
+    ("derived", re.compile(r"([^\s、。]+)（([^\s、。]+)から）")),
+)
+
+
+def _tag_line(text):
+    """Semantic tag of a line that came back through plain text.
+
+    Only used after a text round-trip (join then split), where the
+    construction tag was lost; the line forms themselves are the
+    stage output grammar.
+    """
+    if text in _SENTINELS:
+        return ("plain",)
+    for kind, pattern in _LINE_PATTERNS:
+        match = pattern.fullmatch(text)
+        if not match:
+            continue
+        groups = match.groups()
+        if kind == "extract":
+            return ("extract", int(groups[0]), groups[1], groups[2])
+        if kind == "contradiction":
+            return ("contradiction", groups[0], groups[1],
+                    tuple(v for v in groups[2].split("≠") if v))
+        return (kind, *groups)
+    return ("plain",)
+
+
+def _fact_act(act, state):
+    facts, question = _state_facts(state)
+    if act == "claims":
+        seen = []
+        for index, entity, attr, value in facts:
+            pair = (f"{entity}の{attr}は{value}（資料{index + 1}）",
+                    ("claim", entity, attr, value))
+            if pair not in seen:
+                seen.append(pair)
+        return _lines(sorted(seen))
+    if act == "summarize":
+        seen = []
+        for _index, entity, attr, value in facts:
+            pair = (f"{entity}の{attr}は{value}",
+                    ("fact", entity, attr, value))
+            if pair not in seen:
+                seen.append(pair)
+        return _lines(sorted(seen))
+    if act == "contradict":
+        by_key = {}
+        for _index, entity, attr, value in facts:
+            by_key.setdefault((entity, attr), set()).add(value)
+        pairs = [(f"{entity}の{attr}: {'≠'.join(sorted(values))}",
+                  ("contradiction", entity, attr,
+                   tuple(sorted(values))))
+                 for (entity, attr), values in sorted(by_key.items())
+                 if len(values) > 1]
+        return _lines(pairs) if pairs else _plain_lines(["矛盾なし"])
+    if act == "missing":
+        have = {}
+        for _index, entity, attr, _value in facts:
+            have.setdefault(entity, set()).add(attr)
+        if question is not None:
+            required = list(question["required"])
+        else:
+            required = sorted({attr for attrs in have.values()
+                               for attr in attrs})
+        pairs = [(f"{entity}に{attr}が無い", ("missing", entity, attr))
+                 for entity in sorted(have) for attr in required
+                 if attr not in have[entity]]
+        return _lines(pairs) if pairs else _plain_lines(["不足なし"])
+    if act == "select":
+        fields = {}
+        counts = {}
+        for _index, entity, attr, value in facts:
+            fields.setdefault(entity, {})[attr] = value
+            counts[entity] = counts.get(entity, 0) + 1
+        if question is None:
+            if not fields:
+                return _plain_lines(["条件が無い"])
+            most = max(counts.values())
+            chosen = sorted(entity for entity, count in counts.items()
+                            if count == most)
+            return _plain_lines(chosen or ["該当なし"])
+        attr, value = question["condition"]
+        order_attr = question["order_attr"]
+        chosen = [entity for entity, entity_fields in fields.items()
+                  if entity_fields.get(attr) == value]
+
+        def key(entity):
+            raw = fields[entity].get(order_attr, "")
+            return (float(raw)
+                    if re.fullmatch(r"-?\d+(\.\d+)?", raw)
+                    else float("inf"), entity)
+
+        return _plain_lines(sorted(chosen, key=key) or ["該当なし"])
+    raise _Unsupported(act)  # pragma: no cover
+
+
+def _research_act(act, variant, state):
+    docs = _state_labelled(state)
+    if act == "compare":
+        labels = []
+        for fields in docs:
+            for label, _value in fields:
+                if label not in labels:
+                    labels.append(label)
+        pairs = []
+        for label in labels:
+            values = [dict(fields).get(label) for fields in docs]
+            agree = len(docs) >= 2 and all(
+                value is not None for value in values) and \
+                len(set(values)) == 1
+            result = "一致" if agree else "分岐"
+            pairs.append((f"{label}={result}",
+                          ("verdict", label, result)))
+    else:  # extract
+        pairs = [(f"{index + 1}:{label}={value}",
+                  ("extract", index + 1, label, value))
+                 for index, fields in enumerate(docs)
+                 for label, value in fields]
+    if variant == "join":
+        return {"form": "text",
+                "text": " ".join(text for text, _tag in pairs)}
+    return _lines(pairs)
+
+
+def _infer_act(state):
+    if state["form"] == "infer":
+        known = set(state["known"])
+        rules = list(state["rules"])
+    elif state["form"] == "lines":
+        known, rules = set(), []
+        for text, _tag in state["lines"]:
+            rule = re.fullmatch(r"([^\s、。]+)ならば([^\s、。]+)である",
+                                text)
+            if rule:
+                rules.append(rule.groups())
                 continue
-            present[entity].add(attr)
-            parts.append(_sentence(entity, attr, fields[attr],
-                                   offset + index))
-    prose = "".join(parts)
-    doc = f"必要な項目は{'、'.join(required)}である。" + "".join(
-        tabulate_prose(prose))
-    expected = [f"{entity}に{attr}が無い"
-                for entity in sorted(present) for attr in required
-                if attr not in present[entity]] or ["不足なし"]
-    return {"input": [doc], "expected": expected,
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
+            fact = re.fullmatch(r"([^\s、。]+)である", text)
+            if fact and "の" not in fact.group(1):
+                known.add(fact.group(1))
+    else:
+        raise _Unsupported(state["form"])
+    initial, derived = set(known), {}
+    changed = True
+    while changed:
+        changed = False
+        for premise, conclusion in rules:
+            if premise in known and conclusion not in known:
+                known.add(conclusion)
+                derived[conclusion] = premise
+                changed = True
+    pairs = [(f"{fact}（{derived[fact]}から）",
+              ("derived", fact, derived[fact]))
+             for fact in sorted(derived) if fact not in initial]
+    return _lines(pairs) if pairs else _plain_lines(["導ける事実なし"])
 
 
-def _chain_case(dataset, offset):
-    # missing -> compare over real rows: each entity omits one item,
-    # so the intermediate missing lines group by entity and the
-    # comparison verdict is over which item each entity lacks.
-    rows = _pick(dataset, offset, 3)
-    attrs = dataset["attrs"]
-    required = list(attrs)
-    missing_by_entity = {}
-    parts = []
-    for index, (entity, fields) in enumerate(rows):
-        omitted = attrs[index % len(attrs)]
-        missing_by_entity[entity] = [omitted]
-        for attr in attrs:
-            if attr == omitted:
-                continue
-            parts.append(_sentence(entity, attr, fields[attr],
-                                   offset + index))
-    doc = f"必要な項目は{'、'.join(required)}である。" + "".join(
-        tabulate_prose("".join(parts)))
-    # Oracle from the structure: the intermediate missing lines group
-    # back into one document per entity, each missing item a field
-    # with value 無い.  A label agrees only when every entity lacks
-    # that same item; labels appear in missing-line order (entities
-    # sorted, then required order).
-    labels = []
-    for entity in sorted(missing_by_entity):
-        for attr in required:
-            if attr in missing_by_entity[entity] and attr not in labels:
-                labels.append(attr)
-    expected = [
-        f"{attr}={'一致' if all(attr in missing_by_entity[entity] for entity in missing_by_entity) else '分岐'}"
-        for attr in labels]
-    return {"input": [doc], "expected": expected,
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
+
+def _text_act(act, state):
+    """Text-input stage meanings, parsed from the native template.
+
+    The template grammar is the stage's input meaning; the answer
+    is computed from the parsed structure (order constraints,
+    causal chain, claim against facts, plan search, numeric rule,
+    constrained choice, glossary substitution).
+    """
+    if state["form"] != "text":
+        raise _Unsupported(state["form"])
+    text = state["text"]
+    if act == "translate":
+        glossary = {}
+        match = re.search(r"用語対応は([^。]+)である。", text)
+        if match:
+            for pair in match.group(1).split("、"):
+                pair_match = re.fullmatch(r"([^\s、。]+)が([^\s、。]+)",
+                                          pair.strip())
+                if pair_match:
+                    glossary[pair_match.group(1)] = pair_match.group(2)
+        sentence = re.search(r"文は([^。]+)である。", text)
+        if not sentence:
+            return {"form": "text", "text": "文が無い"}
+        return {"form": "text", "text": " ".join(
+            glossary.get(token, token)
+            for token in sentence.group(1).split())}
+    if act == "procedure":
+        match = re.search(r"手順は([^。]+)である。", text)
+        if not match:
+            return _plain_lines(["手順が無い"])
+        steps = [step.strip() for step in match.group(1).split("、")
+                 if step.strip()]
+        before = {step: set() for step in steps}
+        for first, second in re.findall(
+                r"([^\s、。]+)は([^\s、。]+)より前に行う。", text):
+            if first in before and second in before:
+                before[second].add(first)
+        out, done = [], set()
+        while len(out) < len(steps):
+            ready = sorted(step for step in steps
+                           if step not in done and before[step] <= done)
+            if not ready:
+                return _plain_lines(["順序を決められない"])
+            out.append(ready[0])
+            done.add(ready[0])
+        return _plain_lines(out)
+    if act == "explain":
+        edges, goal = {}, None
+        for cause, effect in re.findall(
+                r"([^\s、。]+)が起きると([^\s、。]+)が起きる。", text):
+            edges.setdefault(effect, []).append(cause)
+        match = re.search(r"質問は([^\s、。]+)の原因である。", text)
+        if match:
+            goal = match.group(1)
+        if goal is None:
+            return _plain_lines(["質問が無い"])
+        queue = deque([[goal]])
+        seen = {goal}
+        while queue:
+            path = queue.popleft()
+            causes = sorted(edges.get(path[0], []))
+            if not causes:
+                return _plain_lines(
+                    ["→".join(path)] if len(path) > 1
+                    else ["原因が無い"])
+            for cause in causes:
+                if cause not in seen:
+                    seen.add(cause)
+                    queue.append([cause, *path])
+        return _plain_lines(["原因が無い"])
+    if act == "verify":
+        match = re.search(
+            r"主張は([^\s、。]+)の([^\s、。]+)が([^\s、。]+)であること。",
+            text)
+        if not match:
+            return _plain_lines(["主張が無い"])
+        entity, attr, value = match.groups()
+        evidence = [found for found_entity, found_attr, found in
+                    re.findall(r"([^\s、。]+)の([^\s、。]+)は"
+                               r"([^\s、。]+)である。", text)
+                    if found_entity == entity and found_attr == attr]
+        if value in evidence:
+            return _lines([("支持される", ("plain",)),
+                           (f"{entity}の{attr}は{value}",
+                            ("fact", entity, attr, value))])
+        if evidence:
+            return _lines([("反する", ("plain",)),
+                           (f"{entity}の{attr}は{evidence[0]}",
+                            ("fact", entity, attr, evidence[0]))])
+        return _plain_lines(["根拠が無い", "根拠なし"])
+    if act == "plan":
+        start = re.search(r"現在は([^\s、。]+)である。", text)
+        goal = re.search(r"目標は([^\s、。]+)である。", text)
+        if not start or not goal:
+            return _plain_lines(["現在か目標が無い"])
+        actions = {}
+        for name, pre, eff in re.findall(
+                r"行動([^\s、。]+)は([^\s、。]+)のときに"
+                r"([^\s、。]+)にする。", text):
+            actions.setdefault(pre, []).append((name, eff))
+        for pre in actions:
+            actions[pre].sort()
+        queue = deque([(start.group(1), [])])
+        seen = {start.group(1)}
+        while queue:
+            current, path = queue.popleft()
+            if current == goal.group(1):
+                return _plain_lines(path or ["既に目標"])
+            for name, eff in actions.get(current, []):
+                if eff not in seen:
+                    seen.add(eff)
+                    queue.append((eff, [*path, name]))
+        return _plain_lines(["到達できない"])
+    if act == "predict":
+        history = re.search(r"履歴は([^。]+)である。", text)
+        if not history:
+            return _plain_lines(["履歴が無い"])
+        values = [float(item) for item in re.findall(
+            r"-?\d+(?:\.\d+)?", history.group(1))]
+        if not values:
+            return _plain_lines(["履歴が無い"])
+        add = re.search(r"規則は前の値に(-?\d+(?:\.\d+)?)を加える"
+                        r"ことである。", text)
+        mul = re.search(r"規則は前の値を(-?\d+(?:\.\d+)?)倍する"
+                        r"ことである。", text)
+        if add:
+            nxt = values[-1] + float(add.group(1))
+        elif mul:
+            nxt = values[-1] * float(mul.group(1))
+        else:
+            return _plain_lines(["規則が無い"])
+        return _plain_lines(
+            [str(int(nxt)) if nxt == int(nxt) else str(nxt)])
+    if act == "choose":
+        limit = re.search(r"制約は費用が(\d+(?:\.\d+)?)以下であること。",
+                          text)
+        if not limit:
+            return _plain_lines(["制約が無い"])
+        options = []
+        for name, cost, effect in re.findall(
+                r"案([^\s、。]+)の費用は(\d+(?:\.\d+)?)、"
+                r"効果は(\d+(?:\.\d+)?)である。", text):
+            if float(cost) <= float(limit.group(1)):
+                options.append((name, float(cost), float(effect)))
+        if not options:
+            return _plain_lines(["条件を満たす案が無い"])
+        name, cost, effect = sorted(
+            options, key=lambda o: (-o[2], o[1], o[0]))[0]
+        fmt = lambda n: str(int(n)) if n == int(n) else str(n)
+        return _plain_lines(
+            [f"案{name}", f"費用{fmt(cost)}、効果{fmt(effect)}"])
+    raise _Unsupported(act)  # pragma: no cover
 
 
-def _claims_case(dataset, offset):
-    rows = _pick(dataset, offset, 2)
-    attrs = dataset["attrs"]
-    parts = []
-    expected = []
-    for index, (entity, fields) in enumerate(rows):
-        for attr in attrs:
-            parts.append(_sentence(entity, attr, fields[attr],
-                                   offset + index))
-            expected.append(f"{entity}の{attr}は{fields[attr]}")
-    doc = "".join(tabulate_prose("".join(parts)))
-    return {"input": [doc], "expected": sorted(set(expected)),
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
+def _apply_adapter(op, state):
+    if op in ("strip", "lower", "upper", "reverse_text"):
+        if state["form"] != "text":
+            raise _Unsupported(op)
+        text = state["text"]
+        text = {"strip": text.strip, "lower": text.lower,
+                "upper": text.upper,
+                "reverse_text": lambda: text[::-1]}[op]()
+        return {"form": "text", "text": text}
+    if op == "split":
+        if state["form"] != "text":
+            raise _Unsupported(op)
+        return _lines([(token, _tag_line(token))
+                       for token in state["text"].split()])
+    if state["form"] != "lines":
+        raise _Unsupported(op)
+    lines = state["lines"]
+    if op == "sort_texts":
+        return _lines(sorted(lines, key=lambda pair: pair[0]))
+    if op == "reverse_texts":
+        return _lines(list(reversed(lines)))
+    if op in ("first_text", "last_text"):
+        if not lines:
+            raise _Unsupported(op)
+        return {"form": "text",
+                "text": lines[0 if op == "first_text" else -1][0]}
+    if op == "list_len":
+        return {"form": "value", "value": len(lines)}
+    raise _Unsupported(op)  # pragma: no cover
 
 
-def _extract_case(dataset, offset):
-    rows = _pick(dataset, offset, 2)
-    attrs = dataset["attrs"]
-    docs = [" ".join(f"{attr}={fields[attr]}" for attr in attrs)
-            for _entity, fields in rows]
-    expected = [f"{index + 1}:{attr}={fields[attr]}"
-                for index, (_entity, fields) in enumerate(rows)
-                for attr in attrs]
-    return {"input": docs, "expected": expected,
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
-
-
-def _contradict_case(dataset, offset):
-    # Two documents about the same real entity; the second carries an
-    # older/different real value for one item (another row's value),
-    # so exactly that item contradicts.
-    (entity, fields), (_other, other_fields) = _pick(dataset, offset, 2)
-    attrs = dataset["attrs"]
-    conflict_attr = attrs[offset % len(attrs)]
-    doc_a = "".join(tabulate_prose("".join(
-        _sentence(entity, attr, fields[attr], offset) for attr in attrs)))
-    doc_b = "".join(tabulate_prose(_sentence(
-        entity, conflict_attr, other_fields[conflict_attr], offset + 1)))
-    values = sorted({fields[conflict_attr],
-                     other_fields[conflict_attr]})
-    expected = ([f"{entity}の{conflict_attr}: {'≠'.join(values)}"]
-                if len(values) > 1 else ["矛盾なし"])
-    return {"input": [doc_a, doc_b], "expected": expected,
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
-
-
-def _procedure_case(offset):
-    steps, _label = PROCEDURE_CASES[offset % len(PROCEDURE_CASES)]
-    shuffled = list(reversed(steps)) if offset % 2 else list(steps)
-    text = f"手順は{'、'.join(shuffled)}である。" + "".join(
-        f"{steps[j]}は{steps[j + 1]}より前に行う。"
-        for j in range(len(steps) - 1))
-    return {"input": text, "expected": list(steps),
-            "dataset": "procedure", "source_url": None}
-
-
-def _lengths_case(dataset, offset):
-    rows = _pick(dataset, offset, 4)
-    names = [entity for entity, _fields in rows]
-    return {"input": names,
-            "expected": sum(len(name) for name in names),
-            "dataset": dataset["id"], "source_url": dataset["source_url"]}
-
-
-def _joined(builder):
-    def build(dataset, offset):
-        case = builder(dataset, offset)
-        return {**case, "expected": " ".join(case["expected"])}
-    return build
-
-
-_BUILDERS = {
-    "compare": _compare_case,
-    "compare_join": _joined(_compare_case),
-    "extract_join": _joined(_extract_case),
-    "missing": _missing_case,
-    "chain_missing_compare": _chain_case,
-    "claims": _claims_case,
-    "extract": _extract_case,
-    "contradict": _contradict_case,
-    "text_lengths": _lengths_case,
-}
-
+def _oracle(items, state):
+    """Expected final value for a stage pipeline over one world."""
+    seen_stage = False
+    for item in items:
+        if item[0] == "adapter":
+            if seen_stage:
+                state = _apply_adapter(item[1], state)
+            continue  # pre-stage adapters already applied to input
+        _tag, act, variant = item
+        seen_stage = True
+        if act in ("claims", "summarize", "contradict", "missing",
+                   "select"):
+            state = _fact_act(act, state)
+        elif act in ("compare", "extract"):
+            state = _research_act(act, variant, state)
+        elif act == "infer":
+            state = _infer_act(state)
+        else:
+            state = _text_act(act, state)
+    if state["form"] == "lines":
+        return [text for text, _tag in state["lines"]]
+    if state["form"] == "text":
+        return state["text"]
+    if state["form"] == "value":
+        return state["value"]
+    raise _Unsupported(state["form"])
 
 def seen_source_urls(store):
     """Source URLs EVA has already seen, for dataset exclusion.
@@ -417,41 +1177,108 @@ def seen_source_urls(store):
     return urls
 
 
-def build_cases(skill, *, seen_urls=(), count=4, programs=None):
-    """Real-data cases for one skill; [] when no builder fits."""
-    kind = skill_kind(skill, programs)
-    if kind is None:
-        return kind, []
-    if kind == "procedure":
-        return kind, [_procedure_case(offset) for offset in range(count)]
-    datasets = [dataset for dataset in DATASETS
-                if dataset["source_url"] not in set(seen_urls)]
+def _lengths_case(dataset, offset):
+    rows = _pick(dataset, offset, 4)
+    names = [entity for entity, _fields in rows]
+    return {"input": names,
+            "expected": sum(len(name) for name in names),
+            "dataset": dataset["id"], "source_url": dataset["source_url"]}
+
+
+# First stages whose native world is one specific table: predict and
+# choose need the real numeric column (atomic numbers).  Procedure
+# uses real procedures and no table at all.
+_NUMERIC_FIRST_ACTS = ("predict", "choose")
+
+
+def _build_cases(skill, seen_urls=(), count=4, programs=None):
+    """(plan, cases, reason): real-data cases for the exact stages."""
+    plan = _skill_plan(skill, programs)
+    if plan["kind"] is None:
+        return plan, [], plan.get("reason") or "unsupported_shape"
+    seen = set(seen_urls)
+    if plan["kind"] == "text_lengths":
+        datasets = [dataset for dataset in DATASETS
+                    if dataset["source_url"] not in seen]
+        if not datasets:
+            return plan, [], "all_sources_seen"
+        return plan, [_lengths_case(datasets[offset % len(datasets)],
+                                    offset * 2 + 1)
+                      for offset in range(count)], None
+    first = next(item for item in plan["items"] if item[0] == "stage")
+    _tag, act, variant = first
+    if act == "procedure":
+        datasets = [None]
+    elif act in _NUMERIC_FIRST_ACTS:
+        datasets = [dataset for dataset in DATASETS
+                    if dataset["id"] == "elements"
+                    and dataset["source_url"] not in seen]
+    else:
+        datasets = [dataset for dataset in DATASETS
+                    if dataset["source_url"] not in seen]
     if not datasets:
-        return kind, []
-    builder = _BUILDERS[kind]
+        return plan, [], "all_sources_seen"
+    program = (skill or {}).get("executable_representation") or {}
     cases = []
-    for offset in range(count):
-        dataset = datasets[offset % len(datasets)]
-        cases.append(builder(dataset, offset * 2 + 1))
-    return kind, cases
+    try:
+        for index in range(count):
+            dataset = datasets[index % len(datasets)]
+            offset = index * 2 + 1
+            state = _initial_state(act, variant, dataset, offset) \
+                if dataset is not None else _text_world(
+                    act, DATASETS[0], index)
+            rendered = _render_input(state, act, variant, offset)
+            state, rendered = _apply_pre_stage_adapters(
+                plan["items"], state, rendered)
+            expected = _oracle(plan["items"], state)
+            if plan["base"] == "const":
+                # The skill ignores its input; feed a neutral value
+                # of its declared type and judge its constant answer
+                # against the real-data expectation.
+                rendered = {"texts": [], "text": "", "num": 0,
+                            "bool": False, "nums": [],
+                            "graph": {}}.get(
+                                program.get("input_type"), [])
+            cases.append({
+                "input": rendered, "expected": expected,
+                "dataset": dataset["id"] if dataset else "procedure",
+                "source_url": dataset["source_url"] if dataset
+                else None})
+    except _Unsupported:
+        return plan, [], "unsupported_shape"
+    return plan, cases, None
+
+
+def build_cases(skill, *, seen_urls=(), count=4, programs=None):
+    """Real-data cases for one skill; [] when no builder fits.
+
+    Returns (kind, cases) where kind is the ordered stage sequence
+    (e.g. "contradict+missing"), or (None, []) for a shape with no
+    real-data case builder.
+    """
+    plan, cases, _reason = _build_cases(
+        skill, seen_urls=seen_urls, count=count, programs=programs)
+    return plan["kind"], cases
 
 
 def verify_skill(skill, skills_by_id, *, seen_urls=()):
-    """Run one adopted skill over real-data cases.
+    """Run one adopted skill over real-data cases for its stages.
 
     Returns a small record: status verified / missed / unmeasured,
-    score, case count, datasets used.  Case inputs and expected
-    answers stay out of the record (aggregate only), matching the
-    baseline/contribution recording rule.
+    the ordered stage sequence, the judge version, score, case
+    count, datasets used.  Case inputs and expected answers stay out
+    of the record (aggregate only), matching the
+    baseline/contribution recording rule.  A shape the oracle cannot
+    build cases for is unmeasured, never missed.
     """
-    kind, cases = build_cases(skill, seen_urls=seen_urls,
-                              programs=skills_by_id)
+    plan, cases, reason = _build_cases(
+        skill, seen_urls=seen_urls, programs=skills_by_id)
+    record = {"kind": plan["kind"], "stages": plan["stages"],
+              "judge_version": JUDGE_VERSION, "at": now()}
     if not cases:
-        return {"status": STATUS_UNMEASURED, "kind": kind,
-                "cases": 0, "passed": 0, "score": None,
-                "reason": "no_real_data_case_builder"
-                if kind is None else "all_sources_seen",
-                "at": now()}
+        return {**record, "status": STATUS_UNMEASURED, "cases": 0,
+                "passed": 0, "score": None,
+                "reason": reason or "unsupported_shape"}
     program = skill.get("executable_representation") or {}
     passed = 0
     errors = 0
@@ -464,13 +1291,12 @@ def verify_skill(skill, skills_by_id, *, seen_urls=()):
             continue
         if result == case["expected"]:
             passed += 1
-    score = passed / len(cases)
-    return {"status": STATUS_VERIFIED if passed == len(cases)
+    return {**record,
+            "status": STATUS_VERIFIED if passed == len(cases)
             else STATUS_MISSED,
-            "kind": kind, "cases": len(cases), "passed": passed,
-            "errors": errors, "score": round(score, 4),
-            "datasets": sorted({case["dataset"] for case in cases}),
-            "at": now()}
+            "cases": len(cases), "passed": passed, "errors": errors,
+            "score": round(passed / len(cases), 4),
+            "datasets": sorted({case["dataset"] for case in cases})}
 
 
 def practical_status(skill):
@@ -479,6 +1305,7 @@ def practical_status(skill):
             STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
         return record["status"]
     return STATUS_UNVERIFIED
+
 
 
 def _miss_candidate(store, skill, record):
@@ -499,6 +1326,8 @@ def _miss_candidate(store, skill, record):
                      "status": record.get("status"),
                      "skill_id": skill.get("id"),
                      "skill_task": skill.get("task"),
+                     "stages": record.get("stages"),
+                     "judge_version": record.get("judge_version"),
                      "outcome": "missed_on_real_data"},
         "label": (f"実資料で空振りしたスキル: {skill.get('task')}"
                   f"（{record.get('passed')}/{record.get('cases')}）"),
@@ -509,12 +1338,92 @@ def _miss_candidate(store, skill, record):
     return candidate_id
 
 
+def _invalidate_miss_candidates(store, skill, previous, record):
+    """Mark candidates a misjudgement created as invalidated.
+
+    Called when a skill previously judged missed is no longer
+    missed on recheck (typically after a judge-version change):
+    the miss that created those candidates did not stand.  History
+    is kept -- the candidate row stays with an invalidation record
+    saying 誤判定により無効 -- and a still-pending candidate also
+    leaves the pending state so it is never chosen for learning.
+    A candidate already admitted/finished keeps its state (that
+    history happened) and only gains the invalidation record.
+    Returns the invalidated candidate ids.
+    """
+    cluster = f"practical_miss:{skill.get('id')}"
+    invalidated = []
+    for key, row in store.rows("operational", 1000,
+                               kind="signal_candidate"):
+        if not isinstance(row, dict):
+            continue
+        if row.get("cluster_key") != cluster or row.get("invalidated"):
+            continue
+        evidence = row.get("evidence") or {}
+        if evidence.get("kind") not in (None, "practical_miss"):
+            continue
+        updated = {**row,
+                   "invalidated": {
+                       "reason": "誤判定により無効",
+                       "at": now(),
+                       "skill_id": skill.get("id"),
+                       "previous_status": STATUS_MISSED,
+                       "previous_kind": previous.get("kind"),
+                       "previous_judge_version":
+                           previous.get("judge_version"),
+                       "new_status": record.get("status"),
+                       "new_kind": record.get("kind"),
+                       "judge_version": record.get("judge_version")},
+                   "invalidated_reason": "誤判定により無効",
+                   "invalidated_at": now()}
+        if row.get("state") == "pending":
+            updated["state"] = "invalidated"
+        store.put("operational", row.get("id") or key, updated)
+        invalidated.append(row.get("id") or key)
+    return invalidated
+
+
+def _record_summary(record):
+    if not isinstance(record, dict) or not record.get("status"):
+        return None
+    return {field: record.get(field) for field in (
+        "status", "kind", "case_kind", "stages", "judge_version",
+        "score", "cases", "passed", "reason", "at")
+        if record.get(field) is not None}
+
+
+def _needs_recheck(previous):
+    """Whether a skill's recorded judgement must be rechecked.
+
+    Unverified skills always; unmeasured ones only when a later
+    sweep could measure them (an unknown called skill may since
+    have been inherited) or the judge version moved; and any skill
+    judged under an older judge version -- missed and verified
+    alike, because a wrong case can pass as easily as fail.
+    Records with no judge version predate versioning (version 1).
+    """
+    if not isinstance(previous, dict) or \
+            previous.get("status") not in (
+                STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
+        return True
+    if previous.get("judge_version") != JUDGE_VERSION:
+        return True
+    return previous.get("status") == STATUS_UNMEASURED and \
+        previous.get("reason") == "unknown_call"
+
+
 def verify_unverified(store, *, limit=None):
-    """Verify every inherited skill not yet practically verified.
+    """Verify inherited skills, rechecking old judge versions.
 
     Adopted-but-unverified skills (including the ones adopted before
     this gate existed) are confirmed immediately on the next daily
     start; newly adopted skills are picked up by the same sweep.
+    Skills judged under an older ``JUDGE_VERSION`` are rechecked
+    too -- past missed judgements included -- with the previous
+    judgement kept in the operational record's history.  When a
+    previously missed skill is no longer missed, the learning
+    candidates the misjudgement created are marked
+    誤判定により無効 (history kept, pending ones un-pended).
     Returns {skill_id: record} for the skills checked this time.
     """
     genome = store.genome()
@@ -533,20 +1442,64 @@ def verify_unverified(store, *, limit=None):
         skill = skills.get(skill_id)
         if skill is None:
             continue
-        if practical_status(skill) not in (STATUS_UNVERIFIED,
-                                           STATUS_UNMEASURED):
+        previous = skill.get("practical_verification")
+        if not _needs_recheck(previous):
             continue
+        previous = previous if isinstance(previous, dict) else {}
         record = verify_skill(skill, programs, seen_urls=seen)
+        # History: every earlier judgement stays on record.  An
+        # unchanged judgement rechecked again (e.g. unmeasured
+        # while a called part is still missing) is not stacked
+        # repeatedly.
+        prior_operational = store.get(
+            "operational", f"practical:{skill_id}")
+        history = []
+        summary = None
+        if isinstance(prior_operational, dict):
+            history = [entry for entry in
+                       prior_operational.get("history") or []
+                       if isinstance(entry, dict)]
+            summary = _record_summary(prior_operational)
+            if summary and prior_operational.get("case_kind"):
+                # The operational row's "kind" is the row kind; the
+                # judgement kind lives in "case_kind".
+                summary["kind"] = prior_operational["case_kind"]
+        elif previous.get("status") in (
+                STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
+            summary = _record_summary(previous)
+        if summary and summary.get("status") in (
+                STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
+            def _judgement(entry):
+                return {field: entry.get(field) for field in (
+                    "status", "kind", "judge_version", "score",
+                    "reason")}
+            if _judgement(summary) != _judgement(record) and (
+                    not history or _judgement(history[-1]) !=
+                    _judgement(summary)):
+                history.append(summary)
+        invalidated = []
+        if previous.get("status") == STATUS_MISSED and \
+                record["status"] != STATUS_MISSED:
+            invalidated = _invalidate_miss_candidates(
+                store, skill, previous, record)
         updated = {**skill, "practical_verification": {
             "status": record["status"], "at": record["at"],
             "score": record.get("score"), "cases": record.get("cases"),
             "passed": record.get("passed"), "kind": record.get("kind"),
+            "stages": record.get("stages"),
+            "judge_version": record.get("judge_version"),
+            **({"reason": record["reason"]}
+               if record.get("reason") else {}),
             "evidence_ref": f"practical:{skill_id}"}}
         store.put("skills", skill_id, updated)
         store.put("operational", f"practical:{skill_id}", {
             **record, "kind": "practical_verification",
             "case_kind": record.get("kind"), "skill_id": skill_id,
-            "skill_task": skill.get("task")})
+            "skill_task": skill.get("task"),
+            "previous_status": previous.get("status"),
+            "previous_judge_version": previous.get("judge_version"),
+            "history": history,
+            "invalidated_candidates": invalidated})
         if record["status"] == STATUS_MISSED:
             _miss_candidate(store, skill, record)
         checked[skill_id] = record

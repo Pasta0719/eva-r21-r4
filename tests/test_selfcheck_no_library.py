@@ -44,7 +44,8 @@ def test_run_checks_never_asks_about_a_library(tmp_path):
     async def respond(app_, bundle, turn, trace):
         asked.append(bundle.query)
         bundle.provenance["dialogue_web_sources"] = [
-            {"title": "出典", "url": "https://example.invalid/x"}]
+            {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
+                     "excerpt": "プロ野球の巨人が勝ちました"}]
         return answers[turn.split(":", 1)[1]]
 
     async def sleep(seconds):

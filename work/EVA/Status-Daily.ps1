@@ -52,6 +52,36 @@ if ($receipt.stage -eq "running") {
         $observed = "stale_status_possible_hang"
     }
 }
+# Lifecycle tail: how the previous run ended (classification,
+# stop route/reason, Windows power/sleep cross-check) and the most
+# recent lifecycle events, from the append-only lifecycle.jsonl.
+# Best-effort; a missing/unreadable file just omits the fields.
+try {
+    $lifecycleFile = Join-Path $Profile "lifecycle.jsonl"
+    if (Test-Path -LiteralPath $lifecycleFile -PathType Leaf) {
+        $entries = @(Get-Content -Encoding UTF8 -LiteralPath $lifecycleFile |
+            Where-Object { $_ -and $_.Trim() } |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } |
+            Where-Object { $_.format -eq "eva-lifecycle/1" })
+        $previous = $entries | Where-Object { $_.event -eq "previous_exit" } |
+            Select-Object -Last 1
+        if ($previous) {
+            $receipt | Add-Member -NotePropertyName previous_exit `
+                -NotePropertyValue $previous.detail -Force
+        }
+        $windows = $entries | Where-Object { $_.event -eq "windows_events" } |
+            Select-Object -Last 1
+        if ($windows) {
+            $receipt | Add-Member -NotePropertyName previous_windows_events `
+                -NotePropertyValue $windows.detail -Force
+        }
+        $tail = @($entries | Select-Object -Last 8 | ForEach-Object {
+            @{ at = $_.at; event = $_.event; route = $_.route
+               reason = $_.reason; source = $_.source } })
+        $receipt | Add-Member -NotePropertyName lifecycle_tail `
+            -NotePropertyValue $tail -Force
+    }
+} catch { Write-Warning "lifecycle.jsonl unreadable: $($_.Exception.Message)" }
 $receipt | Add-Member -NotePropertyName observed -NotePropertyValue $observed -Force
 $receipt | Add-Member -NotePropertyName status_age_seconds -NotePropertyValue $ageSeconds -Force
 $receipt | Add-Member -NotePropertyName profile -NotePropertyValue $Profile -Force

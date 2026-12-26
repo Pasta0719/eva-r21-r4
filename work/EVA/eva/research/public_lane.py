@@ -1,4 +1,13 @@
-"""Public-only discovery. The process has no application DB or model input."""
+"""Public-only discovery. The process has no application DB or model input.
+
+Purposeful intents arrive through ``intents.json`` (see
+``public_intent``): EVA's goal/gap/question/search_query for
+public-origin gaps only, queued by the main process.  A queued intent
+is searched before title association; title association remains the
+fallback when the queue is empty, expired, filled or exhausted, and
+the bootstrap/reseed supplement it already was.  Only the derived
+query string is sent to a provider.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -18,7 +27,7 @@ import httpx
 import psutil
 
 from ..kernel import digest, now
-from . import browser_web
+from . import browser_web, public_intent
 
 ENDPOINT = "https://api.crossref.org/works"
 WIKIPEDIA = "https://en.wikipedia.org/w/api.php"
@@ -332,6 +341,45 @@ def _seeded_frontier(root, epoch, frontier):
     return seeded
 
 
+def queued_intents(root, epoch, *, clock=time.time):
+    """Validated intents for the current grant, or [].
+
+    A queue written under another epoch (previous grant, revoked
+    permission) is ignored whole, and every entry is re-validated --
+    origin class included -- so the file alone cannot widen what
+    flows to providers.
+    """
+    queue = read(root / public_intent.QUEUE_FILE)
+    if queue.get("format") != public_intent.FORMAT \
+            or queue.get("epoch") != epoch \
+            or not isinstance(queue.get("intents"), list):
+        return []
+    valid = [intent for raw in queue["intents"][:public_intent.MAX_QUEUE]
+             if (intent := public_intent.validate(raw, now_ts=clock()))]
+    return public_intent.dedupe(valid)
+
+
+def _intent_attempts(state, intents):
+    """This provider's attempt records, pruned to live intents plus a
+    bounded tail so a filled intent is not retried if it is briefly
+    re-queued before the main process drops it."""
+    raw = state.get("intent_attempts")
+    records = {}
+    if isinstance(raw, dict):
+        for key, record in raw.items():
+            if isinstance(key, str) and isinstance(record, dict) \
+                    and isinstance(record.get("attempts"), int):
+                records[key] = {"attempts": min(
+                                    public_intent.MAX_ATTEMPTS,
+                                    max(0, record["attempts"])),
+                                "filled": bool(record.get("filled"))}
+    live = {intent["id"] for intent in intents}
+    kept = {key: record for key, record in records.items() if key in live}
+    tail = [(key, record) for key, record in records.items()
+            if key not in live][-32:]
+    return {**dict(tail), **kept}
+
+
 async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
                web_frontend=None, edge_profile_dir=None):
     def permitted():
@@ -362,6 +410,19 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
     next_at = max(next_at, retry_until)
     if not permitted():
         return
+    intents = queued_intents(root, epoch, clock=clock)
+    intent_attempts = _intent_attempts(state, intents)
+    selected = public_intent.select(
+        intents, intent_attempts, now_ts=clock(),
+        attempted_queries=state.get("attempted_queries",
+                                    state.get("queries", [])))
+    if selected and state.get("status") == "no_new_evidence" \
+            and parked_until > clock() and retry_until <= clock():
+        # Parked only because title association ran dry; a queued
+        # intent is new work, not a reason to keep waiting.  Provider
+        # parks (waiting_provider / Retry-After) still hold.
+        parked_until = 0
+        next_at = min(next_at, clock())
     if next_at > clock() or parked_until > clock():
         # Persist the carried/pruned batches even while waiting, so
         # ingestion can take them without another fetch cycle -- but
@@ -377,20 +438,25 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
     publish(saved, state)
     try:
         frontier = state.get("frontier", [])
-        query = choose(frontier, state.get("attempted_queries", state.get("queries", [])))
+        intent = selected[0] if selected else None
+        # A queued intent is the purposeful search; title association
+        # only runs when no intent is selectable for this provider.
+        query = selected[1] if selected else choose(
+            frontier, state.get("attempted_queries", state.get("queries", [])))
         if provider == "Web":
-            # Reseed whenever the material at hand cannot form a new
-            # query, not only when it is empty: leftover titles whose
-            # terms never pair up (or whose phrases were all tried)
-            # otherwise park the channel in waiting_public_query
-            # forever while the other channels keep fetching hints.
-            # Like a person stuck for words, borrow a fresh hint from
-            # what was just read elsewhere and choose again.
-            if not query:
+            if not intent and not query:
+                # Reseed whenever the material at hand cannot form a new
+                # query, not only when it is empty: leftover titles whose
+                # terms never pair up (or whose phrases were all tried)
+                # otherwise park the channel in waiting_public_query
+                # forever while the other channels keep fetching hints.
+                # Like a person stuck for words, borrow a fresh hint from
+                # what was just read elsewhere and choose again.
                 frontier = _seeded_frontier(root, epoch, frontier)
                 query = choose(frontier, state.get("attempted_queries", []))
             if not query:
-                publish(saved, {**state, "status": "waiting_public_query"})
+                publish(saved, {**state, "status": "waiting_public_query",
+                                "intent_attempts": intent_attempts})
                 return
             candidate_failures = []
             # Learning/public-lane search takes the same form as
@@ -431,23 +497,48 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
                 seen[key] = None
         receipts = state.get("batches", [])
         if fresh:
-            roots = [material_id(row) for row in frontier if
-                     set(TERMS.findall(query)) & set(TERMS.findall(row["title"].casefold()))]
-            gap = "compare_scope" if len(roots) > 1 else "seek_independent_context"
-            group = {"epoch": epoch, "query": query, "at": now(), "sources": fresh,
-                     "question_scope": gap, "query_evidence": roots}
+            if intent:
+                # Material carries its intent back: ingestion asks
+                # EVA's original question, not a templated one.
+                group = {"epoch": epoch, "query": query, "at": now(),
+                         "sources": fresh, "question_scope": "intent_gap",
+                         "query_evidence": [],
+                         "intent_id": intent["id"],
+                         "intent_origin": intent["origin"],
+                         "intent_question": intent["question"],
+                         "intent_goal": intent["goal"],
+                         "intent_gap": intent["gap"]}
+            else:
+                roots = [material_id(row) for row in frontier if
+                         set(TERMS.findall(query)) & set(TERMS.findall(row["title"].casefold()))]
+                gap = "compare_scope" if len(roots) > 1 else "seek_independent_context"
+                group = {"epoch": epoch, "query": query, "at": now(), "sources": fresh,
+                         "question_scope": gap, "query_evidence": roots}
             receipts = [*receipts, {**group, "id": digest(group)}][-WINDOW:]
+        if intent:
+            # Count the attempt only once the provider answered: a
+            # parked/errored fetch (except path) must not spend one
+            # of the intent's reformulations.
+            record = intent_attempts.get(intent["id"], {"attempts": 0})
+            intent_attempts[intent["id"]] = {
+                "attempts": min(public_intent.MAX_ATTEMPTS,
+                                max(record["attempts"], selected[2] + 1)),
+                "filled": bool(fresh) or bool(record.get("filled"))}
         misses = 0 if fresh else min(12, state.get("empty_streak", 0) + 1)
         seen_queries = [*state.get("attempted_queries", state.get("queries", [])), *([query] if query else [])]
         next_frontier = fresh if fresh else frontier
-        delay = interval if fresh else min(MAX_BACKOFF, interval * (2 ** misses))
-        exhausted = not fresh and not choose(next_frontier, seen_queries)
+        # An intent that returned nothing rotates to the next intent
+        # at the normal interval; exponential empty backoff is for
+        # title association running dry, not for a queue with work.
+        delay = interval if fresh or intent else min(MAX_BACKOFF, interval * (2 ** misses))
+        exhausted = not intent and not fresh and not choose(next_frontier, seen_queries)
         if exhausted:
             delay = MAX_BACKOFF
             next_frontier = []
         publish(saved, {**state, "frontier": next_frontier, "empty_streak": misses, "failures": 0,
                         "next": clock() + delay, "attempted_queries": seen_queries[-WINDOW:],
                         "seen_material": list(seen)[-FRONTIER_HISTORY:],
+                        "intent_attempts": intent_attempts,
                         "parked_epoch": epoch if exhausted and misses >= 3 else None,
                         "parked_until": clock() + MAX_BACKOFF if exhausted and misses >= 3 else 0,
                         "queries": [*state.get("queries", []), *([query] if query else [])][-WINDOW:],

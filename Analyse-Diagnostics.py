@@ -844,6 +844,12 @@ def aggregate_dsl(path, since=None):
         practical_status_counts[status] += 1
         practical_skills.append({
             "id": skill_id, "task": row.get("task"), "status": status,
+            "kind": record.get("kind") if isinstance(record, dict)
+            else None,
+            "stages": record.get("stages")
+            if isinstance(record, dict) else None,
+            "judge_version": record.get("judge_version")
+            if isinstance(record, dict) else None,
             "score": record.get("score") if isinstance(record, dict)
             else None})
     practical_verification = {
