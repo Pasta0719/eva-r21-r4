@@ -108,7 +108,8 @@ def formal_protected_task(task):
 # method4000), so a brief the guide invites is never refused here for a
 # smaller hidden cap.
 EXPERIENCE_BRIEF_LIMITS = dict(dataset=64, criterion=160, operation=160,
-                               collection=1000, method=4000)
+                               collection=1000, method=4000,
+                               single_reason=600)
 
 
 def normalize_experience_brief(brief):
@@ -127,7 +128,8 @@ def normalize_experience_brief(brief):
     errors = {}
     if not isinstance(brief, dict):
         return None, {"brief": "not_an_object"}
-    known = set(EXPERIENCE_BRIEF_LIMITS) | {"input_type", "output_type"}
+    known = set(EXPERIENCE_BRIEF_LIMITS) | {
+        "input_type", "output_type", "part_skill_ids"}
     extra = sorted(str(k) for k in brief if k not in known)
     task = {}
     for field, limit in EXPERIENCE_BRIEF_LIMITS.items():
@@ -161,6 +163,14 @@ def normalize_experience_brief(brief):
         task["dataset"] = task["criterion"][:EXPERIENCE_BRIEF_LIMITS["dataset"]]
     if not task.get("collection"):
         task["collection"] = "独立評価側の供給を待つ"
+    parts = brief.get("part_skill_ids")
+    if parts is None:
+        task["part_skill_ids"] = []
+    elif (isinstance(parts, list) and len(parts) <= 3
+          and all(isinstance(p, str) and len(p) <= 64 for p in parts)):
+        task["part_skill_ids"] = parts
+    else:
+        errors["part_skill_ids"] = "not_a_short_string_list"
     if not task.get("criterion"):
         errors.setdefault("criterion", "empty")
     if extra:
@@ -194,6 +204,30 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
     task={**task,"dataset":session_search.normalized(task["dataset"])}
     if not task["dataset"]:
         return refuse({"dataset": "empty_after_normalization"})
+    # Same proposal gate as prepare_learning: this path used to
+    # save the task and create the supply request without any
+    # composite/single judgement, so a small-operation or
+    # part-free task bypassed the steering entirely.
+    from .learning_flow import (noncumulative_return_feedback,
+                                single_attempt_count,
+                                single_reason_check, single_skill_covered)
+    from .session_prompt import criterion_acceptance
+    acceptance = criterion_acceptance(task)
+    covered = single_skill_covered(store, task, acceptance)
+    if covered:
+        attempt = single_attempt_count(
+            store, {"id": "", "journal": []}, task) + 1
+        if not single_reason_check(
+                task, attempt, store, {"id": "", "journal": []}):
+            feedback = noncumulative_return_feedback(
+                store, {"id": "", "journal": []}, task, covered) \
+                if covered.get("noncumulative") else None
+            return refuse({"single_reason":
+                           (feedback or {}).get(
+                               "summary",
+                               "既存スキルを部品に使わない課題は、"
+                               "提示された複合候補のスキル名を挙げて"
+                               "その複合では解けない理由が要る")})
     if task.get("method"):
         # A written-in learning method is kept as a candidate compared
         # on evidence, exactly as on the prepare_learning path; it is

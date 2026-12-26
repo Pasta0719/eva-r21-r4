@@ -57,7 +57,8 @@ BATCH_ARGUMENT = object_schema(id=STR(8),first={"type":"integer","minimum":1,"ma
 ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
     input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(1000),
-    method=STR(4000), single_reason=STR(600))
+    method=STR(4000), single_reason=STR(600),
+    part_skill_ids=array_schema(STR(64), 3))
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
@@ -4106,7 +4107,9 @@ async def _reason(app,row):
                                     composite_return_feedback,
                                     composite_single_solvable,
                                     declared_composite, duplicate_proposal,
-                                    inherited_skills, single_attempt_count,
+                                    inherited_skills,
+                                    noncumulative_return_feedback,
+                                    proposal_parts, single_attempt_count,
                                     single_reason_check, single_return_feedback,
                                     single_skill_covered)
         single_attempt=None
@@ -4130,9 +4133,14 @@ async def _reason(app,row):
             # reason and the two-step writing form instead.
             single_attempt=single_attempt_count(store,row,task)+1
             if not single_reason_check(task,single_attempt,store,row):
-                feedback=(composite_return_feedback(store,row,task,covered)
+                feedback=(noncumulative_return_feedback(
+                              store,row,task,covered)
+                          if covered.get("noncumulative")
+                          else composite_return_feedback(
+                              store,row,task,covered)
                           if covered.get("declared_composite")
-                          else single_return_feedback(store,row,task,covered))
+                          else single_return_feedback(
+                              store,row,task,covered))
                 return record(store,row,"no_progress",
                               status="already_covered_by_inherited_skill",
                               action=action,
@@ -4166,6 +4174,8 @@ async def _reason(app,row):
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
                        missing=plan["missing"],provenance=provenance,model=model,
                        prefilled_fields=prefilled_fields,
+                       intended_parts=proposal_parts(
+                           store,task,acceptance)["part_skill_ids"],
                        **({"single_attempt":single_attempt,
                            "detail":composite_recommendation(
                                store,single_attempt)["detail"]+

@@ -107,12 +107,14 @@ def inherited_skills(store):
     for skill_id in skill_ids:
         skill = store.get("skills", skill_id, {}) or {}
         if skill.get("input_type") and skill.get("output_type"):
-            skills.append({"skill_id": skill_id,
-                           "description": skill.get("description")
-                           or skill.get("task") or skill_id,
-                           "task": skill.get("task") or "",
-                           "input_type": skill["input_type"],
-                           "output_type": skill["output_type"]})
+            entry = {"skill_id": skill_id,
+                     "description": skill.get("description")
+                     or skill.get("task") or skill_id,
+                     "task": skill.get("task") or "",
+                     "input_type": skill["input_type"],
+                     "output_type": skill["output_type"]}
+            entry["act"] = _skill_act(entry)
+            skills.append(entry)
     return skills
 
 
@@ -206,6 +208,8 @@ def composite_candidates(store, limit=3):
             form, form_note = _chain_form(first, second)
             candidate = {
                 "skills": [first["description"], second["description"]],
+                "skill_ids": [first["skill_id"], second["skill_id"]],
+                "acts": [first.get("act"), second.get("act")],
                 "input_type": first["input_type"],
                 "output_type": second["output_type"],
                 "shape": (f"{first['input_type']} -> {first['output_type']}"
@@ -221,8 +225,19 @@ def composite_candidates(store, limit=3):
             candidates.append(candidate)
     # Pairs whose two-step form can actually be supplied come first,
     # so the candidate EVA reads first is one it can write and send.
+    # Within that, interleave by first skill: three candidates all
+    # starting from the same skill are one choice wearing three
+    # names, and the options must actually be choosable.
     candidates.sort(key=lambda c: "criterion_form" not in c)
-    return candidates[:limit]
+    interleaved, seen_first = [], {}
+    for candidate in candidates:
+        first = candidate["skills"][0]
+        seen_first[first] = seen_first.get(first, 0) + 1
+        interleaved.append((seen_first[first],
+                            "criterion_form" not in candidate,
+                            len(interleaved), candidate))
+    interleaved.sort(key=lambda item: item[:3])
+    return [item[3] for item in interleaved[:limit]]
 
 
 def composite_guide(packet_value):
@@ -230,9 +245,11 @@ def composite_guide(packet_value):
         return ""
     return ("既存スキルを部品として組み合わせた複合課題の候補がある"
             "（composite_candidates）。既定の次行動は、prepare_learningで"
-            "複合課題を提案すること。既存スキル1つで解ける単体課題は、"
-            "learning_task.single_reasonに、提示された複合候補では"
-            "解けないことを説明した場合だけ受理される。材料不足は"
+            "複合課題を提案すること。既存スキルを部品として使わない"
+            "課題は形が新しくても単体であり、"
+            "learning_task.single_reasonに、提示された複合候補の"
+            "スキル名を挙げて、その複合では解けないことを説明した"
+            "場合だけ受理される。材料不足は"
             "その上で書いてよいが、材料不足だけでは通らない。"
             "前に書いた理由と同じ・似た理由も通らない。"
             "理由が書かれていない単体提案は受理されない。"
@@ -248,7 +265,12 @@ def composite_guide(packet_value):
             "2段材料が供給される（単体で再現できる組み合わせは理由"
             "付きで保持される。候補のcriterion_formが書ける形）。"
             "全体の形がどの既存スキルとも違う"
-            "課題も返されない。"
+            "課題も返されない。ただし小操作（文字数・合計・整列などの"
+            "基本操作）だけの単体・合成は、既存スキルを部品として"
+            "使わずモデルが元からできる範囲なので、複合候補がある"
+            "時は理由なしでは返される。資料系の行為・手順・判断を"
+            "含む課題や、既存スキルの行為を含む2段はその対象では"
+            "ない。"
             "複合では解けないことを説明すれば単体も通る。単体をやるごとに"
             "複合の勧めは強くなり、必要な理由も具体的になる。"
             "命令ではなく既定であり、何を学ぶかは自分で決める。"
@@ -320,6 +342,7 @@ def composite_draft(packet_value, intent=""):
             "collection": "独立評価側の供給を待つ",
             "method": "",
             "single_reason": "",
+            "part_skill_ids": list(candidate.get("skill_ids") or []),
         },
         "composite_candidate": candidate,
         "same_shape_single_skill": candidate.get(
@@ -392,10 +415,12 @@ def composite_writing_guide(packet_value):
     lines.append(
         "組み合わせないと解けない書き方:criterionを→でつないだ2段以上"
         "の合成で書き、前段の出力が後段の入力になり、最終の答えが"
-        "前段の結果だけでは決まらないようにする。計算系は"
-        "「各文字列の文字数→数列の合計」のように型が合う順に、資料系は"
-        "「不足情報の特定→資料間の矛盾の特定」のように資料系の行為を"
-        "つなぐ。spec/1の式でもよい。単体で再現できる組み合わせ"
+        "前段の結果だけでは決まらないようにする。資料系は"
+        "「不足情報の特定→資料間の矛盾の特定」のように、既存スキル"
+        "の行為を前段か後段に含めてつなぐ。小操作（文字数・合計"
+        "など）だけの合成は既存スキルを部品として使わないため、"
+        "複合候補がある時は理由なしでは返される。spec/1の式でも"
+        "同じである。単体で再現できる組み合わせ"
         "（例:資料の要約→資料間の矛盾の特定）は理由付きで保持される。"
         "散文で2つの行為を並べるだけでは供給側では単体の種類1つに"
         "写像される。全体の形がどの既存スキルとも違う課題は、この"
@@ -553,23 +578,165 @@ def composite_single_solvable(store, task, acceptance=None):
     return None
 
 
-def single_skill_covered(store, task, acceptance=None):
-    """A proposal one inherited skill already solves by shape.
+def primitive_only_task(store, task, acceptance=None):
+    """A task made only of pre-approved small operations.
 
-    Same effective input/output types as an adopted skill means the
-    bare skill call is a candidate and evaluation would likely only
-    report "already able", whatever the dataset.  Returning it at
-    proposal time steers EVA to a composite task (existing skill as
-    a part) or a shape it cannot do yet.  Declaring a combination no
-    longer exempts a proposal by itself: a declared composite whose
-    criterion maps to a single kind of the same shape is returned
-    too (composite_single_solvable), while a real ``→``/``spec/1``
-    composition or a shape no single skill has passes.
+    Real machine, 2026-12-26: generation 6 adopted
+    「各文字列の文字数→数列の合計」 -- a chain the guide itself used
+    as its example -- with no inherited skill used.  The shape was
+    new (texts->num), so the shape gate passed it, and the chain
+    form exempted it from the declared-composite return.  But every
+    stage is one of the small operations the mechanism already
+    provides and the model already performs; no existing skill is a
+    part, and no procedure, document act or judgement is learned.
+    Novelty of type shape is not a new capability.
+
+    Steering, not a ban: when a composite candidate exists, such a
+    proposal needs the same single_reason as a covered single
+    (explain why the presented composite cannot solve it); with
+    that explanation it passes.  With no composite candidate there
+    is nothing to steer toward, so foundational small-operation
+    tasks pass as before.  Document-act chains and general/research
+    kinds (procedure, plan, choose, compare, ...) are not
+    primitive-only, and supply acceptance itself is unchanged.
+    """
+    task = task or {}
+    if not composite_candidates(store, limit=12):
+        return None
+    if acceptance is None:
+        try:
+            from .session_prompt import criterion_acceptance
+            acceptance = criterion_acceptance(task)
+        except Exception:
+            return None
+    if acceptance.get("status") != "criterion_triple_authorized":
+        return None
+    canonical = acceptance.get("canonical_criterion")
+    if canonical and (str(canonical).startswith("general/1:")
+                      or str(canonical).startswith("research/1:")):
+        return None
+    # A document-act chain in either wording is a procedure over
+    # documents, not small operations, even when acceptance mapped
+    # it before this check ran.
+    try:
+        from .criterion_general import chain_from_wording
+        for wording in (task.get("criterion"), task.get("operation")):
+            acts, _error = chain_from_wording(wording)
+            if acts:
+                return None
+    except Exception:
+        pass
+    # What remains authorized is exactly the small-operation
+    # catalogue, a composition of it, a paraphrase onto it, or a
+    # spec/1 expression over primitive operations -- none of which
+    # can call an inherited skill as a part.
+    return {"description": str(task.get("criterion") or "小操作の課題"),
+            "primitive_only": True,
+            "effective_shape": list(effective_shape(task, acceptance)),
+            "canonical_criterion": canonical}
+
+
+def proposal_parts(store, task, acceptance=None):
+    """Existing skills this proposal actually binds as parts.
+
+    A proposal is part-bound when its criterion is a document-act
+    chain that includes an act an inherited skill performs, so the
+    supplied two-step material's stages correspond to that skill.
+    Naming part_skill_ids alone does not bind anything: the named
+    skills must be inherited and their acts must appear in the
+    chain.  Declaration wording, a new type shape, and a chain of
+    small operations bind no part.
+    """
+    task = task or {}
+    skills = inherited_skills(store)
+    acts = []
+    canonical = _canonical_criterion(task, acceptance)
+    try:
+        from .criterion_general import chain_acts, chain_from_wording
+        if canonical:
+            acts = chain_acts(str(canonical)) or []
+        if not acts:
+            for wording in (task.get("criterion"),
+                            task.get("operation")):
+                found, _error = chain_from_wording(wording)
+                if found:
+                    acts = found
+                    break
+    except Exception:
+        acts = []
+    act_skills = [skill for skill in skills
+                  if skill.get("act") and skill["act"] in acts]
+    named = [str(value) for value in task.get("part_skill_ids") or []
+             if isinstance(value, str)]
+    named_skills = [skill for skill in skills
+                    if skill["skill_id"] in named]
+    if named and not any(skill in act_skills
+                         for skill in named_skills):
+        # Named parts that the chain does not use bind nothing.
+        return {"bound": False, "acts": acts, "part_skill_ids": []}
+    bound_ids = [skill["skill_id"] for skill in act_skills]
+    return {"bound": bool(acts and bound_ids), "acts": acts,
+            "part_skill_ids": bound_ids}
+
+
+def noncumulative_task(store, task, acceptance=None):
+    """A proposal that uses no existing skill as a part.
+
+    "Single" is defined by part use, not by type shape: a new
+    shape, a small-operation chain, a spec/1 expression, and a
+    document act no inherited skill performs are all proposals
+    that cannot record cumulative reuse, however they are worded.
+    When a supplyable composite candidate exists, such a proposal
+    needs the single_reason explanation; with it, single passes.
+    When no supplyable candidate exists there is nothing to steer
+    toward and the gate is waived.  Tasks supply cannot accept at
+    all keep their existing held-with-reason handling.
+    """
+    task = task or {}
+    candidates = composite_candidates(store, limit=12)
+    if not any(candidate.get("criterion_form")
+               for candidate in candidates):
+        return None
+    if acceptance is None:
+        try:
+            from .session_prompt import criterion_acceptance
+            acceptance = criterion_acceptance(task)
+        except Exception:
+            return None
+    if acceptance.get("status") != "criterion_triple_authorized":
+        return None
+    parts = proposal_parts(store, task, acceptance)
+    if parts["bound"]:
+        return None
+    primitive = primitive_only_task(store, task, acceptance)
+    return {"description": str(task.get("criterion") or "学習課題"),
+            "noncumulative": True,
+            "primitive_only": bool(primitive),
+            "effective_shape": list(effective_shape(task, acceptance)),
+            "canonical_criterion": _canonical_criterion(
+                task, acceptance)}
+
+
+def single_skill_covered(store, task, acceptance=None):
+    """A proposal that must explain itself or switch to composite.
+
+    Covers a declared composite one skill already solves, and --
+    since generation 6 adopted a small-operation chain with no
+    inherited skill used -- every proposal that binds no existing
+    skill as a part while a supplyable composite candidate exists
+    (noncumulative_task).  Shape novelty and chain form no longer
+    exempt a proposal.  Single is not banned: the single_reason
+    route remains open in the session handling.
     """
     task = task or {}
     covered = composite_single_solvable(store, task, acceptance)
     if covered:
         return covered
+    covered = noncumulative_task(store, task, acceptance)
+    if covered:
+        return covered
+    # No supplyable composite candidate: keep the older shape
+    # return for a proposal one inherited skill already solves.
     skills = inherited_skills(store)
     if declared_composite(task, skills):
         return None
@@ -618,18 +785,16 @@ def single_return_count(store, row, task):
 
 
 def single_attempt_count(store, row, task):
-    """Prior single-skill attempts of this shape, returned or accepted.
+    """Prior single attempts in total, returned or accepted.
 
     Returned proposals and accepted single proposals (carrying a
-    ``single_reason``) both count, across sessions, so every single
-    attempt -- not only every return -- makes the composite
-    recommendation and the required reason stronger next time.
+    ``single_reason``) both count, across sessions and across type
+    shapes: changing the shape used to reset the escalation, so a
+    new-shape small-operation task started again at the weakest
+    recommendation.  Every single attempt -- not only every
+    return -- makes the composite recommendation and the required
+    reason stronger next time.
     """
-    shape = (str((task or {}).get("input_type") or "").strip(),
-             str((task or {}).get("output_type") or "").strip())
-    if not all(shape):
-        return 0
-    count = single_return_count(store, row, task)
     journals = [row.get("journal") or []]
     try:
         for _key, other in store.rows("operational", 200,
@@ -638,16 +803,16 @@ def single_attempt_count(store, row, task):
                 journals.append(other.get("journal") or [])
     except Exception:
         pass
+    count = 0
     for journal in journals:
         for entry in journal:
-            if entry.get("kind") != "learning_preparation":
-                continue
-            proposed = entry.get("task") or {}
-            if not str(proposed.get("single_reason") or "").strip():
-                continue
-            if (str(proposed.get("input_type") or "").strip(),
-                    str(proposed.get("output_type") or "").strip()) == shape:
+            if entry.get("status") == (
+                    "already_covered_by_inherited_skill"):
                 count += 1
+            elif entry.get("kind") == "learning_preparation":
+                proposed = entry.get("task") or {}
+                if str(proposed.get("single_reason") or "").strip():
+                    count += 1
     return count
 
 
@@ -675,21 +840,25 @@ def _explains_composite_shortfall(reason, store=None):
     """The reason explains why the presented composite cannot solve it.
 
     A material-shortage note alone (the stock sentence EVA reused)
-    does not pass: some clause must talk about the composite side --
-    the word for it, or a presented candidate's skill by name -- and
-    state what falls short there.  Material shortage may be written
-    on top of that explanation.  When no composite candidate exists
-    at all there is nothing to explain against, so this part is
-    waived and single is not banned by an impossible requirement.
+    does not pass, and neither does a generic "the composite cannot
+    solve it": some clause must name a presented candidate's skill
+    (or its criterion_form) and state what falls short there, so
+    the explanation is about the actual option EVA was shown.
+    Material shortage may be written on top of that explanation.
+    When no composite candidate exists at all there is nothing to
+    explain against, so this part is waived and single is not
+    banned by an impossible requirement.
     """
     references = list(_COMPOSITE_REFERENCE)
     if store is not None:
         candidates = composite_candidates(store, limit=12)
         if not candidates:
             return True
+        references = []
         for candidate in candidates:
             references.extend(candidate["skills"])
-            references.append(candidate["shape"])
+            if candidate.get("criterion_form"):
+                references.append(candidate["criterion_form"])
     for clause in _reason_clauses(reason) or [reason]:
         lowered = clause.lower()
         if (any(ref and ref.lower() in lowered for ref in references)
@@ -886,14 +1055,14 @@ def composite_return_feedback(store, row, task, covered):
               + "」がそのまま再現できる。評価まで進んでも「すでに"
               "できる」になるため、提案の段階で返す。"
               "組み合わせないと解けない課題にするには、criterionを"
-              "→でつないだ2段以上の合成で書くこと。計算系は型が合う"
-              "順に（例:各文字列の文字数→数列の合計）、資料系は行為を"
-              "つなぐ（例:不足情報の特定→資料間の矛盾の特定。前段の"
+              "→でつないだ2段以上の合成で書くこと。資料系は既存"
+              "スキルの行為を前段か後段に含めてつなぐ"
+              "（例:不足情報の特定→資料間の矛盾の特定。前段の"
               "出力が後段の入力になる2段材料が供給される）。"
               "spec/1の式でもよい。最終の答えが前段の結果だけでは"
               "決まらない形にすること。散文で2つの行為を並べるだけ"
-              "では供給側では単体の種類1つに写像される。全体の形がどの"
-              "既存スキルとも違う課題も返されない。実際に単体で"
+              "では供給側では単体の種類1つに写像される。形が新しくても"
+              "既存スキルを部品に使わない課題は理由が要る。実際に単体で"
               "よい課題なら、learning_task.single_reasonに提示された"
               "複合候補では解けないことを説明すれば単体も通る。"
               "命令ではなく、何を学ぶかは自分で決める。")
@@ -905,6 +1074,59 @@ def composite_return_feedback(store, row, task, covered):
                "spec/1の式に書き直し、前段の出力が後段の入力で最終の"
                "答えが前段だけでは決まらない形にすること。単体でよい"
                "ならsingle_reasonに複合では解けないことを説明すること。")
+    return {"detail": detail, "summary": summary[:320],
+            "repeat_count": attempt,
+            "composite_candidate": recommendation["composite_candidate"]}
+
+
+def noncumulative_return_feedback(store, row, task, covered):
+    """Return message for a proposal using no existing skill as a part.
+
+    Honest about why: not "already able" (a new shape may not be),
+    but that no inherited skill is a part, so adopting it cannot
+    record cumulative reuse -- and for small-operation tasks, that
+    the stages are operations the mechanism and model already
+    perform.  The two ways through are the same as every single:
+    switch to a presented composite candidate (its criterion_form
+    is named), or explain in single_reason, naming a presented
+    candidate skill, why that composite cannot solve this task.
+    Single is not banned and what to learn stays EVA's decision.
+    """
+    attempt = single_attempt_count(store, row, task) + 1
+    recommendation = composite_recommendation(store, attempt)
+    candidate = recommendation["composite_candidate"] or {}
+    form = candidate.get("criterion_form")
+    if covered.get("primitive_only"):
+        why = ("この課題は小操作（文字数・合計・整列などの基本操作）"
+               "だけでできていて、既存スキルを部品として使っていない。"
+               "形が新しくても、モデルが元からできる範囲の手順を"
+               "覚えるだけでは、身につけた能力を使って次の能力を取る"
+               "累積成長にはならないため、提案の段階で返す。")
+    else:
+        why = ("この課題は既存スキルを部品として使っていない。"
+               "宣言や形の新しさだけでは部品使用にならず、採用されても"
+               "既存能力を使った記録は付かないため、提案の段階で返す。")
+    detail = why + (
+        "複合課題に切り替える場合は、提示された複合候補の"
+        "criterion_formのように、既存スキルの行為を前段か後段に"
+        "含めた→の2段で書くこと"
+        + (f"（候補の形:「{form}」）" if form else "")
+        + "。前段の出力が後段の入力になり、最終の答えが前段だけでは"
+        "決まらない形にすること。実際に単体でよい課題なら、"
+        "learning_task.single_reasonに、提示された複合候補の"
+        "スキル名を挙げて、その複合では解けないことを新しく説明"
+        "すること。材料不足だけ・同じ理由の使い回しは通らない。"
+        "説明できれば単体も通る。命令ではなく、何を学ぶかは自分で"
+        "決める。")
+    detail += recommendation["detail"]
+    summary = (f"部品を使わない提案{attempt}回目を返却: "
+               + ("小操作だけで既存スキルを部品に使っていない。"
+                  if covered.get("primitive_only")
+                  else "既存スキルを部品に使っていない。")
+               + "複合候補のcriterion_formで既存スキルの行為を含む"
+               "2段に書き直すか、single_reasonに提示候補のスキル名を"
+               "挙げてその複合では解けないことを新しく説明すること"
+               "（材料不足だけ・同じ理由の使い回しは通らない）。")
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}

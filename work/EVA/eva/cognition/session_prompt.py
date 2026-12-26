@@ -126,7 +126,7 @@ def _prepare_learning_guide():
     for (source,target),criteria in groups.items():
         parts.append(f"{codes[source]}>{codes[target]}:"+"|".join(criteria)+"。")
     parts.append(
-        "合成可:型が合う順に→で最大4段（例:各要素の絶対値→数列の合計）。"
+        "合成可:型が合う順に→で最大4段。小操作だけの合成は既存スキル複合ではなく、複合候補がある時はsingle_reasonが要る。"
         "数値段は2-12倍、±99999を加える、Kより大きい判定も可。同じ段の連続・"
         "定数化・溢れる合成は不受理。合えば使い、無ければ本来の課題を書く。"
         "一覧に無い操作は平易な言い方（偶数かどうか等）かoperationに仕様:式で定義。"

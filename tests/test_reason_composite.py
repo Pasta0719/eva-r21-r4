@@ -29,7 +29,8 @@ def test_material_shortage_alone_does_not_pass():
 
 
 def test_material_shortage_on_top_of_composite_explanation_passes():
-    reason = ("複合では途中の変換で条件が落ちて解けない。"
+    reason = ("資料間の条件一致・分岐の列挙の後に手順の順序と不足の"
+              "点検を続けると条件が落ちて解けない。"
               "そのうえ材料も不足しているため、まず単体で確かめる")
     assert _check(reason, 2)
 
@@ -58,8 +59,9 @@ def test_reused_reason_same_or_similar_does_not_pass():
     assert not _check(similar, 2, store=store)
     # A genuinely different explanation still passes: single is
     # not banned, the explanation just has to be new.
-    different = ("組み合わせると手順の順序が混ざって不足の位置を"
-                 "区別できない。材料も不足しているので、順序だけを単体で学ぶ")
+    different = ("手順の順序と不足の点検を後段に続けると順序が混ざって"
+                 "不足の位置を区別できない。材料も不足しているので、"
+                 "順序だけを単体で学ぶ")
     assert _check(different, 2, store=store)
 
 
@@ -78,6 +80,7 @@ def test_feedback_and_guide_state_the_new_terms():
     assert "同じ・似た理由も通らない" in fb["detail"]
     assert "説明できれば単体も通る" in fb["detail"]
     guide = lf.composite_guide({"composite_candidates": [{}]})
-    assert "複合候補では" in guide and "解けないこと" in guide
+    assert "複合候補の" in guide and "解けないこと" in guide
+    assert "スキル名を挙げて" in guide
     assert "材料不足だけでは通らない" in guide
     assert "同じ・似た理由も通らない" in guide

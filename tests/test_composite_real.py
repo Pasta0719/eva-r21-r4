@@ -89,19 +89,27 @@ def test_return_feedback_states_reason_and_two_step_form():
     assert "返却" in fb["summary"]
 
 
-def test_real_composition_and_spec_are_not_returned():
+def test_primitive_composition_and_spec_need_reason():
+    # A chain of small operations (and a spec/1 expression) binds
+    # no existing skill as a part: supply can build it, but the
+    # proposal gate returns it without a single_reason.  This is
+    # the generation-6 adoption shape.
     chained = {**DECLARED, "criterion": "各文字列の文字数→数列の合計",
                "output_type": "num"}
     acceptance = session_prompt.criterion_acceptance(chained)
     assert acceptance["status"] == "criterion_triple_authorized"
     assert lf.composite_single_solvable(
         FakeStore(), chained, acceptance) is None
-    assert lf.single_skill_covered(FakeStore(), chained, acceptance) is None
+    covered = lf.single_skill_covered(FakeStore(), chained, acceptance)
+    assert covered["noncumulative"] is True
+    assert covered["primitive_only"] is True
     spec = {**DECLARED, "criterion": "spec/1:eq(mod(x,2),0)",
             "input_type": "num", "output_type": "bool"}
     acceptance = session_prompt.criterion_acceptance(spec)
     assert lf.composite_single_solvable(
         FakeStore(), spec, acceptance) is None
+    assert lf.single_skill_covered(
+        FakeStore(), spec, acceptance)["primitive_only"] is True
 
 
 def test_general_family_arrow_is_a_real_composition():
@@ -118,11 +126,14 @@ def test_general_family_arrow_is_a_real_composition():
     assert lf.single_skill_covered(FakeStore(), task, acceptance) is None
 
 
-def test_shape_no_single_skill_has_is_not_returned():
+def test_shape_no_single_skill_has_still_needs_reason():
+    # Shape novelty alone no longer exempts a proposal that binds
+    # no existing skill as a part.
     task = {**DECLARED, "criterion": "複合課題:組み合わせで判定する",
             "input_type": "graph", "output_type": "bool"}
     assert lf.composite_single_solvable(FakeStore(), task) is None
-    assert lf.single_skill_covered(FakeStore(), task) is None
+    covered = lf.single_skill_covered(FakeStore(), task)
+    assert covered["noncumulative"] is True
 
 
 def test_single_route_unchanged():
@@ -132,11 +143,12 @@ def test_single_route_unchanged():
             "output_type": "texts", "operation": "compare",
             "criterion": "match"}
     covered = lf.single_skill_covered(FakeStore(), task)
-    assert covered["skill_id"] == "s1"
+    assert covered.get("noncumulative") or covered["skill_id"] == "s1"
     assert not covered.get("declared_composite")
     reasoned = {**task, "single_reason":
-                "提示された複合候補では後段が前段の列挙を潰してしまい"
-                "不足の有無を判定できないため単体で学ぶ"}
+                "不足情報の特定の後に資料間の条件一致・分岐の列挙を"
+                "続けると前段の列挙が潰れて不足の有無を判定できない"
+                "ため単体で学ぶ"}
     assert lf.single_reason_check(
         reasoned, 1, FakeStore(), {"id": "a", "journal": []})
 
