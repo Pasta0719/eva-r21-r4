@@ -530,9 +530,22 @@ class Daily:
                         if log_path.exists() and log_path.stat().st_size > 1_500_000:
                             log_path.replace(log_path.with_suffix(".previous"))
                         with log_path.open("ab") as log:
+                            # The learning/public-lane Web search uses
+                            # its own dedicated Edge profile, sibling
+                            # to the conversation profile, opened
+                            # visible and minimized immediately like
+                            # every EVA search (owner, 2026-12-27).
+                            # Separate directories keep the two
+                            # processes from locking each other's
+                            # profile; neither is the owner's
+                            # everyday browser.
+                            scratch = getattr(app, "scratch", None)
+                            edge_profile = (str(Path(scratch)
+                                                / "eva-edge-profile-learning")
+                                            if scratch else "")
                             self.worker = subprocess.Popen([sys.executable, "-B", "-m", "eva.research.public_lane",
                                 str(self.public), str(os.getpid()), str(psutil.Process().create_time()),
-                                *([self.web_frontend] if self.web_frontend else [])],
+                                self.web_frontend or "", edge_profile],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
                     if app.resources.storage_available():

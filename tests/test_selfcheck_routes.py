@@ -203,7 +203,11 @@ def _run(tmp_path, monkeypatch, *, weather, model_down=False):
     searched = []
 
     async def discover(frontend, query, permitted, *,
-                       edge_profile_dir=None, on_failure=None):
+                       edge_profile_dir=None, edge_visible=False,
+                       on_failure=None):
+        # Self-check searches are visible-then-minimized like every
+        # EVA search since 2026-12-27.
+        assert edge_visible is True
         searched.append(query)
         if "ドル円" in query:
             # The dedicated-browser gate refusing the current-value

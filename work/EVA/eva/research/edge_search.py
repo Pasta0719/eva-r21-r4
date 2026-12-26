@@ -12,17 +12,22 @@ reads the organic result list, then opens several candidate pages
 and reads their body text.  Answers are never built from result
 snippets alone.
 
-Visible mode (``visible=True``, conversation lookup only): the
-same dedicated profile opens as a real window on the owner's
-screen, the way a person searching would see it, because the
-engines measured on 2026-12-25 restrict or mis-answer the hidden
-automated browser while answering a person normally.  It is still
-the dedicated profile, never the owner's everyday signed-in
-browser, so no login session or private history is touched, and
-the window closes when the lookup ends so the profile is free
-for the next search.  Learning-session and public-lane searches
-keep the hidden form: nobody asked, so nothing appears on screen.
-``EVA_VISIBLE_SEARCH=0`` turns the window off again.
+Visible mode (``visible=True``): the dedicated profile opens as a
+real window on the owner's screen, the way a person searching
+would see it, because the engines measured on 2026-12-25 restrict
+or mis-answer the hidden automated browser while answering a
+person normally.  The owner decided on 2026-12-27 that every EVA
+search takes this form -- conversation lookup, learning/public-lane
+search, and the startup self-check alike -- and that the window is
+minimized immediately after opening, so a search that nobody asked
+for does not sit on top of the owner's work.  Minimizing is
+best-effort (``--start-minimized`` plus a CDP window-state request);
+a failure to minimize never stops the search.  It is still the
+dedicated profile, never the owner's everyday signed-in browser,
+so no login session or private history is touched, and the window
+closes when the lookup ends so the profile is free for the next
+search.  ``EVA_VISIBLE_SEARCH=0`` turns the window off again
+(headless), as an owner opt-out.
 
 Guard relaxation, stated plainly: The search engines' robots.txt disallow
 automated reading of their search paths, and candidate pages are read
@@ -802,16 +807,48 @@ _GATE = EdgeSearchGate()
 
 
 def visible_search_enabled():
-    """Owner opt-out for the on-screen conversation search window."""
+    """Owner opt-out for the on-screen (minimized) search window."""
     return os.environ.get("EVA_VISIBLE_SEARCH", "1") != "0"
+
+
+async def _minimize_window(context, page):
+    """Minimize the search window right after it opens.
+
+    The owner asked for the visible form (the engines answer it)
+    without the window sitting on top of their work: open, then
+    minimize immediately.  Best-effort through CDP
+    (``Browser.setWindowBounds``); any failure -- a fake context in
+    tests, an engine build without the command -- leaves the window
+    as it is and never stops the search.  Returns True when the
+    minimize request was accepted.
+    """
+    session = None
+    try:
+        session = await context.new_cdp_session(page)
+        window = await session.send("Browser.getWindowForTarget")
+        await session.send("Browser.setWindowBounds", {
+            "windowId": window["windowId"],
+            "bounds": {"windowState": "minimized"}})
+        return True
+    except Exception:
+        return False
+    finally:
+        if session is not None:
+            try:
+                await session.detach()
+            except Exception:
+                pass
 
 
 async def _launch_context(playwright, profile_dir, *, visible=False):
     """Persistent context on the dedicated profile.
 
-    ``visible`` opens a real window on the owner's screen (the
-    conversation lookup a person asked for); otherwise headless,
-    so background work never appears on screen unasked.
+    ``visible`` opens a real window on the owner's screen,
+    minimized from the start (``--start-minimized``, with a CDP
+    minimize after launch as the reliable half); otherwise
+    headless.  Every EVA search caller asks for visible since
+    2026-12-27; headless remains only for the owner's
+    ``EVA_VISIBLE_SEARCH=0`` opt-out.
 
     Edge (channel="msedge") on Windows, where it is part of the OS;
     bundled Chromium elsewhere, and as a fallback if Edge cannot
@@ -832,7 +869,12 @@ async def _launch_context(playwright, profile_dir, *, visible=False):
         viewport={"width": 1280, "height": 900},
         env={key: value for key, value in os.environ.items()
              if key.upper() in allowed},
-        args=["--no-first-run"])
+        # A visible search window starts minimized so it does not
+        # cover the owner's work; _minimize_window repeats the
+        # request over CDP once the page exists, for builds that
+        # ignore the switch.
+        args=["--no-first-run"]
+        + (["--start-minimized"] if visible else []))
     channels = ["msedge", None] if os.name == "nt" else [None]
     last_error = None
     for channel in channels:
@@ -1075,7 +1117,8 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
     ``context_factory`` is the test seam: an async callable taking
     the profile dir and returning a Playwright-like context.
     ``visible`` opens the browser as a window on the owner's
-    screen (conversation lookup only; see the module docstring).
+    screen and minimizes it immediately (every EVA search caller
+    asks for this since 2026-12-27; see the module docstring).
     """
     if engine not in ENGINE_HOSTS:
         raise ValueError("web_search_frontend_or_query_invalid")
@@ -1093,6 +1136,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
     stop = None
     driver = None
     context = None
+    show_window = visible and visible_search_enabled()
     # The caller's whole lookup budget is finite; this route must
     # leave time for the guarded fallback instead of eating it all
     # on slow candidate pages.
@@ -1109,8 +1153,7 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
                     "web_browser_dependency_missing") from error
             driver = await async_playwright().start()
             context = await _launch_context(
-                driver, profile_dir,
-                visible=visible and visible_search_enabled())
+                driver, profile_dir, visible=show_window)
 
         async def guard(route):
             if _request_allowed(route.request.url):
@@ -1131,6 +1174,12 @@ async def search(query, permitted, *, profile_dir, on_failure=None,
             await context.route_web_socket("**/*", guard_socket)
         page = context.pages[0] if getattr(context, "pages", None) \
             else await context.new_page()
+        if show_window:
+            # Opened on screen because the engines answer the
+            # visible form; minimized at once so it does not cover
+            # the owner's work (owner decision 2026-12-27, for
+            # conversation, learning, and self-check searches).
+            await _minimize_window(context, page)
         check(permitted)
         response = await page.goto(
             url, wait_until="domcontentloaded",

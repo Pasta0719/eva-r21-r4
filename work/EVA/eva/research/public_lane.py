@@ -304,7 +304,7 @@ def _carry_batches(state, epoch, provider):
 
 
 async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
-               web_frontend=None):
+               web_frontend=None, edge_profile_dir=None):
     def permitted():
         grant = read(root / "permission.json")
         return grant.get("epoch") == epoch and provider in grant.get("providers", ["Crossref"])
@@ -365,8 +365,19 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
                 publish(saved, {**state, "status": "waiting_public_query"})
                 return
             candidate_failures = []
+            # Learning/public-lane search takes the same form as
+            # conversation search since 2026-12-27: the dedicated
+            # Edge profile (a sibling of the conversation profile,
+            # so the two processes never lock each other out; never
+            # the owner's everyday browser) opens as a visible
+            # window, minimized immediately, because the engines
+            # restrict or mis-answer the hidden automated browser.
+            # Without a profile (tests, older spawn) the guarded
+            # hidden chain runs as before.
             rows = [row for url, title, body in await browser_web.discover(
                         web_frontend, query, permitted,
+                        edge_profile_dir=edge_profile_dir,
+                        edge_visible=bool(edge_profile_dir),
                         on_failure=lambda host, code:
                             candidate_failures.append(
                                 {"host": host, "reason": code}))
@@ -453,7 +464,11 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
             publish(saved, {**state, "status": "waiting_provider", "error": error})
 
 
-async def run(root, parent, born, web_frontend=None):
+async def run(root, parent, born, web_frontend=None,
+              edge_profile_dir=None):
+    # Empty argv placeholders from the spawner mean "not given".
+    web_frontend = web_frontend or None
+    edge_profile_dir = edge_profile_dir or None
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
             timeout=httpx.Timeout(12), headers={"User-Agent": user_agent()}) as http:
         async def one(provider, epoch):
@@ -466,7 +481,8 @@ async def run(root, parent, born, web_frontend=None):
                 async with asyncio.timeout(timeout):
                     await step(root, http, epoch, provider=provider,
                                interval=INTERVAL if provider == "Crossref" else 180,
-                               web_frontend=web_frontend)
+                               web_frontend=web_frontend,
+                               edge_profile_dir=edge_profile_dir)
             except TimeoutError:
                 state = read(saved)
                 if read(root / "permission.json").get("epoch") == epoch:

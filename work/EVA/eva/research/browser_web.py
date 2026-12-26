@@ -879,12 +879,16 @@ async def discover(frontend, query, permitted, *, reader_factory=Reader,
     Japanese Wikipedia API, then Wiby: one step failing or finding
     nothing readable moves to the next, and every step's failure
     reason is reported through on_failure instead of being discarded.
-    When ``edge_profile_dir`` is given (conversation lookup only),
-    Brave, Mojeek, then Bing in the dedicated Edge profile are the
-    main route instead of DuckDuckGo -- which currently answers a
-    bot check even from the owner's home line -- stopping at the
-    first engine whose pages carry the asked-for attribute, and
-    Wikipedia/Wiby stay as the fallback;
+    When ``edge_profile_dir`` is given (conversation lookup, the
+    startup self-check through it, and the learning/public lane,
+    each with its own dedicated profile), Brave, Mojeek, then Bing
+    in that profile are the main route instead of DuckDuckGo --
+    which currently answers a bot check even from the owner's home
+    line -- stopping at the first engine whose pages carry the
+    asked-for attribute, and Wikipedia/Wiby stay as the fallback.
+    ``edge_visible`` opens that window on screen and minimizes it
+    immediately; every production caller asks for it since
+    2026-12-27.
     see ``edge_search`` for the guard relaxation that involves.  An
     owner-named frontend (SearXNG, Wiby) is the single step, as
     configured, profile or not.  Permission revocation always stops
