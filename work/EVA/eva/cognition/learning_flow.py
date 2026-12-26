@@ -1526,3 +1526,24 @@ def same_form_return_feedback(store, row, task, covered):
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": repeats,
             "composite_candidate": recommendation["composite_candidate"]}
+
+
+def owned_form_material(store, spec):
+    """Supplied material whose form an inherited skill already owns.
+
+    Proposals are judged when written, but material can arrive
+    after a later adoption made its form already owned (real
+    machine 2026-12-27: same-form proposals stocked before
+    generation 7 kept travelling to evaluation).  Re-judging the
+    material spec at learn-menu time keeps those stocked tasks
+    from spending supply and evaluation on an "already able"
+    result; the material itself is not deleted, and a different
+    form can still be proposed and learned.
+    """
+    spec = spec or {}
+    task = {"dataset": spec.get("dataset") or "",
+            "criterion": spec.get("criterion") or "",
+            "operation": "",
+            "input_type": spec.get("input_type") or "",
+            "output_type": spec.get("output_type") or ""}
+    return same_form_covered(store, task)

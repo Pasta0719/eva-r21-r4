@@ -174,3 +174,16 @@ def test_guide_examples_come_from_candidates_not_fixed():
     assert "まだ持っていない" in guide
     writing = lf.composite_writing_guide(candidates)
     assert candidates[0]["criterion_form"] in writing
+
+
+def test_stocked_material_rejudged_against_current_skills():
+    # Material supplied for a form adopted in the meantime leaves
+    # the learn menu instead of travelling to an "already able"
+    # evaluation; a different form stays learnable.
+    owned = {"dataset": "good_governance_docs",
+             "criterion": "不足情報の特定→資料間の条件一致・分岐の列挙",
+             "input_type": "texts", "output_type": "texts"}
+    assert lf.owned_form_material(_store(), owned)["skill_id"] == "s7"
+    different = {**owned,
+                 "criterion": "不足情報の特定→資料間の矛盾の特定"}
+    assert lf.owned_form_material(_store(), different) is None

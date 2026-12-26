@@ -174,6 +174,24 @@ def ready_learning(app,row,groups,trace=None):
 
 def learning_choices(app,row,trace=None):
     groups=ready_learning(app,row,learning_options(app,row),trace)
+    # Re-judge stocked material against current skills: a form
+    # adopted after the proposal was written is already owned, so
+    # learning it again would only report "already able".  The
+    # material stays; it just leaves the learn menu, and a
+    # different form can be proposed instead.
+    try:
+        from .learning_flow import owned_form_material
+        kept={}
+        for key,group in groups.items():
+            if owned_form_material(app.store,group.get("spec")):
+                if trace is not None:
+                    trace["same_form_already_owned"]=trace.get(
+                        "same_form_already_owned",0)+1
+                continue
+            kept[key]=group
+        groups=kept
+    except Exception:
+        pass
     initial=len(groups)
     def count(reason, n=1):
         if trace is not None and n:
