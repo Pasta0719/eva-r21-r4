@@ -277,19 +277,11 @@ class Evolution:
 
         # Pre-learning baseline: the bare model on unseen inputs,
         # before any candidate search.  Measurement only -- it never
-        # gates learning and never touches evaluation criteria.
+        # gates learning and never touches evaluation criteria.  It
+        # runs after the inherited-skill precheck below, so a task
+        # one inherited skill already solves does not spend the
+        # measurement inference either.
         model_baseline = None
-        _measure = getattr(self, "model_baseline_measure", None)
-        if callable(_measure) and automatic_teacher is None \
-                and not task.key.startswith("policy:"):
-            try:
-                model_baseline = await _measure(task)
-            except Exception as exc:
-                model_baseline = {"status": "unmeasured",
-                                  "reason": type(exc).__name__,
-                                  "classification": "unmeasured",
-                                  "exact_rate": None, "at": now()}
-            check_source()
         from ..learning.model_baseline import capability_claim
 
         def baseline_fields(post_score, adopted):
@@ -298,6 +290,20 @@ class Evolution:
             return {"model_baseline": model_baseline,
                     "capability_claim": capability_claim(
                         model_baseline, post_score, adopted)}
+
+        async def measure_baseline():
+            nonlocal model_baseline
+            _measure = getattr(self, "model_baseline_measure", None)
+            if callable(_measure) and automatic_teacher is None \
+                    and not task.key.startswith("policy:"):
+                try:
+                    model_baseline = await _measure(task)
+                except Exception as exc:
+                    model_baseline = {"status": "unmeasured",
+                                      "reason": type(exc).__name__,
+                                      "classification": "unmeasured",
+                                      "exact_rate": None, "at": now()}
+                check_source()
 
         def attempts_so_far():
             return self.store.get("operational",learned_key,{}).get("attempts",0)
@@ -341,6 +347,105 @@ class Evolution:
                      "baseline_strategy":prior,"strategy":chosen, "changed":prior!=chosen,
                      "parent":parent,"at":now()})
         stages = list(method_spec["stages"]) if chosen == method_spec["stages"][0] else [chosen]
+
+        # Pre-learning inherited-skill check (山口さん, 2026-12-27):
+        # after supply is fixed and before candidate search, prove
+        # one inherited skill does not already solve this task.
+        # Probe inputs are generated on the spot (answers computed
+        # by the supply-side mechanism, disjoint from holdout), or
+        # the training material itself when no generator covers the
+        # kind.  All-exact by a single skill returns the task as
+        # already covered, naming that skill and a different form
+        # to choose instead; a task only two skills together solve
+        # is not returned.  Failure to run the check never blocks
+        # learning: the post-search holdout coverage check remains
+        # the backstop.
+        skill_precheck = None
+        if experiential and compatible and automatic_teacher is None:
+            from ..learning.skill_precheck import (
+                covered_by as _precheck_covered_by,
+                probe_pairs as _precheck_pairs,
+                record as _precheck_record)
+            try:
+                _pairs, _source = _precheck_pairs(task)
+                _inputs = [pair[0] for pair in _pairs]
+                _expected = [pair[1] for pair in _pairs]
+                from ..dsl import MAX_BATCH_EXECUTIONS as _MAX_BATCH
+                _width = min(12, _MAX_BATCH // max(1, len(_inputs)))
+                _programs = list(compatible.values())
+                _entries = []
+                for _offset in range(0, len(_programs), _width):
+                    _entries.extend(await evaluate_worker(
+                        _programs[_offset:_offset + _width], _inputs,
+                        skills, self.lab.scratch, **guarded))
+                check_source()
+                _covered = _precheck_covered_by(
+                    [(ident, entry.get("outputs"))
+                     for ident, entry in zip(compatible, _entries)],
+                    _expected)
+                skill_precheck = _precheck_record(
+                    _source, len(_pairs), _covered, len(compatible))
+            except ReadDenied:
+                raise
+            except Exception as exc:
+                skill_precheck = {
+                    "kind": "skill_precheck", "status": "unmeasured",
+                    "reason": type(exc).__name__, "at": now()}
+                _covered = []
+            if _covered:
+                _names = []
+                for _ident in _covered:
+                    _skill = self.store.get("skills", _ident, {})
+                    _names.append(_skill.get("description")
+                                  or _skill.get("task") or _ident)
+                _candidate = None
+                _recommendation = ""
+                try:
+                    from ..cognition.learning_flow import (
+                        composite_recommendation)
+                    _shown = composite_recommendation(self.store, 1)
+                    _candidate = _shown.get("composite_candidate")
+                    _recommendation = _shown.get("detail") or ""
+                except Exception:
+                    _candidate, _recommendation = None, ""
+                _summary = (
+                    "学習前に試した結果、既存スキル「"
+                    + "」「".join(_names)
+                    + "」で試し問題を全件解けたため、既に持っている"
+                      "能力として返す。違う形の課題を選ぶこと。"
+                    + _recommendation)[:320]
+                _result = {
+                    "task": task.key, "status": "rejected",
+                    "reason": "already_covered_by_inherited_skill",
+                    "outcome_kind": "already_covered",
+                    "holdout_score": None,
+                    "used_skills": _covered,
+                    "covered_skill_names": _names,
+                    "skill_precheck": skill_precheck,
+                    "summary": _summary,
+                    "composite_candidate": _candidate,
+                    "method": chosen_method, "attempts": 0}
+                with guarded_commit():
+                    check_source()
+                    record_method(
+                        self.store, task, chosen_method, False, 0,
+                        {"outcome_kind": "already_covered",
+                         "holdout_score": None,
+                         "used_skills": _covered,
+                         "evaluation_scope":
+                             "pre_learning_skill_precheck",
+                         "skill_precheck": skill_precheck},
+                        admit_recipe=False)
+                    self.store.put(
+                        "operational", learned_key,
+                        {**_result, "status": "already_covered",
+                         "attempts": attempts_so_far()})
+                    self.store.put(
+                        "learning_results", uid(),
+                        {**_result, "status": "already_covered",
+                         "recorded_at": now()})
+                return _result
+        await measure_baseline()
         fit_record=None
         fit_choice=None
         fit_seal=None
@@ -708,6 +813,8 @@ class Evolution:
                     check_pending_nomination()
                     method_trial.update(features=strategy_inputs(task,bool(diagnostic_recipes),False),family=task.features)
             outcome = {"holdout_score": best_outcome[0] if best_outcome else 0.,
+                       **({"skill_precheck": skill_precheck}
+                          if skill_precheck is not None else {}),
                        **({"model_baseline": model_baseline}
                           if model_baseline is not None else {}),
                        **({"used_skills": best_outcome[1]} if best_outcome else {}),

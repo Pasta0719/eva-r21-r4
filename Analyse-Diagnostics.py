@@ -736,6 +736,18 @@ def aggregate_dsl(path, since=None):
     # already within the bare model, or beyond it?
     baseline_classification = _counter()
     capability_claim = _counter()
+    # Pre-learning inherited-skill check: how often a task was
+    # returned before candidate search because one inherited skill
+    # already solved the probe cases, vs checked and not covered.
+    skill_precheck_status = _counter()
+    skill_precheck_source = _counter()
+    for row in episodes:
+        precheck = row.get("skill_precheck")
+        if isinstance(precheck, dict):
+            skill_precheck_status[_key(precheck.get("status") or None)] += 1
+            skill_precheck_source[_key(
+                str(precheck.get("probe_source") or "").split(":")[0]
+                or None)] += 1
     for row in episodes:
         baseline = row.get("model_baseline")
         if isinstance(baseline, dict):
@@ -863,6 +875,10 @@ def aggregate_dsl(path, since=None):
             "model_baseline_classification": _counter_dict(
                 baseline_classification),
             "adopted_capability_claim": _counter_dict(capability_claim),
+            "skill_precheck": {
+                "status": _counter_dict(skill_precheck_status),
+                "probe_source": _counter_dict(skill_precheck_source),
+            },
             "prior_skill_contribution": {
                 "status": _counter_dict(contribution_status),
                 "measured": len(contributions),
@@ -899,7 +915,7 @@ def aggregate_dsl(path, since=None):
             "learning_results": _field_presence(
                 episodes, ("status", "reason", "attempts", "holdout_score",
                            "used_skills", "recorded_at", "model_baseline",
-                           "capability_claim")),
+                           "capability_claim", "skill_precheck")),
             "evolution_candidates": _field_presence(
                 candidates, ("status", "measured_results", "proposed_structure",
                              "target_capability")),

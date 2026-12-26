@@ -5030,7 +5030,11 @@ async def _execute_plan(app,row):
             return outcome(app,current,"evaluation_failure" if provenance["status"]=="fresh_independent_holdout" else "execution_failure",learned["reason"],learning_id=ident,
                            evaluation=learned.get("evaluation"),component_revision=learned.get("component_revision"),
                            model_baseline=learned.get("model_baseline"),
-                           capability_claim=learned.get("capability_claim"),**binding)
+                           capability_claim=learned.get("capability_claim"),
+                           summary=learned.get("summary"),
+                           skill_precheck=learned.get("skill_precheck"),
+                           covered_skill_names=learned.get("covered_skill_names"),
+                           composite_candidate=learned.get("composite_candidate"),**binding)
         return outcome(app,current,"skill_result",learned["state"],learning_id=ident,
                        skill_ids=[learned.get("skill_id")],application=learned.get("result"),
                        evaluation=learned.get("evaluation"),method_trial=learned.get("acquisition_method_trial"),

@@ -498,7 +498,9 @@ class ExperienceLearning:
                                       holdout_score=current_score, evaluation=observed,
                                       inherited_holdout=result.get("inherited_holdout") if not existing else None,
                                       acquisition_method_trial=result.get("acquisition_method_trial"),
-                                      **({"component_revision":result["component_revision"]} if "component_revision" in result else {}))
+                                      **({"component_revision":result["component_revision"]} if "component_revision" in result else {}),
+                                      **({k:result[k] for k in ("summary","skill_precheck","used_skills",
+                                          "covered_skill_names","composite_candidate") if result.get(k)}))
                 if ticket and not existing:
                     from .independent_material import reserved
                     from ..learning.daily_growth import assess
