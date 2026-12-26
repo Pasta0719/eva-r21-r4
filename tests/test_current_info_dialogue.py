@@ -243,11 +243,12 @@ def test_broad_news_headlines_are_presented_without_model_synthesis(monkeypatch)
     asyncio.run(run())
 
 
-def test_feed_failure_and_unsupported_answer_still_deliver_sources(monkeypatch):
-    """The exact 11:57 path: feeds fail, a Web page is obtained, the
-    model finds no grounded answer.  The obtained material and the
-    recorded failure reasons must reach the owner instead of the
-    bare 「資料に答えの根拠が見つかりませんでした。」"""
+def test_feed_failure_and_undated_page_is_not_news_material(monkeypatch):
+    """Feeds fail and the Web fallback finds only an undated
+    reference page (「ニュースとは…」).  That page is not today's
+    news material: presenting it as obtained sources is how stale
+    material passed as current.  The recorded failure reasons
+    still reach the owner instead of a bare failure sentence."""
     async def run():
         async def no_headlines(terms, allowed, **kwargs):
             kwargs["on_failure"]("news.google.com", "web_robots_disallowed")
@@ -277,14 +278,14 @@ def test_feed_failure_and_unsupported_answer_still_deliver_sources(monkeypatch):
             "ニュース 見出し 2026年12月24日", "turn", _Trace(),
             lambda: True, provenance, explicit=True, current=True)
         assert answer != "調べましたが、資料に答えの根拠が見つかりませんでした。"
-        # Obtained material is named, with its source recorded.
-        assert "「ニュース」" in answer
-        assert provenance["dialogue_web_sources"][0]["url"].startswith(
-            "https://ja.wikipedia.org/")
+        # The undated reference page is not presented as material.
+        assert "「ニュース」" not in answer
+        assert provenance["dialogue_web_result"]["result_kind"] == \
+            "unavailable"
         # Recorded failures are not discarded.
         assert "自動取得を許可していませんでした" in answer
         assert "自動アクセスの確認" in answer
-        assert route == "public_lookup_sources"
+        assert route == "public_lookup_unavailable"
 
     asyncio.run(run())
 

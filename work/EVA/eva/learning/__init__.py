@@ -264,9 +264,13 @@ def _native_features(task, skills, strategy, recipes=()):
             acts = None
         if acts and len(acts) == 2:
             def op_of(act):
-                return {"compare": "research_compare",
-                        "extract": "research_extract"}.get(
-                            act, f"general_{act}")
+                # The stated pair in this task's own input/output
+                # form (text>text included), from the shared table.
+                if act in ("compare", "extract"):
+                    from ..cognition.criterion_research import research_op
+                    return research_op(act, task.input_type,
+                                       task.output_type)
+                return f"general_{act}"
             stated = (op_of(acts[0]), op_of(acts[1]))
             if stated in pairs:
                 pairs.remove(stated)

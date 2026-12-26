@@ -44,6 +44,33 @@ def research_reference_id(kind, source, target="texts"):
     return f"{GRAMMAR_ID}:{source}>{target}:{kind}"
 
 
+# The one place that names the DSL mechanism op for each
+# (act, input type, output type) form: 2 acts x 4 type pairs.
+# Every other site (material author, learner search, practical
+# verification) derives its op from here or from SIGNATURES, so a
+# form cannot exist in the grammar while missing its op elsewhere
+# -- that drift is what stranded text>text compare requests.
+RESEARCH_OPS = {
+    (kind, source, target): "research_" + kind
+    + ("_text" if source == "text" else "")
+    + ("_join" if target == "text" else "")
+    for kind in ("compare", "extract")
+    for source in ("text", "texts")
+    for target in ("text", "texts")
+}
+
+
+def research_op(kind, source, target):
+    """DSL op name for one research form, or None if not a form."""
+    return RESEARCH_OPS.get((kind, source, target))
+
+
+def research_forms():
+    """Every supply-able research form as reference ids (8)."""
+    return [research_reference_id(kind, source, target)
+            for kind, source, target in sorted(RESEARCH_OPS)]
+
+
 def is_research(reference_id):
     return isinstance(reference_id, str) and reference_id.startswith(
         GRAMMAR_ID + ":")

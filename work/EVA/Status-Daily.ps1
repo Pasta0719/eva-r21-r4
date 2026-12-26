@@ -77,7 +77,8 @@ try {
         }
         $tail = @($entries | Select-Object -Last 8 | ForEach-Object {
             @{ at = $_.at; event = $_.event; route = $_.route
-               reason = $_.reason; source = $_.source } })
+               reason = $_.reason; reason_status = $_.reason_status
+               source = $_.source } })
         $receipt | Add-Member -NotePropertyName lifecycle_tail `
             -NotePropertyValue $tail -Force
     }

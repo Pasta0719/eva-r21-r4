@@ -53,7 +53,16 @@ NOTICE_REASONS = {"criterion_triple_outside_approved_references",
     "training_offer_wrong_task", "training_offer_unbound",
     "training_offer_invalid", "unsupported_reference",
     "evaluator_policy_digest_mismatch", "no_approved_match",
-    "matching_reference_unavailable", "generated_domain_unavailable"}
+    "matching_reference_unavailable", "generated_domain_unavailable",
+    # Deterministic generation failures, reported in the same supply
+    # cycle instead of after the wait limit: the declared form has
+    # no generation path, the dual oracles disagree, or sampling /
+    # schema bounds cannot be met for this shape.  The notice may
+    # also carry a bounded detail and the forms that would pass.
+    "unsupported_reference_form", "inconsistent_reference_calculation",
+    "reference_program_type_mismatch", "material_schema_invalid",
+    "unsupported_generated_input", "out_of_reference_scope",
+    "auto_review_refused"}
 
 
 def formal_protected_task(task):
@@ -129,7 +138,7 @@ def normalize_experience_brief(brief):
     if not isinstance(brief, dict):
         return None, {"brief": "not_an_object"}
     known = set(EXPERIENCE_BRIEF_LIMITS) | {
-        "input_type", "output_type", "part_skill_ids"}
+        "input_type", "output_type", "part_skill_ids", "candidate_ids"}
     extra = sorted(str(k) for k in brief if k not in known)
     task = {}
     for field, limit in EXPERIENCE_BRIEF_LIMITS.items():
@@ -171,6 +180,14 @@ def normalize_experience_brief(brief):
         task["part_skill_ids"] = parts
     else:
         errors["part_skill_ids"] = "not_a_short_string_list"
+    declared = brief.get("candidate_ids")
+    if declared is None:
+        task["candidate_ids"] = []
+    elif (isinstance(declared, list) and len(declared) <= 3
+          and all(isinstance(c, str) and len(c) <= 96 for c in declared)):
+        task["candidate_ids"] = declared
+    else:
+        errors["candidate_ids"] = "not_a_short_string_list"
     if not task.get("criterion"):
         errors.setdefault("criterion", "empty")
     if extra:
@@ -204,6 +221,18 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
     task={**task,"dataset":session_search.normalized(task["dataset"])}
     if not task["dataset"]:
         return refuse({"dataset": "empty_after_normalization"})
+    # Optional candidate link, presented ids only (same rule as
+    # prepare_learning); invalid ids are stripped, never blocking.
+    if task.get("candidate_ids"):
+        from . import signal_adapter
+        valid,_rejected = signal_adapter.validate_candidate_ids(
+            store, task["candidate_ids"])
+        if valid:
+            task = {**task, "candidate_ids": valid}
+        else:
+            task = {k: v for k, v in task.items() if k != "candidate_ids"}
+    else:
+        task = {k: v for k, v in task.items() if k != "candidate_ids"}
     # Same proposal gate as prepare_learning: this path used to
     # save the task and create the supply request without any
     # composite/single judgement, so a small-operation or
@@ -267,11 +296,25 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
         key=request(store,row,task,missing,protected=True)
         if not key:raise ValueError("experience_source_changed")
         row=session.save(store,row,independent_request=key)
+        if task.get("candidate_ids"):
+            from . import signal_adapter
+            signal_adapter.append_candidate_result(
+                store, task["candidate_ids"], "proposal_accepted",
+                session_id=row["id"], source="declared")
+            signal_adapter.append_candidate_result(
+                store, task["candidate_ids"],
+                "supply_held" if session_reason(store,key)==HELD_REASON
+                else "supply_waiting",
+                session_id=row["id"], source="declared")
         session.stop(app,row,"waiting",session_reason(store,key))
         return key
 
 
 def request(store, row, task, missing, *, protected=False, signal_anchor=None):
+    # The candidate link is EVA-side bookkeeping (which presented
+    # candidate this task learns from); it is not part of the task the
+    # independent side supplies material for.
+    task = {k: v for k, v in (task or {}).items() if k != "candidate_ids"}
     seed = row["seed"]
     cited = sorted(set(seed.get("origin_source_ids", [])))
     anchor = None
@@ -408,8 +451,14 @@ def hold_request(store, wants, reason, *, at=None, rejection=None):
         if (current.get("independent_request") == wants["id"]
                 and current.get("state") == "waiting"
                 and current.get("reason") == PENDING_REASON):
-            current = session.record(store, current, "independent_material_held",
-                                     status=reason, request=wants["id"])
+            current = session.record(
+                store, current, "independent_material_held",
+                status=reason, request=wants["id"],
+                **({"detail": rejection["detail"]}
+                   if rejection and rejection.get("detail") else {}),
+                **({"accepted_forms": rejection["accepted_forms"]}
+                   if rejection and rejection.get("accepted_forms")
+                   else {}))
             session.save(store, current, state="waiting", reason=HELD_REASON)
     return True
 
@@ -947,7 +996,9 @@ def refresh(app):
 def accept_supply_notice(store, raw, signer, stem):
     """Record a signed supply-side non-acceptance and hold the request.
 
-    The notice carries only a reason code -- no material, inputs, or
+    The notice carries only a reason code (plus, for a deterministic
+    generation failure, a bounded detail and the forms that would
+    pass) -- no material, inputs, or
     answers -- and the request stays pending, so material arriving
     later still revives the session.  Shared by the evaluation inbox
     and the protected training inbox, whose signer is the training
@@ -966,7 +1017,17 @@ def accept_supply_notice(store, raw, signer, stem):
             or notice.get("reason") not in NOTICE_REASONS
             or notice.get("identity") != store.identity()["id"]
             or not isinstance(envelope["signature"], str)
-            or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])):
+            or not re.fullmatch(r"[0-9a-f]{128}", envelope["signature"])
+            or set(notice) - {"format", "request", "identity", "state",
+                              "reason", "detail", "accepted_forms", "at"}
+            or ("detail" in notice and (
+                not isinstance(notice["detail"], str)
+                or len(notice["detail"]) > 300))
+            or ("accepted_forms" in notice and (
+                not isinstance(notice["accepted_forms"], list)
+                or len(notice["accepted_forms"]) > 16
+                or not all(isinstance(form, str) and len(form) <= 80
+                           for form in notice["accepted_forms"])))):
         raise ValueError("supply_notice_unbound")
     key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(signer))
     try:
@@ -990,6 +1051,11 @@ def accept_supply_notice(store, raw, signer, stem):
         return None
     hold_request(store, wants, notice["reason"],
                  rejection={"reason": notice["reason"],
+                            **({"detail": notice["detail"]}
+                               if notice.get("detail") else {}),
+                            **({"accepted_forms":
+                                notice["accepted_forms"]}
+                               if notice.get("accepted_forms") else {}),
                             "at": notice.get("at")})
     return notice["reason"]
 

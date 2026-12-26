@@ -366,8 +366,11 @@ _CHAIN_PROBE_CACHE = {}
 
 def _apply_act(act, value):
     from ..dsl import OPERATIONS
-    op = {"compare": "research_compare",
-          "extract": "research_extract"}.get(act, f"general_{act}")
+    if act in ("compare", "extract"):
+        from .criterion_research import research_op
+        op = research_op(act, "texts", "texts")
+    else:
+        op = f"general_{act}"
     return OPERATIONS[op](value)
 
 

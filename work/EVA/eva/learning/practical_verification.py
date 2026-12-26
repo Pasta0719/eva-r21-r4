@@ -66,7 +66,7 @@ from __future__ import annotations
 import re
 from collections import deque
 
-from ..dsl import execute
+from ..dsl import SIGNATURES, execute
 from ..kernel import digest, now
 
 STATUS_UNVERIFIED = "unverified"
@@ -171,19 +171,28 @@ PROCEDURE_CASES = (
 # contradict / missing / plan / procedure / predict / select /
 # choose / translate / compare / extract); variant is "texts"
 # (texts -> texts), "text" (text -> texts, or text -> text for
-# translate) or "join" (texts -> text, the *_join research ops).
+# translate), "join" (texts -> text, the *_join research ops) or
+# "text_join" (text -> text, the *_text_join research ops).
 # Simple one-argument wrappers (strip, split, sort_texts, ...) are
 # adapters: they transform the value between stages and the oracle
 # applies the same transform.  Anything branching (if / map / fold /
 # concat / append_*) is not a stage pipeline; such a shape is
 # unmeasured, not missed.
+# Research stages are derived from the DSL signature table itself
+# (act from the op name, variant from its input/output types), so
+# every compare/extract form the DSL can express -- all 2 acts x 4
+# type pairs -- is measurable here; a hand-listed table missing
+# text>text left such skills unmeasured forever.
+_RESEARCH_VARIANTS = {("texts", "texts"): "texts",
+                      ("text", "texts"): "text",
+                      ("texts", "text"): "join",
+                      ("text", "text"): "text_join"}
 _STAGE_OPS = {
-    "research_compare": ("compare", "texts"),
-    "research_compare_text": ("compare", "text"),
-    "research_compare_join": ("compare", "join"),
-    "research_extract": ("extract", "texts"),
-    "research_extract_text": ("extract", "text"),
-    "research_extract_join": ("extract", "join"),
+    **{op: (op.split("_")[1], _RESEARCH_VARIANTS[(params[0], output)])
+       for op, (params, output) in SIGNATURES.items()
+       if op.startswith(("research_compare", "research_extract"))
+       and len(params) == 1
+       and (params[0], output) in _RESEARCH_VARIANTS},
     **{f"general_{act}": (act, "texts") for act in (
         "claims", "summarize", "infer", "contradict", "missing",
         "select")},
@@ -214,17 +223,18 @@ _PRE_STAGE_ADAPTERS = {"sort_texts", "reverse_texts", "strip"}
 
 
 def _stage_input_type(act, variant):
-    return "text" if variant == "text" else "texts"
+    return "text" if variant in ("text", "text_join") else "texts"
 
 
 def _stage_output_type(act, variant):
-    if variant == "join" or act == "translate":
+    if variant in ("join", "text_join") or act == "translate":
         return "text"
     return "texts"
 
 
 def _stage_label(act, variant):
-    if act in ("compare", "extract") and variant in ("join", "text"):
+    if act in ("compare", "extract") and variant in (
+            "join", "text", "text_join"):
         return f"{act}_{variant}"
     return act
 
@@ -591,7 +601,8 @@ def _render_input(state, act, variant, offset):
     if form == "labelled":
         docs = [" ".join(f"{label}={value}" for label, value in fields)
                 for fields in state["docs"]]
-        return " | ".join(docs) if variant == "text" else docs
+        return " | ".join(docs) if variant in ("text", "text_join") \
+            else docs
     if form == "infer":
         text = "".join(f"{fact}である。" for fact in state["known"])
         text += "".join(f"{premise}ならば{conclusion}である。"
@@ -889,7 +900,7 @@ def _research_act(act, variant, state):
                   ("extract", index + 1, label, value))
                  for index, fields in enumerate(docs)
                  for label, value in fields]
-    if variant == "join":
+    if variant in ("join", "text_join"):
         return {"form": "text",
                 "text": " ".join(text for text, _tag in pairs)}
     return _lines(pairs)

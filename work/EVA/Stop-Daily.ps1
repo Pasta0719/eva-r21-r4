@@ -1,3 +1,15 @@
+# Stop EVA gracefully via the stop file.
+#
+# Procedure (restart/update work, whoever runs it -- owner at the
+# console or an agent over SSH): ALWAYS pass the purpose, e.g.
+#   .\Stop-Daily.ps1 -Profile '<profile>' -Reason '再起動のため（修正反映）'
+# The reason lands in lifecycle.jsonl so the next start can say
+# why the previous run stopped.  -Reason is deliberately NOT a
+# mandatory parameter: an emergency or automatic stop must never
+# be blocked by a missing reason.  Omitting it still stops EVA,
+# and the record then says reason_status=not_provided with the
+# text below, so "no reason was given" is visible as such instead
+# of a blank that could mean the reason was lost.
 [CmdletBinding()]
 param([string]$Profile = "", [string]$Reason = "")
 
@@ -55,9 +67,37 @@ try {
 $request = Join-Path $Profile "daily-stop.json"
 $temporary = Join-Path $Profile ("daily-stop-" + [guid]::NewGuid().ToString("N") + ".pending")
 $requestedBy = "$env:USERNAME@$env:COMPUTERNAME (Stop-Daily.ps1)"
-$contents = @{ instance = $state.instance; reason = $Reason
+# Same reason/reason_status scheme as eva/lifecycle.py: the
+# recorded reason is never blank.  Keep the not-provided text in
+# sync with REASON_NOT_PROVIDED_TEXT there.
+$reasonProvided = -not [string]::IsNullOrWhiteSpace($Reason)
+$reasonStatus = if ($reasonProvided) { "provided" } else { "not_provided" }
+$recordedReason = if ($reasonProvided) { $Reason.Trim() } else {
+    "理由未指定でStop-Daily.ps1が呼ばれた（-Reason未指定）" }
+if (-not $reasonProvided) {
+    Write-Warning ("No -Reason given; stopping anyway and recording " +
+        "reason_status=not_provided. Pass -Reason '<purpose>' next time.")
+}
+# Caller detail, as far as it can be observed: parent process and
+# whether this shell sits in an SSH session or at the local
+# console.  This separates an agent-over-SSH stop from a console
+# stop; it does not identify the person.  Best-effort only -- a
+# failure here must never block the stop.
+$caller = @{ ssh_session = [bool]($env:SSH_CONNECTION -or $env:SSH_CLIENT)
+    session_name = $env:SESSIONNAME }
+try {
+    $self = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop
+    $caller.parent_pid = [int]$self.ParentProcessId
+    $parent = Get-CimInstance Win32_Process `
+        -Filter "ProcessId = $($self.ParentProcessId)" -ErrorAction SilentlyContinue
+    if ($parent) { $caller.parent_process = [string]$parent.Name }
+    $caller.session_id = [int](Get-Process -Id $PID).SessionId
+} catch { }
+$contents = @{ instance = $state.instance; reason = $recordedReason
+    reason_status = $reasonStatus; caller = $caller
     requested_by = $requestedBy
-    requested_at = [DateTimeOffset]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+    requested_at = [DateTimeOffset]::UtcNow.ToString("o") } |
+    ConvertTo-Json -Compress -Depth 4
 [IO.File]::WriteAllText($temporary, $contents, [Text.UTF8Encoding]::new($false))
 if (Test-Path -LiteralPath $request) {
     $backup = "$temporary.bak"
@@ -74,8 +114,10 @@ try {
     $entry = @{ format = "eva-lifecycle/1"
         at = [DateTimeOffset]::UtcNow.ToString("o")
         event = "stop_requested"; instance = $state.instance
-        pid = $PID; route = "stop_file"; reason = $Reason
-        source = $requestedBy } | ConvertTo-Json -Compress
+        pid = $PID; route = "stop_file"; reason = $recordedReason
+        reason_status = $reasonStatus
+        source = $requestedBy; detail = @{ caller = $caller } } |
+        ConvertTo-Json -Compress -Depth 4
     [IO.File]::AppendAllText((Join-Path $Profile "lifecycle.jsonl"),
         $entry + "`n", [Text.UTF8Encoding]::new($false))
 } catch { Write-Warning "Could not append to lifecycle.jsonl: $($_.Exception.Message)" }

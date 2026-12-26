@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey, Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from daily_evaluation_supply import bounded_json, reviewed_material
+from daily_evaluation_supply import (
+    bounded_json, reviewed_material, stable_failure_code)
 from daily_material_author import FIELDS, HEX, RECORD, prepare
 from eva.cognition.daily_training_nomination import DOMAIN, decode
 from eva.cognition.daily_wire_exposure import FORMAT, MAX_TOKENS, literal
@@ -102,8 +103,14 @@ def _publish_supply_notice(inbox, issuer, row, reason):
     try:
         from eva.cognition.independent_material import (
             NOTICE_REASONS, SUPPLY_NOTICE_FORMAT)
+        # A suffixed stable code (unsupported_reference_form:...)
+        # notices under its base code, with the full code as detail.
+        detail = None
         if reason not in NOTICE_REASONS:
-            return
+            base = str(reason).split(":", 1)[0]
+            if base not in NOTICE_REASONS:
+                return
+            detail, reason = str(reason)[:300], base
         path = inbox / (row["id"] + ".supply.json")
         if path.is_symlink():
             return
@@ -119,6 +126,7 @@ def _publish_supply_notice(inbox, issuer, row, reason):
         notice = {"format": SUPPLY_NOTICE_FORMAT, "request": row["id"],
                   "identity": row["identity"], "state": "held",
                   "reason": reason,
+                  **({"detail": detail} if detail else {}),
                   "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00",
                                       time.gmtime())}
         publish(path, {"notice": notice,
@@ -315,9 +323,8 @@ def supply(requests,reviewed,inbox,db,issuer,reviewer,*,workspace=None,policies=
             # Name the actual gate when it is a stable code, instead of
             # the generic stage reason (destination_conflict and the
             # expiry bound keep their established codes).
-            code=str(exc) if type(exc) is ValueError else ""
-            if reason in ("review_required","reserved_or_changed") and \
-                    re.fullmatch(r"[a-z0-9_:/-]{1,80}",code or ""):
+            code=stable_failure_code(exc)
+            if reason in ("review_required","reserved_or_changed"):
                 reason=code
             with db:
                 db.execute("""INSERT INTO pending VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET

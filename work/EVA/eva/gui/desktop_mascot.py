@@ -234,7 +234,8 @@ class DesktopMascot(QWidget):
                                         self._clamp_to_screen()))
         menu.addAction("画面中央へ移動", self.relocate)
         menu.addAction("管理画面", self.owner._show_management)
-        menu.addAction("終了", self.owner._quit)
+        menu.addAction("終了", lambda: self.owner._quit(
+            source="desktop_mascot_menu"))
         menu.exec(event.globalPos())
 
     def stop_listening(self):
@@ -352,5 +353,5 @@ class DesktopMascot(QWidget):
         if self.owner.really_closing:
             event.accept()
         else:
-            self.owner._quit()
+            self.owner._quit(source="desktop_mascot_close")
             event.ignore()

@@ -879,9 +879,11 @@ def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
                     raise ValueError("out_of_reference_scope")
         learner = value
         for act in acts:
-            op = {"compare": "research_compare",
-                  "extract": "research_extract"}.get(
-                      act, f"general_{act}")
+            if act in ("compare", "extract"):
+                from eva.cognition.criterion_research import research_op
+                op = research_op(act, "texts", "texts")
+            else:
+                op = f"general_{act}"
             learner = OPERATIONS[op](learner)
         expected = value
         for act in acts:
@@ -915,7 +917,8 @@ def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
                 or canonical(answer) != canonical(expected):
             raise ValueError("inconsistent_reference_calculation")
         return expected
-    from eva.cognition.criterion_research import is_research, research_triple
+    from eva.cognition.criterion_research import (
+        is_research, research_op, research_triple)
     if is_research(reference_id):
         # Research extraction/comparison on unseen synthetic documents.
         # Answers are computed here by two independent implementations
@@ -934,11 +937,15 @@ def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
             from eva.cognition.daily_wire_exposure import research_atoms
             if research_atoms(value) is None:
                 raise ValueError("out_of_reference_scope")
-        op = {"compare": "research_compare", "extract": "research_extract"}[kind]
-        if source == "text":
-            op += "_text"
-        elif target == "text":
-            op += "_join"
+        # The op is chosen by the (act, source, target) form from the
+        # one shared table.  Choosing by source alone picked the
+        # text->texts op for a text>text task, the DSL type check
+        # then failed on every cycle, and the request waited in
+        # silence.  A form with no op is a stable, named failure.
+        op = research_op(kind, source, target)
+        if op is None:
+            raise ValueError(
+                f"unsupported_reference_form:{kind}:{source}>{target}")
         answer, _ = execute(
             {"input_type": source, "output_type": target,
              "ast": node(op, target, node("input", source))}, value)

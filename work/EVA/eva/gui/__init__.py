@@ -795,7 +795,8 @@ class Window(QMainWindow):
         pause = QAction("一時停止／再開", self)
         pause.triggered.connect(self._pause)
         quit_action = QAction("EVAを終了", self)
-        quit_action.triggered.connect(self._quit)
+        quit_action.triggered.connect(
+            lambda _checked=False: self._quit(source="tray_menu"))
         menu.addAction(show)
         if self.daily is not None:
             management = QAction("管理画面を開く", self)
@@ -1184,7 +1185,9 @@ class Window(QMainWindow):
         couple()
         layout.addLayout(form)
         self._bar(layout, [("設定を保存", self._save_settings), ("保存先を開く", self._open_data),
-                           ("EVAを正常終了", self._quit)])
+                           ("EVAを正常終了",
+                            lambda _checked=False: self._quit(
+                                source="settings_button"))])
         self.save_line = muted(str(self.bridge.db))
         layout.addWidget(self.save_line)
         layout.addStretch(1)
@@ -1522,6 +1525,14 @@ class Window(QMainWindow):
             # Do not leave a dead window with disabled input: mark the
             # failure everywhere, then close so the owner can restart.
             self.startup_failed = True
+            # Record the stop cause before the modal dialog: this
+            # exit is a startup failure, not an external quit, and
+            # the record must survive even if the dialog never
+            # returns.  Once-only, like every stop request.
+            self._request_stop(
+                "startup_failed",
+                reason=f"起動失敗のため終了した: {error}",
+                reason_status="observed", source="bridge_startup")
             self.refresh_timer.stop()
             self.indicator.setText("● 起動に失敗")
             self.identity.setText("起動に失敗しました")
@@ -2382,19 +2393,26 @@ class Window(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def _request_stop(self, route, *, reason=None, source=None):
+    def _request_stop(self, route, *, reason=None, source=None,
+                      reason_status=None, detail=None):
         """Append the stop request once, with its route, before any
         shutdown work starts -- if shutdown then hangs or the
-        process is killed, the request and its origin survive."""
+        process is killed, the request and its origin survive.
+        Routes with no caller-supplied reason get the observed
+        fact for that route from the lifecycle log, never blank."""
         if self._stop_recorded:
             return
         self._stop_recorded = True
         self.lifecycle.record("stop_requested", route=route,
-                              reason=reason, source=source)
+                              reason=reason, source=source,
+                              reason_status=reason_status,
+                              detail=detail)
 
-    def _quit(self, route="gui_quit"):
-        # QAction.triggered passes its checked bool positionally.
-        self._request_stop(route if isinstance(route, str) else "gui_quit")
+    def _quit(self, route="gui_quit", *, source=None):
+        # QAction.triggered / QPushButton.clicked pass a bool
+        # positionally; it must not become the recorded route.
+        self._request_stop(route if isinstance(route, str) else "gui_quit",
+                           source=source)
         self.really_closing = True
         self.close()
 
@@ -2403,9 +2421,13 @@ class Window(QMainWindow):
             return
         request = self.daily.stop_request()
         if request is not None:
+            caller = request.get("caller")
             self._request_stop(
                 "stop_file", reason=request.get("reason"),
-                source=request.get("requested_by") or "daily-stop.json")
+                reason_status=request.get("reason_status"),
+                source=request.get("requested_by") or "daily-stop.json",
+                detail={"caller": caller}
+                if isinstance(caller, dict) else None)
             self._quit(route="stop_file")
 
     def _stopped(self):
@@ -2481,9 +2503,11 @@ class Window(QMainWindow):
             # Recorded as its own escalation, bypassing the once-only
             # guard: this is the force-close route, distinct from
             # the original stop request.
+            # No reason passed: the lifecycle log fills in this
+            # route's observed fact, marked reason_status=observed.
             self.lifecycle.record("stop_requested",
                                   route="gui_force_close",
-                                  reason="closed again while saving")
+                                  source="window_close")
             self.statusBar().showMessage("保存を待たずに終了します")
             self.tray.hide()
             event.accept()
@@ -2492,7 +2516,7 @@ class Window(QMainWindow):
         # Window X / OS session close that did not come through
         # _quit: still a stop request, route gui_close.  No-op if
         # _quit or the stop file already recorded one.
-        self._request_stop("gui_close")
+        self._request_stop("gui_close", source="window_close")
         self.really_closing = True
         if self.desktop_mascot is not None:
             self.desktop_mascot.close()
@@ -2538,12 +2562,25 @@ def run_gui(database, scratch, *, daily=None):
                  route="daily_gui" if daily is not None else "gui",
                  status_at=status_at)
 
+    window = None
+
     def about_to_quit():
-        # Qt/OS-initiated quit (session end, external quit) that
-        # never passed through _quit/closeEvent/stop file.
-        if not lifecycle.stop_recorded:
-            lifecycle.record("stop_requested", route="qt_about_to_quit",
-                             source="external")
+        # Quit that never passed through _quit/closeEvent/stop
+        # file.  A startup failure is named as itself, never as
+        # an external quit; anything else is recorded as the
+        # observed Qt signal, with the external cause unconfirmed
+        # rather than asserted.
+        if lifecycle.stop_recorded:
+            return
+        if lifecycle.startup_failed or \
+                getattr(window, "startup_failed", False):
+            lifecycle.record("stop_requested",
+                             route="startup_failed",
+                             reason_status="observed",
+                             source="bridge_startup")
+        else:
+            lifecycle.record("stop_requested",
+                             route="qt_about_to_quit", source="qt")
 
     qt.aboutToQuit.connect(about_to_quit)
     window = Window(database, scratch, daily=daily, lifecycle=lifecycle)

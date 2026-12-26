@@ -87,7 +87,7 @@ class Harness:
         self.profile.mkdir(parents=True, exist_ok=True)
         provision(self.root, profile=self.profile)
         self.policy = json.loads(
-            (self.root / "issuer/policy-standing.json").read_text())
+            (self.root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
         self.rows = rows
         self.requests = self.profile / "evaluation-requests.json"
         self.write_requests(rows)
@@ -95,7 +95,7 @@ class Harness:
         self.ledger = sqlite3.connect(self.root / "issuer/ledger.sqlite")
         self.issuer = load_pem_private_key(
             (self.root / "issuer/issuer.pem").read_bytes(), password=None)
-        reviewer_pub = (self.root / "public/reviewer.pub.hex").read_text().strip()
+        reviewer_pub = (self.root / "public/reviewer.pub.hex").read_text(encoding="utf-8").strip()
         self.reviewer = Ed25519PublicKey.from_public_bytes(
             bytes.fromhex(reviewer_pub))
 
@@ -125,7 +125,7 @@ class Harness:
 
     def queue(self):
         return json.loads(
-            (self.root / "issuer/review-queue.json").read_text())["requests"]
+            (self.root / "issuer/review-queue.json").read_text(encoding="utf-8"))["requests"]
 
     def draft_path(self, row):
         return self.root / "reviewer/drafts" / (row["id"] + ".draft.json")
@@ -183,7 +183,7 @@ def test_six_real_form_requests_full_path(tmp_path):
     for row in rows:
         evidence = json.loads(
             (harness.root / "inbox" / (row["id"] + ".evidence.json"))
-            .read_text())
+            .read_text(encoding="utf-8"))
         assert evidence["manifest"]["request"] == row["id"]
         assert evidence["manifest"]["research_sources"] == row["sources"]
     # Deployment check passes with a current resident holder present.
@@ -233,7 +233,7 @@ def test_emit_isolates_replaced_evidence(tmp_path):
     # A different unexpired bundle appears in the inbox; a second
     # request must still be supplied and the first named in the queue.
     evidence_path = harness.root / "inbox" / (row["id"] + ".evidence.json")
-    bundle = json.loads(evidence_path.read_text())
+    bundle = json.loads(evidence_path.read_text(encoding="utf-8"))
     bundle["manifest"] = {**bundle["manifest"], "identity": "someone-else"}
     evidence_path.write_text(canonical(bundle), encoding="utf8")
     other = make_row(*SIX[5], dataset="b")
@@ -246,7 +246,7 @@ def test_emit_isolates_replaced_evidence(tmp_path):
     assert reasons[row["id"]] == "issued_bundle_replaced"
     assert reasons[other["id"]] == "generated_draft_awaiting_review"
     # The replaced bundle was not silently overwritten.
-    assert json.loads(evidence_path.read_text())["manifest"]["identity"] \
+    assert json.loads(evidence_path.read_text(encoding="utf-8"))["manifest"]["identity"] \
         == "someone-else"
     harness.close()
 
@@ -257,7 +257,7 @@ def test_reviewed_invalid_reason_codes(tmp_path):
     harness.emit()
     harness.sign(row)
     reviewed = harness.root / "reviewer/reviewed" / (row["id"] + ".review.json")
-    envelope = json.loads(reviewed.read_text())
+    envelope = json.loads(reviewed.read_text(encoding="utf-8"))
     # Tampered signature: named, not silent.
     envelope["signature"] = "0" * 128
     reviewed.write_text(canonical(envelope), encoding="utf8")
@@ -268,7 +268,7 @@ def test_reviewed_invalid_reason_codes(tmp_path):
     assert not ok
     assert any("reviewed_invalid:signature_invalid" in line for line in lines)
     # Candidate hash mismatch: named, and the draft list is not "signed".
-    envelope = json.loads(reviewed.read_text())
+    envelope = json.loads(reviewed.read_text(encoding="utf-8"))
     envelope["draft"]["material"]["training"]["rows"][0][1] = ["tampered"]
     reviewed.write_text(canonical(envelope), encoding="utf8")
     harness.emit()
@@ -285,7 +285,7 @@ def test_expired_bundle_reissue_with_fresh_inputs(tmp_path):
     harness.sign(row)
     assert harness.emit()["new_issuance"] == 1
     evidence_path = harness.root / "inbox" / (row["id"] + ".evidence.json")
-    first_bundle = json.loads(evidence_path.read_text())
+    first_bundle = json.loads(evidence_path.read_text(encoding="utf-8"))
     first_inputs = {canonical(entry[0]) for split in
                     ("training", "holdout", "replay")
                     for entry in
@@ -323,7 +323,7 @@ def test_expired_bundle_reissue_with_fresh_inputs(tmp_path):
     assert any("no drafts remaining" in line for line in lines)
     result = harness.emit()
     assert result == {"new_issuance": 1, "waiting_for_qualified_material": 0}
-    second_bundle = json.loads(evidence_path.read_text())
+    second_bundle = json.loads(evidence_path.read_text(encoding="utf-8"))
     assert second_bundle != expired
     assert datetime.fromisoformat(second_bundle["manifest"]["expires"]) \
         > datetime.now(timezone.utc)
@@ -352,7 +352,7 @@ def test_draft_replaced_only_with_reason(tmp_path):
     assert harness.queue()[0]["reason"] == (
         "generated_draft_replaced:draft_candidate_mismatch_awaiting_review")
     # Deterministic regeneration restores the original candidate.
-    restored = json.loads(harness.draft_path(row).read_text())
+    restored = json.loads(harness.draft_path(row).read_text(encoding="utf-8"))
     assert restored["candidate_sha256"] == \
         json.loads(original)["candidate_sha256"]
     harness.close()
@@ -447,7 +447,7 @@ def test_check_fails_on_pending_blockers(tmp_path):
     (harness.profile / "daily-status.json").unlink()
     # Authorization drift that blocks this pending request.
     policy_path = harness.root / "issuer/policy-standing.json"
-    policy = json.loads(policy_path.read_text())
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
     del policy["research_authoring"]
     policy_path.write_text(canonical(policy), encoding="utf8")
     ok, lines = check_supply(harness.root, harness.profile)
@@ -465,7 +465,7 @@ def test_already_current_exits_zero(tmp_path):
                         stamp=code_stamp()).acquire()
     try:
         reviewer_pub = (harness.root / "public/reviewer.pub.hex") \
-            .read_text().strip()
+            .read_text(encoding="utf-8").strip()
         argv = [sys.executable,
                 str(ROOT / "work/operator/daily_evaluation_supply.py"),
                 "--requests", str(harness.requests),

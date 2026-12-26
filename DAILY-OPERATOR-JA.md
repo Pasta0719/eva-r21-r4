@@ -11,11 +11,13 @@
 
 ```powershell
 .\Status-Daily.ps1
-.\Stop-Daily.ps1
+.\Stop-Daily.ps1 -Reason '再起動のため（目的をここに書く）'
 .\Status-Daily.ps1
 # stage が stopped になったら、同じ保存先から冷間再開
 .\Start-Daily.ps1
 ```
+
+停止・再起動の手順では `-Reason '目的'` を必ず付けます（コンソールからでもSSH経由の作業でも同じ）。理由は `lifecycle.jsonl` に残り、次回起動時の `previous_exit` で前回なぜ止まったかが分かります。付け忘れても停止自体は妨げられませんが、「理由未指定で呼ばれた（`reason_status=not_provided`）」と記録されます。緊急停止では止めることを優先して省略して構いません。
 
 公開検索は `-PublicResearch` の指定だけで、Crossref・Wikipedia・arXivと一般Web検索（既定はDuckDuckGo→日本語Wikipedia→Wibyの順。Bing・Yahoo! JAPAN・Braveはrobots.txtが自動取得を許可していないため使わない）がすべて有効になります。絞る場合は `-PublicProvider Crossref,Wikipedia` のように明示し、検索先を変える場合は `-WebFrontend` で承認済みHTTPS検索ページを指定します。公開側の実行、検索語、取得資料は受領済みの公開情報と公開側の時間・履歴から決まります。私的な対話や独立資料は検索ワーカーに渡しません。各提供元とも固定宛先の読み取りのみです。この別プロセスは同じOSユーザーで動きます。
 

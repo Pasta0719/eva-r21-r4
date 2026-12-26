@@ -26,9 +26,11 @@
 
 ```powershell
 .\Status-Daily.ps1
-.\Stop-Daily.ps1
+.\Stop-Daily.ps1 -Reason '再起動のため（目的をここに書く）'
 .\Status-Daily.ps1
 ```
+
+停止・再起動の手順では `-Reason '目的'` を必ず付けます（理由は `lifecycle.jsonl` に残り、次回起動時に前回なぜ止まったかが分かります）。付け忘れても停止は妨げられませんが、「理由未指定で呼ばれた」と記録されます。緊急停止では止めることを優先して省略して構いません。
 
 `stopped` を確認してから同じコマンドで再起動できます。独立評価の受領・保護付き評価者の操作は `DAILY-OPERATOR-JA.md` と `DAILY-INDEPENDENT-REVIEW-JA.md` を参照してください。
 

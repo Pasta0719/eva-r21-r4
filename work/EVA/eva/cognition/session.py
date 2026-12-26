@@ -58,7 +58,11 @@ ARGUMENTS = object_schema(steps={**array_schema(STEP, 7),"minItems":1})
 LEARNING_BRIEF=object_schema(dataset=STR(64), operation=STR(160), criterion=STR(160),
     input_type={"enum":sorted(TYPES)}, output_type={"enum":sorted(TYPES)}, collection=STR(1000),
     method=STR(4000), single_reason=STR(600),
-    part_skill_ids=array_schema(STR(64), 3))
+    part_skill_ids=array_schema(STR(64), 3),
+    # Optional declaration of which presented learning candidate(s)
+    # this task is learning from (signal_adapter.validate_candidate_ids
+    # restricts it to presented ids). Choosing none is normal.
+    candidate_ids=array_schema(STR(96), 3))
 # Collection is the independent side's job and is filled in by the
 # executor when empty; requiring it in the schema turned an omission
 # into a whole-response form failure.
@@ -2141,6 +2145,19 @@ def stop(app,row,state,reason):
                 signal_adapter.record_outcome(store,row,reason)
             except Exception:
                 pass
+        if state=="finished":
+            # Declared candidates whose session ended with no learning
+            # result go back to pending with the reason recorded,
+            # instead of sitting in "learning" forever.
+            declared=[c for c in (row.get("learning_preparation") or {}).get("candidate_ids") or []
+                      if isinstance(c,str)]
+            if declared and not any(e.get("kind")=="skill_result" for e in row["journal"]):
+                try:
+                    signal_adapter.append_candidate_result(
+                        store,declared,"session_ended_without_result",
+                        session_id=row["id"],detail=reason,source="session_stop")
+                except Exception:
+                    pass
         store.put("operational","center-content:"+seed["content"],{"kind":"center_content","turn":row["id"]})
         if key:=row.get("parent_id"):
             parent=store.get("operational",key,{})
@@ -2302,7 +2319,7 @@ def _latest_reply(store,row,attachments):
     return {**ids,"status":"reply_reference_unavailable"}
 
 
-def _pending_learning_candidates(app,seed):
+def _pending_learning_candidates(app,seed,session_id=None):
     """Repeated-failure clusters as choosable learning-task candidates.
 
     Evidence only (counts, kind, draft hint); the task content stays
@@ -2312,7 +2329,7 @@ def _pending_learning_candidates(app,seed):
         exclude=(seed.get("signal_candidate_id") or seed.get("record")
                  if signal_adapter.is_signal_seed(seed) else None)
         return signal_adapter.learning_task_candidates(
-            app.store,exclude_id=exclude)
+            app.store,exclude_id=exclude,session_id=session_id)
     except Exception:
         return []
 
@@ -2411,7 +2428,7 @@ def packet_for(app,row,refs,*,include_memories=True):
          **({"signal_context":signal_adapter.presentation(seed)}
             if signal_adapter.is_signal_seed(seed) else {}),
          **({"learning_task_candidates":_learning_candidates}
-            if (_learning_candidates:=_pending_learning_candidates(app,seed))
+            if (_learning_candidates:=_pending_learning_candidates(app,seed,row["id"]))
             else {}),
          **({"composite_candidates":_composite}
             if (_composite:=_composite_candidates(app))
@@ -4097,6 +4114,34 @@ async def _reason(app,row):
             return record(store,row,"method_failure",status="learning_preparation_requires_grounded_gap",
                           action=action,citation=citation,detail=detail)
         task={**task,"dataset":search_contract.normalized(task["dataset"])}
+        # Optional candidate link: EVA may declare which presented
+        # candidate(s) this task learns from. Only presented ids are
+        # kept; unpresented/unknown ids are stripped and recorded, and
+        # never block the proposal. Declaring none is normal.
+        seed_candidate_id=(row["seed"].get("signal_candidate_id")
+                           or row["seed"].get("record")) if signal_seed else None
+        try:
+            declared_candidate_ids,rejected_candidate_ids=(
+                signal_adapter.validate_candidate_ids(
+                    store,task.get("candidate_ids"),session_id=row["id"],
+                    seed_candidate_id=seed_candidate_id))
+        except Exception:
+            declared_candidate_ids,rejected_candidate_ids=[],[]
+        if declared_candidate_ids:
+            task={**task,"candidate_ids":declared_candidate_ids}
+        else:
+            task={k:v for k,v in task.items() if k!="candidate_ids"}
+        def candidate_result(result,detail=None,link_session=None):
+            ids=list(dict.fromkeys([*declared_candidate_ids,
+                *([seed_candidate_id] if seed_candidate_id else [])]))
+            if not ids:
+                return
+            try:
+                signal_adapter.append_candidate_result(
+                    store,ids,result,session_id=link_session or row["id"],detail=detail,
+                    source="declared" if declared_candidate_ids else "signal_seed")
+            except Exception:
+                pass
         acceptance=session_prompt.criterion_acceptance(task)
         if task == (row.get("learning_preparation") or {}):
             # Identical re-proposal is a dead end only when nothing
@@ -4172,6 +4217,8 @@ async def _reason(app,row):
                           if covered.get("declared_composite")
                           else single_return_feedback(
                               store,row,task,covered))
+                candidate_result("already_covered",
+                                 covered.get("skill_id") or "inherited_skill")
                 return record(store,row,"no_progress",
                               status="already_covered_by_inherited_skill",
                               action=action,
@@ -4184,6 +4231,9 @@ async def _reason(app,row):
                               summary=feedback["summary"],
                               detail=feedback["detail"])
         if duplicate:=duplicate_proposal(store,row,task,KIND):
+            candidate_result("proposal_accepted",
+                             "duplicate_of:"+str(duplicate.get("session")),
+                             link_session=duplicate.get("session"))
             return record(store,row,"no_progress",
                           status="equivalent_learning_preparation",
                           action=action,
@@ -4206,6 +4256,8 @@ async def _reason(app,row):
             row=record(store,row,"learning_preparation",status="proposed_not_evaluated",task=task,
                        missing=plan["missing"],provenance=provenance,model=model,
                        prefilled_fields=prefilled_fields,
+                       **({"rejected_candidate_ids":rejected_candidate_ids}
+                          if rejected_candidate_ids else {}),
                        intended_parts=proposal_parts(
                            store,task,acceptance)["part_skill_ids"],
                        **({"single_attempt":single_attempt,
@@ -4223,6 +4275,7 @@ async def _reason(app,row):
                        acceptance=acceptance)
             row=save(store,row,learning_preparation=task,
                      learning_task_acceptance=acceptance)
+            candidate_result("proposal_accepted")
             if getattr(app,"daily",None) is not None and not row["seed"].get("origin_source_ids"):
                 # A grounded proposal citing stored public research has an
                 # origin even when the session seed did not carry one;
@@ -4241,7 +4294,7 @@ async def _reason(app,row):
                             "cluster_key":row["seed"].get("cluster_key"),
                             "evidence_bucket":(candidate.get("evidence") or {}).get("evidence_bucket",0)
                             if isinstance(candidate,dict) else 0}
-                identifier = request(store,row,task,plan["missing"],
+                identifier = request(store,row,{k:v for k,v in task.items() if k!="candidate_ids"},plan["missing"],
                     protected=getattr(app.daily, "protected_training", None) is not None,
                     signal_anchor=anchor)
                 if not identifier and anchor:
@@ -4250,7 +4303,7 @@ async def _reason(app,row):
                     # it must still create the request (held with its
                     # reason if the triple is not authorised) instead
                     # of dead-ending as origin_source_unverifiable.
-                    identifier = request(store,row,task,plan["missing"],
+                    identifier = request(store,row,{k:v for k,v in task.items() if k!="candidate_ids"},plan["missing"],
                         protected=False,signal_anchor=anchor)
                 if identifier:
                     from .transfer_hint import remember
@@ -4266,11 +4319,18 @@ async def _reason(app,row):
                         row=record(store,row,"independent_material_held",
                                    status=acceptance["status"],request=identifier,
                                    acceptance=acceptance)
+                        candidate_result("supply_held",acceptance["status"])
+                    else:
+                        candidate_result("supply_waiting",identifier)
                     return stop(app,row,"waiting",reason)
+                candidate_result("supply_request_failed",
+                                 "origin_source_unverifiable")
                 row=record(store,row,"independent_request_failed",
                            status="origin_source_unverifiable",action=action,
                            detail="originの公開資料を確認できなかった。recallで公開資料を引用し直すか、別課題を提案する。同一課題も根拠状態が変われば再提案できる。")
             elif getattr(app,"daily",None) is not None:
+                candidate_result("supply_request_failed",
+                                 "no_verified_public_source")
                 row=record(store,row,"independent_request_failed",
                            status="no_verified_public_source",action=action,
                            detail="公開originが無いため独立資料要求を作れない。recallで公開資料の根拠を取るか、提供元(provider_states)の到着を待って再提案するか、別課題を提案する。")
@@ -4497,6 +4557,14 @@ def outcome(app,row,kind,status,**details):
 
 def _outcome(app,row,kind,status,**details):
     row=record(app.store,row,kind,status=status,action=row["stage"],**details)
+    # Append the learning result (adopted / rejected / already covered)
+    # to any candidate EVA declared for this task. Bookkeeping only:
+    # adoption itself was decided by independent evaluation above.
+    try:
+        signal_adapter.record_learning_result_for_session(
+            app.store,row,kind,status,details)
+    except Exception:
+        pass
     with app.store.local_experience():
         specialists.account(app,row,row["journal"][-1])
     if kind in {"measured_result","skill_result","execution_failure"}:

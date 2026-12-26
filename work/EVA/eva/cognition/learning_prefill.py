@@ -57,6 +57,23 @@ def draft_learning_task(intent="", partial=None):
     if not task["collection"]:
         task["collection"] = COLLECTION_DEFAULT
         filled.append("collection")
+    # Optional declared candidate link: keep only a short list of
+    # id-shaped strings; presented-id validation happens in the
+    # executor (signal_adapter.validate_candidate_ids).
+    declared = task.get("candidate_ids")
+    if isinstance(declared, list):
+        cleaned = []
+        for value in declared:
+            if isinstance(value, str) and value.strip() \
+                    and len(value.strip()) <= 96 \
+                    and value.strip() not in cleaned:
+                cleaned.append(value.strip())
+        if cleaned:
+            task["candidate_ids"] = cleaned[:3]
+        else:
+            task.pop("candidate_ids", None)
+    else:
+        task.pop("candidate_ids", None)
     for field in ("input_type", "output_type"):
         value = task.get(field)
         if not (isinstance(value, str) and value.strip()):

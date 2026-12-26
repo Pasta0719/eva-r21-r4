@@ -753,19 +753,29 @@ class EVA:
                 {k: v for k, v in store.rows("knowledge_claims", 200)},
                 experiences=experiences,
                 moment=moment, config=config,
-                known_candidate_ids={k for k, _ in store.rows(
-                    "operational", 200, kind="signal_candidate")})
+                # Per-state reads: one newest-first page let
+                # superseded history push old pending candidates (and
+                # known ids) out of the scan as the total grew.
+                known_candidate_ids={
+                    row["id"] for row in
+                    signal_adapter.candidate_rows(store)})
             with store.local_experience(), store.transaction():
                 for candidate in result["candidates"]:
                     if not store.get("operational", candidate["id"]):
                         store.put("operational", candidate["id"], candidate)
+                # Weekly inflow vs digestion (superseded/invalidated
+                # separated) so candidate churn is visible as churn,
+                # not as learning.
+                flow = signal_adapter.candidate_flow_summary(
+                    store, moment=moment, days=7)
+                summary = {**result["summary"], "candidate_flow_7d": flow}
                 store.put("operational",
-                          "signal-scan:" + digest(result["summary"]),
-                          result["summary"])
+                          "signal-scan:" + digest(summary), summary)
                 store.put("operational", "signal-adapter-state", {
                     **state, "kind": "signal_adapter_state",
                     "mode": signal_adapter.MODE,
                     "last_scan_at": moment.isoformat(),
+                    "candidate_flow_7d": flow,
                     "journal_entries_seen": entries_total})
         except Exception as exc:  # never stop the cognition loop
             logger.warning("signal scan failed: %s",

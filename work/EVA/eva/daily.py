@@ -609,8 +609,11 @@ class Daily:
 
     def stop_request(self):
         """The stop-file request addressed to this instance, or
-        None.  Carries the optional reason/requester Stop-Daily.ps1
-        recorded, so the lifecycle log can say who asked and why."""
+        None.  Carries the reason/reason_status, requester and
+        caller detail Stop-Daily.ps1 recorded, so the lifecycle
+        log can say who asked and why -- or that no reason was
+        given (reason_status=not_provided), which never blocks
+        the stop itself."""
         request = read(self.directory / "daily-stop.json")
         return request if request.get("instance") == self.instance else None
 

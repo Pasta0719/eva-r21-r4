@@ -1442,10 +1442,7 @@ def generated_draft(row, domains, exposure_path, draft_dir, *,
             # collapsing everything to one code hid the actual gate.
             # One domain's failure does not stop the others: every
             # configured domain is tried, and all reasons are named.
-            code = str(exc) if type(exc) is ValueError else ""
-            failures.append(
-                code if re.fullmatch(r"[a-z0-9_:/-]{1,80}", code or "")
-                else "generated_domain_unavailable:" + type(exc).__name__)
+            failures.append(stable_failure_code(exc))
             continue
     if failures:
         return "|".join(dict.fromkeys(failures))[:200]
@@ -1455,19 +1452,121 @@ def generated_draft(row, domains, exposure_path, draft_dir, *,
     return "matching_reference_unavailable" if domains else None
 
 
-def publish_supply_notice(inbox, private, row, reason):
+# ---------------------------------------------------------------------
+# Deterministic generation failure vs transient shortage.
+#
+# A failure that the same code, policy, and request shape will
+# reproduce on every supply cycle (no op for the declared form, the
+# two oracle implementations disagreeing, sampling exhausted after
+# the in-cycle seed retries, no configured domain matching, review
+# refusing the same content past the cap) must not wait in silence:
+# the learner is told the stable reason code in a signed notice in
+# the same cycle and holds the request, so its session is released.
+# Holding is not rejection -- the request stays pending and issued
+# material revives it -- so this never relaxes independence.
+# Transient states (wire/exposure not ready, IO errors, a draft
+# awaiting review, pool material still to arrive) are not held:
+# they resolve without the learner changing anything.
+DETERMINISTIC_GENERATION_CODES = frozenset({
+    "unsupported_reference", "unsupported_reference_form",
+    "inconsistent_reference_calculation", "reference_program_type_mismatch",
+    "method_input_type", "material_schema_invalid",
+    "unsupported_generated_input", "input_generation_exhausted",
+    "input_overlap_or_exposure", "out_of_reference_scope",
+    "bank_separation", "matching_reference_unavailable",
+    "auto_review_refused", "generated_domain_unavailable",
+    "screening_failed"})
+# Exception types whose failure is about the environment, not the
+# request shape; everything else raised while generating the same
+# shape reproduces deterministically.
+_TRANSIENT_FAILURE_TYPES = frozenset({
+    "OSError", "PermissionError", "TimeoutError", "ConnectionError",
+    "FileNotFoundError", "IsADirectoryError", "NotADirectoryError"})
+
+
+def stable_failure_code(exc):
+    """One stable reason code for a generation failure.
+
+    A ValueError carrying an already-stable code keeps it; a DSL
+    type-check failure (whose message is prose) becomes the named
+    code instead of collapsing into generated_domain_unavailable;
+    anything else is named by exception type so the deterministic /
+    transient split above can still tell IO failures apart.
+    """
+    code = str(exc) if type(exc) is ValueError else ""
+    if re.fullmatch(r"[a-z0-9_:/>-]{1,80}", code or ""):
+        return code
+    if type(exc) is ValueError and "型不一致" in code:
+        return "reference_program_type_mismatch"
+    return "generated_domain_unavailable:" + type(exc).__name__
+
+
+def deterministic_generation_notice(drafted):
+    """Notice reason for a drafted outcome, or None if transient.
+
+    ``drafted`` is generated_draft's return: a success/waiting code,
+    one failure code, or several joined with "|".  Only a failure
+    every configured domain reproduced deterministically is held;
+    if any part is transient the request keeps waiting.
+    """
+    if not drafted or not isinstance(drafted, str):
+        return None
+    reasons = []
+    for part in drafted.split("|"):
+        base, _sep, suffix = part.partition(":")
+        if base == "generated_domain_unavailable" \
+                and suffix in _TRANSIENT_FAILURE_TYPES:
+            return None
+        if base not in DETERMINISTIC_GENERATION_CODES:
+            return None
+        reasons.append(base)
+    return reasons[0] if reasons else None
+
+
+def generation_notice_detail(row, drafted):
+    """(detail, accepted_forms) telling the learner what would pass.
+
+    Form guidance only: the failed shape, the stable code, and the
+    forms supply can generate.  No material, inputs, or answers.
+    """
+    canonical_criterion, _paraphrased = row_canonical_criterion(row)
+    task = row.get("task") or {}
+    form = canonical_criterion or (
+        f"{task.get('input_type')}>{task.get('output_type')}")
+    accepted = []
+    if isinstance(canonical_criterion, str) \
+            and canonical_criterion.startswith("research/1:"):
+        from eva.cognition.criterion_research import research_forms
+        accepted = research_forms()
+    detail = (
+        f"独立評価材料の生成が決定的に失敗した（{str(drafted)[:80]}）。"
+        f"要求の形: {form}。同じ形のままでは供給できない。"
+        + ("供給できる形は accepted_forms の通り（compare/extract × "
+           "text/texts 入出力）。" if accepted else
+           "同じ行為を別の入出力型で提案し直すか、供給側の修正・配備を待つ。")
+        + "要求自体は保持され、材料が届けば再開する。")
+    return detail[:300], accepted
+
+
+def publish_supply_notice(inbox, private, row, reason, detail=None,
+                          accepted_forms=None):
     """Signed non-acceptance notice; carries no material and no answers."""
+    accepted_forms = accepted_forms or None
     path = inbox / (row["id"] + ".supply.json")
     try:
         existing, _ = bounded_json(path, 32_000)
         notice = existing.get("notice") or {}
         if (notice.get("request") == row["id"] and notice.get("reason") == reason
-                and notice.get("identity") == row["identity"]):
+                and notice.get("identity") == row["identity"]
+                and notice.get("detail") == detail
+                and notice.get("accepted_forms") == accepted_forms):
             return
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     notice = {"format": SUPPLY_NOTICE_FORMAT, "request": row["id"],
               "identity": row["identity"], "state": "held", "reason": reason,
+              **({"detail": detail} if detail else {}),
+              **({"accepted_forms": accepted_forms} if accepted_forms else {}),
               "at": datetime.now(timezone.utc).isoformat()}
     publish(path, {"notice": notice,
                    "signature": private.sign(canonical(notice).encode()).hex()})
@@ -1673,18 +1772,6 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         policies=[policy for policy, _ in generated_domains])
                     definitive = reason == OUTSIDE_TRIPLE or reason.startswith(
                         "supply_authorization_missing_")
-                    if definitive:
-                        # Definitive non-acceptance is recorded back to the
-                        # learner, signed, so it holds instead of waiting.
-                        publish_supply_notice(inbox, private, row, reason)
-                    else:
-                        # Supplyable now (draft, waiting material, or wire
-                        # state): withdraw any stale held notice so the
-                        # learner is not re-held on every restart.
-                        try:
-                            (inbox / (ident + ".supply.json")).unlink()
-                        except OSError:
-                            pass
                     drafted = None
                     if not definitive and draft_dir is not None \
                             and generated_domains:
@@ -1697,7 +1784,31 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                             requests.parent / "evaluation-exposure.json",
                             draft_dir, reissue_nonce=nonce,
                             reserved_check=reserved_check)
+                    # Definitive non-acceptance -- and a deterministic
+                    # generation failure, which the same shape would
+                    # reproduce every cycle -- is recorded back to the
+                    # learner, signed, in this same cycle, so it holds
+                    # with the reason (and the forms that would pass)
+                    # instead of waiting in silence.  A transient
+                    # shortage publishes nothing and withdraws any
+                    # stale held notice so the learner is not re-held
+                    # on every restart.
+                    notice_reason = reason if definitive else \
+                        deterministic_generation_notice(drafted)
+                    if notice_reason:
+                        detail, accepted = (None, None) if definitive \
+                            else generation_notice_detail(row, drafted)
+                        publish_supply_notice(
+                            inbox, private, row, notice_reason,
+                            detail=detail, accepted_forms=accepted)
+                    else:
+                        try:
+                            (inbox / (ident + ".supply.json")).unlink()
+                        except OSError:
+                            pass
                     extra = {}
+                    if notice_reason and not definitive:
+                        extra["supply_notice"] = notice_reason
                     if reviewed_reason:
                         extra["reviewed_invalid"] = reviewed_reason
                     if drafted and drafted != reviewed_reason:
@@ -1748,6 +1859,12 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         row, "issued_bundle_replaced")
         else:
             publish(path, bundle)
+        # Material is issued: any earlier held notice for this
+        # request is stale and must not re-hold the revived session.
+        try:
+            (inbox / (ident + ".supply.json")).unlink()
+        except OSError:
+            pass
         return new, 0, None
 
     new = waiting = 0

@@ -6,6 +6,7 @@ them through the visible browser, and re-checking one at every
 startup only recorded search-engine pacing as a route failure.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from eva import selfcheck
@@ -43,9 +44,24 @@ def test_run_checks_never_asks_about_a_library(tmp_path):
 
     async def respond(app_, bundle, turn, trace):
         asked.append(bundle.query)
-        bundle.provenance["dialogue_web_sources"] = [
-            {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
-                     "excerpt": "プロ野球の巨人が勝ちました"}]
+        published = datetime.now(timezone(timedelta(hours=9))) \
+            - timedelta(hours=1)
+        bundle.provenance["dialogue_web_sources"] = [{
+            "title": "巨人が勝ちました",
+            "url": "https://example.invalid/x",
+            "kind": "headline_feed", "publisher": "NHK",
+            "source_name": "NHK",
+            "published_at": published.isoformat(),
+            "retrieved_at": published.isoformat(),
+            "verified_quotes": ["巨人が勝ちました"],
+            "context_excerpt": "プロ野球の巨人が勝ちました",
+            "excerpt": "プロ野球の巨人が勝ちました"}]
+        bundle.provenance["dialogue_web_result"] = {
+            "result_kind": "headline",
+            "route_kind": "public_lookup_news_feed",
+            "synthesis": {"attempted": False, "ok": None,
+                          "disposition": "not_attempted",
+                          "reason": ""}}
         return answers[turn.split(":", 1)[1]]
 
     async def sleep(seconds):

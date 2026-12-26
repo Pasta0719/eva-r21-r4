@@ -24,6 +24,33 @@ last-alive time, so the next start can classify the previous exit:
 - ``startup_failed``: the start itself failed.
 - ``no_previous`` / ``unknown``: nothing recorded / unreadable.
 
+Stop reasons are never blank.  Every ``stop_requested`` line (and
+``bridge_died`` / ``startup_failed`` / ``previous_exit``) carries
+both ``reason`` (non-empty text) and ``reason_status``, written the
+same way by Python and by Stop-Daily.ps1:
+
+- ``provided``: the caller supplied the reason (Stop-Daily.ps1
+  ``-Reason '...'``).  Omitting it never blocks the stop; see below.
+- ``not_provided``: Stop-Daily.ps1 was called without ``-Reason``;
+  the reason text says exactly that, so "no reason was given" is
+  distinguishable from "the reason was not recorded".
+- ``observed``: nobody was asked; the text is the observed fact of
+  the route (tray quit chosen, window closed, startup failure,
+  duration elapsed, ...), distinct per route.
+- ``not_recorded``: no stop request exists at all (forced kill,
+  crash, power loss); only ``previous_exit`` classification emits
+  this, with text saying so.
+
+An absent ``reason`` therefore means only "this event has no stop
+reason" (start, heartbeat, ...) or a line written before this
+scheme; classification re-derives the same non-empty reason and
+status for those legacy lines from their route.  ``source`` names
+where the request came from when known (tray menu, settings
+button, the Stop-Daily caller); for the stop file the caller
+detail (parent process, SSH session or local console) is recorded
+as far as it can be observed, without claiming to identify the
+person.
+
 On Windows the next start also reads the System event log for the
 previous run's window (Kernel-Power 41, unexpected shutdown 6008,
 shutdown initiated 1074, clean shutdown 6006, sleep 42, resume 1,
@@ -46,6 +73,81 @@ from datetime import datetime, timedelta, timezone
 FORMAT = "eva-lifecycle/1"
 FILENAME = "lifecycle.jsonl"
 HEARTBEAT_SECONDS = 300.
+
+# reason_status values; Stop-Daily.ps1 writes the same strings.
+REASON_PROVIDED = "provided"
+REASON_NOT_PROVIDED = "not_provided"
+REASON_OBSERVED = "observed"
+REASON_NOT_RECORDED = "not_recorded"
+REASON_STATUSES = (REASON_PROVIDED, REASON_NOT_PROVIDED,
+                   REASON_OBSERVED, REASON_NOT_RECORDED)
+
+# The exact text Stop-Daily.ps1 records when -Reason is omitted.
+# Keep the two in sync; tests pin both sides.
+REASON_NOT_PROVIDED_TEXT = \
+    "理由未指定でStop-Daily.ps1が呼ばれた（-Reason未指定）"
+
+# Observed-fact reason per stop route: routes where nobody can be
+# asked why still say what was seen happen, and each route's text
+# differs so the routes stay distinguishable by reason alone.
+OBSERVED_STOP_REASONS = {
+    "gui_quit": "画面から終了が選ばれた",
+    "gui_close": "ウィンドウが閉じられた",
+    "gui_force_close": "保存中に再度閉じられたため、保存を待たずに終了が選ばれた",
+    "startup_failed": "起動失敗のため終了した",
+    "qt_about_to_quit": "QtのaboutToQuitが発火した（画面・停止ファイル経由の"
+                        "停止記録なし。OSセッション終了等の外部要因かは未確定）",
+    "headless_duration": "指定された実行時間が終わったため終了した",
+    "keyboard_interrupt": "Ctrl+C（KeyboardInterrupt）で中断された",
+    "bridge_thread": "内部処理（bridgeスレッド）が停止した",
+}
+# gui_quit reaches _quit from several places; the source refines
+# the observed fact without inventing a motive.
+OBSERVED_GUI_QUIT_SOURCES = {
+    "tray_menu": "トレイから終了が選ばれた",
+    "settings_button": "設定画面で「EVAを正常終了」が選ばれた",
+    "desktop_mascot_menu": "マスコットのメニューから終了が選ばれた",
+    "desktop_mascot_close": "デスクトップマスコットが閉じられた",
+}
+# Texts older builds wrote for an observed route; classification
+# still recognises them as observed, not caller-provided.
+_LEGACY_OBSERVED_TEXTS = {"closed again while saving"}
+
+
+def normalize_stop_reason(route, reason=None, *, source=None,
+                          reason_status=None, event="stop_requested"):
+    """Return ``(reason_text, reason_status)``, never blank.
+
+    One rule for every writer (Python routes and, by mirrored
+    constants, Stop-Daily.ps1) and for reading legacy lines back:
+    a supplied reason is ``provided`` unless the caller already
+    classified it; an empty reason becomes the route's observed
+    fact, or ``not_provided`` for the stop file, whose caller
+    could have supplied one and did not.
+    """
+    text = str(reason).strip() if reason is not None else ""
+    if text:
+        if reason_status in REASON_STATUSES:
+            return text, reason_status
+        if event in ("bridge_died", "startup_failed"):
+            return text, REASON_OBSERVED
+        if text in _LEGACY_OBSERVED_TEXTS or \
+                text in OBSERVED_STOP_REASONS.values() or \
+                text in OBSERVED_GUI_QUIT_SOURCES.values():
+            return text, REASON_OBSERVED
+        if text == REASON_NOT_PROVIDED_TEXT:
+            return text, REASON_NOT_PROVIDED
+        return text, REASON_PROVIDED
+    if event == "startup_failed":
+        return "起動失敗（詳細の記録なし）", REASON_NOT_RECORDED
+    if route == "stop_file":
+        return REASON_NOT_PROVIDED_TEXT, REASON_NOT_PROVIDED
+    if route == "gui_quit" and source in OBSERVED_GUI_QUIT_SOURCES:
+        return OBSERVED_GUI_QUIT_SOURCES[source], REASON_OBSERVED
+    if route in OBSERVED_STOP_REASONS:
+        return OBSERVED_STOP_REASONS[route], REASON_OBSERVED
+    return (f"停止理由の記録なし（経路: {route or '不明'}）",
+            REASON_NOT_RECORDED)
 
 # System-log event IDs that separate power/sleep/session causes
 # from an ordinary process stop.  Kept as data so the query and
@@ -96,16 +198,30 @@ class LifecycleLog:
         self._lock = threading.Lock()
         self._last_heartbeat = 0.
         self.stop_recorded = False
+        # Set when the bridge reports a startup failure, so the
+        # Qt about-to-quit fallback can name that cause instead
+        # of guessing an external quit.
+        self.startup_failed = False
 
     def record(self, event, *, route=None, reason=None, source=None,
-               instance=None, detail=None):
+               instance=None, detail=None, reason_status=None):
         entry = {"format": FORMAT, "at": _now(), "event": str(event),
                  "instance": instance if instance is not None else self.instance,
                  "pid": os.getpid()}
         if route:
             entry["route"] = str(route)
-        if reason:
+        if event in ("stop_requested", "bridge_died",
+                     "startup_failed", "previous_exit"):
+            # Always both fields, never blank: see module docstring.
+            text, status = normalize_stop_reason(
+                route, reason, source=source,
+                reason_status=reason_status, event=event)
+            entry["reason"] = text[:500]
+            entry["reason_status"] = status
+        elif reason:
             entry["reason"] = str(reason)[:500]
+            if reason_status in REASON_STATUSES:
+                entry["reason_status"] = reason_status
         if source:
             entry["source"] = str(source)
         if detail:
@@ -128,6 +244,8 @@ class LifecycleLog:
             return False
         if event == "stop_requested":
             self.stop_recorded = True
+        if event == "startup_failed":
+            self.startup_failed = True
         return True
 
     def heartbeat(self, *, force=False, monotonic=None):
@@ -173,7 +291,11 @@ def classify_previous(rows, *, current_instance=None, status_at=None):
                if row.get("event") == "start" and row.get("instance")
                and row.get("instance") != current_instance]
     if not started:
-        return {"classification": "no_previous", "instance": None}
+        return {"classification": "no_previous", "instance": None,
+                "stop_route": None,
+                "stop_reason": "前回の起動記録なし",
+                "stop_reason_status": REASON_NOT_RECORDED,
+                "stop_source": None}
     start = started[-1]
     instance = start["instance"]
     mine = [row for row in rows if row.get("instance") == instance]
@@ -212,10 +334,53 @@ def classify_previous(rows, *, current_instance=None, status_at=None):
         classification = "shutdown_incomplete"
     else:
         classification = "unclean_no_stop_request"
+    # The stop reason is never blank or None here either: legacy
+    # lines (reason "" from Stop-Daily.ps1, or the field omitted
+    # by Python) re-derive the same text/status new lines carry,
+    # and a run with no stop request says so instead of leaving
+    # the reader to guess whether a reason was lost.
+    stop_route = stops[-1].get("route") if stops else None
+    stop_source = stops[-1].get("source") if stops else None
+    if stops:
+        stop_reason, stop_reason_status = normalize_stop_reason(
+            stop_route, stops[-1].get("reason"), source=stop_source,
+            reason_status=stops[-1].get("reason_status"))
+    elif failed:
+        stop_reason, stop_reason_status = normalize_stop_reason(
+            "startup_failed", None)
+    elif any(row.get("event") == "bridge_died" for row in mine):
+        died = [row for row in mine
+                if row.get("event") == "bridge_died"][-1]
+        stop_reason, stop_reason_status = normalize_stop_reason(
+            died.get("route") or "bridge_thread", died.get("reason"),
+            source=died.get("source"),
+            reason_status=died.get("reason_status"),
+            event="bridge_died")
+        stop_source = died.get("source")
+    else:
+        stop_reason = ("停止要求の記録なし（強制終了・クラッシュ・"
+                       "電源断・スリープ等は未確定。"
+                       "Windowsイベント照合を参照）")
+        stop_reason_status = REASON_NOT_RECORDED
+    failure_reason = None
+    if failed:
+        failure_reason, _ = normalize_stop_reason(
+            failed[-1].get("route"), failed[-1].get("reason"),
+            reason_status=failed[-1].get("reason_status"),
+            event="startup_failed")
+        if not stops or stop_route == "qt_about_to_quit":
+            # Older builds let a startup failure fall through to
+            # the Qt about-to-quit fallback and recorded it as an
+            # external quit.  The recorded route stays as written,
+            # but the reason names the actual cause.
+            stop_reason = f"起動失敗のため終了した: {failure_reason}"
+            stop_reason_status = REASON_OBSERVED
     result = {"classification": classification, "instance": instance,
               "started_at": start.get("at"), "last_alive_at": last_alive,
-              "stop_route": stops[-1].get("route") if stops else None,
-              "stop_reason": stops[-1].get("reason") if stops else None,
+              "stop_route": stop_route,
+              "stop_reason": stop_reason,
+              "stop_reason_status": stop_reason_status,
+              "stop_source": stop_source,
               "stop_requested_at": stops[-1].get("at") if stops else None,
               "shutdown_completed": shutdown_done,
               "exit_completed": bool(exit_done)}
@@ -225,7 +390,7 @@ def classify_previous(rows, *, current_instance=None, status_at=None):
         if "exit_code" in detail:
             result["exit_code"] = detail["exit_code"]
     if failed:
-        result["failure_reason"] = failed[-1].get("reason")
+        result["failure_reason"] = failure_reason
     return result
 
 
@@ -308,6 +473,8 @@ def record_start(log, *, route, status_at=None, detail=None,
     if previous["classification"] != "no_previous":
         log.record("previous_exit", route=previous.get("stop_route"),
                    reason=previous.get("stop_reason"),
+                   reason_status=previous.get("stop_reason_status"),
+                   source=previous.get("stop_source"),
                    detail=previous)
     log.record("start", route=route,
                detail={"python": sys.version.split()[0],

@@ -168,6 +168,8 @@ _FETCH_FAILURE_REASONS = {
     "web_document_limit": "候補のページが大きすぎて読み切れませんでした",
     "web_search_no_results": "検索しても該当するページが見つかりませんでした",
     "web_no_relevant_page": "質問に関係する資料が見つかりませんでした",
+    "web_no_dated_news_article":
+        "日付を確認できるニュース記事が見つかりませんでした",
     "web_no_attribute_page": "関係する資料は見つかりましたが、聞かれた内容が書かれたページに届きませんでした",
     "web_search_challenge": "検索先が自動アクセスの確認を求めたため検索を止めました",
     "web_login_required": "候補のページがログインを求めたため取得を止めました",
@@ -1517,7 +1519,12 @@ def _stored_forecast(state, day, provenance):
         f"{stored.get('place_name')}（{region}）"
     provenance["dialogue_web_sources"] = [{
         "url": stored.get("url", ""), "title": f"気象庁 {region}の予報",
-        "source_name": "気象庁",
+        "kind": "direct_data", "source_name": "気象庁",
+        "publisher": "気象庁",
+        "published_at": stored.get("issued", ""),
+        "published_at_status": "confirmed" if stored.get("issued")
+        else "unconfirmed",
+        "verified_quotes": [stored["weather"]], "context_excerpt": "",
         "retrieved_at": stored.get("retrieved_at", ""), "forecast_date": stored["day"],
         "issued_at": stored.get("issued", ""), "excerpt": stored["weather"],
         "location": stored.get("place_name"), "prefecture": stored.get("prefecture")}]
@@ -1683,7 +1690,8 @@ async def _answer_weather(app, question, turn, trace, label, day, today,
     if stale and "発表" not in answer:
         answer += f"（{stale}の予報です）"
     trace.stage("reasoning", "weather_synthesis", model=model)
-    return answer, model
+    # Enum route label, never the model name/hash.
+    return answer, "public_lookup_jma"
 
 
 def _put_weather_state(app, turn, value):
@@ -1886,7 +1894,12 @@ async def _weather(app, text, turn, trace, allowed, provenance, instant):
                      "retrieved_at": retrieved_at,
                      "place_name": place.name, "prefecture": place.prefecture}})
     provenance["dialogue_web_sources"] = [{
-        "url":url,"title":f"気象庁 {region}の予報","source_name":"気象庁","retrieved_at":retrieved_at,"forecast_date":day.isoformat(),
+        "url":url,"title":f"気象庁 {region}の予報","kind":"direct_data",
+        "source_name":"気象庁","publisher":"気象庁",
+        "published_at":forecast["issued"].isoformat(),
+        "published_at_status":"confirmed",
+        "verified_quotes":[forecast["weather"]],"context_excerpt":"",
+        "retrieved_at":retrieved_at,"forecast_date":day.isoformat(),
         "issued_at":forecast["issued"].isoformat(),"excerpt":forecast["weather"],
         "location":place.name,"prefecture":place.prefecture}]
     trace.stage("retrieval", "public_lookup_read", provider="jma", date=day.isoformat(), region=region, source_count=1)
@@ -2123,6 +2136,166 @@ def _filter_relevant(pages, headline_items, terms, candidate_failures):
     return filtered, items
 
 
+# --- Structured result handed to downstream judging ---------------
+# The answer sentence alone cannot say how it was made: a fluent
+# summary of a 2020 encyclopedia page, a list of obtained titles
+# after a synthesis failure, and today's headlines retold all read
+# alike.  Every lookup therefore records, beside the sources, what
+# kind of result it is, whether synthesis was attempted and how it
+# ended, and per source its kind, publisher, publication time (or
+# explicitly unconfirmed), retrieval time, the quotes verified
+# against the page text, and the unverified context fragment --
+# kept separate, because mixing the two let a context fragment
+# pose as verified evidence.  Route values are enum labels, never
+# a model name or hash.
+RESULT_KINDS = ("synthesis", "headline", "source_only",
+                "unavailable", "clarification", "direct_data")
+SOURCE_KINDS = ("headline_feed", "web_page", "direct_data")
+
+
+def _make_source(*, url, title, kind, publisher, published_at="",
+                 retrieved_at=None, verified_quotes=(),
+                 context_excerpt="", excerpt=None):
+    published = ""
+    if isinstance(published_at, datetime):
+        published = published_at.isoformat()
+    elif published_at:
+        published = str(published_at)
+    quotes = [str(quote)[:600] for quote in verified_quotes if quote]
+    context = str(context_excerpt or "")[:600]
+    return {
+        "url": url, "title": title,
+        "kind": kind if kind in SOURCE_KINDS else "web_page",
+        "source_name": publisher or "",
+        "publisher": publisher or "",
+        "published_at": published,
+        "published_at_status": "confirmed" if published
+        else "unconfirmed",
+        "retrieved_at": retrieved_at or now(),
+        "verified_quotes": quotes,
+        "context_excerpt": context,
+        # Legacy single-excerpt field for conversation recall; the
+        # verified/context split above is what judging reads.
+        "excerpt": excerpt if excerpt is not None
+        else (quotes[0] if quotes else context),
+    }
+
+
+def _annotate_topic(sources, terms):
+    """Record, per source, whether and why it is about the topic.
+
+    The basis travels with the source so a downstream judge does
+    not have to re-derive aboutness from the answer's wording:
+    a seed source names the topic in its title or description, a
+    related source shares a distinctive piece with a seed title
+    （巨人 beside a プロ野球 seed), anything else is not on-topic
+    however it was obtained.
+    """
+    words = news_feed.topic_words(terms)
+    rows = [row for row in sources or () if isinstance(row, dict)]
+    if not words:
+        for row in rows:
+            row["topic_match"] = {"matched": True,
+                                  "basis": "broad_or_category_request",
+                                  "evidence": ""}
+        return rows
+
+    def haystack(row):
+        return " ".join([
+            str(row.get("title") or ""),
+            str(row.get("context_excerpt") or ""),
+            " ".join(row.get("verified_quotes") or ())])
+
+    seeds = [row for row in rows
+             if any(word in haystack(row) for word in words)]
+    related = set()
+    for row in seeds:
+        for run in _NEWS_CONTENT_RUN.findall(str(row.get("title") or "")):
+            for index in range(len(run) - 1):
+                bigram = run[index:index + 2]
+                if bigram not in _NEWS_GENERIC_BIGRAMS and not any(
+                        bigram in word for word in words):
+                    related.add(bigram)
+    for row in rows:
+        if row in seeds:
+            word = next(word for word in words if word in haystack(row))
+            basis = ("title_names_topic"
+                     if word in str(row.get("title") or "")
+                     else "description_names_topic")
+            row["topic_match"] = {"matched": True, "basis": basis,
+                                  "evidence": word}
+        elif seeds and (hit := next(
+                (bigram for bigram in related
+                 if bigram in haystack(row)), None)):
+            row["topic_match"] = {
+                "matched": True, "basis": "related_to_seed_headline",
+                "evidence": hit}
+        else:
+            row["topic_match"] = {
+                "matched": False,
+                "basis": "no_topic_seed" if not seeds else "off_topic",
+                "evidence": ""}
+    return rows
+
+
+def _record_result(provenance, result_kind, route_kind, *,
+                   synthesis=None, sources=None, terms=""):
+    """Write the structured lookup result into provenance."""
+    if sources is not None:
+        if terms:
+            _annotate_topic(sources, terms)
+        provenance["dialogue_web_sources"] = sources
+    detail = {
+        "format": "eva-dialogue-web-result/1",
+        "result_kind": result_kind if result_kind in RESULT_KINDS
+        else "unavailable",
+        "route_kind": route_kind,
+        "synthesis": synthesis or {
+            "attempted": False, "ok": None,
+            "disposition": "not_attempted", "reason": ""},
+        "topic_terms": terms,
+        "source_count": len(
+            provenance.get("dialogue_web_sources") or ()),
+    }
+    provenance["dialogue_web_result"] = detail
+    return detail
+
+
+def _finish_result(provenance, found):
+    """Ensure a structured result travels with every lookup answer.
+
+    Routes that answer directly (clarification, unavailable, direct
+    data) record their kind here from the route enum, so judging
+    downstream never has to infer the result kind from wording.
+    """
+    if not found:
+        return found
+    route = found[1]
+    detail = provenance.get("dialogue_web_result")
+    if isinstance(detail, dict) and detail.get("route_kind") == route:
+        return found
+    kind = {
+        "public_lookup_news_feed": "headline",
+        "public_lookup_sources": "source_only",
+        "public_lookup_unavailable": "unavailable",
+        "public_lookup_clarification": "clarification",
+        "public_lookup_fx_rate": "direct_data",
+        "public_lookup_jma": "direct_data",
+        "public_lookup_web": "synthesis",
+    }.get(route, "unavailable")
+    _record_result(
+        provenance, kind, route,
+        synthesis=_synthesis_record("supported")
+        if kind == "synthesis" else None)
+    return found
+
+
+def _synthesis_record(disposition, reason=""):
+    ok = disposition in ("supported", "supported_rephrase")
+    return {"attempted": True, "ok": ok,
+            "disposition": disposition, "reason": reason}
+
+
 def _passage(body, terms):
     """Select an intact passage around matching terms, away from page furniture.
 
@@ -2224,9 +2397,15 @@ def _support(result, excerpts, question):
             failures.append("quote_not_in_page")
             continue
         excerpt = row["text"][match.start():match.end()]
-        sources.append({"url": row["url"], "title": row["title"],
-                        "source_name": urlsplit(row["url"]).hostname or "",
-                        "retrieved_at": now(), "excerpt": excerpt})
+        # The quote is verified against the page text here; the
+        # source kind and publication time are filled in by the
+        # caller, which knows whether the page came from a headline
+        # feed or the Web.  Until then the date is explicitly
+        # unconfirmed, never silently absent.
+        sources.append(_make_source(
+            url=row["url"], title=row["title"], kind="web_page",
+            publisher=urlsplit(row["url"]).hostname or "",
+            verified_quotes=[excerpt], excerpt=excerpt))
     if not sources:
         return "", [], failures[0] if failures else "quote_not_in_page"
 
@@ -2261,7 +2440,8 @@ async def _rephrase(app, terms, sources, turn, allowed):
     return answer, model
 
 
-def _headline_fallback(items, provenance, instant=None):
+def _headline_fallback(items, provenance, instant=None, terms="",
+                       synthesis=None):
     """The headlines themselves, when synthesis cannot summarise them.
 
     A headline is already source text; listing the newest few needs no
@@ -2306,15 +2486,19 @@ def _headline_fallback(items, provenance, instant=None):
         credit = "、".join(part for part in (publisher, when) if part)
         credit = f"（{credit}）" if credit else ""
         parts.append(f"「{item['title']}」{credit}")
-        published = item.get("published")
-        sources.append({"url": item["url"], "title": item["title"],
-                        "source_name": publisher,
-                        "published_at": published.isoformat()
-                        if published is not None else "",
-                        "retrieved_at": now(),
-                     "excerpt": (item.get("description")
-                                 or item["title"])[:300]})
-    provenance["dialogue_web_sources"] = sources
+        # The headline itself is the presented source text; the
+        # feed description is context, recorded separately so it
+        # is never read as a verified quote.
+        sources.append(_make_source(
+            url=item["url"], title=item["title"],
+            kind="headline_feed", publisher=publisher,
+            published_at=published,
+            verified_quotes=[item["title"]],
+            context_excerpt=item.get("description") or "",
+            excerpt=(item.get("description")
+                     or item["title"])[:300]))
+    _record_result(provenance, "headline", "public_lookup_news_feed",
+                   synthesis=synthesis, sources=sources, terms=terms)
     current = all(
         item.get("published") is not None
         and item["published"] >= moment - news_feed.BROAD_MAX_AGE
@@ -2340,7 +2524,7 @@ def _broad_news_terms(terms):
 
 
 def _source_fallback(excerpts, provenance, reason, candidate_failures,
-                     terms=""):
+                     terms="", synthesis=None):
     """Obtained material, presented as material, when no answer verifies.
 
     Pages were fetched but synthesis could not produce a grounded
@@ -2365,11 +2549,22 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures,
     for row in chosen:
         title = " ".join(str(row["title"]).split())[:80]
         parts.append(f"「{title}」")
-        sources.append({"url": row["url"], "title": row["title"],
-                        "source_name": urlsplit(row["url"]).hostname or "",
-                        "retrieved_at": now(),
-                        "excerpt": str(row.get("text") or title)[:4600]})
-    provenance["dialogue_web_sources"] = sources
+        # Material presented as material: nothing here is a
+        # verified quote supporting an answer, so verified_quotes
+        # stays empty and the read passage is context only.  Kind
+        # and publication time come from how the page was obtained
+        # (headline feed vs Web page, dated or explicitly not).
+        sources.append(_make_source(
+            url=row["url"], title=row["title"],
+            kind=row.get("kind") or "web_page",
+            publisher=row.get("publisher")
+            or urlsplit(row["url"]).hostname or "",
+            published_at=row.get("published_at") or "",
+            verified_quotes=[],
+            context_excerpt=str(row.get("text") or title)[:600],
+            excerpt=str(row.get("text") or title)[:4600]))
+    _record_result(provenance, "source_only", "public_lookup_sources",
+                   synthesis=synthesis, sources=sources, terms=terms)
     answer = (f"調べましたが、{reason}。"
               "本文まで読めた資料は" + "、".join(parts) + "です。")
     # The obtained passage itself is material the owner can use;
@@ -2513,6 +2708,88 @@ def _search_variants(terms, current=False):
     return list(dict.fromkeys(v for v in variants if v))
 
 
+# A Web page is news material only when it is a dated article:
+# an encyclopedia year page (「2020年の野球」) or an undated
+# reference page presented as today's news is how stale material
+# passed as current.  The conditions are general -- a publication
+# date stated on the page within the freshness window, and a
+# headline-shaped title (a clause about an event, not a noun-phrase
+# reference title) -- never a list of hosts.
+_ARTICLE_DATE = re.compile(
+    r"(?:掲載|配信|公開|更新|発表|投稿)(?:日時|日)?\s*[:：]?\s*"
+    r"(\d{4})年(\d{1,2})月(\d{1,2})日"
+    r"(?:\s*(\d{1,2})[:時](\d{2})分?)?"
+    r"|(\d{4})[-/](\d{1,2})[-/](\d{1,2})"
+    r"(?:[T\s](\d{1,2}):(\d{2}))?"
+    r"|(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2})時(\d{2})分")
+_HEADLINE_CLAUSE = re.compile(
+    r"は|が|を|に|へ|で|と|した|する|します|ました|発表|決定|優勝|"
+    r"敗れ|勝ち|復帰|獲得|開始|終了|開催|引退|移籍|契約|選出|記録")
+_REFERENCE_TITLE = re.compile(
+    r"一覧|まとめ|とは|について|の歴史|年表|用語集|カテゴリ")
+
+
+def _article_published(title, body, moment):
+    """Publication time stated on a Web page, or None.
+
+    Only a date near the head of the page counts (a date buried in
+    the body is as likely a past event the article mentions), and
+    only inside the freshness window: an old article found by
+    search is not today's news however relevant it reads.
+    """
+    head = f"{title} {str(body or '')[:800]}"
+    for match in _ARTICLE_DATE.finditer(head):
+        groups = [group for group in match.groups()
+                  if group is not None]
+        try:
+            published = datetime(
+                int(groups[0]), int(groups[1]), int(groups[2]),
+                int(groups[3]) if len(groups) > 3 else 0,
+                int(groups[4]) if len(groups) > 4 else 0,
+                tzinfo=JST)
+        except (ValueError, IndexError):
+            continue
+        if moment - news_feed.BROAD_MAX_AGE <= published \
+                <= moment + news_feed.FUTURE_TOLERANCE:
+            return published
+    return None
+
+
+def _headline_like(title, body):
+    title = " ".join(str(title or "").split())
+    if not 8 <= len(title) <= 140 or len(str(body or "")) < 80:
+        return False
+    # 「2020年の野球」 shape: a year plus a noun phrase, with no
+    # clause saying anything happened.
+    if re.fullmatch(r"\d{4}年(?:度|の|版)?[^。]{0,40}", title) \
+            and not _HEADLINE_CLAUSE.search(
+                re.sub(r"^\d{4}年(?:度|の|版)?", "", title)):
+        return False
+    if _REFERENCE_TITLE.search(title) \
+            and not re.search(r"した|する|ました|発表|決定", title):
+        return False
+    return bool(_HEADLINE_CLAUSE.search(title))
+
+
+def _dated_news_pages(pages, moment):
+    """[(page, published)] for Web pages usable as news material."""
+    kept = []
+    for page in pages or ():
+        url, title, body = page
+        published = _article_published(title, body, moment)
+        if published is not None and _headline_like(title, body):
+            kept.append((page, published))
+    return kept
+
+
+def _is_news_terms(terms):
+    # A news request names itself; a category topic alone
+    # （株価 / 試合結果) is current information of another shape,
+    # whose Web pages are not held to the dated-article rule.
+    words = set((terms or "").split())
+    return bool(words & {"ニュース", "見出し"})
+
+
 async def _web(app, question, terms, turn, trace, allowed, provenance,
                explicit=True, current=False):
     # An explicit 調べて that cannot be served is reported as such.  An
@@ -2522,8 +2799,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     unavailable = (_fetch_failure_message([], terms),
                    "public_lookup_unavailable") if explicit else None
     if not allowed():
-        return ("いまは公開情報を調べる設定がオフです。", "public_lookup_unavailable") \
-            if explicit else None
+        if explicit:
+            _record_result(provenance, "unavailable",
+                           "public_lookup_unavailable", terms=terms)
+            return ("いまは公開情報を調べる設定がオフです。",
+                    "public_lookup_unavailable")
+        return None
     # One search shape is not one chance: paraphrase variants are
     # tried while the budget lasts, and the reason each attempt
     # failed is kept for the trace.  The order is the human one
@@ -2533,6 +2814,10 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     variants = _search_variants(terms, current=current)
     pages = []
     headline_items = []
+    # How each obtained page was obtained (headline feed vs Web
+    # page, publisher, publication time), keyed by URL: this is
+    # what downstream judging needs and the page tuple cannot say.
+    page_meta = {}
     last_error = None
     candidate_failures = []
     if current:
@@ -2563,6 +2848,14 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         # be presented as sources about the question.
         pages, headline_items = _filter_relevant(
             pages, headline_items, terms, candidate_failures)
+        for item in headline_items:
+            page_meta[item["url"]] = {
+                "kind": "headline_feed",
+                "publisher": item.get("publisher") or item.get("source")
+                or news_feed.publisher_name(item["url"]),
+                "published_at": item["published"].isoformat()
+                if item.get("published") is not None else "",
+            }
         if pages:
             trace.stage("retrieval", "public_lookup_read",
                         provider="news_feed", source_count=len(pages))
@@ -2606,6 +2899,34 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                 browser_web.check(allowed)
                 found, _items = _filter_relevant(
                     found, [], variant, candidate_failures)
+                if found and current and _is_news_terms(terms):
+                    # Web fallback for news: only dated,
+                    # headline-shaped articles are material.  An
+                    # undated or years-old reference page is not
+                    # today's news, and presenting it as obtained
+                    # material is how it passed as current.
+                    dated = _dated_news_pages(
+                        found, datetime.now(JST))
+                    if not dated:
+                        candidate_failures.append(
+                            (None, "web_no_dated_news_article"))
+                    found = []
+                    for page, published in dated:
+                        page_meta[page[0]] = {
+                            "kind": "web_page",
+                            "publisher": urlsplit(page[0]).hostname
+                            or "",
+                            "published_at": published.isoformat(),
+                        }
+                        found.append(page)
+                elif found:
+                    for page in found:
+                        page_meta.setdefault(page[0], {
+                            "kind": "web_page",
+                            "publisher": urlsplit(page[0]).hostname
+                            or "",
+                            "published_at": "",
+                        })
                 if found:
                     seen = {row[0] for row in pages}
                     pages.extend(row for row in found
@@ -2625,6 +2946,8 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                         candidate_failures=candidate_failures[:12])
             if explicit:
                 code = browser_web.failure_reason(last_error or error)
+                _record_result(provenance, "unavailable",
+                               "public_lookup_unavailable", terms=terms)
                 return (_fetch_failure_message(
                             candidate_failures or [(None, code)], terms),
                         "public_lookup_unavailable")
@@ -2646,9 +2969,14 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     # so they reach the synthesis instead of being cut at three.
     excerpt_cap = 6 if current or any(
         word in _ATTRIBUTE_TERMS for word in terms.split()) else 3
-    excerpts = {i:{"title":title,"text":_passage(body, terms),"url":url}
-                for i,(url,title,body) in enumerate(
-                    pages[:excerpt_cap],1)}
+    excerpts = {}
+    for i, (url, title, body) in enumerate(pages[:excerpt_cap], 1):
+        meta = page_meta.get(url) or {
+            "kind": "headline_feed" if headline_items else "web_page",
+            "publisher": urlsplit(url).hostname or "",
+            "published_at": ""}
+        excerpts[i] = {"title": title, "text": _passage(body, terms),
+                       "url": url, **meta}
     if not excerpts:
         if last_error is not None and not candidate_failures:
             # A transport failure that stopped the search is the
@@ -2658,6 +2986,8 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         trace.stage("retrieval", "no_public_page", provider="web",
                     candidate_failures=candidate_failures[:12])
         if explicit:
+            _record_result(provenance, "unavailable",
+                           "public_lookup_unavailable", terms=terms)
             return (_fetch_failure_message(candidate_failures, terms),
                     "public_lookup_unavailable")
         return unavailable
@@ -2673,21 +3003,29 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         # model synthesis stands between obtained headlines and the
         # owner, so no grounding check can turn them back into a
         # failure sentence.
-        fallback = _headline_fallback(headline_items, provenance)
+        fallback = _headline_fallback(headline_items, provenance,
+                                      terms=terms)
         if fallback is not None:
             return fallback
         # Every headline was future-dated: say why nothing is shown
         # instead of returning silence.
-        return (_fetch_failure_message(
-                    candidate_failures
-                    + [(None, "news_feed_stale")], terms),
-                "public_lookup_unavailable") if explicit else unavailable
+        if explicit:
+            _record_result(provenance, "unavailable",
+                           "public_lookup_unavailable", terms=terms)
+            return (_fetch_failure_message(
+                        candidate_failures
+                        + [(None, "news_feed_stale")], terms),
+                    "public_lookup_unavailable")
+        return unavailable
     packet = {"query": question,
               "jst_date": datetime.now(JST).date().isoformat(),
               "jst_tomorrow": (datetime.now(JST).date()
                                + timedelta(days=1)).isoformat(),
               "pages": [{"source": i, "title": row["title"],
-                         "text": row["text"]}
+                         "text": row["text"],
+                         "source_kind": row.get("kind") or "",
+                         "published_at": row.get("published_at")
+                         or "未確認"}
                         for i, row in excerpts.items()]}
     disposition = "no_supported_answer"
     answer, sources, model = "", [], None
@@ -2720,15 +3058,22 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             trace.stage("reasoning", "public_page_synthesis_failed",
                         attempts=request.diagnostics,
                         public_reply_error=type(error).__name__)
+            synthesis = _synthesis_record(
+                "synthesis_timeout" if isinstance(error, TimeoutError)
+                else "synthesis_unavailable",
+                type(error).__name__)
             if headline_items:
-                fallback = _headline_fallback(headline_items, provenance)
+                fallback = _headline_fallback(
+                    headline_items, provenance, terms=terms,
+                    synthesis=synthesis)
                 if fallback is not None:
                     return fallback
             reason = ("答えを作る推論が時間切れになりました"
                       if isinstance(error, TimeoutError) else
                       "答えを作る推論が使えませんでした")
             return _source_fallback(excerpts, provenance, reason,
-                                    candidate_failures, terms)
+                                    candidate_failures, terms,
+                                    synthesis=synthesis)
         trace.stage("reasoning", "public_page_synthesis",
                     attempts=request.diagnostics)
         answer, sources, disposition = _support(result, excerpts, question)
@@ -2742,8 +3087,11 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             break
     trace.stage("retrieval", "public_lookup_read", answer_support=disposition)
     if not answer or not sources:
+        synthesis = _synthesis_record(disposition)
         if headline_items:
-            fallback = _headline_fallback(headline_items, provenance)
+            fallback = _headline_fallback(
+                headline_items, provenance, terms=terms,
+                synthesis=synthesis)
             if fallback is not None:
                 return fallback
         reasons = {
@@ -2762,19 +3110,31 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         return _source_fallback(
             excerpts, provenance,
             reasons.get(disposition, "確かな答えにまとめられませんでした"),
-            candidate_failures, terms)
-    # Carry the read page text beside the verified quote: topic
-    # judging downstream (the self-check) needs the description
-    # that names the topic （プロ野球の巨人は…), which the quote
-    # alone may not contain.
-    by_url = {row["url"]: row.get("text") or ""
-              for row in excerpts.values()}
+            candidate_failures, terms, synthesis=synthesis)
+    # Carry the read page text beside the verified quote, kept
+    # separate from it: topic judging downstream (the self-check)
+    # needs the description that names the topic （プロ野球の巨人は…),
+    # which the quote alone may not contain, and the source kind
+    # and publication time must not be dropped on the way.
+    by_url = {row["url"]: row for row in excerpts.values()}
     for source in sources:
-        page_text = by_url.get(source.get("url"), "")
-        if page_text:
-            source["context_excerpt"] = page_text[:300]
-    provenance["dialogue_web_sources"] = sources
-    return answer, model
+        row = by_url.get(source.get("url")) or {}
+        if row.get("text"):
+            source["context_excerpt"] = row["text"][:300]
+        source["kind"] = row.get("kind") or source["kind"]
+        if row.get("publisher"):
+            source["publisher"] = row["publisher"]
+            source["source_name"] = row["publisher"]
+        source["published_at"] = row.get("published_at") or ""
+        source["published_at_status"] = (
+            "confirmed" if source["published_at"] else "unconfirmed")
+    trace.stage("reasoning", "public_page_synthesis_done",
+                model=model, answer_support=disposition)
+    _record_result(provenance, "synthesis", "public_lookup_web",
+                   synthesis=_synthesis_record(disposition),
+                   sources=sources, terms=terms)
+    # The route is an enum label, never the model name/hash.
+    return answer, "public_lookup_web"
 
 
 # Compositional affirmation: a core yes-word plus polite / emphatic
@@ -3126,11 +3486,17 @@ async def _fx_answer(app, question, turn, trace, allowed, provenance):
               f"{found['source_name']}）。"
               "日次更新の基準レートなので、今この瞬間の取引価格とは"
               "少し違うことがあります。")
-    provenance["dialogue_web_sources"] = [{
-        "url": found["url"], "title": f"{label} {shown}",
-        "source_name": found["source_name"],
-        "published_at": day.isoformat(), "retrieved_at": now(),
-        "excerpt": answer}]
+    _record_result(provenance, "direct_data", "public_lookup_fx_rate",
+                   sources=[{
+                       "url": found["url"], "title": f"{label} {shown}",
+                       "kind": "direct_data",
+                       "source_name": found["source_name"],
+                       "publisher": found["source_name"],
+                       "published_at": day.isoformat(),
+                       "published_at_status": "confirmed",
+                       "verified_quotes": [answer],
+                       "context_excerpt": "",
+                       "retrieved_at": now(), "excerpt": answer}])
     trace.stage("retrieval", "public_lookup_read", provider="fx_rate",
                 pair=f"{base}/{quote}", source_count=1)
     return answer, "public_lookup_fx_rate"
@@ -3378,7 +3744,9 @@ async def respond(app, bundle, turn, trace):
     query = interpreted
     weather = await _weather(app, query, turn, trace, allowed, bundle.provenance, datetime.now(JST))
     if weather is not None:
-        return (note + weather[0], weather[1]) if note else weather
+        return _finish_result(bundle.provenance,
+                              (note + weather[0], weather[1])
+                              if note else weather)
     # Beyond the canonical phrases: a voice turn that looks misheard
     # (shaky recognition, nonsense-shaped kana, no search terms) is
     # reinterpreted by the model before searching, and a voice turn
@@ -3414,7 +3782,9 @@ async def respond(app, bundle, turn, trace):
                         app, query, turn, trace, allowed,
                         bundle.provenance, datetime.now(JST))
                     if found is not None:
-                        return note + found[0], found[1]
+                        return _finish_result(
+                            bundle.provenance,
+                            (note + found[0], found[1]))
     # The 131st phrasing: when no deterministic route recognises the
     # turn confidently, EVA's model classifies the intent and rewrites
     # it as a plain question, which then travels the same routes.
@@ -3458,7 +3828,9 @@ async def respond(app, bundle, turn, trace):
                     app, rewritten, turn, trace, allowed,
                     bundle.provenance, datetime.now(JST))
                 if found is not None:
-                    return (note + found[0], found[1]) if note else found
+                    return _finish_result(
+                        bundle.provenance,
+                        (note + found[0], found[1]) if note else found)
             query = rewritten
         elif ambiguous:
             # Let through only for classification; unconfirmed, the
@@ -3496,5 +3868,5 @@ async def respond(app, bundle, turn, trace):
                 bundle.provenance["hearing_reinterpretation"] = {
                     "heard": query, "interpreted": guessed[0],
                     "label": guessed[1], "reasons": list(reasons)}
-                return retry
-    return result
+                return _finish_result(bundle.provenance, retry)
+    return _finish_result(bundle.provenance, result)

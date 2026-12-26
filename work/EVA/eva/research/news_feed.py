@@ -302,6 +302,81 @@ def is_category_label(word, category):
     return word in _CATEGORY_LABELS.get(category, ())
 
 
+_TOPIC_GENERIC_BIGRAMS = {
+    "今日", "明日", "昨日", "今年", "日本", "発表", "最新", "情報",
+    "午前", "午後", "記者", "会見", "速報", "話題",
+}
+_TOPIC_CONTENT_RUN = re.compile(r"[一-龯々]{2,}|[ァ-ヶー]{2,}|[A-Za-z0-9]{2,}")
+
+
+def topic_words(terms):
+    """The asked topic inside news terms, or [] for a broad request.
+
+    Request-shape words （ニュース / 見出し / the date) are not a
+    topic, and neither is a word naming the category itself
+    （スポーツのニュース asks for the sports pool).
+    """
+    words = [word for word in (terms or "").split()
+             if not _DATE_WORD.fullmatch(word)
+             and word not in _FILLER_WORDS and word != "見出し"]
+    category = category_for_terms(terms)
+    if category is not None and words and all(
+            is_category_label(word, category) for word in words):
+        return []
+    return words
+
+
+def topic_items(items, terms):
+    """Items actually about the asked topic, with the basis recorded.
+
+    A category feed is only a candidate pool: a wrestling headline
+    from the sports pool is not baseball news.  An item is on-topic
+    when its title or description names the topic （プロ野球の巨人は…
+    -- the headline itself need not say 野球), or when it shares a
+    distinctive piece with such a seed item, so related words
+    （巨人, 阪神…) are widened from the headlines actually read
+    instead of a fixed list.  With no seed there is no evidence any
+    pool item is about the topic, so none is returned.  Each kept
+    item carries ``topic_basis`` so the caller can record *why* it
+    counted as on-topic instead of re-deriving it from wording.
+    """
+    words = topic_words(terms)
+    rows = list(items or ())
+    if not words:
+        for row in rows:
+            row.setdefault("topic_basis", "broad_request")
+        return rows
+
+    def haystack(row):
+        return f"{row.get('title') or ''} {row.get('description') or ''}"
+
+    seeds = [row for row in rows
+             if any(word in haystack(row) for word in words)]
+    if not seeds:
+        return []
+    related = set()
+    for row in seeds:
+        for run in _TOPIC_CONTENT_RUN.findall(str(row.get("title") or "")):
+            for index in range(len(run) - 1):
+                bigram = run[index:index + 2]
+                if bigram not in _TOPIC_GENERIC_BIGRAMS and not any(
+                        bigram in word for word in words):
+                    related.add(bigram)
+    kept = []
+    for row in rows:
+        if row in seeds:
+            row["topic_basis"] = (
+                "title_names_topic"
+                if any(word in str(row.get("title") or "")
+                       for word in words)
+                else "description_names_topic")
+            kept.append(row)
+        elif any(bigram in haystack(row) for bigram in related):
+            row["topic_basis"] = "related_to_seed_headline"
+            kept.append(row)
+    return kept
+
+
 def category_for_terms(terms):
     """The news category a topical request names, or None."""
     words = [word for word in (terms or "").split()
@@ -401,7 +476,14 @@ async def headlines(terms, permitted, *, reader_factory=None,
         if not found:
             report(url, "news_feed_empty")
             return [], "news_feed_empty"
-        fresh = fresh_items(found, now, broad=broad)
+        # A category feed is a "headlines now" pool like a top feed,
+        # even when it is read for a topical request: an undated or
+        # days-old category item cannot be presented as current
+        # news.  Only the keyword search may surface an older
+        # article, whose date then travels with it.
+        fresh = fresh_items(
+            found, now,
+            broad=broad or url in TOP_FEEDS or url in _FEED_CATEGORY)
         if not fresh:
             # Items arrived but none can be called current; saying
             # so (instead of presenting them, or a bare empty) is
@@ -507,6 +589,24 @@ async def headlines(terms, permitted, *, reader_factory=None,
             items = await collect(list(TOP_FEEDS), broad=True)
     finally:
         await reader.http.aclose()
+    # Narrow the category pool to the asked topic *before* the
+    # count is cut: cutting first let off-topic pool headlines
+    # （レスリング from the sports feed) fill the limit and push the
+    # baseball headlines out, after which the caller could only
+    # drop everything.  Keyword/top-feed items are kept for the
+    # caller's own relevance judgement, but on-topic items lead so
+    # the limit never cuts the topic for the pool.
+    if topic_words(terms):
+        category_items = [item for item in items if item.get("category")]
+        if category_items:
+            narrowed = topic_items(category_items, terms)
+            items = narrowed + [item for item in items
+                                if not item.get("category")]
+        matched = topic_items(items, terms)
+        if matched:
+            matched_ids = {id(item) for item in matched}
+            items = matched + [item for item in items
+                               if id(item) not in matched_ids]
     deduped = []
     for item in items:
         key = re.sub(r"\W+", "", item["title"].casefold())

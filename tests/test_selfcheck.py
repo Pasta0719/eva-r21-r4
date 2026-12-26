@@ -6,6 +6,7 @@ back before a fresh build is known to work on the real machine.
 """
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,35 @@ GOOD = {
     "news": ("野球の見出しです。「巨人が勝ちました」（NHK）",
              "public_lookup_news_feed"),
 }
+
+
+def news_source(title="巨人が勝ちました", *, hours_ago=1, **extra):
+    """A fresh headline-feed source in the structured shape."""
+    published = datetime.now(timezone(timedelta(hours=9))) \
+        - timedelta(hours=hours_ago)
+    row = {"title": title, "url": "https://example.invalid/x",
+           "kind": "headline_feed", "source_name": "NHK",
+           "publisher": "NHK",
+           "published_at": published.isoformat(),
+           "published_at_status": "confirmed",
+           "retrieved_at": datetime.now(
+               timezone(timedelta(hours=9))).isoformat(),
+           "verified_quotes": [title],
+           "context_excerpt": "プロ野球の巨人が勝ちました",
+           "excerpt": "プロ野球の巨人が勝ちました"}
+    row.update(extra)
+    return row
+
+
+def stamp_news(bundle):
+    bundle.provenance["dialogue_web_sources"] = [news_source()]
+    bundle.provenance["dialogue_web_result"] = {
+        "format": "eva-dialogue-web-result/1",
+        "result_kind": "headline",
+        "route_kind": "public_lookup_news_feed",
+        "synthesis": {"attempted": False, "ok": None,
+                      "disposition": "not_attempted", "reason": ""},
+        "topic_terms": "野球 ニュース"}
 
 
 def fake_app(tmp_path, *, web_enabled=True):
@@ -45,9 +75,7 @@ def run(app, answers):
         calls.append((bundle.query, turn))
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
-                bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
-                     "excerpt": "プロ野球の巨人が勝ちました"}]
+                stamp_news(bundle)
                 return answers[check["id"]]
         raise AssertionError(bundle.query)
 
@@ -74,6 +102,16 @@ def test_three_checks_pass_and_record_is_written(tmp_path):
     saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))
     assert saved["overall"] == "pass"
     assert saved["checks"][2]["sources"][0]["url"].endswith("/x")
+    # Retrieval / answer / overall are recorded separately, and
+    # the news source carries kind, date, and verified quotes
+    # apart from its context fragment.
+    news = saved["checks"][2]
+    assert news["retrieval"]["ok"] and news["answer_judgement"]["ok"]
+    assert news["overall_ok"] and news["result_kind"] == "headline"
+    assert news["sources"][0]["kind"] == "headline_feed"
+    assert news["sources"][0]["published_at"]
+    assert news["sources"][0]["verified_quotes"] == ["巨人が勝ちました"]
+    assert news["model_judge"]["status"] == "not_required"
     assert app.daily.selfcheck_state["overall"] == "pass"
 
 
@@ -163,9 +201,10 @@ def test_partial_success_is_a_pass_with_the_failure_noted():
         "news",
         "いまの見出しです。「菅野智之投手が3年ぶりに巨人復帰へ」（NHK）。",
         "public_lookup_news_feed",
-        [{"title": "菅野智之投手が3年ぶりに巨人復帰へ",
-          "url": "https://example.invalid/",
-          "excerpt": "プロ野球の巨人は、菅野智之投手が復帰すると発表"}])
+        [news_source(
+            "菅野智之投手が3年ぶりに巨人復帰へ",
+            context_excerpt="プロ野球の巨人は、菅野智之投手が復帰すると発表",
+            excerpt="プロ野球の巨人は、菅野智之投手が復帰すると発表")])
     assert ok
     # The same answer without obtained sources proves nothing.
     assert not selfcheck.judge(
@@ -181,30 +220,61 @@ def test_synthesised_topic_news_answer_passes_without_quotes():
     # content.  The answer being about its sources is the proof
     # the route worked.
     sources = [
-        {"title": "巨人・阿部前監督が編成担当として球団復帰へ",
-         "url": "https://example.invalid/1", "source_name": "Yahoo!ニュース",
-         "excerpt": "プロ野球の巨人で監督を務めた阿部さんが球団に戻る"},
-        {"title": "阪神が新外国人選手の獲得を発表",
-         "url": "https://example.invalid/2", "source_name": "NHK"},
-        {"title": "大谷翔平が自主トレを公開",
-         "url": "https://example.invalid/3", "source_name": "NHK"},
+        news_source(
+            "巨人・阿部前監督が編成担当として球団復帰へ",
+            url="https://example.invalid/1",
+            source_name="Yahoo!ニュース", publisher="Yahoo!ニュース",
+            verified_quotes=["巨人・阿部前監督が編成担当として球団復帰へ"],
+            context_excerpt="プロ野球の巨人で監督を務めた阿部さんが球団に戻る",
+            excerpt="プロ野球の巨人で監督を務めた阿部さんが球団に戻る"),
+        news_source("阪神が新外国人選手の獲得を発表",
+                    url="https://example.invalid/2",
+                    verified_quotes=[], context_excerpt="",
+                    excerpt=""),
+        news_source("大谷翔平が自主トレを公開",
+                    url="https://example.invalid/3",
+                    verified_quotes=[], context_excerpt="",
+                    excerpt=""),
     ]
-    ok, _reason = selfcheck.judge(
-        "news",
-        "巨人の前監督だった阿部さんが、編成の役職で球団に戻って"
-        "くるんだって。",
-        "public_lookup_news_feed", sources)
-    assert ok
+    detail = {"result_kind": "synthesis",
+              "route_kind": "public_lookup_web",
+              "synthesis": {"attempted": True, "ok": True,
+                            "disposition": "supported", "reason": ""}}
+    answer = ("巨人の前監督だった阿部さんが、編成の役職で球団に戻って"
+              "くるんだって。")
+    verdict = {key: {"verdict": "はい",
+                     "evidence_quote": "阿部さんが、編成の役職で"}
+               for key in ("answers_question", "on_topic",
+                           "freshness_basis", "claims_supported")}
+    # A model name/hash as route is normalised to the enum label.
+    assessed = selfcheck.assess(
+        "news", answer, "some-model-hash", sources, detail,
+        model_verdict=verdict)
+    assert assessed["ok"] and assessed["route"] == "public_lookup_web"
+    assert assessed["model_judge"]["status"] == "passed"
+    # Without the model verdict the same answer is unjudged, not
+    # a pass: synthesis needs the veto, headlines do not.
+    unjudged = selfcheck.assess(
+        "news", answer, "public_lookup_web", sources, detail)
+    assert not unjudged["ok"]
+    assert unjudged["answer_judgement"]["status"] == "unjudged"
     # Empty, generic, and off-topic answers still fail even with
     # the same sources obtained.
     assert not selfcheck.judge(
-        "news", "", "public_lookup_news_feed", sources)[0]
+        "news", "", "public_lookup_web", sources, detail)[0]
+    veto = {key: {"verdict": "いいえ",
+                  "evidence_quote": "今日の見出しです"}
+            for key in verdict}
     assert not selfcheck.judge(
-        "news", "今日の見出しです。", "public_lookup_news_feed",
-        sources)[0]
+        "news", "今日の見出しです。", "public_lookup_web",
+        sources, detail, model_verdict=veto)[0]
+    veto = {key: {"verdict": "いいえ",
+                  "evidence_quote": "明日の天気は晴れで"}
+            for key in verdict}
     assert not selfcheck.judge(
         "news", "明日の天気は晴れで、最高気温は12度です。",
-        "public_lookup_news_feed", sources)[0]
+        "public_lookup_web", sources, detail,
+        model_verdict=veto)[0]
     # A topical-sounding answer with no obtained source proves
     # nothing about the route.
     assert not selfcheck.judge(
@@ -232,10 +302,7 @@ def test_known_region_names_the_weather_question(tmp_path):
                     provider="test", candidate_failures=[(None, "x")])
         for check in selfcheck.CHECKS:
             if check["id"] in turn:
-                bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
-                     "source_name": "出典元",
-                     "excerpt": "プロ野球の巨人が勝ちました"}]
+                stamp_news(bundle)
                 return GOOD[check["id"]]
         raise AssertionError(turn)
 
@@ -254,7 +321,7 @@ def test_known_region_names_the_weather_question(tmp_path):
     saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))
     assert saved["checks"][0]["trace"][0]["provider"] == "test"
     assert "candidate_failures" in saved["checks"][0]["trace"][0]
-    assert saved["checks"][0]["sources"][0]["source_name"] == "出典元"
+    assert saved["checks"][0]["sources"][0]["source_name"] == "NHK"
 
 
 def test_region_from_recent_turn_when_weather_never_asked(tmp_path):
@@ -308,9 +375,7 @@ def test_record_write_failure_does_not_abort_checks(tmp_path):
     async def respond(app_, bundle, turn, trace):
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
-                bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
-                     "excerpt": "プロ野球の巨人が勝ちました"}]
+                stamp_news(bundle)
                 return GOOD[check["id"]]
         raise AssertionError(bundle.query)
 
@@ -337,9 +402,7 @@ def test_hanging_check_times_out_and_rest_still_run(tmp_path):
             await asyncio.sleep(30)
         for check in selfcheck.CHECKS:
             if bundle.query == check["question"]:
-                bundle.provenance["dialogue_web_sources"] = [
-                    {"title": "巨人が勝ちました", "url": "https://example.invalid/x",
-                     "excerpt": "プロ野球の巨人が勝ちました"}]
+                stamp_news(bundle)
                 return GOOD[check["id"]]
         raise AssertionError(bundle.query)
 

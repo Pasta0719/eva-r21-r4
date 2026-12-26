@@ -1,6 +1,20 @@
 """Self-check split judging: FX reference vs current, news topic."""
+from datetime import datetime, timedelta, timezone
+
 from eva import selfcheck
 from eva.cognition.dialogue_web import _filter_relevant
+
+
+def _source(title, excerpt):
+    published = datetime.now(timezone(timedelta(hours=9))) \
+        - timedelta(hours=1)
+    return {"title": title, "url": "https://e/x",
+            "kind": "headline_feed", "publisher": "NHK",
+            "source_name": "NHK",
+            "published_at": published.isoformat(),
+            "retrieved_at": published.isoformat(),
+            "verified_quotes": [title],
+            "context_excerpt": excerpt, "excerpt": excerpt}
 
 
 def test_fx_reason_splits_reference_and_current():
@@ -19,10 +33,9 @@ def test_fx_reason_splits_reference_and_current():
 
 def test_news_wrestling_headlines_do_not_pass_baseball_check():
     sources = [
-        {"title": "レスリング日本代表が金メダル", "url": "https://e/1",
-         "excerpt": "レスリングの世界選手権で日本代表が優勝した"},
-        {"title": "プロレス興行が満員", "url": "https://e/2",
-         "excerpt": "プロレスの大会が開催された"},
+        _source("レスリング日本代表が金メダル",
+                "レスリングの世界選手権で日本代表が優勝した"),
+        _source("プロレス興行が満員", "プロレスの大会が開催された"),
     ]
     ok, reason = selfcheck.judge(
         "news",
@@ -37,10 +50,8 @@ def test_news_related_words_widen_from_seed_headlines():
     # headline whose description names プロ野球 and shares 巨人…
     # here the shared piece is the seed's own related word set.
     sources = [
-        {"title": "巨人が勝ちました", "url": "https://e/1",
-         "excerpt": "プロ野球の巨人が勝ちました"},
-        {"title": "巨人の主砲が本塁打", "url": "https://e/2",
-         "excerpt": "主砲が本塁打を放った"},
+        _source("巨人が勝ちました", "プロ野球の巨人が勝ちました"),
+        _source("巨人の主砲が本塁打", "主砲が本塁打を放った"),
     ]
     ok, _ = selfcheck.judge(
         "news", "いまの見出しです。「巨人の主砲が本塁打」。",

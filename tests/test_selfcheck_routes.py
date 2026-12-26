@@ -185,6 +185,15 @@ class _Router:
         if self.down:
             from eva.intelligence.backends import InferenceUnavailable
             raise InferenceUnavailable("model down")
+        if request.request_id == "selfcheck:news-model-judge":
+            # The model veto over the synthesis answer: every item
+            # はい with a quote from the answer / verified quote.
+            return ({key: {"verdict": "はい",
+                           "evidence_quote": "菅野智之投手が巨人に"}
+                     for key in ("answers_question", "on_topic",
+                                 "freshness_basis",
+                                 "claims_supported")},
+                    "fake-model")
         if request.request_id.endswith(":weather-answer"):
             return ("明日の練馬区（東京地方）は、くもりで朝から夕方に"
                     "雨の予報です。", "fake-model")
@@ -268,6 +277,17 @@ def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     # with publisher names as sources.
     assert "菅野智之" in by_id["news"]["answer"]
     assert by_id["news"]["sources"]
+    # Synthesis answer: hard gate plus the model veto, route as an
+    # enum label (never the model name), sources with kind/date.
+    assert by_id["news"]["route"] == "public_lookup_web"
+    assert by_id["news"]["result_kind"] == "synthesis"
+    assert by_id["news"]["synthesis"]["ok"] is True
+    assert by_id["news"]["model_judge"]["status"] == "passed"
+    assert by_id["news"]["retrieval"]["ok"]
+    assert by_id["news"]["answer_judgement"]["ok"]
+    assert by_id["news"]["sources"][0]["kind"] == "headline_feed"
+    assert by_id["news"]["sources"][0]["published_at"]
+    assert by_id["news"]["sources"][0]["verified_quotes"]
     # No facility opening-hours question is asked at startup.
     assert [c["id"] for c in record["checks"]] == ["fx", "weather", "news"]
     assert not any("図書館" in query for query in searched)
@@ -289,6 +309,11 @@ def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
     by_id = {c["id"]: c for c in record["checks"]}
     assert by_id["weather"]["route"] == "public_lookup_jma"
     assert by_id["news"]["route"] == "public_lookup_news_feed"
+    # Headline presentation passes with the model down: no model
+    # judge is required for the normal headline shape.
+    assert by_id["news"]["result_kind"] == "headline"
+    assert by_id["news"]["model_judge"]["status"] == "not_required"
+    assert by_id["news"]["synthesis"]["ok"] is False
     assert "菅野智之" in by_id["news"]["answer"]
 
 

@@ -135,6 +135,11 @@ class Config:
     admission_cooldown_hours: float = 2.0
     curiosity_quota_every: int = 4       # >=1 of every N admissions
     refire_min_new_evidence: int = 3     # new failures before re-firing
+    # Candidate identity bucket: coarser than the refire threshold so a
+    # growing cluster does not mint a new candidate id (and supersede
+    # the pending one) every few new records. The experience pool
+    # itself is unchanged; only candidate granularity coarsens.
+    candidate_bucket_evidence: int = 12
     scan_interval_minutes: int = 10
     scan_min_new_entries: int = 20
     # threshold adaptation (false-positive driven only)
@@ -283,9 +288,13 @@ def _in_window(at, start, end) -> bool:
     return at is not None and start <= at < end
 
 
+BUCKET_SCHEME = 2
+
+
 def _candidate(signal_type, cluster_key, score, threshold, evidence,
                label, experience, diversity=None):
-    fingerprint = digest([signal_type, cluster_key,
+    evidence = {**evidence, "bucket_scheme": BUCKET_SCHEME}
+    fingerprint = digest([signal_type, cluster_key, BUCKET_SCHEME,
                           evidence.get("evidence_bucket", 0)])
     return {
         "id": "signal-candidate:" + fingerprint,
@@ -366,7 +375,7 @@ def failure_candidates(sessions, moment, config: Config) -> list[dict]:
             "infra_failures_in_window": infra,
             # Re-firing requires materially new evidence, not the same
             # cluster rescanned (see refire_min_new_evidence).
-            "evidence_bucket": c["count"] // config.refire_min_new_evidence,
+            "evidence_bucket": c["count"] // config.candidate_bucket_evidence,
         }
         label = (f"繰り返す失敗の型 {kind}/{status}（{family}）: "
                  f"直近{config.window_days}日に{c['count']}回・{n_sessions}セッション")
@@ -419,7 +428,7 @@ def costly_success_candidates(sessions, moment, config: Config) -> list[dict]:
             "sessions": len(costly), "mean_cost_calls": round(mean_cost, 2),
             "session_ids": sorted(r["id"] for r in costly if r["id"])[:10],
             "window_days": config.window_days,
-            "evidence_bucket": len(costly) // config.refire_min_new_evidence,
+            "evidence_bucket": len(costly) // config.candidate_bucket_evidence,
         }
         label = (f"成功だが高コストな型（{family}）: "
                  f"{len(costly)}セッション、平均{mean_cost:.1f}回呼び出し")
@@ -499,7 +508,7 @@ def compression_candidates(skills, config: Config) -> list[dict]:
             "occurrences": occurrences, "skills": distinct_skills[:10],
             "subtree_nodes": size, "saving_nodes": saving,
             "shape": shape[:200],
-            "evidence_bucket": occurrences // config.refire_min_new_evidence,
+            "evidence_bucket": occurrences // config.candidate_bucket_evidence,
         }
         score = min(saving, 60) / 10
         label = (f"スキル群に繰り返す部分構造 {shape[:60]}: "
@@ -571,7 +580,7 @@ def progress_candidates(sessions, moment, config: Config) -> list[dict]:
             "prior_rate": round(prior_rate, 4),
             "delta": round(delta, 4),
             "window_days": config.window_days,
-            "evidence_bucket": r_n // config.refire_min_new_evidence,
+            "evidence_bucket": r_n // config.candidate_bucket_evidence,
         }
         label = (f"伸びている領域（{family}）: 成功率"
                  f"{prior_rate:.0%}→{recent_rate:.0%}")
@@ -593,9 +602,10 @@ def curiosity_candidates(interests, claims, skills, moment,
                          config: Config) -> list[dict]:
     out = []
     stale_before = moment - timedelta(days=config.curiosity_stale_days)
-    # Weekly evidence bucket: an unchanged curiosity target can fire
-    # again next week instead of being suppressed forever by its id.
-    week_bucket = int(moment.timestamp() // (7 * 86400))
+    # Monthly evidence bucket: an unchanged curiosity target can fire
+    # again next month instead of being suppressed forever by its id,
+    # without minting a superseding candidate every week.
+    week_bucket = int(moment.timestamp() // (28 * 86400))
     for interest_id, row in sorted((interests or {}).items()):
         if not isinstance(row, dict):
             continue
@@ -646,7 +656,7 @@ def curiosity_candidates(interests, claims, skills, moment,
                     "evidence_bucket": max(
                         week_bucket,
                         len(contradictions)
-                        // config.refire_min_new_evidence)}
+                        // config.candidate_bucket_evidence)}
         label = (f"既存知識「{subject}」との矛盾{len(contradictions)}件が"
                  "未解決のまま残っている")
         experience = (
@@ -863,7 +873,7 @@ def experience_candidates(experiences, moment, config: Config) -> list[dict]:
             "window_days": config.window_days,
             "first_at": c["first_at"].isoformat() if c["first_at"] else None,
             "last_at": c["last_at"].isoformat() if c["last_at"] else None,
-            "evidence_bucket": c["count"] // config.refire_min_new_evidence,
+            "evidence_bucket": c["count"] // config.candidate_bucket_evidence,
         }
         what = {"unanswered": "対話で答えられなかった記録",
                 "failure": "失敗の記録",
@@ -910,6 +920,16 @@ def scan(sessions, skills=None, interests=None, claims=None, *,
         + curiosity_candidates(interests or {}, claims or {}, skills or {},
                                moment, config)
     )
+    # Same event mined as failure + experience: cross-reference both
+    # ways at birth so either one's digestion can close the other.
+    related = cross_reference_map(candidates)
+    by_id = {c["id"]: c for c in candidates}
+    for candidate in candidates:
+        others = related.get(candidate["id"])
+        if others:
+            candidate["related_candidate_ids"] = others
+            candidate["related_cluster_keys"] = sorted(
+                {by_id[o]["cluster_key"] for o in others if o in by_id})
     fresh = [c for c in candidates if c["id"] not in known_candidate_ids]
     start = moment - timedelta(days=config.window_days)
     infra = sum(1 for s in normalised for e in s["entries"]
@@ -988,7 +1008,12 @@ def _evidence_bucket(candidate) -> float:
 
 
 def _candidate_recency(candidate):
-    return (_evidence_bucket(candidate),
+    # Bucket scheme first: coarsening the bucket (scheme 2) makes raw
+    # bucket numbers smaller than legacy ones for the same cluster, and
+    # a legacy pending row must not supersede its coarse successor.
+    scheme = (candidate.get("evidence") or {}).get("bucket_scheme")
+    return (scheme if isinstance(scheme, (int, float)) else 1,
+            _evidence_bucket(candidate),
             candidate.get("created_at") or "",
             candidate.get("id") or "")
 
@@ -1019,6 +1044,190 @@ def superseded_pending(candidates) -> list[dict]:
             if row.get("state") == "pending" and row is not newest:
                 stale.append(row)
     return stale
+
+
+# --- Cross-reference: one event, two candidate kinds -------------------
+# The same repeated failure is mined twice: once as a failure cluster
+# (session journal) and once as an experience-pool cluster. They are
+# the same event, so learning from one must be able to close the
+# other instead of leaving a duplicate pending forever. Matching is
+# deterministic and structured only: identical (kind, status) on a
+# failure candidate and a failure/unanswered experience candidate.
+# No semantic judgement is made here.
+
+def event_signature(candidate):
+    if not isinstance(candidate, dict):
+        return None
+    evidence = candidate.get("evidence") or {}
+    if candidate.get("signal_type") == "failure":
+        parts = str(candidate.get("cluster_key") or "").split(":")
+        if len(parts) >= 3 and parts[1] and parts[2]:
+            return (parts[1], parts[2])
+        kind, status = evidence.get("kind"), evidence.get("status")
+    elif candidate.get("signal_type") == "experience":
+        if evidence.get("outcome") not in ("failure", "unanswered"):
+            return None
+        kind, status = evidence.get("kind"), evidence.get("status")
+    else:
+        return None
+    if kind and status:
+        return (str(kind), str(status))
+    return None
+
+
+def cross_reference_map(candidates) -> dict:
+    """candidate id -> [ids of the same event's other-kind candidate]."""
+    by_signature: dict[tuple, list[dict]] = defaultdict(list)
+    for candidate in candidates or []:
+        signature = event_signature(candidate)
+        if signature and candidate.get("id"):
+            by_signature[signature].append(candidate)
+    out = {}
+    for rows in by_signature.values():
+        for row in rows:
+            others = sorted(
+                other["id"] for other in rows
+                if other["id"] != row["id"]
+                and other.get("signal_type") != row.get("signal_type"))
+            if others:
+                out[row["id"]] = others
+    return out
+
+
+CANDIDATE_STATES = ("pending", "learning", "admitted", "finished",
+                    "superseded", "invalidated")
+
+
+def candidate_rows(store, states=None, limit: int = 1000) -> list[dict]:
+    """Candidate rows read per state, never as one newest-first page.
+
+    ``store.rows`` orders by update time descending, so one
+    ``kind=signal_candidate`` page of 1000 lets hundreds of superseded
+    records push the oldest pending candidates out of every reader
+    (presentation, admission, backlog) once the total approaches the
+    page size. Reading each state separately keeps pending visible
+    however much finished/superseded history accumulates. Rows are
+    deduplicated by id so store doubles that ignore filters still
+    return each candidate once."""
+    seen, out = set(), []
+    for state in (states or CANDIDATE_STATES):
+        try:
+            rows = store.rows("operational", limit, kind=CANDIDATE_KIND,
+                              state=state)
+        except TypeError:
+            rows = store.rows("operational", limit, kind=CANDIDATE_KIND)
+        for _key, row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            if row["id"] in seen:
+                continue
+            # A double that ignores the state filter returns every
+            # state on the first query; keep only the asked state so
+            # per-state limits mean the same thing everywhere. Rows
+            # without a state are legacy pending.
+            if (row.get("state") or "pending") != state:
+                continue
+            seen.add(row["id"])
+            out.append(row)
+    return out
+
+
+def _presentation_count(candidate) -> int:
+    count = candidate.get("presentation_count")
+    if type(count) is int and count >= 0:
+        return count
+    return len([e for e in candidate.get("presentations") or []
+                if isinstance(e, dict)])
+
+
+def candidate_flow_summary(rows_or_store, moment=None, days: int = 7) -> dict:
+    """Weekly inflow vs digestion, with bookkeeping closures separated.
+
+    Inflow counts *new clusters* first seen in the window (a new bucket
+    of an old cluster is not inflow). Digestion counts candidates
+    closed by learning (adopted) plus explicit false-positive
+    judgements. Superseded/invalidated closures are reported on their
+    own lines and never folded into digestion, so churn cannot
+    masquerade as learning. Already-covered closures (existing skill
+    sufficed) are also their own line. Legacy finished rows without a
+    closure kind are counted separately, not guessed."""
+    moment = moment or datetime.now(timezone.utc)
+    rows = (candidate_rows(rows_or_store)
+            if hasattr(rows_or_store, "rows") else list(rows_or_store or []))
+    rows = [r for r in rows if isinstance(r, dict)]
+    start = moment - timedelta(days=days)
+    first_seen: dict[str, object] = {}
+    for row in rows:
+        cluster = row.get("cluster_key") or row.get("id")
+        created = _parse_time(row.get("created_at"))
+        if cluster and created is not None and (
+                cluster not in first_seen or created < first_seen[cluster]):
+            first_seen[cluster] = created
+    inflow_clusters = sum(1 for created in first_seen.values()
+                          if start <= created <= moment)
+    inflow_records = sum(
+        1 for row in rows
+        if (created := _parse_time(row.get("created_at"))) is not None
+        and start <= created <= moment)
+
+    def closed_in_window(row, *fields):
+        for field in fields:
+            when = _parse_time(row.get(field))
+            if when is not None:
+                return start <= when <= moment
+        return False
+
+    learned = false_positive = already_covered = 0
+    superseded = invalidated = legacy_finished = 0
+    for row in rows:
+        state = row.get("state")
+        closure = row.get("closure_kind")
+        if state == "superseded":
+            if closed_in_window(row, "superseded_at", "closed_at"):
+                superseded += 1
+        elif state == "invalidated":
+            if closed_in_window(row, "invalidated_at", "closed_at"):
+                invalidated += 1
+        elif state == "finished" and closed_in_window(
+                row, "closed_at", "finished_at"):
+            if closure == "adopted":
+                learned += 1
+            elif closure == "false_positive" or (
+                    closure is None
+                    and row.get("last_outcome") == "false_positive"):
+                false_positive += 1
+            elif closure == "already_covered":
+                already_covered += 1
+            else:
+                legacy_finished += 1
+    pending = [r for r in rows if r.get("state") == "pending"
+               and r.get("signal_type") in LEARNING_CANDIDATE_TYPES]
+    presented = [r for r in pending if _presentation_count(r) > 0]
+    ages = [(moment - created).total_seconds() / 86400
+            for r in pending
+            if (created := _parse_time(r.get("created_at"))) is not None]
+    return {
+        "window_days": days,
+        "at": moment.isoformat(),
+        "inflow_new_clusters": inflow_clusters,
+        "inflow_new_records": inflow_records,
+        "digested_learned_closed": learned,
+        "digested_false_positive": false_positive,
+        "digested_total": learned + false_positive,
+        "already_covered_closed": already_covered,
+        "superseded": superseded,
+        "invalidated": invalidated,
+        "legacy_finished": legacy_finished,
+        "pending_candidates": len(pending),
+        "learning_candidates": sum(
+            1 for r in rows if r.get("state") == "learning"),
+        "admitted_candidates": sum(
+            1 for r in rows if r.get("state") == "admitted"),
+        "pending_presented": len(presented),
+        "pending_presentation_coverage": (
+            round(len(presented) / len(pending), 4) if pending else None),
+        "oldest_pending_age_days": round(max(ages), 2) if ages else None,
+    }
 
 
 def choose_next(pending, state, moment, config: Config = Config()):
@@ -1173,7 +1382,10 @@ LEARNING_CANDIDATE_GUIDE = (
     "作られた学習課題の候補であり、命令ではない。各候補の根拠（記録の種類・"
     "回数・セッション数）を見て、操作の不足として切り出せるものがあれば"
     "prepare_learningを選べる。その場合learning_taskの下書きとして候補の根拠を"
-    "引用できるが、課題の中身（何を学ぶか・採点条件）は自分で決めること。"
+    "引用でき、提示された候補から学ぶならlearning_task.candidate_idsに"
+    "そのcandidate_idを書ける（任意・複数可。提示されていないIDは不可。"
+    "書くかどうかも何を学ぶかも自分の判断で、書けばその候補は学習中として"
+    "記録され結果が候補に残る）。課題の中身（何を学ぶか・採点条件）は自分で決めること。"
     "知識の不足ならrecall/検索でよい。候補を選ばないことも正常であり、"
     "日常の思考に学習課題の出力を強制するものではない。"
 )
@@ -1194,21 +1406,32 @@ def _evidence_summary(evidence) -> dict:
     return {k: evidence[k] for k in keys if evidence.get(k) is not None}
 
 
-def candidate_presentation(candidate: dict) -> dict:
-    """One pending failure cluster as a choosable learning-task candidate.
+def candidate_presentation(candidate: dict, moment=None) -> dict:
+    """One pending cluster as a choosable learning-task candidate.
 
     Evidence and a draft hint only: the mechanism never writes the task
     itself, so what to learn remains EVA's judgement."""
+    moment = moment or datetime.now(timezone.utc)
+    created = _parse_time(candidate.get("created_at"))
+    last_shown = _parse_time(candidate.get("last_presented_at"))
     return {
         "candidate_id": candidate.get("id"),
         "signal_type": candidate.get("signal_type"),
         "cluster_key": candidate.get("cluster_key"),
         "label": candidate.get("label"),
         "evidence": _evidence_summary(candidate.get("evidence")),
+        "age_days": (round((moment - created).total_seconds() / 86400, 2)
+                     if created else None),
+        "presentation_count": _presentation_count(candidate),
+        "days_since_presented": (
+            round((moment - last_shown).total_seconds() / 86400, 2)
+            if last_shown else None),
+        "related_candidate_ids": candidate.get("related_candidate_ids") or [],
         "provenance": "own_structured_logs_not_a_public_source",
         "draft_hint": (
             "prepare_learningを選ぶ場合、learning_taskの根拠としてこの"
-            "失敗集計を引用できる。課題の中身は自分で決める。"),
+            "集計を引用でき、学ぶ対象ならlearning_task.candidate_idsに"
+            "このcandidate_idを書ける（任意）。課題の中身は自分で決める。"),
         "choice": "optional_not_mandatory",
     }
 
@@ -1220,40 +1443,92 @@ def candidate_presentation(candidate: dict) -> dict:
 LEARNING_DRIVE_THRESHOLD = 10
 
 
-def _pending_learning_rows(store, exclude_id=None):
-    rows = [row for _, row in store.rows(
-        "operational", 1000, kind=CANDIDATE_KIND)
-        if isinstance(row, dict)]
+def _candidate_age_days(candidate, moment) -> float:
+    created = _parse_time(candidate.get("created_at"))
+    if created is None:
+        return 0.0
+    return max(0.0, (moment - created).total_seconds() / 86400)
+
+
+def _presentation_rank(candidate, moment) -> float:
+    """Score, aged, and demoted by past presentations.
+
+    Score alone let the same failure clusters occupy the top three
+    forever: they were shown, not chosen, and shown again while the
+    rest of pending was never presented at all. Each past presentation
+    now costs rank (capped, so a candidate returns after others have
+    had their turn instead of being discarded), and age adds rank so
+    the oldest pending surfaces instead of starving."""
+    score = candidate.get("score")
+    score = score if isinstance(score, (int, float)) else 0.0
+    age_bonus = min(_candidate_age_days(candidate, moment), 30) / 10
+    shown_penalty = 3.5 * min(_presentation_count(candidate), 4)
+    return score + age_bonus - shown_penalty
+
+
+def _pending_learning_rows(store, exclude_id=None, moment=None):
+    moment = moment or datetime.now(timezone.utc)
+    rows = candidate_rows(
+        store, states=("pending", "learning", "admitted", "finished"))
     stale_ids = {row.get("id") for row in superseded_pending(rows)}
+    # A cluster already being learned (or admitted to a dedicated
+    # session) is not presented again under a newer bucket.
+    active_clusters = {row.get("cluster_key") for row in rows
+                       if row.get("state") in ("learning", "admitted")}
     pending = [row for row in rows
                if row.get("state") == "pending"
                and row.get("signal_type") in LEARNING_CANDIDATE_TYPES
                and row.get("id") not in stale_ids
+               and row.get("cluster_key") not in active_clusters
                and row.get("id") != exclude_id]
     pending.sort(key=lambda row: (
-        -(row.get("score") if isinstance(row.get("score"), (int, float))
-          else 0),
-        row.get("cluster_key") or ""))
+        -_presentation_rank(row, moment), row.get("cluster_key") or ""))
     return pending
 
 
-def learning_backlog(store, exclude_id: str = None) -> dict:
+def learning_backlog(store, exclude_id: str = None, moment=None) -> dict:
     """How much unlearned material is waiting, and whether learning is
-    the default next action. Counts only; no task content, no order."""
-    pending = _pending_learning_rows(store, exclude_id)
+    the default next action. Pending and already-learning candidates
+    are counted separately: learning ones are being digested and must
+    not inflate the waiting backlog (or the drive threshold)."""
+    moment = moment or datetime.now(timezone.utc)
+    try:
+        reconcile_stale_candidates(store, moment=moment)
+    except Exception:
+        pass  # bookkeeping must never break the packet
+    pending = _pending_learning_rows(store, exclude_id, moment)
+    active = candidate_rows(store, states=("learning", "admitted"))
+    learning = [r for r in active if r.get("state") == "learning"
+                and r.get("signal_type") in LEARNING_CANDIDATE_TYPES]
+    admitted = [r for r in active if r.get("state") == "admitted"
+                and r.get("signal_type") in LEARNING_CANDIDATE_TYPES]
+    presented = [r for r in pending if _presentation_count(r) > 0]
+    ages = [_candidate_age_days(r, moment) for r in pending
+            if _parse_time(r.get("created_at")) is not None]
+    by_type = dict(Counter(r.get("signal_type") for r in pending))
     drive = len(pending) >= LEARNING_DRIVE_THRESHOLD
     return {
         "pending_candidates": len(pending),
+        "learning_candidates": len(learning),
+        "admitted_candidates": len(admitted),
+        "pending_presented": len(presented),
+        "pending_presentation_coverage": (
+            round(len(presented) / len(pending), 4) if pending else None),
+        "oldest_pending_age_days": round(max(ages), 2) if ages else None,
+        "pending_by_signal_type": by_type,
         "default_next_action": "prepare_learning" if drive else None,
         "note": (
-            f"学習候補が{len(pending)}件溜まっている。"
-            "既定の次行動はprepare_learning（上位候補から1つ選び、"
+            f"学習候補が{len(pending)}件溜まっている"
+            f"（学習中{len(learning)}件は別）。"
+            "既定の次行動はprepare_learning（提示候補から1つ選び、"
             "下書きを確認・修正して送るだけ）。"
             "別の行動を選ぶ場合は、なぜ今学ぶよりそれが先かを"
             "不足・目標に一文で記すこと。日常の思考や対話を止める"
             "命令ではなく、何を学ぶかは自分で決める。"
             if drive else
-            f"学習候補が{len(pending)}件ある。選ぶかどうかは自分で決める。"),
+            f"学習候補が{len(pending)}件ある"
+            f"（学習中{len(learning)}件は別）。"
+            "選ぶかどうかは自分で決める。"),
     }
 
 
@@ -1265,19 +1540,103 @@ def learning_drive_guide(backlog) -> str:
               "できることが増え、候補も減る。")
 
 
+def _select_presented(pending, limit, moment):
+    """Top few with rotation: rank slot, longest-waiting slot, kind slot.
+
+    Slot 1 is the best presentation rank. Slot 2 is the candidate that
+    has waited longest without being presented (oldest pending first),
+    so coverage of pending actually rises. Slot 3 prefers a signal
+    type not already shown, so failure clusters cannot fill every
+    slot while experience/costly/progress candidates never appear.
+    Remaining slots (limit > 3) fill by rank."""
+    if limit <= 0 or not pending:
+        return []
+    chosen: list[dict] = []
+
+    def take(row):
+        if row is not None and all(row["id"] != c["id"] for c in chosen):
+            chosen.append(row)
+
+    take(pending[0])
+    if len(chosen) < limit:
+        waiting = sorted(pending, key=lambda r: (
+            _presentation_count(r),
+            r.get("last_presented_at") or "",
+            r.get("created_at") or "9999",
+            -_presentation_rank(r, moment),
+            r.get("cluster_key") or ""))
+        take(next((r for r in waiting
+                   if all(r["id"] != c["id"] for c in chosen)), None))
+    if len(chosen) < limit:
+        shown_types = {c.get("signal_type") for c in chosen}
+        take(next((r for r in pending
+                   if r.get("signal_type") not in shown_types
+                   and all(r["id"] != c["id"] for c in chosen)), None))
+    for row in pending:
+        if len(chosen) >= limit:
+            break
+        take(row)
+    return chosen[:limit]
+
+
 def learning_task_candidates(store, limit: int = 3,
-                             exclude_id: str = None) -> list[dict]:
-    """Top pending failure clusters, for ordinary cognition packets.
+                             exclude_id: str = None, session_id: str = None,
+                             moment=None, record: bool = True) -> list[dict]:
+    """Rotating pending clusters for ordinary cognition packets.
 
     Signal sessions fire at most one candidate per cooldown, so pending
     clusters were invisible in ordinary sessions and prepare_learning
-    was chosen without any concrete candidate in view. Presenting the
-    strongest few (evidence only, no task content) makes the option
-    actually choosable without forcing it. Superseded buckets and
-    non-failure signal types are excluded; infrastructure failures are
-    never mined (see classify_entry), so they cannot appear here."""
-    pending = _pending_learning_rows(store, exclude_id)
-    return [candidate_presentation(row) for row in pending[:limit]]
+    was chosen without any concrete candidate in view. Presenting a
+    few (evidence only, no task content) makes the option actually
+    choosable without forcing it. Presentation is recorded on each
+    shown candidate (count, first/last shown, session), which both
+    rotates the next presentation away from shown-but-not-chosen
+    candidates and makes pending presentation coverage measurable.
+    Rebuilding the packet inside the same session returns the same
+    set without recording a second presentation. Superseded buckets,
+    clusters already learning, and non-learning signal types are
+    excluded; infrastructure failures are never mined, so they cannot
+    appear here."""
+    moment = moment or datetime.now(timezone.utc)
+    pending = _pending_learning_rows(store, exclude_id, moment)
+    if session_id:
+        already = [row for row in pending
+                   if any(isinstance(e, dict)
+                          and e.get("session_id") == session_id
+                          for e in row.get("presentations") or [])]
+        if already:
+            already.sort(key=lambda r: (
+                -_presentation_rank(r, moment), r.get("cluster_key") or ""))
+            return [candidate_presentation(row, moment)
+                    for row in already[:limit]]
+    chosen = _select_presented(pending, limit, moment)
+    related = cross_reference_map(pending)
+    stamp = moment.isoformat()
+    shown = []
+    for row in chosen:
+        row = {**row}
+        if related.get(row["id"]):
+            row["related_candidate_ids"] = related[row["id"]]
+        if record and callable(getattr(store, "put", None)):
+            history = [e for e in row.get("presentations") or []
+                       if isinstance(e, dict)]
+            updated = {
+                **row, "mode": MODE,
+                "presentation_count": _presentation_count(row) + 1,
+                "first_presented_at": row.get("first_presented_at") or stamp,
+                "last_presented_at": stamp,
+                "presentations": [*history, {
+                    "at": stamp, "session_id": session_id}][-20:],
+            }
+            try:
+                with _store_context(store, "local_experience"), \
+                        _store_context(store, "transaction"):
+                    store.put("operational", row["id"], updated)
+                row = updated
+            except Exception:
+                pass  # presentation must not break the packet
+        shown.append(candidate_presentation(row, moment))
+    return shown
 
 
 def is_signal_seed(seed) -> bool:
@@ -1307,6 +1666,252 @@ def presentation(seed: dict) -> dict:
             "失敗集計を引用できる。課題の中身は自分で決める。"),
         "choice": SIGNAL_GUIDE,
     }
+
+
+
+# --- Candidate <-> learning-task link ----------------------------------
+# EVA may declare, in learning_task.candidate_ids, which presented
+# candidate(s) a proposal is learning from. Declaration is optional and
+# the task content stays EVA's judgement; the mechanism only records
+# the link, moves the candidate pending -> learning on acceptance, and
+# appends each later result (supply waiting/held, adopted, rejected,
+# already covered) to the candidate. Without this link ordinary-session
+# learning never touched the candidate queue, so pending only grew.
+
+_CLOSING_RESULTS = {"adopted", "already_covered", "false_positive"}
+_RETURNING_RESULTS = {"rejected", "supply_request_failed",
+                      "session_ended_without_result",
+                      "admitted_session_missing",
+                      "admitted_session_stalled"}
+
+
+def validate_candidate_ids(store, candidate_ids, session_id=None,
+                           seed_candidate_id=None):
+    """(valid_ids, rejected[{id, reason}]) for declared candidate ids.
+
+    Only candidates that were actually presented may be declared: shown
+    in an ordinary packet (presentation history), admitted as a signal
+    session seed, or the cross-referenced other-kind record of a
+    presented candidate. Anything else is stripped and reported, never
+    silently linked, and never blocks the learning proposal itself."""
+    declared = []
+    for value in candidate_ids or []:
+        if isinstance(value, str) and value.strip() \
+                and value.strip() not in declared:
+            declared.append(value.strip())
+    if not declared:
+        return [], []
+    rows = candidate_rows(
+        store, states=("pending", "learning", "admitted", "finished"))
+    by_id = {row["id"]: row for row in rows}
+    related = cross_reference_map(rows)
+    presented = {row["id"] for row in rows
+                 if _presentation_count(row) > 0}
+    if seed_candidate_id:
+        presented.add(seed_candidate_id)
+    reachable = set(presented)
+    for candidate_id in presented:
+        reachable.update(related.get(candidate_id) or [])
+    valid, rejected = [], []
+    for candidate_id in declared[:3]:
+        row = by_id.get(candidate_id)
+        if row is None:
+            rejected.append({"id": candidate_id, "reason": "unknown_candidate"})
+        elif row.get("state") not in ("pending", "admitted", "learning"):
+            rejected.append({"id": candidate_id,
+                             "reason": f"candidate_{row.get('state')}"})
+        elif candidate_id not in reachable:
+            rejected.append({"id": candidate_id, "reason": "not_presented"})
+        else:
+            valid.append(candidate_id)
+    for candidate_id in declared[3:]:
+        rejected.append({"id": candidate_id, "reason": "too_many"})
+    return valid, rejected
+
+
+def append_candidate_result(store, candidate_ids, result, *,
+                            session_id=None, detail=None, moment=None,
+                            source="declared", include_self=True):
+    """Append a learning result to candidates and move their state.
+
+    Cross-referenced other-kind records of the same event move with
+    the declared candidate (marked via_cross_reference), so one
+    learning episode digests both records. Closing results finish the
+    candidate with a closure_kind for the weekly flow summary;
+    returning results put it back to pending with the reason recorded
+    (nothing is discarded); supply/proposal results mark it learning.
+    Returns the ids actually updated."""
+    moment = moment or datetime.now(timezone.utc)
+    stamp = moment.isoformat()
+    rows = candidate_rows(store)
+    by_id = {row["id"]: row for row in rows}
+    related = cross_reference_map(rows)
+    targets: list[tuple[str, str | None]] = []
+    for candidate_id in candidate_ids or []:
+        if include_self and candidate_id in by_id:
+            targets.append((candidate_id, None))
+        for other in related.get(candidate_id) or []:
+            if other in by_id and all(other != t for t, _ in targets):
+                targets.append((other, candidate_id))
+    updated_ids = []
+    if not targets or not callable(getattr(store, "put", None)):
+        return updated_ids
+    with _store_context(store, "local_experience"), \
+            _store_context(store, "transaction"):
+        for candidate_id, via in targets:
+            row = by_id[candidate_id]
+            if row.get("state") in ("superseded", "invalidated"):
+                continue
+            if row.get("state") == "finished" and result not in _CLOSING_RESULTS:
+                continue
+            history = [e for e in row.get("learning_results") or []
+                       if isinstance(e, dict)]
+            entry = {"result": result, "at": stamp,
+                     "session_id": session_id, "source": source,
+                     **({"detail": str(detail)[:200]} if detail else {}),
+                     **({"via_cross_reference": via} if via else {})}
+            if history and all(history[-1].get(k) == entry.get(k)
+                               for k in ("result", "session_id", "source")):
+                continue
+            updated = {**row, "mode": MODE,
+                       "learning_results": [*history, entry][-50:],
+                       "last_learning_result": result,
+                       "last_learning_result_at": stamp}
+            if via:
+                refs = sorted({*(row.get("related_candidate_ids") or []), via})
+                updated["related_candidate_ids"] = refs
+            if result in _CLOSING_RESULTS:
+                updated.update(state="finished", closed_at=stamp,
+                               finished_at=stamp, closure_kind=result)
+            elif result in _RETURNING_RESULTS:
+                updated.update(state="pending", returned_at=stamp,
+                               return_reason=result)
+                updated.pop("learning_session_id", None)
+            else:
+                updated.update(state="learning",
+                               learning_since=row.get("learning_since") or stamp,
+                               learning_session_id=session_id
+                               or row.get("learning_session_id"))
+            store.put("operational", candidate_id, updated)
+            by_id[candidate_id] = updated
+            updated_ids.append(candidate_id)
+    return updated_ids
+
+
+def record_learning_result_for_session(store, session_row, kind, status,
+                                       details=None):
+    """Map a session learning outcome onto its declared candidates.
+
+    Adopted/applied closes the candidate as learned; an evaluation
+    rejection returns it to pending with the reason; an exact
+    inherited-holdout reproduction means existing capability sufficed.
+    Other outcomes are not candidate results."""
+    prep = session_row.get("learning_preparation") or {}
+    declared = [c for c in prep.get("candidate_ids") or []
+                if isinstance(c, str)]
+    seed = session_row.get("seed") or {}
+    seed_id = (seed.get("signal_candidate_id") or seed.get("record")
+               if is_signal_seed(seed) else None)
+    ids = list(dict.fromkeys([*declared, *([seed_id] if seed_id else [])]))
+    if not ids:
+        return []
+    details = details or {}
+    if kind == "skill_result" and status in ("adopted", "applied"):
+        result = "adopted"
+    elif kind == "inherited_holdout_result":
+        result = "already_covered"
+    elif kind in ("evaluation_failure", "execution_failure") \
+            and details.get("learning_id"):
+        result = "rejected"
+    else:
+        return []
+    return append_candidate_result(
+        store, ids, result, session_id=session_row.get("id"),
+        detail=status, source="learning_outcome")
+
+
+def reconcile_stale_candidates(store, moment=None, stale_days: float = 7):
+    """Unstick admitted/learning candidates whose session is gone.
+
+    An admitted candidate whose dedicated session no longer exists, or
+    finished without the outcome being recorded, otherwise stays
+    admitted forever (one sat admitted from 2026-12-23) and blocks the
+    queue accounting. Missing session -> back to pending with the
+    reason; terminal session -> closed with its recorded outcome;
+    waiting session with a learning preparation -> learning; waiting
+    without one past the stale limit -> back to pending. A learning
+    candidate whose linked session finished with no skill result
+    returns to pending. Nothing is deleted. Returns updated ids."""
+    moment = moment or datetime.now(timezone.utc)
+    updated = []
+    rows = candidate_rows(store, states=("admitted", "learning"))
+    for row in rows:
+        session_id = (row.get("admitted_session_id")
+                      or row.get("learning_session_id"))
+        session = (store.get("operational", session_id)
+                   if session_id and callable(getattr(store, "get", None))
+                   else None)
+        if not isinstance(session, dict):
+            updated += append_candidate_result(
+                store, [row["id"]],
+                "admitted_session_missing" if row.get("state") == "admitted"
+                else "session_ended_without_result",
+                session_id=session_id, source="reconcile", moment=moment,
+                include_self=True)
+            continue
+        state = session.get("state")
+        journal = [e for e in session.get("journal") or []
+                   if isinstance(e, dict)]
+        if row.get("state") == "admitted":
+            if state in ("finished", "paused", "switched"):
+                outcome = classify_outcome(session)
+                stamp = moment.isoformat()
+                outcomes = [o for o in row.get("outcomes") or []
+                            if isinstance(o, dict)]
+                if callable(getattr(store, "put", None)):
+                    with _store_context(store, "local_experience"), \
+                            _store_context(store, "transaction"):
+                        store.put("operational", row["id"], {
+                            **row, "mode": MODE, "state": "finished",
+                            "finished_at": stamp, "closed_at": stamp,
+                            "closure_kind": ("false_positive"
+                                             if outcome == "false_positive"
+                                             else "session_outcome"),
+                            "last_outcome": outcome,
+                            "outcomes": [*outcomes, {
+                                "candidate_id": row["id"],
+                                "signal_type": row.get("signal_type"),
+                                "cluster_key": row.get("cluster_key"),
+                                "session_id": session_id,
+                                "outcome": outcome,
+                                "stop_reason": session.get("reason"),
+                                "at": stamp, "source": "reconcile"}]})
+                    updated.append(row["id"])
+                    if outcome == "false_positive":
+                        updated += append_candidate_result(
+                            store, [row["id"]], "false_positive",
+                            session_id=session_id, source="reconcile",
+                            moment=moment, include_self=False)
+            elif session.get("learning_preparation"):
+                updated += append_candidate_result(
+                    store, [row["id"]], "proposal_accepted",
+                    session_id=session_id, source="reconcile",
+                    moment=moment)
+            elif state == "waiting":
+                admitted_at = _parse_time(row.get("admitted_at")) \
+                    or _parse_time(row.get("created_at"))
+                if admitted_at is not None and moment - admitted_at \
+                        > timedelta(days=stale_days):
+                    updated += append_candidate_result(
+                        store, [row["id"]], "admitted_session_stalled",
+                        session_id=session_id, source="reconcile",
+                        moment=moment)
+        elif row.get("state") == "learning" and state == "finished" \
+                and not any(e.get("kind") == "skill_result" for e in journal):
+            updated += append_candidate_result(
+                store, [row["id"]], "session_ended_without_result",
+                session_id=session_id, source="reconcile", moment=moment)
+    return updated
 
 
 # --- Live admission / outcome wiring (store-protocol helpers) ------------
@@ -1359,12 +1964,16 @@ def admit_next(store, create_session, *, moment=None,
     if MODE != "live":
         return None
     moment = moment or datetime.now(timezone.utc)
+    # Unstick admitted/learning candidates whose session ended or
+    # vanished without the outcome being recorded.
+    try:
+        reconcile_stale_candidates(store, moment=moment)
+    except Exception:
+        pass
     # Close stale buckets first, even when nothing may fire now
     # (cooldown / ready session): an old pending bucket of a cluster
     # with a newer bucket must not fire later back-to-back with it.
-    candidates = [row for _, row in store.rows(
-        "operational", 1000, kind=CANDIDATE_KIND)
-        if isinstance(row, dict)]
+    candidates = candidate_rows(store)
     stale = superseded_pending(candidates)
     if stale:
         newest_by_cluster = {}
@@ -1382,14 +1991,19 @@ def admit_next(store, create_session, *, moment=None,
                 store.put("operational", row["id"], {
                     **row, "mode": MODE, "state": "superseded",
                     "superseded_at": moment.isoformat(),
+                    "closed_at": moment.isoformat(),
+                    "closure_kind": "superseded",
                     "superseded_by": newest_by_cluster[cluster]["id"]})
     if ready_signal_session(store) is not None:
         return None
     state = _load_state(store)
     config = config or Config(multipliers=state.get("multipliers") or {})
     stale_ids = {row["id"] for row in stale}
+    active_clusters = {row.get("cluster_key") for row in candidates
+                       if row.get("state") in ("learning", "admitted")}
     pending = [row for row in candidates
                if row.get("state") == "pending"
+               and row.get("cluster_key") not in active_clusters
                and row.get("id") not in stale_ids]
     while pending:
         chosen, new_state = choose_next(pending, state, moment, config)
@@ -1466,11 +2080,13 @@ def record_outcome(store, session_row: dict, stop_reason: str):
             _store_context(store, "transaction"):
         store.put("operational", candidate_id, {
             **candidate, "mode": MODE, "state": "finished",
-            "finished_at": outcome["at"], "last_outcome": outcome["outcome"],
+            "finished_at": outcome["at"], "closed_at": outcome["at"],
+            "closure_kind": ("false_positive"
+                             if outcome["outcome"] == "false_positive"
+                             else "session_outcome"),
+            "last_outcome": outcome["outcome"],
             "outcomes": outcomes})
-        candidates = [row for _, row in store.rows(
-            "operational", 200, kind=CANDIDATE_KIND)
-            if isinstance(row, dict)]
+        candidates = candidate_rows(store, states=("finished",))
         # The just-written candidate may not be visible in rows() on a
         # store double; make sure the latest set includes it.
         if all(c.get("id") != candidate_id for c in candidates):
@@ -1491,4 +2107,20 @@ def record_outcome(store, session_row: dict, stop_reason: str):
                 "adapted_outcome_signature": signature,
                 "outcomes_recorded": len(latest),
             })
+    # Same event's other-kind record: a false-positive declaration
+    # closes it too; a produced learning candidate means it is being
+    # learned, not still waiting to be presented.
+    try:
+        if outcome["outcome"] == "false_positive":
+            append_candidate_result(
+                store, [candidate_id], "false_positive",
+                session_id=session_row.get("id"), source="signal_outcome",
+                include_self=False)
+        elif outcome["outcome"] == "candidate_produced":
+            append_candidate_result(
+                store, [candidate_id], "proposal_accepted",
+                session_id=session_row.get("id"), source="signal_outcome",
+                include_self=False)
+    except Exception:
+        pass
     return outcome

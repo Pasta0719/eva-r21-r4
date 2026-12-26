@@ -47,6 +47,13 @@ SIGNATURES = {
     "research_extract_text": (("text",), "texts"),
     "research_compare_join": (("texts",), "text"),
     "research_extract_join": (("texts",), "text"),
+    # text -> text: documents joined with " | " in, answer lines
+    # joined with a single space out (the _text input form composed
+    # with the _join output form).  Without these, a compare/extract
+    # task declared text>text had no mechanism op at all and its
+    # material could never be generated.
+    "research_compare_text_join": (("text",), "text"),
+    "research_extract_text_join": (("text",), "text"),
     # General evaluation mechanism ops (criterion_general): unseen prose
     # worlds; the checkable answer is computed from the input.
     "general_claims": (("texts",), "texts"),
@@ -272,6 +279,8 @@ OPERATIONS = {
     "research_extract_text": _research_extract,
     "research_compare_join": lambda v: " ".join(_research_compare(v)),
     "research_extract_join": lambda v: " ".join(_research_extract(v)),
+    "research_compare_text_join": lambda v: " ".join(_research_compare(v)),
+    "research_extract_text_join": lambda v: " ".join(_research_extract(v)),
 }
 
 try:
