@@ -153,7 +153,9 @@ def test_candidates_and_draft_show_writable_form():
         FakeStore(), draft["learning_task"], acceptance) is None
     guide = lf.composite_writing_guide(candidates)
     assert form in guide
-    assert "不足情報の特定→資料間の矛盾の特定" in guide
+    # Examples come from the presented candidates, not a fixed
+    # example that steers every proposal to the same form.
+    assert "既に持っている能力と同じ形" in guide
 
 
 def test_declaration_only_still_returned_and_single_route_open():
@@ -163,7 +165,8 @@ def test_declaration_only_still_returned_and_single_route_open():
     assert covered and covered["declared_composite"] is True
     fb = lf.composite_return_feedback(
         FakeStore(), {"id": "a", "journal": []}, DECLARED, covered)
-    assert "不足情報の特定→資料間の矛盾の特定" in fb["detail"]
+    # The example form is a presented candidate form, not fixed.
+    assert "→" in fb["detail"]
     assert "single_reason" in fb["detail"]
 
 

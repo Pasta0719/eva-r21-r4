@@ -94,17 +94,30 @@ def test_named_parts_not_in_chain_bind_nothing():
 
 
 def test_no_supplyable_candidate_waives_gate():
+    # One owned skill is enough now: existing x not-yet-owned act
+    # is a supplyable composite candidate, so the gate stays.
     class OneSkillStore(FakeStore):
         def genome(self):
             return {"inherited_skill_ids": ["s1"]}
+    assert any(c.get("criterion_form") for c in
+               lf.composite_candidates(OneSkillStore(), limit=12))
     covered, _ = _covered(PRIMITIVE, OneSkillStore())
+    assert covered["noncumulative"] is True
+    # With no inherited skill at all there is nothing to steer
+    # toward and the gate is waived.
+    class NoSkillStore(FakeStore):
+        def genome(self):
+            return {"inherited_skill_ids": []}
+    covered, _ = _covered(PRIMITIVE, NoSkillStore())
     assert covered is None
 
 
 def test_candidates_carry_ids_acts_and_diversity():
     candidates = lf.composite_candidates(FakeStore(), limit=12)
     assert candidates
-    assert all(c["skill_ids"] and len(c["skill_ids"]) == 2
+    # Pair candidates carry two part ids; existing x new-act
+    # candidates carry the one owned part id.
+    assert all(c["skill_ids"] and 1 <= len(c["skill_ids"]) <= 2
                for c in candidates)
     assert all("acts" in c for c in candidates)
     firsts = [c["skills"][0]

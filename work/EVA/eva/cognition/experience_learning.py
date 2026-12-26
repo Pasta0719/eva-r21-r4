@@ -317,7 +317,7 @@ class ExperienceLearning:
                     from .session import LEARNING_BRIEF
                     contract=object_schema(**DECISION["properties"],learning_task=LEARNING_BRIEF)
                     guidance=("対応資料がない能力不足はlearning_taskに操作、型、採点条件、取得計画を記す。上限dataset64・operation160・criterion160・collection1000・method4000字。新しい学習方式はmethodに書けば候補として保持される（余分な欄があっても落ちない）。"
-                              "既存スキルを部品として使う複合課題が既定で、候補はcomposite_candidates（criterion_formが書ける形、part_skill_idsに部品ID）。部品を使わない課題は形が新しくても単体で、single_reasonに提示候補のスキル名を挙げてその複合では解けないことを説明した場合だけ受理される。小操作だけの課題も同じ。正解や評価例は作らない。課題がなければ文字欄は空欄。")
+                              "既存スキルを部品として使う複合課題が既定で、候補はcomposite_candidates（criterion_formが書ける形、part_skill_idsに部品ID。既存スキルとまだ持っていない行為の組み合わせも含む）。既に持っている能力と同じ形はデータセット名を変えても提案段階で返されるので、行為を変えた違う形を選ぶこと。部品を使わない課題は形が新しくても単体で、single_reasonに提示候補のスキル名を挙げてその複合では解けないことを説明した場合だけ受理される。小操作だけの課題も同じ。正解や評価例は作らない。課題がなければ文字欄は空欄。")
                 plan, model = await self.deliberation.infer("経験からの学習課題",
                     "結果が伸びない理由を区別：information=別資料や追加観測が必要、"
                     "knowledge=既存根拠の理解や統合が不足、capability=再利用可能な操作ができない、unclear=不明。"

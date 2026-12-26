@@ -39,13 +39,20 @@ def duplicate_proposal(store, row, task, kind):
     shape = proposal_shape(task)
     if not shape[0]:
         return None
+    # Same act form under another dataset name is the same proposal:
+    # supply builds the same world for the same acts, so bundling
+    # by dataset name alone let identical forms run in parallel.
+    form = tuple(proposal_form_acts(task))
     found = []
     for state in _ACTIVE_STATES:
         for _key, other in store.rows("operational", 200, kind=kind, state=state):
             if other.get("id") == row.get("id"):
                 continue
             prep = other.get("learning_preparation")
-            if not prep or proposal_shape(prep) != shape:
+            if not prep:
+                continue
+            if proposal_shape(prep) != shape and not (
+                    form and tuple(proposal_form_acts(prep)) == form):
                 continue
             if any(e.get("kind") == "skill_result"
                    for e in other.get("journal") or []):
@@ -97,6 +104,86 @@ def learn_ready_guide(packet_value):
             "止めるものではない。学んで採用されればできることが増える。")
 
 
+def _form_acts_from_text(text):
+    """Document acts a wording states as its form, or [].
+
+    A chain wording (``不足情報の特定→資料間の条件一致・分岐の列挙``,
+    optionally followed by a ``[dataset]`` suffix) is that chain; a
+    canonical reference id is its family/chain; a wording naming one
+    act is that single act.  The dataset name is not part of the
+    form: supply builds the same synthetic world for the same acts
+    whatever the dataset is called, so changing only the dataset
+    name does not make a new task.
+    """
+    text = str(text or "").strip()
+    if not text:
+        return []
+    try:
+        from .criterion_general import (
+            DOCUMENT_ACTS, chain_acts, chain_from_wording,
+            general_family)
+    except Exception:
+        return []
+    head = text.split(" [", 1)[0].strip()
+    for wording in (head, text):
+        acts, _error = chain_from_wording(wording)
+        if acts:
+            return list(acts)
+        acts = chain_acts(wording)
+        if acts:
+            return list(acts)
+        family = general_family(wording)
+        if family:
+            return [family]
+    # research/1:texts>texts:compare and experience:missing style ids.
+    tail = re.split(r"[:>]", head)[-1].strip()
+    if tail in DOCUMENT_ACTS and (":" in head or ">" in head):
+        return [tail]
+    named = [act for act, (name, _src, _dst) in DOCUMENT_ACTS.items()
+             if name == head]
+    if named:
+        return named
+    return []
+
+
+def skill_form_acts(skill):
+    """Acts an inherited skill's own form performs, in order.
+
+    A composite skill adopted as ``A→B`` has form ``[A, B]``; a
+    single-act skill has form ``[A]``.  This is the shape a new
+    proposal must differ from to be a new capability: proposing the
+    same acts again, under another dataset name, is reproduced by
+    that skill at evaluation (real machine 2026-12-27: eight of
+    nine results after generation 7 were "already able", five of
+    them reproduced by the generation-7 skill itself).
+    """
+    skill = skill or {}
+    for field in ("description", "task"):
+        acts = _form_acts_from_text(skill.get(field))
+        if acts:
+            return acts
+    # Fall back to a single act named inside the wording.
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        return []
+    text = " ".join(str(skill.get(field) or "")
+                    for field in ("description", "task"))
+    for act, (name, _src, _dst) in DOCUMENT_ACTS.items():
+        if name in text:
+            return [act]
+    return []
+
+
+def form_name(acts):
+    """Writable ``A→B`` name of an act form."""
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+        return "→".join(DOCUMENT_ACTS[act][0] for act in acts)
+    except Exception:
+        return "→".join(str(act) for act in acts)
+
+
 def inherited_skills(store):
     """Adopted skills EVA can use as parts, in inheritance order."""
     try:
@@ -113,13 +200,21 @@ def inherited_skills(store):
                      "task": skill.get("task") or "",
                      "input_type": skill["input_type"],
                      "output_type": skill["output_type"]}
+            entry["form_acts"] = skill_form_acts(entry)
             entry["act"] = _skill_act(entry)
             skills.append(entry)
     return skills
 
 
 def _skill_act(skill):
-    """Document act an inherited skill performs, from its wording."""
+    """Document act an inherited skill performs, from its wording.
+
+    For a composite skill this is the first act of its form, so a
+    chain starting with that skill is written from its first stage.
+    """
+    form = skill.get("form_acts") or skill_form_acts(skill)
+    if form:
+        return form[0]
     try:
         from .criterion_general import DOCUMENT_ACTS
     except Exception:
@@ -223,26 +318,165 @@ def composite_candidates(store, limit=3):
             if form_note:
                 candidate["criterion_form_note"] = form_note
             candidates.append(candidate)
+    # Existing skill x act EVA does not own yet.  Candidates used to
+    # be existing x existing only, so every choosable form was a
+    # recombination of acts already owned and the genuinely new
+    # acts (contradiction, grounded claims, extraction-and-order,
+    # ...) were never presented as a writable form -- only named in
+    # a fixed guide example.  A chain with one owned act as a part
+    # and one new act is part-bound, supplyable when nondegenerate,
+    # and is where a new capability can actually come from.
+    try:
+        from .criterion_general import DOCUMENT_ACTS, chain_nondegenerate
+    except Exception:
+        DOCUMENT_ACTS, chain_nondegenerate = {}, None
+    owned_acts = {skill["act"] for skill in skills if skill.get("act")}
+    known_forms = {tuple(_form_acts_from_text(c.get("criterion_form")))
+                   for c in candidates if c.get("criterion_form")}
+    for skill in skills:
+        act = skill.get("act")
+        if not act or act not in DOCUMENT_ACTS:
+            continue
+        for new_act, (new_name, new_src, new_dst) in (
+                DOCUMENT_ACTS.items()):
+            if new_act in owned_acts or new_act == act:
+                continue
+            for acts in ((act, new_act), (new_act, act)):
+                if acts in known_forms:
+                    continue
+                if DOCUMENT_ACTS[acts[0]][2] != DOCUMENT_ACTS[acts[1]][1]:
+                    continue
+                if chain_nondegenerate and not chain_nondegenerate(
+                        list(acts)):
+                    continue
+                known_forms.add(acts)
+                names = [DOCUMENT_ACTS[a][0] for a in acts]
+                labels = [
+                    skill["description"] if a == act
+                    else DOCUMENT_ACTS[a][0] + "（まだ持っていない行為）"
+                    for a in acts]
+                candidates.append({
+                    "skills": labels,
+                    "skill_ids": [skill["skill_id"]],
+                    "acts": list(acts),
+                    "input_type": DOCUMENT_ACTS[acts[0]][1],
+                    "output_type": DOCUMENT_ACTS[acts[1]][2],
+                    "shape": (f"{DOCUMENT_ACTS[acts[0]][1]} -> "
+                              f"{DOCUMENT_ACTS[acts[0]][2]} -> "
+                              f"{DOCUMENT_ACTS[acts[1]][2]}"),
+                    "same_shape_single_skill": next(
+                        (s["description"] for s in skills
+                         if (s["input_type"], s["output_type"]) == (
+                             DOCUMENT_ACTS[acts[0]][1],
+                             DOCUMENT_ACTS[acts[1]][2])), None),
+                    "criterion_form": "→".join(names),
+                    "new_act": new_act,
+                })
+    # A pair whose two-step form an inherited skill already has as
+    # its own form is not a new capability: proposing it is
+    # reproduced by that skill however the dataset is named (real
+    # machine 2026-12-27, generation 7).  Do not present it as a
+    # candidate at all; the choosable options must be forms EVA
+    # does not already own.
+    owned_forms = {tuple(skill["form_acts"]) for skill in skills
+                   if len(skill.get("form_acts") or []) >= 2}
+    candidates = [
+        candidate for candidate in candidates
+        if tuple(_form_acts_from_text(
+            candidate.get("criterion_form"))) not in owned_forms]
+    # Forms proposed again and again go behind forms not yet tried:
+    # the same deterministic top candidate every session is how the
+    # same shape kept being proposed.  Counting recent proposals
+    # (not results) rotates presentation toward new shapes without
+    # forbidding any shape.
+    recent = recent_form_counts(store)
+    for candidate in candidates:
+        acts = tuple(_form_acts_from_text(
+            candidate.get("criterion_form")))
+        candidate["form_acts"] = list(acts)
+        candidate["recent_uses"] = recent.get(acts, 0)
     # Pairs whose two-step form can actually be supplied come first,
     # so the candidate EVA reads first is one it can write and send.
-    # Within that, interleave by first skill: three candidates all
-    # starting from the same skill are one choice wearing three
-    # names, and the options must actually be choosable.
-    candidates.sort(key=lambda c: "criterion_form" not in c)
-    interleaved, seen_first = [], {}
-    for candidate in candidates:
+    # Within that, least-recently-proposed forms first, interleaved
+    # by first skill: three candidates all starting from the same
+    # skill are one choice wearing three names, and the options
+    # must actually be choosable.
+    ordered = sorted(
+        enumerate(candidates),
+        key=lambda item: ("criterion_form" not in item[1],
+                          item[1]["recent_uses"], item[0]))
+    # Greedy diversity on the presented head: distinct first
+    # skills and distinct forms first, deferred ones fill after.
+    # Three candidates sharing a first skill are one choice
+    # wearing three names.
+    selected, deferred = [], []
+    used_first, used_forms, used_acts = set(), set(), set()
+    for _index, candidate in ordered:
+        if len(selected) >= limit:
+            deferred.append(candidate)
+            continue
         first = candidate["skills"][0]
-        seen_first[first] = seen_first.get(first, 0) + 1
-        interleaved.append((seen_first[first],
-                            "criterion_form" not in candidate,
-                            len(interleaved), candidate))
-    interleaved.sort(key=lambda item: item[:3])
-    return [item[3] for item in interleaved[:limit]]
+        form = tuple(candidate["form_acts"])
+        # Also defer a form whose acts are all already on the head:
+        # A->B, B->A and C->A are one neighbourhood, not three
+        # different directions to choose from.
+        if first in used_first or (form and form in used_forms) \
+                or (form and set(form) <= used_acts):
+            deferred.append(candidate)
+            continue
+        selected.append(candidate)
+        used_first.add(first)
+        if form:
+            used_forms.add(form)
+            used_acts.update(form)
+    return (selected + deferred)[:limit]
+
+
+def recent_form_counts(store):
+    """How often each act form was proposed in recent sessions.
+
+    Counts accepted learning preparations and same-form returns
+    across recent cognition sessions, by act form only (dataset
+    name ignored).  Used to rotate candidate presentation and to
+    escalate same-form feedback; never to forbid a form.
+    """
+    counts = {}
+    try:
+        rows = store.rows("operational", 200, kind="cognition_session")
+    except Exception:
+        return counts
+    for _key, row in rows or []:
+        for entry in row.get("journal") or []:
+            acts = ()
+            if entry.get("kind") == "learning_preparation":
+                acts = tuple(proposal_form_acts(entry.get("task") or {}))
+            elif entry.get("status") == (
+                    "already_covered_by_inherited_skill"):
+                acts = tuple(entry.get("form_acts") or [])
+            if acts:
+                counts[acts] = counts.get(acts, 0) + 1
+    return counts
+
+
+def _candidate_forms(packet_value):
+    """Distinct writable forms among presented candidates."""
+    listed = packet_value if isinstance(packet_value, list) else (
+        (packet_value or {}).get("composite_candidates") or [])
+    forms = []
+    for candidate in listed:
+        if isinstance(candidate, dict) \
+                and candidate.get("criterion_form") \
+                and candidate["criterion_form"] not in forms:
+            forms.append(candidate["criterion_form"])
+    return forms
 
 
 def composite_guide(packet_value):
     if not packet_value:
         return ""
+    forms = _candidate_forms(packet_value)
+    example = ("「" + "」「".join(forms[:3]) + "」" if forms
+               else "資料系の行為を→でつないだ形")
     return ("既存スキルを部品として組み合わせた複合課題の候補がある"
             "（composite_candidates）。既定の次行動は、prepare_learningで"
             "複合課題を提案すること。既存スキルを部品として使わない"
@@ -260,10 +494,15 @@ def composite_guide(packet_value):
             "criterionを→でつないだ2段以上の合成かspec/1の式で書き、"
             "前段の出力が後段の入力になり、最終の答えが前段だけでは"
             "決まらない形にすること。資料系も同じで、criterionに"
-            "「不足情報の特定→資料間の矛盾の特定」のように資料系の"
+            + example + "のように資料系の"
             "行為を→でつなげば、前段の出力行だけが後段の入力になる"
             "2段材料が供給される（単体で再現できる組み合わせは理由"
             "付きで保持される。候補のcriterion_formが書ける形）。"
+            "既に持っている能力と同じ形の提案は、データセット名を"
+            "変えても形は同じで新しい能力にならないため、提案の"
+            "段階で返される。候補には既存スキルとまだ持っていない"
+            "行為の組み合わせも含まれるので、前段か後段を変えた"
+            "違う形を選ぶこと。"
             "全体の形がどの既存スキルとも違う"
             "課題も返されない。ただし小操作（文字数・合計・整列などの"
             "基本操作）だけの単体・合成は、既存スキルを部品として"
@@ -323,8 +562,19 @@ def composite_draft(packet_value, intent=""):
         return None
     first, second = (list(candidate["skills"]) + ["", ""])[:2]
     intent = " ".join(str(intent or "").split())
-    operation = (f"既存スキル「{first}」の後に「{second}」を組み合わせ、"
-                 "前段の出力を後段の入力にして課題を解く")
+    acts = candidate.get("acts") or []
+    if candidate.get("new_act") and acts \
+            and acts[0] == candidate["new_act"]:
+        operation = (f"まだ持っていない行為「{first}」の後に"
+                     f"既存スキル「{second}」を組み合わせ、"
+                     "前段の出力を後段の入力にして課題を解く")
+    elif candidate.get("new_act"):
+        operation = (f"既存スキル「{first}」の後に"
+                     f"まだ持っていない行為「{second}」を組み合わせ、"
+                     "前段の出力を後段の入力にして課題を解く")
+    else:
+        operation = (f"既存スキル「{first}」の後に「{second}」を組み合わせ、"
+                     "前段の出力を後段の入力にして課題を解く")
     # When supply can build two-step material for this pair, the
     # draft criterion is that exact form, so the draft is sendable
     # as a composite instead of only declaring one.
@@ -342,7 +592,9 @@ def composite_draft(packet_value, intent=""):
             "collection": "独立評価側の供給を待つ",
             "method": "",
             "single_reason": "",
-            "part_skill_ids": list(candidate.get("skill_ids") or []),
+            "part_skill_ids": [value for value in
+                               candidate.get("skill_ids") or []
+                               if value],
         },
         "composite_candidate": candidate,
         "same_shape_single_skill": candidate.get(
@@ -416,8 +668,13 @@ def composite_writing_guide(packet_value):
         "組み合わせないと解けない書き方:criterionを→でつないだ2段以上"
         "の合成で書き、前段の出力が後段の入力になり、最終の答えが"
         "前段の結果だけでは決まらないようにする。資料系は"
-        "「不足情報の特定→資料間の矛盾の特定」のように、既存スキル"
-        "の行為を前段か後段に含めてつなぐ。小操作（文字数・合計"
+        + ("「" + "」「".join(_candidate_forms(packet_value)[:3]) + "」"
+           if _candidate_forms(packet_value)
+           else "資料系の行為を→でつないだ形")
+        + "のように、既存スキル"
+        "の行為を前段か後段に含めてつなぐ。既に持っている能力と"
+        "同じ形は、データセット名を変えても提案段階で返される。"
+        "小操作（文字数・合計"
         "など）だけの合成は既存スキルを部品として使わないため、"
         "複合候補がある時は理由なしでは返される。spec/1の式でも"
         "同じである。単体で再現できる組み合わせ"
@@ -679,6 +936,81 @@ def proposal_parts(store, task, acceptance=None):
             "part_skill_ids": bound_ids}
 
 
+def proposal_form_acts(task, acceptance=None):
+    """Act form this proposal will be supplied and evaluated as.
+
+    The canonical criterion decides when acceptance computed one:
+    a chain is its acts, a general/research family is that single
+    act.  Without acceptance, the criterion/operation wording is
+    read the same way.  Dataset name never enters the form.
+    """
+    task = task or {}
+    canonical = _canonical_criterion(task, acceptance)
+    if canonical:
+        acts = _form_acts_from_text(str(canonical))
+        if acts:
+            return acts
+        match = re.fullmatch(
+            r"research/1:(?:text|texts)>(?:text|texts):(compare|extract)",
+            str(canonical))
+        if match:
+            return [match.group(1)]
+    for field in ("criterion", "operation"):
+        acts = _form_acts_from_text(task.get(field))
+        if acts:
+            return acts
+    return []
+
+
+def same_form_covered(store, task, acceptance=None):
+    """A proposal whose act form an inherited skill already owns.
+
+    The hole this closes (real machine 2026-12-27): after
+    generation 7 adopted 「不足情報の特定→資料間の条件一致・分岐の
+    列挙」, the same chain under other dataset names passed every
+    gate -- it is a real composition, it binds parts, and
+    already_covered compared dataset names -- then evaluation
+    reported "already able", reproduced by the generation-7 skill
+    itself, eight times out of nine.  Supply builds the same
+    synthetic world for the same acts whatever the dataset is
+    called, so the outcome is decided at proposal time.
+
+    Returning this exact form is not banning single or composite:
+    a different form, single with a reason or composite, passes as
+    before.  What cannot pass is re-proposing a form already
+    owned, because no new capability can come out of it; the
+    feedback names different supplyable forms instead.  Daily
+    thinking and interest are untouched -- this judges learning
+    proposals only.
+    """
+    task = task or {}
+    if acceptance is None:
+        try:
+            from .session_prompt import criterion_acceptance
+            acceptance = criterion_acceptance(task)
+        except Exception:
+            acceptance = None
+    acts = proposal_form_acts(task, acceptance)
+    if not acts:
+        return None
+    shape = effective_shape(task, acceptance)
+    for skill in inherited_skills(store):
+        if tuple(skill.get("form_acts") or []) != tuple(acts):
+            continue
+        if all(shape) and (skill["input_type"],
+                           skill["output_type"]) != shape:
+            continue
+        return {"skill_id": skill["skill_id"],
+                "description": skill["description"],
+                "same_form": True,
+                "form_acts": list(acts),
+                "form": form_name(acts),
+                "effective_shape": list(shape),
+                "canonical_criterion": _canonical_criterion(
+                    task, acceptance)}
+    return None
+
+
 def noncumulative_task(store, task, acceptance=None):
     """A proposal that uses no existing skill as a part.
 
@@ -729,6 +1061,12 @@ def single_skill_covered(store, task, acceptance=None):
     route remains open in the session handling.
     """
     task = task or {}
+    # Same owned form first: it is the most specific judgement, and
+    # unlike a reasoned single it cannot be explained through --
+    # the evaluation outcome is already decided.
+    covered = same_form_covered(store, task, acceptance)
+    if covered:
+        return covered
     covered = composite_single_solvable(store, task, acceptance)
     if covered:
         return covered
@@ -1057,9 +1395,12 @@ def composite_return_feedback(store, row, task, covered):
               "組み合わせないと解けない課題にするには、criterionを"
               "→でつないだ2段以上の合成で書くこと。資料系は既存"
               "スキルの行為を前段か後段に含めてつなぐ"
-              "（例:不足情報の特定→資料間の矛盾の特定。前段の"
-              "出力が後段の入力になる2段材料が供給される）。"
-              "spec/1の式でもよい。最終の答えが前段の結果だけでは"
+              + ("（例:"
+                 + (recommendation["composite_candidate"] or {}).get(
+                     "criterion_form", "資料系の行為→資料系の行為")
+                 + "。前段の出力が後段の入力になる2段材料が"
+                 "供給される）。")
+              + "spec/1の式でもよい。最終の答えが前段の結果だけでは"
               "決まらない形にすること。散文で2つの行為を並べるだけ"
               "では供給側では単体の種類1つに写像される。形が新しくても"
               "既存スキルを部品に使わない課題は理由が要る。実際に単体で"
@@ -1129,4 +1470,59 @@ def noncumulative_return_feedback(store, row, task, covered):
                "（材料不足だけ・同じ理由の使い回しは通らない）。")
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
+            "composite_candidate": recommendation["composite_candidate"]}
+
+
+def same_form_return_feedback(store, row, task, covered):
+    """Return message for a proposal in a form already owned.
+
+    Names the owned form and the skill that reproduces it, states
+    that a dataset-name change does not change the form, and shows
+    different supplyable forms EVA can choose instead.  This exact
+    form cannot be explained through with single_reason -- not
+    because single is banned, but because evaluation would only
+    report "already able"; a different form, single with a reason
+    or composite, passes as before.  What to learn stays EVA's
+    decision and daily thinking is not stopped.
+    """
+    attempt = single_attempt_count(store, row, task) + 1
+    repeats = recent_form_counts(store).get(
+        tuple(covered.get("form_acts") or []), 0) + 1
+    candidates = [c for c in composite_candidates(store, limit=12)
+                  if c.get("criterion_form")]
+    forms = []
+    for candidate in candidates:
+        if candidate["criterion_form"] not in forms:
+            forms.append(candidate["criterion_form"])
+        if len(forms) >= 3:
+            break
+    recommendation = composite_recommendation(store, attempt)
+    detail = ("この提案の形「" + str(covered.get("form") or "")
+              + "」は、既存能力「" + str(covered["description"])
+              + "」が既に持っている形そのものである。"
+              "データセット名を変えても形は変わらず、供給される"
+              "材料も同じ行為の合成で作られるため、評価まで進んでも"
+              "その能力で再現できて「すでにできる」になる。"
+              "新しい能力にはならないので、提案の段階で返す。"
+              "この形についてはsingle_reasonでも通らない。単体や"
+              "複合そのものを禁止するのではない:違う形なら、単体は"
+              "理由を説明すれば通り、複合はそのまま通る。"
+              + ("違う形の例（供給可能な複合候補）:「"
+                 + "」「".join(forms) + "」。"
+                 if forms else "")
+              + "前段か後段の行為を変えるか、3段にするか、"
+              "まだ持っていない行為を含む形に書き直すこと。"
+              "命令ではなく、何を学ぶかは自分で決める。"
+              "日常の思考や興味を止めるものではない。")
+    detail += recommendation["detail"]
+    summary = (f"同じ形の提案{repeats}回目を返却: 形「"
+               + str(covered.get("form") or "")
+               + "」は既存能力「" + str(covered["description"])
+               + "」が既に持っている。データセット名を変えても"
+               "形は同じで新しい能力にならない。"
+               + ("違う形の例:「" + "」「".join(forms) + "」。"
+                  if forms else "")
+               + "行為を変えた違う形で提案すること。")
+    return {"detail": detail, "summary": summary[:320],
+            "repeat_count": repeats,
             "composite_candidate": recommendation["composite_candidate"]}

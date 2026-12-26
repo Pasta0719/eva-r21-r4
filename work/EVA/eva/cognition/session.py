@@ -4109,7 +4109,9 @@ async def _reason(app,row):
                                     declared_composite, duplicate_proposal,
                                     inherited_skills,
                                     noncumulative_return_feedback,
-                                    proposal_parts, single_attempt_count,
+                                    proposal_parts, same_form_covered,
+                                    same_form_return_feedback,
+                                    single_attempt_count,
                                     single_reason_check, single_return_feedback,
                                     single_skill_covered)
         single_attempt=None
@@ -4117,7 +4119,14 @@ async def _reason(app,row):
         # actually make of it (acceptance carries the canonical kind):
         # declaration alone used to exempt it, the material stayed a
         # single kind, and evaluation only reported "already able".
-        if covered:=(composite_single_solvable(store,task,acceptance)
+        # Same owned form first: re-proposing the exact acts an
+        # inherited skill already has (dataset name changed or not)
+        # is reproduced by that skill at evaluation, so it is
+        # returned here and single_reason cannot explain it through.
+        # A different form, single with a reason or composite,
+        # passes as before.
+        if covered:=(same_form_covered(store,task,acceptance)
+                     or composite_single_solvable(store,task,acceptance)
                      or already_covered(store,task)
                      or single_skill_covered(store,task,acceptance)):
             if declared_composite(task,inherited_skills(store)):
@@ -4132,8 +4141,12 @@ async def _reason(app,row):
             # that one skill already solves gets its own concrete
             # reason and the two-step writing form instead.
             single_attempt=single_attempt_count(store,row,task)+1
-            if not single_reason_check(task,single_attempt,store,row):
-                feedback=(noncumulative_return_feedback(
+            if covered.get("same_form") or not single_reason_check(
+                    task,single_attempt,store,row):
+                feedback=(same_form_return_feedback(
+                              store,row,task,covered)
+                          if covered.get("same_form")
+                          else noncumulative_return_feedback(
                               store,row,task,covered)
                           if covered.get("noncumulative")
                           else composite_return_feedback(
@@ -4144,6 +4157,7 @@ async def _reason(app,row):
                 return record(store,row,"no_progress",
                               status="already_covered_by_inherited_skill",
                               action=action,
+                              form_acts=covered.get("form_acts") or [],
                               task_shape=[str(task.get("dataset") or ""),
                                           str(task.get("input_type") or ""),
                                           str(task.get("output_type") or "")],

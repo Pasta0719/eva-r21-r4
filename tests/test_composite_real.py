@@ -133,7 +133,9 @@ def test_shape_no_single_skill_has_still_needs_reason():
             "input_type": "graph", "output_type": "bool"}
     assert lf.composite_single_solvable(FakeStore(), task) is None
     covered = lf.single_skill_covered(FakeStore(), task)
-    assert covered["noncumulative"] is True
+    # Returned either as part-free or, since the canonical kind is
+    # an owned act, as the same owned form.
+    assert covered.get("noncumulative") or covered.get("same_form")
 
 
 def test_single_route_unchanged():

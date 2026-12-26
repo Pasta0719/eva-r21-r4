@@ -66,11 +66,15 @@ def test_reused_reason_same_or_similar_does_not_pass():
 
 
 def test_no_composite_candidate_waives_explanation():
-    class OneSkillStore(FakeStore):
+    # No inherited skill: no composite candidate exists, so the
+    # explanation against a candidate is waived.  (One owned skill
+    # now yields existing x new-act candidates, so it no longer
+    # counts as "no candidate".)
+    class NoSkillStore(FakeStore):
         def genome(self):
-            return {"inherited_skill_ids": ["s1"]}
+            return {"inherited_skill_ids": []}
     assert _check("この教材では単体の正確さが先に要るためである",
-                  1, store=OneSkillStore())
+                  1, store=NoSkillStore())
 
 
 def test_feedback_and_guide_state_the_new_terms():

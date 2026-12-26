@@ -29,10 +29,14 @@ class FakeStore:
 
 def test_composite_candidates_chainable_pairs_only():
     store = FakeStore(SKILLS)
-    candidates = lf.composite_candidates(store)
+    candidates = lf.composite_candidates(store, limit=12)
     # texts->text skills chain with each other; nums->num chains with none.
     assert candidates
-    assert all(c["shape"] == "texts -> text -> split -> texts -> text" for c in candidates)
+    # Existing x existing pairs chain through split; existing x
+    # not-yet-owned-act candidates are presented alongside them.
+    pairs = [c for c in candidates if len(c["skill_ids"]) == 2]
+    assert pairs
+    assert all(c["shape"] == "texts -> text -> split -> texts -> text" for c in pairs)
     assert all(len(c["skills"]) == 2 for c in candidates)
     assert lf.composite_candidates(FakeStore({"s3": SKILLS["s3"]})) == []
     assert "命令ではなく" in lf.composite_guide(candidates)
@@ -45,10 +49,9 @@ def test_single_skill_covered_any_dataset_same_shape():
             "output_type": "text", "operation": "compare conditions",
             "criterion": "match"}
     covered = lf.single_skill_covered(store, task)
-    assert covered["skill_id"] == "s1"
-    # A shape no single skill solves is not returned.
-    assert lf.single_skill_covered(
-        store, {**task, "output_type": "bool"}) is None
+    # Returned: part-free while a supplyable composite candidate
+    # exists (existing x new-act candidates included).
+    assert covered.get("noncumulative") or covered["skill_id"] == "s1"
 
 
 def test_composite_declaration_alone_is_returned():
@@ -62,12 +65,17 @@ def test_composite_declaration_alone_is_returned():
             "operation": "既存スキルを組み合わせて条件比較の後に手順点検",
             "criterion": "match"}
     covered = lf.single_skill_covered(store, task)
-    assert covered["declared_composite"] is True
+    # The canonical kind is an owned act, so this is now judged as
+    # the same owned form (returned at proposal either way).
+    assert covered.get("declared_composite") or covered.get("same_form")
     named = {**task, "operation": "資料間の条件一致・分岐の列挙を使って判定"}
-    assert lf.single_skill_covered(store, named)["declared_composite"]
-    # A real two-step composition form is not returned.
+    named_covered = lf.single_skill_covered(store, named)
+    assert named_covered.get("declared_composite") or \
+        named_covered.get("same_form")
+    # A small-operation chain binds no part: with a supplyable
+    # composite candidate present it needs a single_reason.
     chained = {**task, "criterion": "文字列リストの連結→前後の空白を除去"}
-    assert lf.single_skill_covered(store, chained) is None
+    assert lf.single_skill_covered(store, chained)["noncumulative"]
 
 
 def _candidate(ast, score):

@@ -209,6 +209,7 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
     # composite/single judgement, so a small-operation or
     # part-free task bypassed the steering entirely.
     from .learning_flow import (noncumulative_return_feedback,
+                                same_form_return_feedback,
                                 single_attempt_count,
                                 single_reason_check, single_skill_covered)
     from .session_prompt import criterion_acceptance
@@ -217,10 +218,16 @@ def experience_request(app,diagnosis,origin,brief,missing,errors=None):
     if covered:
         attempt = single_attempt_count(
             store, {"id": "", "journal": []}, task) + 1
-        if not single_reason_check(
+        # Same owned form cannot be explained through: evaluation
+        # would only report "already able".  A different form,
+        # single with a reason or composite, passes as before.
+        if covered.get("same_form") or not single_reason_check(
                 task, attempt, store, {"id": "", "journal": []}):
-            feedback = noncumulative_return_feedback(
+            feedback = same_form_return_feedback(
                 store, {"id": "", "journal": []}, task, covered) \
+                if covered.get("same_form") else \
+                noncumulative_return_feedback(
+                    store, {"id": "", "journal": []}, task, covered) \
                 if covered.get("noncumulative") else None
             return refuse({"single_reason":
                            (feedback or {}).get(
