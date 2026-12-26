@@ -445,14 +445,17 @@ class EVA:
                 row = pair[1]
                 age = max(0., elapsed(row["timestamp"]))
                 base = priority.get(row["event_type"], 1)
-                # Boundary relevance reviews wait behind dialogue
-                # and learning work: held material must not crowd
-                # out the conversation or a learning session.
+                # Boundary reviews are judged in their dedicated
+                # session lane, not here; a legacy review event
+                # is closed below instead of crowding this queue.
                 if (row.get("content") or {}).get("reranker_review"):
                     base = min(base, 1)
                 return (-(base + min(6., age / 55.)), row["timestamp"], pair[0])
             ranked = sorted(pending.items(), key=dispatch_order)
             for key, event in ranked[:6]:
+                if (event.get("content") or {}).get("reranker_review"):
+                    self.store.put("events",key,{**event,"status":"processed","reason":"boundary_review_dedicated_lane"})
+                    continue
                 if operational_notice(event):
                     self.store.put("events",key,{**event,"status":"processed","reason":"operational_notice"})
                     continue

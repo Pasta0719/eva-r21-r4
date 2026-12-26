@@ -168,7 +168,13 @@ def reranker_status_messages(public):
         if review.get("overflow"):
             messages.append(
                 f"境界資料{review['overflow']}件は判定待ち上限のため"
-                "保留記録のみで、充足には使われていません")
+                "空きが出たらスコア順に判定待ちへ回ります"
+                "（充足には使われていません）")
+        if review.get("expired_24h"):
+            messages.append(
+                f"境界資料{review['expired_24h']}件は判定されずに"
+                "期限切れになりました（直近24時間、充足には"
+                "使われていません）")
     return messages
 
 def profile(directory):
@@ -546,12 +552,18 @@ class Daily:
         """
         now_ts = time.time() if now_ts is None else now_ts
         store = app.store
+        # An intent with an unjudged boundary candidate is not
+        # re-searched: that only piles up more boundary rows
+        # behind the same unmade judgement.  It returns to the
+        # queue on verdict or expiry.
+        blocked = reranker_review.blocked_intent_ids(
+            store, now_ts=now_ts)
         ordered = sorted(self._harvest_intent_candidates(app),
                          key=lambda item: -item["priority"])
         intents, seen = [], set()
         for candidate in ordered:
             intent = candidate["intent"]
-            if intent["id"] in seen:
+            if intent["id"] in seen or intent["id"] in blocked:
                 continue
             seen.add(intent["id"])
             key = "public-intent:" + intent["id"]
@@ -638,6 +650,7 @@ class Daily:
         # Boundary reviews past their deadline close without
         # filling; the intent simply keeps searching.
         reranker_review.expire(app.store, now_ts=now_ts)
+        reranker_review.promote(app.store, now_ts=now_ts)
         intents = self._intent_feedback(
             app, self.harvest_public_intents(app, now_ts=now_ts))
         queue = {"format": public_intent.FORMAT, "epoch": self.epoch,
@@ -918,6 +931,7 @@ class Daily:
                     target=text_field("intent_target"),
                     gap=text_field("intent_gap"),
                     goal=text_field("intent_goal"),
+                    query=text_field("query"),
                     rows=boundary_rows)
             if sources:
                 raw_query = group.get("query")

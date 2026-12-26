@@ -513,9 +513,14 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
         # row unavailable (never a silent pass).
         judge_summary = None
         if rows and (intent or query):
+            # Judged against EVA's own target naming + her
+            # search_query (intent_text drops generic gap nouns);
+            # the mechanical query variant actually sent is not
+            # her wording and dragged scores into the boundary.
             judged_text = reranker.intent_text(
                 target=intent["target"], gap=intent["gap"],
-                question=intent["question"], query=query) if intent \
+                question=intent["question"],
+                query=intent["query"] or query) if intent \
                 else reranker.subject_phrase(query) or query
             judge_summary = await asyncio.to_thread(
                 reranker.judge_rows, judged_text, rows,

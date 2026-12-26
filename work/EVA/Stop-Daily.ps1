@@ -1,4 +1,4 @@
-# Stop EVA gracefully via the stop file.
+﻿# Stop EVA gracefully via the stop file.
 #
 # Procedure (restart/update work, whoever runs it -- owner at the
 # console or an agent over SSH): ALWAYS pass the purpose, e.g.

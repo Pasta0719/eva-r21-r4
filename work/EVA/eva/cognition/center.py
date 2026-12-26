@@ -56,6 +56,14 @@ def _seed(app):
           AND json_extract(e.body,'$.source')='research'
           AND NOT EXISTS(SELECT 1 FROM operational o WHERE o.id='center-seen:research_followup:' || e.id)
         ORDER BY e.updated,e.id LIMIT 5"""):
+        # Boundary reviews have a dedicated lane reading the
+        # review records directly; a legacy review event in this
+        # oldest-first queue must not also consume a session.
+        if (json.loads(body).get("content") or {}).get(
+                "reranker_review"):
+            _seen(store,"research_followup",key,
+                  reason="boundary_review_dedicated_lane")
+            continue
         if seed:=research_origin.event_seed(store,key,json.loads(body)):
             return seed
         _seen(store,"research_followup",key,reason="missing_question")

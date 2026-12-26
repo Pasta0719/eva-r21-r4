@@ -83,6 +83,15 @@ def test_intent_text_is_target_plus_gap_subject():
         question="world cup knockout の資料どうしは、"
                  "条件や結論がどこで一致するか？") \
         == "world cup knockout 出場条件 進行方式"
+    # EVA's own search_query + target naming win; generic gap
+    # nouns never enter the judged text.
+    assert reranker.intent_text(
+        target="world cup knockout",
+        gap="資料の対象 期間 指標 原文 不足",
+        question="world cup knockout の資料どうしは、"
+                 "条件や結論がどこで一致するか？",
+        query="world cup knockout format qualification") \
+        == "world cup knockout format qualification"
 
 
 def test_query_variants_drop_generic_gap_words():
@@ -325,8 +334,10 @@ def test_ingest_boundary_queues_eva_review_then_verdict_fills(tmp_path):
         intent = _seed_intent(app, daily)
         rows = [_judged_row(SAMPLE[0], "boundary", 0.21)]
         daily.ingest(app, {"batches": [_batch(daily, intent, rows)]})
-        # Held: not filled, review pending, event carries the score.
-        assert daily.publish_public_intents(app, force=True)
+        # Held: not filled, review pending in the dedicated
+        # lane (no research_followup event), and the intent is
+        # withheld from re-search while unjudged.
+        assert daily.publish_public_intents(app, force=True) == []
         pending = reranker_review.pending(app.store)
         assert len(pending) == 1
         record = pending[0][1]
@@ -335,7 +346,7 @@ def test_ingest_boundary_queues_eva_review_then_verdict_fills(tmp_path):
         events = app.store.rows("events", event_type="research_followup")
         review_events = [row for _k, row in events
                          if row["content"].get("reranker_review")]
-        assert len(review_events) == 1
+        assert review_events == []
         # A bare verdict without citation does not close it.
         rid = pending[0][0].removeprefix(reranker_review.PREFIX)
         assert reranker_review.apply_verdict(
@@ -445,15 +456,26 @@ def test_boundary_review_cap_and_expiry(tmp_path):
                 now_ts=NOW)
             queued += q
             overflow += o
-        assert len(queued) == reranker_review.MAX_PENDING
-        assert len(overflow) == 2
+        # One intent: at most MAX_PER_INTENT pending plus
+        # MAX_OVERFLOW_PER_INTENT reserve, however many arrive.
+        assert len(queued) == reranker_review.MAX_PER_INTENT
+        assert len(overflow) == reranker_review.MAX_OVERFLOW_PER_INTENT
         status = reranker_review.status(app.store, now_ts=NOW)
-        assert status["pending"] == reranker_review.MAX_PENDING
-        assert status["overflow"] == 2
-        # Expiry closes without filling.
+        assert status["pending"] == reranker_review.MAX_PER_INTENT
+        assert status["overflow"] == \
+            reranker_review.MAX_OVERFLOW_PER_INTENT
+        assert status["dropped_over_cap"] == 6
+        # Expiry (24h) closes pending and overflow, no filling,
+        # and the expired count is visible in status.
+        assert reranker_review.TTL_SECONDS == 24 * 3600
         closed = reranker_review.expire(
             app.store, now_ts=NOW + reranker_review.TTL_SECONDS + 1)
-        assert len(closed) == reranker_review.MAX_PENDING
+        assert len(closed) == (reranker_review.MAX_PER_INTENT
+                               + reranker_review.MAX_OVERFLOW_PER_INTENT)
+        status = reranker_review.status(
+            app.store, now_ts=NOW + reranker_review.TTL_SECONDS + 1)
+        assert status["expired"] == len(closed)
+        assert status["pending"] == 0
         assert daily.publish_public_intents(app, force=True)
     finally:
         asyncio.run(app.close())

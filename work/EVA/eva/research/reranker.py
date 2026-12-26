@@ -149,29 +149,33 @@ def subject_phrase(text, *, limit=120):
 
 
 def intent_text(*, target="", gap="", question="", query=""):
-    """Short 「対象＋不足項目」 form the calibration was scored in.
+    """Judged text from EVA's own naming and search words.
 
-    EVA's own target/gap win; the question contributes only its
-    subject phrase, and her search_query is the last resort (it is
-    already a search string, not a statement of the gap).
+    Her target naming is kept verbatim and her search_query is the
+    next part -- both are wording she chose for this subject.  The
+    gap contributes only its subject terms, and only when she wrote
+    no query: generic gap nouns （対象・期間・指標・原文・不足…)
+    describe the empty slot and dragged scores into the boundary
+    band.  The question's subject phrase is the last resort.  Terms
+    already present (case-insensitively) are not repeated, so a
+    target repeated inside the query does not double-weight.
     """
     parts = []
-    for value in (target, gap):
-        phrase = subject_phrase(value) if value else ""
-        # The target is EVA's naming of the subject: keep it verbatim
-        # when extraction would empty it (e.g. a one-word target that
-        # is also a generic noun in another context).
-        if not phrase and isinstance(value, str) and value.strip() \
-                and value is target:
-            phrase = " ".join(value.split())[:120]
-        if phrase and phrase not in parts:
-            parts.append(phrase)
+    seen = set()
+    def add(value, limit):
+        if not isinstance(value, str):
+            return
+        for term in " ".join(value.split())[:limit].split():
+            if term.casefold() not in seen:
+                seen.add(term.casefold())
+                parts.append(term)
+    add(target, 120)
+    if isinstance(query, str) and query.strip():
+        add(query, 160)
+    elif gap:
+        add(subject_phrase(gap), 120)
     if not parts:
-        phrase = subject_phrase(question)
-        if phrase:
-            parts.append(phrase)
-    if not parts and isinstance(query, str) and query.strip():
-        parts.append(" ".join(query.split())[:160])
+        add(subject_phrase(question), 120)
     return " ".join(parts)[:240].strip()
 
 

@@ -410,6 +410,11 @@ def test_powershell_entry_points_record_lifecycle():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     stop = open(os.path.join(root, "work/EVA/Stop-Daily.ps1"),
                 encoding="utf-8").read()
+    # Windows PowerShell 5.1 decodes a BOM-less .ps1 as the legacy
+    # ANSI code page, so the Japanese strings below corrupt the
+    # parse.  The file must keep its UTF-8 BOM.
+    raw = open(os.path.join(root, "work/EVA/Stop-Daily.ps1"), "rb").read()
+    assert raw.startswith(b"\xef\xbb\xbf")
     # -Reason stays optional (a missing reason must never block a
     # stop) but the procedure in the header requires passing it,
     # and omitting it records not_provided, never a blank reason.

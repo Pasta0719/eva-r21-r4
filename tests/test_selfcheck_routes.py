@@ -186,14 +186,24 @@ class _Router:
             from eva.intelligence.backends import InferenceUnavailable
             raise InferenceUnavailable("model down")
         if request.request_id == "selfcheck:news-model-judge":
-            # The model veto over the synthesis answer: every item
-            # はい with a quote from the answer / verified quote.
-            return ({key: {"verdict": "はい",
-                           "evidence_quote": "菅野智之投手が巨人に"}
-                     for key in ("answers_question", "on_topic",
-                                 "freshness_basis",
-                                 "claims_supported")},
-                    "fake-model")
+            # The model veto over the synthesis answer: claims
+            # judged against the obtained body, citation axis
+            # against the verified quote, evidence bound to the
+            # source id and field.
+            def item(reason, field, quote):
+                return {"verdict": "はい", "reason_code": reason,
+                        "evidence": {"source_id": "S1",
+                                     "field": field,
+                                     "quote": quote}}
+            body_quote = "菅野智之投手が3年ぶりにチームに復帰すると発表しました"
+            verdict = {key: item("supported", "body_excerpt",
+                                 body_quote)
+                       for key in ("answers_question", "on_topic",
+                                   "claims_supported")}
+            verdict["citation_sufficiency"] = item(
+                "quote_sufficient", "verified_quote",
+                "菅野智之投手が3年ぶりに巨人復帰へ")
+            return verdict, "fake-model"
         if request.request_id.endswith(":weather-answer"):
             return ("明日の練馬区（東京地方）は、くもりで朝から夕方に"
                     "雨の予報です。", "fake-model")

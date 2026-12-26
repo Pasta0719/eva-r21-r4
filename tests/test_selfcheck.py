@@ -242,16 +242,26 @@ def test_synthesised_topic_news_answer_passes_without_quotes():
                             "disposition": "supported", "reason": ""}}
     answer = ("巨人の前監督だった阿部さんが、編成の役職で球団に戻って"
               "くるんだって。")
-    verdict = {key: {"verdict": "はい",
-                     "evidence_quote": "阿部さんが、編成の役職で"}
+    def item(v, reason, q, f="body_excerpt"):
+        return {"verdict": v, "reason_code": reason,
+                "evidence": {"source_id": "S1", "field": f,
+                             "quote": q}}
+    verdict = {key: item("はい", "supported",
+                         "阿部さんが球団に戻る")
                for key in ("answers_question", "on_topic",
-                           "freshness_basis", "claims_supported")}
+                           "claims_supported")}
+    # The verified quote is the headline alone; it does not by
+    # itself carry the claim, and that is recorded, not hidden.
+    verdict["citation_sufficiency"] = item(
+        "いいえ", "quote_insufficient", "阿部さんが球団に戻る")
     # A model name/hash as route is normalised to the enum label.
     assessed = selfcheck.assess(
         "news", answer, "some-model-hash", sources, detail,
         model_verdict=verdict)
     assert assessed["ok"] and assessed["route"] == "public_lookup_web"
-    assert assessed["model_judge"]["status"] == "passed"
+    assert assessed["model_judge"]["status"] == \
+        "passed_citation_insufficient"
+    assert assessed["answer_judgement"]["label"] == "回答合格／引用不足"
     # Without the model verdict the same answer is unjudged, not
     # a pass: synthesis needs the veto, headlines do not.
     unjudged = selfcheck.assess(
@@ -262,14 +272,14 @@ def test_synthesised_topic_news_answer_passes_without_quotes():
     # the same sources obtained.
     assert not selfcheck.judge(
         "news", "", "public_lookup_web", sources, detail)[0]
-    veto = {key: {"verdict": "いいえ",
-                  "evidence_quote": "今日の見出しです"}
+    veto = {key: item("いいえ", "contradicts_source",
+                      "阿部さんが球団に戻る")
             for key in verdict}
     assert not selfcheck.judge(
         "news", "今日の見出しです。", "public_lookup_web",
         sources, detail, model_verdict=veto)[0]
-    veto = {key: {"verdict": "いいえ",
-                  "evidence_quote": "明日の天気は晴れで"}
+    veto = {key: item("いいえ", "off_topic",
+                      "阿部さんが球団に戻る")
             for key in verdict}
     assert not selfcheck.judge(
         "news", "明日の天気は晴れで、最高気温は12度です。",

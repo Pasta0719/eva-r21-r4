@@ -2153,9 +2153,95 @@ RESULT_KINDS = ("synthesis", "headline", "source_only",
 SOURCE_KINDS = ("headline_feed", "web_page", "direct_data")
 
 
+BODY_EXCERPT_LIMIT = 600
+_SENTENCE_END = re.compile(r"[。！？!?\n]")
+
+
+def _cap_body(text, basis, *, already_truncated=False):
+    """(body_excerpt, basis, truncated): capped, cut marked."""
+    body = str(text or "").strip()
+    truncated = bool(already_truncated) or len(body) > BODY_EXCERPT_LIMIT
+    return body[:BODY_EXCERPT_LIMIT], basis, truncated
+
+
+def _feed_body(title, description):
+    """Feed body: title plus description, as obtained."""
+    title = str(title or "").strip()
+    detail = str(description or "").strip()
+    body = title
+    if detail and detail not in title:
+        body = f"{title}。{detail}" if title else detail
+    return _cap_body(body, "feed_title_description")
+
+
+def _sentence_range_body(text, quote="", *,
+                         already_truncated=False):
+    """Sentence range around the quote, for a Web page body.
+
+    The verified quote alone can drop the modality or negation
+    in its own sentence (検討する / しない) and the subject in
+    the sentence before; the judge needs the sentences around
+    it.  Whole sentences are taken outward from the quote's
+    sentence while they fit the cap; anything left out marks
+    the excerpt truncated.  With no quote, the opening
+    sentences are taken the same way.
+    """
+    body = str(text or "")
+    if not body.strip():
+        return "", "none", False
+    spans = []
+    start = 0
+    for match in _SENTENCE_END.finditer(body):
+        spans.append((start, match.end()))
+        start = match.end()
+    if start < len(body):
+        spans.append((start, len(body)))
+    spans = [(a, b) for a, b in spans if body[a:b].strip()]
+    if not spans:
+        return _cap_body(body, "web_passage",
+                         already_truncated=already_truncated)
+    anchor = 0
+    if quote:
+        found = body.find(quote)
+        if found >= 0:
+            anchor = next(
+                (i for i, (a, b) in enumerate(spans)
+                 if a <= found < b), 0)
+    low = high = anchor
+    # Grow on both sides, following sentence first: the negation
+    # or modality continuation usually follows the quote, the
+    # subject precedes it, and filling the cap from one side
+    # alone would cut the other off entirely.
+    def fits(cand_low, cand_high):
+        return 0 <= cand_low and cand_high < len(spans) and len(
+            body[spans[cand_low][0]:spans[cand_high][1]]
+            .strip()) <= BODY_EXCERPT_LIMIT
+
+    while True:
+        grew = False
+        if fits(low, high + 1):
+            high += 1
+            grew = True
+        if fits(low - 1, high):
+            low -= 1
+            grew = True
+        if not grew:
+            break
+    excerpt = body[spans[low][0]:spans[high][1]].strip()
+    truncated = (already_truncated or low > 0
+                 or high < len(spans) - 1
+                 or len(excerpt) > BODY_EXCERPT_LIMIT)
+    return (excerpt[:BODY_EXCERPT_LIMIT],
+            "web_sentences_around_quote" if quote
+            else "web_opening_sentences", truncated)
+
+
 def _make_source(*, url, title, kind, publisher, published_at="",
                  retrieved_at=None, verified_quotes=(),
-                 context_excerpt="", excerpt=None):
+                 context_excerpt="", excerpt=None,
+                 body_excerpt="", body_excerpt_basis="",
+                 body_excerpt_truncated=False,
+                 published_at_basis=""):
     published = ""
     if isinstance(published_at, datetime):
         published = published_at.isoformat()
@@ -2163,7 +2249,11 @@ def _make_source(*, url, title, kind, publisher, published_at="",
         published = str(published_at)
     quotes = [str(quote)[:600] for quote in verified_quotes if quote]
     context = str(context_excerpt or "")[:600]
+    body, basis, truncated = _cap_body(
+        body_excerpt, body_excerpt_basis or "none",
+        already_truncated=body_excerpt_truncated)
     return {
+        "source_id": "",
         "url": url, "title": title,
         "kind": kind if kind in SOURCE_KINDS else "web_page",
         "source_name": publisher or "",
@@ -2171,8 +2261,16 @@ def _make_source(*, url, title, kind, publisher, published_at="",
         "published_at": published,
         "published_at_status": "confirmed" if published
         else "unconfirmed",
+        "published_at_basis": published_at_basis or (
+            "unconfirmed" if not published else "unknown"),
         "retrieved_at": retrieved_at or now(),
         "verified_quotes": quotes,
+        # Obtained body, apart from the verified quotes: its
+        # correspondence to any claim is unverified, and it is
+        # never renamed a verified quote downstream.
+        "body_excerpt": body,
+        "body_excerpt_basis": basis,
+        "body_excerpt_truncated": truncated,
         "context_excerpt": context,
         # Legacy single-excerpt field for conversation recall; the
         # verified/context split above is what judging reads.
@@ -2244,6 +2342,19 @@ def _record_result(provenance, result_kind, route_kind, *,
     if sources is not None:
         if terms:
             _annotate_topic(sources, terms)
+        # Stable per-result ids so a downstream judge's evidence
+        # can be bound to exactly one source and field.
+        seen = set()
+        for position, row in enumerate(sources, 1):
+            if not isinstance(row, dict):
+                continue
+            source_id = str(row.get("source_id") or "")
+            if not source_id or source_id in seen:
+                source_id = f"S{position}"
+                while source_id in seen:
+                    source_id += "x"
+            row["source_id"] = source_id
+            seen.add(source_id)
         provenance["dialogue_web_sources"] = sources
     detail = {
         "format": "eva-dialogue-web-result/1",
@@ -2401,11 +2512,26 @@ def _support(result, excerpts, question):
         # source kind and publication time are filled in by the
         # caller, which knows whether the page came from a headline
         # feed or the Web.  Until then the date is explicitly
-        # unconfirmed, never silently absent.
+        # unconfirmed, never silently absent.  The obtained body
+        # travels apart from the quote: feed title + description,
+        # or the sentence range around the quote, so a downstream
+        # judge is not asked to verify modality/negation/subject
+        # from the quote fragment alone.
+        if row.get("kind") == "headline_feed" \
+                and row.get("description"):
+            body, basis, truncated = _feed_body(
+                row["title"], row["description"])
+        else:
+            body, basis, truncated = _sentence_range_body(
+                row["text"], excerpt,
+                already_truncated=bool(
+                    row.get("passage_truncated")))
         sources.append(_make_source(
             url=row["url"], title=row["title"], kind="web_page",
             publisher=urlsplit(row["url"]).hostname or "",
-            verified_quotes=[excerpt], excerpt=excerpt))
+            verified_quotes=[excerpt], excerpt=excerpt,
+            body_excerpt=body, body_excerpt_basis=basis,
+            body_excerpt_truncated=truncated))
     if not sources:
         return "", [], failures[0] if failures else "quote_not_in_page"
 
@@ -2489,11 +2615,17 @@ def _headline_fallback(items, provenance, instant=None, terms="",
         # The headline itself is the presented source text; the
         # feed description is context, recorded separately so it
         # is never read as a verified quote.
+        body, basis, truncated = _feed_body(
+            item["title"], item.get("description") or "")
         sources.append(_make_source(
             url=item["url"], title=item["title"],
             kind="headline_feed", publisher=publisher,
             published_at=published,
+            published_at_basis="feed_published_at" if published
+            else "unconfirmed",
             verified_quotes=[item["title"]],
+            body_excerpt=body, body_excerpt_basis=basis,
+            body_excerpt_truncated=truncated,
             context_excerpt=item.get("description") or "",
             excerpt=(item.get("description")
                      or item["title"])[:300]))
@@ -2554,13 +2686,25 @@ def _source_fallback(excerpts, provenance, reason, candidate_failures,
         # stays empty and the read passage is context only.  Kind
         # and publication time come from how the page was obtained
         # (headline feed vs Web page, dated or explicitly not).
+        if row.get("kind") == "headline_feed" \
+                and row.get("description"):
+            body, basis, truncated = _feed_body(
+                row["title"], row["description"])
+        else:
+            body, basis, truncated = _sentence_range_body(
+                str(row.get("text") or title),
+                already_truncated=bool(
+                    row.get("passage_truncated")))
         sources.append(_make_source(
             url=row["url"], title=row["title"],
             kind=row.get("kind") or "web_page",
             publisher=row.get("publisher")
             or urlsplit(row["url"]).hostname or "",
             published_at=row.get("published_at") or "",
+            published_at_basis=row.get("published_at_basis") or "",
             verified_quotes=[],
+            body_excerpt=body, body_excerpt_basis=basis,
+            body_excerpt_truncated=truncated,
             context_excerpt=str(row.get("text") or title)[:600],
             excerpt=str(row.get("text") or title)[:4600]))
     _record_result(provenance, "source_only", "public_lookup_sources",
@@ -2855,6 +2999,10 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                 or news_feed.publisher_name(item["url"]),
                 "published_at": item["published"].isoformat()
                 if item.get("published") is not None else "",
+                "published_at_basis": "feed_published_at"
+                if item.get("published") is not None
+                else "unconfirmed",
+                "description": item.get("description") or "",
             }
         if pages:
             trace.stage("retrieval", "public_lookup_read",
@@ -2917,6 +3065,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                             "publisher": urlsplit(page[0]).hostname
                             or "",
                             "published_at": published.isoformat(),
+                            "published_at_basis": "page_published_at",
                         }
                         found.append(page)
                 elif found:
@@ -2926,6 +3075,7 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
                             "publisher": urlsplit(page[0]).hostname
                             or "",
                             "published_at": "",
+                            "published_at_basis": "unconfirmed",
                         })
                 if found:
                     seen = {row[0] for row in pages}
@@ -2975,8 +3125,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
             "kind": "headline_feed" if headline_items else "web_page",
             "publisher": urlsplit(url).hostname or "",
             "published_at": ""}
-        excerpts[i] = {"title": title, "text": _passage(body, terms),
-                       "url": url, **meta}
+        passage = _passage(body, terms)
+        excerpts[i] = {"title": title, "text": passage,
+                       "url": url,
+                       "passage_truncated":
+                           len(passage.strip()) < len(body.strip()),
+                       **meta}
     if not excerpts:
         if last_error is not None and not candidate_failures:
             # A transport failure that stopped the search is the
@@ -3119,8 +3273,12 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
     by_url = {row["url"]: row for row in excerpts.values()}
     for source in sources:
         row = by_url.get(source.get("url")) or {}
-        if row.get("text"):
-            source["context_excerpt"] = row["text"][:300]
+        # Context is the obtained body (capped in _support), not
+        # a 300-char cut of the passage that could sever the
+        # description sentence carrying the claim.
+        source["context_excerpt"] = (
+            source.get("body_excerpt")
+            or str(row.get("text") or "")[:600])
         source["kind"] = row.get("kind") or source["kind"]
         if row.get("publisher"):
             source["publisher"] = row["publisher"]
@@ -3128,6 +3286,10 @@ async def _web(app, question, terms, turn, trace, allowed, provenance,
         source["published_at"] = row.get("published_at") or ""
         source["published_at_status"] = (
             "confirmed" if source["published_at"] else "unconfirmed")
+        source["published_at_basis"] = (
+            row.get("published_at_basis")
+            or ("unconfirmed" if not source["published_at"]
+                else "unknown"))
     trace.stage("reasoning", "public_page_synthesis_done",
                 model=model, answer_support=disposition)
     _record_result(provenance, "synthesis", "public_lookup_web",

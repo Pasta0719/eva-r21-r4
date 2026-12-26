@@ -905,8 +905,9 @@ def completion_instructions(action, packet, comparing, attachment):
     if packet.get("pending_reranker_review"):
         lines.append("pending_reranker_reviewは機械判定で境界に置かれた資料。"
                      "原文を読み、不足に関係あるかrelevance_verdict"
-                     "（relevant/unrelated）と資料の原文引用で判定する。"
-                     "対象・年が違う近接ミスはunrelated。判定が充足を決める。")
+                     "（relevant/unrelated、必須）と資料の原文引用で判定する。"
+                     "対象・年が違う近接ミスはunrelated。判定が充足を決める。"
+                     "feedbackがあればその理由を直して再判定する。")
     if packet.get("pending_search_review"):
         lines.append("検索結果の原文で進展と不足を確認。")
         if packet["pending_search_review"].get("public_term_partition"):
