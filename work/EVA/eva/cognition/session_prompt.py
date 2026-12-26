@@ -10,7 +10,9 @@ from .criterion_spec import spec_from_wording
 from .criterion_research import GRAMMAR_ID as RESEARCH_GRAMMAR_ID
 from .criterion_research import research_from_wording
 from .criterion_general import GRAMMAR_ID as GENERAL_GRAMMAR_ID
-from .criterion_general import general_from_wording
+from .criterion_general import (chain_from_wording,
+                                chain_reference_id,
+                                general_from_wording)
 
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -103,6 +105,7 @@ AUTHORIZED_CRITERION_TRIPLES = (
 SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給。"
     "小操作64種・合成（→最大4段）・言い換え・仕様:式も受理。"
+    "資料系も→で2段可（例:不足情報の特定→資料間の矛盾の特定。前段の出力だけが後段の入力で、単体で再現できる組み合わせは不受理）。"
     "抽出・照合等、感性・好み以外はすべて受理"
     "（plan/1:claims|summarize|infer|explain|verify|contradict|missing|plan|procedure|predict|select|choose|translateで評価方法宣言可）。感性のみ理由付き保持、適合資料で再開可。"
     "知識不足はrecall/public、操作不足はprepare_learning、保存のみdefer。"
@@ -570,6 +573,37 @@ def criterion_acceptance(task):
     independent evaluation infrastructure.
     """
     triple = (task.get("criterion"), task.get("input_type"), task.get("output_type"))
+    # A stated document chain is judged as a chain before any single
+    # mapping can claim it: supply now builds two-step material for
+    # it, and a degenerate chain (one act alone reproduces it, or a
+    # constant answer) is held with that reason instead of being
+    # silently supplied as its first family.
+    for wording in (triple[0], task.get("operation")):
+        acts, chain_error = chain_from_wording(wording)
+        if acts:
+            return {"status": "criterion_triple_authorized",
+                    "criterion": triple[0], "input_type": triple[1],
+                    "output_type": triple[2],
+                    "canonical_criterion": chain_reference_id(acts),
+                    "general_mapping": "composite",
+                    "mapped_from": "criterion"
+                    if wording == triple[0] else "operation",
+                    "mapper": GENERAL_GRAMMAR_ID}
+        if chain_error:
+            return {"status":
+                    "criterion_triple_outside_approved_references",
+                    "criterion": triple[0], "input_type": triple[1],
+                    "output_type": triple[2],
+                    "general_mapping": chain_error,
+                    "composition_rejection": chain_error,
+                    "reason": ("この資料系の組み合わせは、前段か後段の"
+                               "単体で再現できるか答えが定数になるため、"
+                               "2段材料を供給できない（" + chain_error
+                               + "）。前段の出力だけが後段の入力になる形で、"
+                               "単体では決まらない組み合わせに書き直せば"
+                               "再開できる（例:不足情報の特定→資料間の"
+                               "矛盾の特定、資料ごとの条件値の抽出→"
+                               "不足情報の特定）。")}
     for wording in (triple[0], task.get("operation")):
         if isinstance(wording, str) and "→" in wording \
                 and _composition_steps(wording) is not None:

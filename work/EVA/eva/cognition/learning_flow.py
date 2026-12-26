@@ -116,6 +116,54 @@ def inherited_skills(store):
     return skills
 
 
+def _skill_act(skill):
+    """Document act an inherited skill performs, from its wording."""
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        return None
+    text = " ".join(str(skill.get(field) or "")
+                    for field in ("description", "task"))
+    for act, (name, _src, _dst) in DOCUMENT_ACTS.items():
+        if name in text:
+            return act
+    return None
+
+
+def _chain_form(first, second):
+    """Writable two-step criterion for a skill pair, or (None, why).
+
+    Supply builds two-step document material for ``A→B`` when the
+    chain is not degenerate (one act alone does not reproduce it).
+    Showing the exact form lets EVA write a composite task that is
+    actually supplied as two steps; for a degenerate pair, valid
+    second acts for the first skill are named instead.  Form only:
+    whether to learn it stays EVA's decision.
+    """
+    first_act, second_act = _skill_act(first), _skill_act(second)
+    if not first_act or not second_act:
+        return None, None
+    try:
+        from .criterion_general import (
+            DOCUMENT_ACTS, chain_nondegenerate)
+    except Exception:
+        return None, None
+    if chain_nondegenerate([first_act, second_act]):
+        return (f"{DOCUMENT_ACTS[first_act][0]}→"
+                f"{DOCUMENT_ACTS[second_act][0]}"), None
+    alternatives = [
+        f"{DOCUMENT_ACTS[first_act][0]}→{DOCUMENT_ACTS[act][0]}"
+        for act in DOCUMENT_ACTS
+        if act != first_act
+        and chain_nondegenerate([first_act, act])][:3]
+    note = ("この組み合わせでは2段材料を供給できない（型が合わないか、"
+            "単体で再現できるか、答えが定数になる）。")
+    if alternatives:
+        note += ("前段の後に付けられる書き方の例: "
+                 + "、".join(alternatives) + "。")
+    return None, note
+
+
 def composite_candidates(store, limit=3):
     """Chainable skill pairs as choosable composite-task candidates.
 
@@ -155,17 +203,26 @@ def composite_candidates(store, limit=3):
                 (skill["description"] for skill in skills
                  if (skill["input_type"], skill["output_type"]) == (
                      first["input_type"], second["output_type"])), None)
-            candidates.append({
+            form, form_note = _chain_form(first, second)
+            candidate = {
                 "skills": [first["description"], second["description"]],
                 "input_type": first["input_type"],
                 "output_type": second["output_type"],
                 "shape": (f"{first['input_type']} -> {first['output_type']}"
                           f"{middle} -> {second['output_type']}"),
                 "same_shape_single_skill": same_shape,
-            })
-            if len(candidates) >= limit:
-                return candidates
-    return candidates
+            }
+            if form:
+                # The exact criterion wording supply accepts as a
+                # two-step document task for this pair.
+                candidate["criterion_form"] = form
+            if form_note:
+                candidate["criterion_form_note"] = form_note
+            candidates.append(candidate)
+    # Pairs whose two-step form can actually be supplied come first,
+    # so the candidate EVA reads first is one it can write and send.
+    candidates.sort(key=lambda c: "criterion_form" not in c)
+    return candidates[:limit]
 
 
 def composite_guide(packet_value):
@@ -185,7 +242,12 @@ def composite_guide(packet_value):
             "段階で理由付きで返される。組み合わせないと解けない課題は、"
             "criterionを→でつないだ2段以上の合成かspec/1の式で書き、"
             "前段の出力が後段の入力になり、最終の答えが前段だけでは"
-            "決まらない形にすること。全体の形がどの既存スキルとも違う"
+            "決まらない形にすること。資料系も同じで、criterionに"
+            "「不足情報の特定→資料間の矛盾の特定」のように資料系の"
+            "行為を→でつなげば、前段の出力行だけが後段の入力になる"
+            "2段材料が供給される（単体で再現できる組み合わせは理由"
+            "付きで保持される。候補のcriterion_formが書ける形）。"
+            "全体の形がどの既存スキルとも違う"
             "課題も返されない。"
             "複合では解けないことを説明すれば単体も通る。単体をやるごとに"
             "複合の勧めは強くなり、必要な理由も具体的になる。"
@@ -222,15 +284,32 @@ def composite_draft(packet_value, intent=""):
     Nothing is submitted by showing it.
     """
     candidate = _first_candidate(packet_value)
+    if isinstance(packet_value, list):
+        writable = next((c for c in packet_value
+                         if isinstance(c, dict)
+                         and c.get("criterion_form")), None)
+        if writable is not None:
+            candidate = writable
+    elif isinstance(packet_value, dict):
+        listed = packet_value.get("composite_candidates") or []
+        writable = next((c for c in listed
+                         if isinstance(c, dict)
+                         and c.get("criterion_form")), None)
+        if writable is not None:
+            candidate = writable
     if not candidate or not candidate.get("skills"):
         return None
     first, second = (list(candidate["skills"]) + ["", ""])[:2]
     intent = " ".join(str(intent or "").split())
     operation = (f"既存スキル「{first}」の後に「{second}」を組み合わせ、"
                  "前段の出力を後段の入力にして課題を解く")
-    criterion = (f"複合課題:「{first}」と「{second}」の組み合わせで、"
-                 + (intent[:80] if intent else "不足を解消できるか")
-                 + "を判定する")
+    # When supply can build two-step material for this pair, the
+    # draft criterion is that exact form, so the draft is sendable
+    # as a composite instead of only declaring one.
+    criterion = candidate.get("criterion_form") or (
+        f"複合課題:「{first}」と「{second}」の組み合わせで、"
+        + (intent[:80] if intent else "不足を解消できるか")
+        + "を判定する")
     return {
         "learning_task": {
             "dataset": intent[:64],
@@ -250,13 +329,13 @@ def composite_draft(packet_value, intent=""):
                  "ならない:全体の形が既存スキル1件と同じでcriterionが"
                  "単体の種類に写像されると、供給材料も単体になり、その"
                  "スキルで再現できるため提案段階で返される。"
-                 + (f"この候補は既存スキル「{candidate['same_shape_single_skill']}」"
-                    "と全体の形が同じなので、criterionを→でつないだ"
-                    "2段以上の合成かspec/1の式に書き直し、前段の出力が"
-                    "後段の入力になり最終の答えが前段だけでは決まらない"
-                    "形にすること。"
-                    if candidate.get("same_shape_single_skill") else
-                    "criterionは前段の出力が後段の入力になり、最終の"
+                 + (f"criterionの「{candidate['criterion_form']}」は"
+                    "供給可能な2段の形で、前段の出力行だけが後段の"
+                    "入力になる。このまま送れるし、書き換えてもよい。"
+                    if candidate.get("criterion_form") else
+                    (candidate.get("criterion_form_note") or "")
+                    + "criterionを→でつないだ2段以上の合成かspec/1の"
+                    "式に書き直し、前段の出力が後段の入力になり最終の"
                     "答えが前段だけでは決まらない形にすること。")
                  + "単体を選ぶ場合はsingle_reasonに複合では解けない"
                  "ことを説明する。"),
@@ -303,18 +382,29 @@ def composite_writing_guide(packet_value):
             + "」と同じである。複合と宣言しスキル名を書くだけでは、"
             "criterionは単体の種類に写像され、供給材料も単体になって"
             "そのスキルが再現できるため、提案段階で返される。")
+    if candidate.get("criterion_form"):
+        lines.append(
+            "この候補はcriterionに「" + candidate["criterion_form"]
+            + "」と書けば、前段の出力行だけが後段の入力になる2段材料"
+            "が供給される。")
+    elif candidate.get("criterion_form_note"):
+        lines.append(candidate["criterion_form_note"])
     lines.append(
         "組み合わせないと解けない書き方:criterionを→でつないだ2段以上"
-        "の合成（例:各文字列の文字数→数列の合計。型が合う順に）か"
-        "spec/1の式で書き、前段の出力が後段の入力になり、最終の答えが"
-        "前段の結果だけでは決まらないようにする。散文で2つの行為を"
-        "並べても供給側では単体の種類1つに写像される。全体の形がどの"
-        "既存スキルとも違う課題は、この返却の対象ではない。")
+        "の合成で書き、前段の出力が後段の入力になり、最終の答えが"
+        "前段の結果だけでは決まらないようにする。計算系は"
+        "「各文字列の文字数→数列の合計」のように型が合う順に、資料系は"
+        "「不足情報の特定→資料間の矛盾の特定」のように資料系の行為を"
+        "つなぐ。spec/1の式でもよい。単体で再現できる組み合わせ"
+        "（例:資料の要約→資料間の矛盾の特定）は理由付きで保持される。"
+        "散文で2つの行為を並べるだけでは供給側では単体の種類1つに"
+        "写像される。全体の形がどの既存スキルとも違う課題は、この"
+        "返却の対象ではない。")
     lines.append(
         "composite_draftがあれば、そのlearning_taskを確認・修正して"
-        "送れる（単体のlearning_draftと同じ書きやすさ）。ただし宣言文"
-        "のままでは上記の理由で返されることがあるので、criterionは"
-        "2段の形に書き直すこと。"
+        "送れる（単体のlearning_draftと同じ書きやすさ）。下書きの"
+        "criterionが→の2段の形ならそのまま複合として供給される。"
+        "宣言文のままでは上記の理由で返されることがある。"
         "recent_outcomesに返却記録があれば、そのsummaryが返却理由で、"
         "同じ単体提案を繰り返さず、複合に切り替えるかsingle_reasonに"
         "複合では解けないことを新しく説明すること。命令ではなく既定で、"
@@ -381,34 +471,39 @@ def effective_shape(task, acceptance=None):
 def _real_composition(task, acceptance=None):
     """Criterion encodes an actual multi-step composition.
 
-    The supply side treats a ``→`` chain of base kinds and an
-    authored ``spec/1`` expression as composite semantics: the
-    material's answer is the composition, so no single base kind --
-    and no inherited skill that is one kind -- reproduces it by
-    construction.  Prose naming two acts, or a ``→`` between general
-    family names, maps to one general family instead; that is a
-    declaration, not a composition.  Acceptance (computed by the
-    caller with the supply mirror) decides when present: an exact
-    ``→`` triple is authorized with no canonical remapping, and a
-    spec carries its canonical form.
+    The supply side treats a ``→`` chain of base kinds, a ``→``
+    chain of document acts (general families and research
+    extraction/comparison), and an authored ``spec/1`` expression as
+    composite semantics: the material's answer is the composition,
+    computed stage by stage with the first stage's answer lines as
+    the second stage's only input, and a document chain is accepted
+    only when neither act alone reproduces it.  Prose naming two
+    acts without the chain form still maps to one general family;
+    that is a declaration, not a composition.  Acceptance (computed
+    by the caller with the supply mirror) decides when present.
     """
     task = task or {}
     criterion = str(task.get("criterion") or "")
     canonical = _canonical_criterion(task, acceptance)
     if canonical and str(canonical).startswith("spec/1:"):
         return True
+    try:
+        from .criterion_general import chain_acts, chain_from_wording
+        if canonical and chain_acts(str(canonical)):
+            return True
+        for wording in (criterion, str(task.get("operation") or "")):
+            acts, error = chain_from_wording(wording)
+            if acts:
+                return True
+            if error:
+                return False
+    except Exception:
+        pass
     if "→" not in criterion:
         return False
     parts = [part.strip() for part in criterion.split("→")
              if part.strip()]
     if len(parts) < 2:
-        return False
-    try:
-        from .criterion_general import FAMILIES
-        general_names = {triple[0] for triple in FAMILIES.values()}
-    except Exception:
-        general_names = set()
-    if any(part in general_names for part in parts):
         return False
     if acceptance is not None:
         # Authorized as written (no canonical remapping), or the
@@ -791,11 +886,13 @@ def composite_return_feedback(store, row, task, covered):
               + "」がそのまま再現できる。評価まで進んでも「すでに"
               "できる」になるため、提案の段階で返す。"
               "組み合わせないと解けない課題にするには、criterionを"
-              "→でつないだ2段以上の合成（型が合う順に、例:各文字列の"
-              "文字数→数列の合計）かspec/1の式で書き、前段の出力が"
-              "後段の入力になり、最終の答えが前段の結果だけでは"
-              "決まらない形にすること。散文で2つの行為を並べても"
-              "供給側では単体の種類1つに写像される。全体の形がどの"
+              "→でつないだ2段以上の合成で書くこと。計算系は型が合う"
+              "順に（例:各文字列の文字数→数列の合計）、資料系は行為を"
+              "つなぐ（例:不足情報の特定→資料間の矛盾の特定。前段の"
+              "出力が後段の入力になる2段材料が供給される）。"
+              "spec/1の式でもよい。最終の答えが前段の結果だけでは"
+              "決まらない形にすること。散文で2つの行為を並べるだけ"
+              "では供給側では単体の種類1つに写像される。全体の形がどの"
               "既存スキルとも違う課題も返されない。実際に単体で"
               "よい課題なら、learning_task.single_reasonに提示された"
               "複合候補では解けないことを説明すれば単体も通る。"

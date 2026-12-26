@@ -104,16 +104,18 @@ def test_real_composition_and_spec_are_not_returned():
         FakeStore(), spec, acceptance) is None
 
 
-def test_general_family_arrow_is_still_a_declaration():
-    # A chain of general family names maps to one family on the
-    # supply side, so it does not count as a real composition.
+def test_general_family_arrow_is_a_real_composition():
+    # A chain of document acts is supplied as two-step material now:
+    # the first act's answer lines are the second act's only input,
+    # so it is not returned as a declaration.
     task = {**DECLARED,
             "criterion": "不足情報の特定→条件を満たす対象の抽出と順序付け",
             "output_type": "texts"}
     acceptance = session_prompt.criterion_acceptance(task)
-    assert acceptance["canonical_criterion"] == "general/1:missing"
+    assert acceptance["canonical_criterion"] == "general/1:missing+select"
     assert lf.composite_single_solvable(
-        FakeStore(), task, acceptance)["declared_composite"] is True
+        FakeStore(), task, acceptance) is None
+    assert lf.single_skill_covered(FakeStore(), task, acceptance) is None
 
 
 def test_shape_no_single_skill_has_is_not_returned():

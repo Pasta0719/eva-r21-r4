@@ -509,31 +509,67 @@ def exact(root, spec):
 
 def _research_expected(value, kind, target):
     """Second implementation of extraction/comparison, regex-based and
-    independent of the DSL interpreter the learner's program runs on."""
+    independent of the DSL interpreter the learner's program runs on.
+
+    Intermediate answer lines from a previous document act group back
+    into documents (extracted fields by document number, missing /
+    fact / contradiction / derived lines by entity), mirroring the
+    learner-side grouping with separate code.
+    """
     docs = value if isinstance(value, list) else str(value).split(" | ")
+    grouped = {}
+    order_of_keys = []
     parsed = []
+    intermediate = False
     for doc in docs:
-        fields = {}
-        order = []
-        for label, val in re.findall(r"([^\s=|]{1,30})=([A-Za-z0-9-]{1,60})",
-                                     str(doc)):
-            if label not in fields:
-                order.append(label)
-            fields[label] = val
-        parsed.append((order, fields))
+        text = str(doc).strip()
+        key = field = None
+        match = re.fullmatch(r"(\d+):([^\s=|]+)=([^\s=|]+)", text)
+        if match:
+            key, field = ("doc", match.group(1)), \
+                (match.group(2), match.group(3))
+        elif (match := re.fullmatch(
+                r"([^\s、。]+)に([^\s、。]+)が無い", text)):
+            key, field = ("entity", match.group(1)), \
+                (match.group(2), "無い")
+        elif (match := re.fullmatch(
+                r"([^\s、。：:]+)の([^\s、。：:]+): (.+)", text)):
+            key, field = ("entity", match.group(1)), \
+                (match.group(2), match.group(3))
+        elif (match := re.fullmatch(
+                r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
+                r"(?:（資料\d+）)?", text)):
+            key, field = ("entity", match.group(1)), \
+                (match.group(2), match.group(3))
+        elif (match := re.fullmatch(
+                r"([^\s、。]+)（([^\s、。]+)から）", text)):
+            key, field = ("entity", match.group(1)), \
+                ("根拠", match.group(2))
+        if key is not None:
+            intermediate = True
+            if key not in grouped:
+                grouped[key] = []
+                order_of_keys.append(key)
+            grouped[key].append(field)
+            continue
+        parsed.append([(label, val) for label, val in
+                       re.findall(r"([^\s=|]{1,30})="
+                                  r"([^\s=|]{1,60})", text)])
+    if intermediate:
+        parsed = [grouped[key] for key in order_of_keys]
     if kind == "extract":
-        rows = [f"{index + 1}:{label}={fields[label]}"
-                for index, (order, fields) in enumerate(parsed)
-                for label in order]
+        rows = [f"{index + 1}:{label}={value}"
+                for index, fields in enumerate(parsed)
+                for label, value in fields]
     else:
         labels = []
-        for order, _fields in parsed:
-            for label in order:
+        for fields in parsed:
+            for label, _value in fields:
                 if label not in labels:
                     labels.append(label)
         rows = []
         for label in labels:
-            values = [fields.get(label) for _order, fields in parsed]
+            values = [dict(fields).get(label) for fields in parsed]
             agree = len(parsed) >= 2 and all(v is not None for v in values) \
                 and len(set(values)) == 1
             rows.append(f"{label}={'一致' if agree else '分岐'}")
@@ -542,7 +578,14 @@ def _research_expected(value, kind, target):
 
 def _general_facts(value):
     """Oracle-side fact extraction: table-driven, independent of the
-    learner-side prose parser in eva/general_world.py."""
+    learner-side prose parser in eva/general_world.py.
+
+    Intermediate answer lines from a previous document act are read
+    back as a fact table with the same shapes the learner side reads
+    (summarized fact, missing line, contradiction line, extracted
+    field, comparison verdict, derived fact), computed here by
+    separate code so the two implementations must agree.
+    """
     docs = value if isinstance(value, list) else [value]
     patterns = [
         (re.compile(r"([^\s、。]+)の([^\s、。]+)は([^\s、。]+)である。"),
@@ -554,11 +597,52 @@ def _general_facts(value):
     ]
     rows = []
     for index, doc in enumerate(docs):
+        prose = []
         for pattern, order in patterns:
             for hit in pattern.finditer(str(doc)):
                 groups = hit.groups()
-                rows.append((index, groups[order[0]], groups[order[1]],
-                             groups[order[2]]))
+                prose.append((index, groups[order[0]],
+                              groups[order[1]], groups[order[2]]))
+        if prose:
+            rows.extend(prose)
+            continue
+        line = str(doc).strip()
+        if not line or line in ("矛盾なし", "不足なし", "該当なし",
+                                "条件が無い", "導ける事実なし"):
+            continue
+        match = re.fullmatch(r"([^\s、。：:]+)の([^\s、。：:]+): (.+)",
+                             line)
+        if match:
+            rows.extend((index, match.group(1), match.group(2), value)
+                        for value in match.group(3).split("≠") if value)
+            continue
+        match = re.fullmatch(r"(\d+):([^\s=|]+)=([^\s=|]+)", line)
+        if match:
+            rows.append((index, match.group(2), "値", match.group(3)))
+            rows.append((index, match.group(2),
+                         f"資料{match.group(1)}", match.group(3)))
+            continue
+        match = re.fullmatch(r"([^\s=|]+)=(一致|分岐)", line)
+        if match:
+            rows.append((index, match.group(1), "判定",
+                         match.group(2)))
+            continue
+        match = re.fullmatch(
+            r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
+            r"(?:（資料\d+）)?", line)
+        if match:
+            rows.append((index, match.group(1), match.group(2),
+                         match.group(3)))
+            continue
+        match = re.fullmatch(r"([^\s、。]+)に([^\s、。]+)が無い", line)
+        if match:
+            rows.append((index, match.group(1), "不足",
+                         match.group(2)))
+            continue
+        match = re.fullmatch(r"([^\s、。]+)（([^\s、。]+)から）", line)
+        if match:
+            rows.append((index, match.group(1), "根拠",
+                         match.group(2)))
     return rows
 
 
@@ -587,18 +671,31 @@ def _general_expected(value, family):
         present = {}
         for _i, e, a, _v in facts:
             present.setdefault(e, set()).add(a)
+        if not required:
+            # Question sentence dropped by a previous act: required
+            # items are the attributes present in the table itself.
+            required = sorted({a for attrs in present.values()
+                               for a in attrs})
         rows = [f"{e}に{a}が無い" for e in sorted(present)
                 for a in required if a not in present[e]]
         return rows or ["不足なし"]
     if family == "select":
         match = re.search(r"条件は([^\s、。]+)が([^\s、。]+)であること。"
                           r"並び順は([^\s、。]+)の小さい順。", text)
-        if not match:
-            return ["条件が無い"]
-        attr, wanted, order_attr = match.groups()
         fields = {}
+        counts = {}
         for _i, e, a, v in facts:
             fields.setdefault(e, {})[a] = v
+            counts[e] = counts.get(e, 0) + 1
+        if not match:
+            # Condition dropped by a previous act: select the
+            # entities carrying the most entries in the table.
+            if not fields:
+                return ["条件が無い"]
+            most = max(counts.values())
+            return sorted(e for e, n in counts.items()
+                          if n == most) or ["該当なし"]
+        attr, wanted, order_attr = match.groups()
         rows = [e for e, f in fields.items() if f.get(attr) == wanted]
         rows.sort(key=lambda e: (
             float(fields[e][order_attr])
@@ -745,8 +842,54 @@ def _general_expected(value, family):
     raise ValueError("unsupported_reference")
 
 
+def _chain_stage_expected(value, act):
+    """Oracle answer for one document act in a chain."""
+    if act in ("compare", "extract"):
+        return _research_expected(value, act, "texts")
+    return _general_expected(value, act)
+
+
 def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
-    from eva.cognition.criterion_general import general_family, is_general
+    from eva.cognition.criterion_general import (
+        chain_acts, chain_nondegenerate, general_family, is_general)
+    acts = chain_acts(reference_id)
+    if acts:
+        # Two-step document material: the first act's answer lines
+        # are the second act's only input.  Answers are computed
+        # stage by stage by the learner mechanism and by the oracle
+        # implementations above; the two must agree, and a chain one
+        # act alone reproduces is not supplied as a composite.
+        from eva.dsl import OPERATIONS, typecheck
+        if not chain_nondegenerate(acts):
+            raise ValueError("unsupported_reference")
+        triple = reference_triple(reference_id)
+        _criterion, source, target = triple
+        if not typecheck(value, source):
+            raise ValueError("method_input_type")
+        if not _internal:
+            if acts[0] in ("compare", "extract"):
+                from eva.cognition.daily_wire_exposure import \
+                    research_atoms
+                if research_atoms(value) is None:
+                    raise ValueError("out_of_reference_scope")
+            else:
+                from eva.cognition.daily_wire_exposure import \
+                    general_atoms
+                if general_atoms(value) is None:
+                    raise ValueError("out_of_reference_scope")
+        learner = value
+        for act in acts:
+            op = {"compare": "research_compare",
+                  "extract": "research_extract"}.get(
+                      act, f"general_{act}")
+            learner = OPERATIONS[op](learner)
+        expected = value
+        for act in acts:
+            expected = _chain_stage_expected(expected, act)
+        if not typecheck(expected, target) \
+                or canonical(learner) != canonical(expected):
+            raise ValueError("inconsistent_reference_calculation")
+        return expected
     if is_general(reference_id):
         # General non-taste task on an unseen prose world.  Answers are
         # computed by two independent implementations (the learner-side

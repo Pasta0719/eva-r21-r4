@@ -218,6 +218,14 @@ def _derive_canonical(criterion, operation, source, target):
     from eva.cognition.criterion_paraphrase import canonicalize_criterion
     from eva.cognition.criterion_research import research_from_wording
     from eva.cognition.criterion_spec import spec_from_wording
+    from eva.cognition.criterion_general import (
+        chain_from_wording, chain_reference_id)
+    for wording in (criterion, operation):
+        acts, chain_error = chain_from_wording(wording)
+        if acts:
+            return chain_reference_id(acts), True
+        if chain_error:
+            return None, False
     triples = tuple(REFERENCES.values())
     if (criterion, source, target) in triples \
             or parse_triple(criterion, source, target) is not None:
@@ -463,7 +471,22 @@ def matching_reference(policy, row):
                     or not policy_research(policy):
                 return None
             return canonical
-        from eva.cognition.criterion_general import is_general
+        from eva.cognition.criterion_general import (
+            chain_acts, chain_nondegenerate, is_general)
+        acts = chain_acts(canonical)
+        if acts:
+            # Two-step document material under the existing general
+            # grant, plus the research grant when a stage is a
+            # research act.  A degenerate chain is never supplied as
+            # a composite; no new provision is introduced.
+            if policy.get("scope") != STANDING_SCOPE \
+                    or not policy_general(policy) \
+                    or not chain_nondegenerate(acts) \
+                    or (any(act in ("compare", "extract")
+                            for act in acts)
+                        and not policy_research(policy)):
+                return None
+            return canonical
         if is_general(canonical):
             if policy.get("scope") != STANDING_SCOPE \
                     or not policy_general(policy):
@@ -584,11 +607,11 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                     parts.append(f"{label}={value}")
                 docs.append(" ".join(parts))
             return docs if source == "texts" else " | ".join(docs)
-        def make_general(i):
+        def make_general(i, family=None):
             # Unseen prose world with planted structure.  Values come
             # from this split's bank stream only; outcomes vary across
             # rows so a constant answer cannot pass the unseen split.
-            family = ref.rsplit(":", 1)[1]
+            family = family or ref.rsplit(":", 1)[1]
             # Short tokens and a two-entity fact world: a labelled entry
             # is bounded to 1024 canonical bytes by the manifest parser,
             # and the earlier three-entity prose exceeded it, so claims /
@@ -735,7 +758,124 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 return (f"用語対応は{pairs}である。"
                         f"文は{' '.join(words[::-1])}である。")
             raise ValueError("unsupported_generated_input")
+        def make_chain(i, acts):
+            """Input world for a two-step document task.
+
+            The first act's answer lines are the second act's only
+            input, so the world plants what both stages need: for a
+            fact-family first stage, entities with missing items and
+            two conflicting attributes plus the required-items and
+            condition sentences (which the first stage drops, leaving
+            the second stage to judge from the intermediate table);
+            for a research first stage, labelled documents whose
+            field sets and values differ with one agreeing field
+            rotating.  Other first stages use their native world.
+            """
+            def stok(n):
+                return ("Z" if n % 2 else "z") + format(
+                    next(numbers), "x")[:6]
+            labels = ["温度", "圧力", "所属", "状態", "種類", "期間",
+                      "所在地", "評価尺度"]
+            start = next(numbers) % len(labels)
+            attrs = [labels[(start + j) % len(labels)]
+                     for j in range(4)]
+            if acts[0] in ("compare", "extract"):
+                label_sets = (
+                    ((0, 1, 2), (0, 1), (0, 2)),
+                    ((0, 1, 2, 3), (1, 3), (1, 2, 3)),
+                    ((0, 2), (1, 2, 3), (2, 3)),
+                    ((0, 3), (1, 3), (2, 3)),
+                )
+                variant = i % 4
+                agreeing = attrs[variant]
+                agreed = stok(50)
+                docs = []
+                for d, fields in enumerate(label_sets[variant]):
+                    parts = []
+                    for field in fields:
+                        label = attrs[field]
+                        value = agreed if label == agreeing \
+                            else stok(10 + d * 4 + field)
+                        parts.append(f"{label}={value}")
+                    docs.append(" ".join(parts))
+                return docs
+            if acts[0] in ("claims", "summarize", "contradict",
+                           "missing", "select"):
+                # Presence / conflict pattern rotates like the probe
+                # worlds: each entity misses a different item and
+                # two entities carry a conflicting second value, so
+                # the intermediate table differs per row and the
+                # final answer is not constant.
+                matrices = (
+                    (("a", "30", None), ("a", None, "b"),
+                     (None, None, "c")),
+                    (("a", "40", "b"), (None, "50", None),
+                     ("c", None, "d")),
+                    ((None, None, "a"), ("b", "20", None),
+                     ("c", "20", "d")),
+                    (("a", None, "b"), (None, None, "b"),
+                     (None, "60", "c")),
+                )
+                conflicts = (
+                    ((0, 0, "a9"), (2, 2, "c9")),
+                    ((0, 2, "b9"), (1, 1, "55")),
+                    ((1, 0, "b9"), (2, 2, "d9")),
+                    ((0, 2, "b9"), (2, 1, "65")),
+                )
+                conditions = ((0, "a"), (2, "b"), (1, "20"),
+                              (2, "b"))
+                variant = i % 4
+                entities = [stok(j) for j in range(3)]
+                required = attrs[:3]
+                values = {}
+                for e_index, row in enumerate(matrices[variant]):
+                    for a_index, cell in enumerate(row):
+                        if cell is not None:
+                            values[(e_index, a_index)] = \
+                                cell if cell.isdigit() else stok(
+                                    10 + e_index * 4 + a_index)
+
+                def sentence(entity, attr, value, seed):
+                    if seed % 3 == 0:
+                        return f"{entity}の{attr}は{value}である。"
+                    if seed % 3 == 1:
+                        return (f"{attr}について、{entity}では{value}"
+                                "と報告されている。")
+                    return (f"記録では{entity}の{attr}が{value}"
+                            "となっている。")
+
+                cond_attr, cond_cell = conditions[variant]
+                cond_value = next(
+                    values[key] for key in sorted(values)
+                    if key[1] == cond_attr
+                    and matrices[variant][key[0]][key[1]] == cond_cell)
+                head = (f"必要な項目は{'、'.join(required)}である。"
+                        f"条件は{attrs[cond_attr]}が{cond_value}"
+                        "であること。並び順は"
+                        f"{attrs[1]}の小さい順。")
+                parts = []
+                for (e_index, a_index), value in sorted(
+                        values.items()):
+                    parts.append(sentence(
+                        entities[e_index], attrs[a_index], value,
+                        i + e_index + a_index))
+                first = head + "".join(parts)
+                second_parts = []
+                for e_index, a_index, cell in conflicts[variant]:
+                    value = cell if cell.isdigit() else stok(
+                        40 + e_index * 4 + a_index)
+                    second_parts.append(sentence(
+                        entities[e_index], attrs[a_index], value,
+                        i + 1 + e_index))
+                second_parts.append(
+                    f"{entities[0]}については別の記録もある。")
+                return [first, "".join(second_parts)]
+            return make_general(i, acts[0])
         def make(i):
+            from eva.cognition.criterion_general import chain_acts
+            acts = chain_acts(ref) if isinstance(ref, str) else None
+            if acts:
+                return make_chain(i, acts)
             if isinstance(ref, str) and ref.startswith("general/1:"):
                 return make_general(i)
             if isinstance(ref, str) and ref.startswith("research/1:"):
@@ -1000,12 +1140,14 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
     composite = parse_triple(*triple)
     if composite is not None and composite not in REFERENCES:
         implemented.append(composite)
-    from eva.cognition.criterion_general import is_general
+    from eva.cognition.criterion_general import chain_acts, is_general
     from eva.cognition.criterion_research import is_research
     from eva.cognition.criterion_spec import is_spec
     authored = canonical is not None and is_spec(canonical)
     research = canonical is not None and is_research(canonical)
-    general = canonical is not None and is_general(canonical)
+    acts = chain_acts(canonical) if canonical else None
+    general = canonical is not None \
+        and (is_general(canonical) or bool(acts))
     if authored or research or general:
         implemented.append(canonical)
     if not implemented:
@@ -1019,7 +1161,11 @@ def supply_reason(row, compatible=False, unavailable_exposure=False, policies=()
              or _composition_authorized(policy, ref)
              or (authored and ref == canonical and policy_spec(policy))
              or (research and ref == canonical and policy_research(policy))
-             or (general and ref == canonical and policy_general(policy)))
+             or (general and ref == canonical and policy_general(policy)
+                 and (not acts
+                      or not any(act in ("compare", "extract")
+                                 for act in acts)
+                      or policy_research(policy))))
             and (authored or research or general or not paraphrased
                  or policy_paraphrase(policy))
             for policy in policies for ref in implemented):

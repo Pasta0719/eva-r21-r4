@@ -8,6 +8,18 @@ hold, which plan reaches the goal, and so on are computed from the
 input, never supplied.  The operator-side oracle in
 work/operator/daily_material_author.py recomputes every answer with a
 separate implementation and the two must agree before material exists.
+
+Document acts also compose: the answer lines of one act are the next
+act's input, so the fact parser reads those intermediate lines back as
+a fact table (a summarized fact, a missing line, a contradiction line,
+an extracted field, a comparison verdict, a derived fact).  When the
+question sentence of the second act (required items, selection
+condition) was dropped by the first act, the second act derives its
+question from the intermediate table itself -- required items are the
+attributes present, selection takes the entities carrying the most
+entries -- because the intermediate output is all it may see.  Native
+material always carries its question sentence, so single-act answers
+on native inputs are unchanged.
 """
 from __future__ import annotations
 
@@ -25,8 +37,55 @@ def _docs(value):
     return value if isinstance(value, list) else [value]
 
 
+# Intermediate answer lines of a previous document act, read back as
+# facts.  Each form is the exact output shape of its act; a line that
+# matches none of them contributes no fact.
+_LINE_FACTS = (
+    # claims / summarize / verify evidence line
+    (re.compile(r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
+                r"(?:（資料\d+）)?"), (0, 1, 2)),
+    # missing line: the entity lacks the attribute
+    (re.compile(r"([^\s、。]+)に([^\s、。]+)が無い"), None),
+    # derived fact line from infer
+    (re.compile(r"([^\s、。]+)（([^\s、。]+)から）"), None),
+)
+
+
+def _line_facts(index, line):
+    """Facts carried by one intermediate answer line."""
+    line = line.strip()
+    if not line or line in ("矛盾なし", "不足なし", "該当なし",
+                            "条件が無い", "導ける事実なし"):
+        return []
+    match = re.fullmatch(r"([^\s、。：:]+)の([^\s、。：:]+): (.+)", line)
+    if match:  # contradiction line: one fact per conflicting value
+        entity, attr, values = match.groups()
+        return [(index, entity, attr, value)
+                for value in values.split("≠") if value]
+    match = re.fullmatch(r"(\d+):([^\s=|]+)=([^\s=|]+)", line)
+    if match:  # extracted field: value, and which document held it
+        number, label, value = match.groups()
+        return [(index, label, "値", value),
+                (index, label, f"資料{number}", value)]
+    match = re.fullmatch(r"([^\s=|]+)=(一致|分岐)", line)
+    if match:  # comparison verdict line
+        return [(index, match.group(1), "判定", match.group(2))]
+    for pattern, order in _LINE_FACTS:
+        match = pattern.fullmatch(line)
+        if not match:
+            continue
+        if order is not None:
+            groups = match.groups()
+            return [(index, groups[order[0]], groups[order[1]],
+                     groups[order[2]])]
+        if "が無い" in line:
+            return [(index, match.group(1), "不足", match.group(2))]
+        return [(index, match.group(1), "根拠", match.group(2))]
+    return []
+
+
 def _facts(value):
-    """[(doc_index, entity, attr, value)] from prose documents."""
+    """[(doc_index, entity, attr, value)] from prose or answer lines."""
     out = []
     for index, doc in enumerate(_docs(value)):
         for sentence in str(doc).split("。"):
@@ -43,6 +102,10 @@ def _facts(value):
             match = _FACT[2].search(sentence)
             if match:
                 out.append((index, *match.groups()))
+                continue
+            # No prose fact in this segment: it may be an intermediate
+            # answer line from a previous document act.
+            out.extend(_line_facts(index, sentence[:-1]))
     return out
 
 
@@ -84,6 +147,12 @@ def missing(value):
     have = {}
     for _index, entity, attr, _val in _facts(value):
         have.setdefault(entity, set()).add(attr)
+    if not required:
+        # No required-items sentence (it was dropped by a previous
+        # act): the intermediate table itself defines what is
+        # required -- every attribute that appears for anyone.
+        required = sorted({attr for attrs in have.values()
+                           for attr in attrs})
     out = [f"{entity}に{attr}が無い"
            for entity in sorted(have) for attr in required
            if attr not in have[entity]]
@@ -99,11 +168,20 @@ def select(value):
         if match:
             condition = (match.group(1), match.group(2))
             order_attr = match.group(3)
-    if condition is None:
-        return ["条件が無い"]
     attrs = {}
+    counts = {}
     for _index, entity, attr, val in _facts(value):
         attrs.setdefault(entity, {})[attr] = val
+        counts[entity] = counts.get(entity, 0) + 1
+    if condition is None:
+        # No condition sentence (it was dropped by a previous act):
+        # select the entities carrying the most entries in the
+        # intermediate table.  No table at all keeps the old answer.
+        if not attrs:
+            return ["条件が無い"]
+        most = max(counts.values())
+        return sorted(entity for entity, count in counts.items()
+                      if count == most) or ["該当なし"]
     chosen = [entity for entity, fields in attrs.items()
               if fields.get(condition[0]) == condition[1]]
 

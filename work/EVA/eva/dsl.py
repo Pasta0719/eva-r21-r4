@@ -166,15 +166,62 @@ def skills_for_batch(programs, skills):
 
 
 def _research_docs(value):
+    """Labelled documents, or intermediate lines grouped into documents.
+
+    Native research material is "label=value" documents.  When a
+    previous document act's answer lines are the input (a composite
+    task), the lines group back into documents: extracted fields by
+    their document number, missing/fact/contradiction/derived lines
+    by their entity.  Native inputs parse exactly as before.
+    """
+    import re as _re
     docs = value if isinstance(value, list) else value.split(" | ")
+    grouped = {}
+    order = []
     parsed = []
+    intermediate = False
     for doc in docs:
-        fields = []
-        for token in str(doc).split():
-            label, sep, val = token.partition("=")
-            if sep and label and val:
-                fields.append((label, val))
-        parsed.append(fields)
+        text = str(doc).strip()
+        match = _re.fullmatch(r"(\d+):([^\s=|]+)=([^\s=|]+)", text)
+        if match:
+            intermediate = True
+            key = ("doc", match.group(1))
+            field = (match.group(2), match.group(3))
+        elif (match := _re.fullmatch(
+                r"([^\s、。]+)に([^\s、。]+)が無い", text)):
+            intermediate = True
+            key = ("entity", match.group(1))
+            field = (match.group(2), "無い")
+        elif (match := _re.fullmatch(
+                r"([^\s、。：:]+)の([^\s、。：:]+): (.+)", text)):
+            intermediate = True
+            key = ("entity", match.group(1))
+            field = (match.group(2), match.group(3))
+        elif (match := _re.fullmatch(
+                r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
+                r"(?:（資料\d+）)?", text)):
+            intermediate = True
+            key = ("entity", match.group(1))
+            field = (match.group(2), match.group(3))
+        elif (match := _re.fullmatch(
+                r"([^\s、。]+)（([^\s、。]+)から）", text)):
+            intermediate = True
+            key = ("entity", match.group(1))
+            field = ("根拠", match.group(2))
+        else:
+            fields = []
+            for token in text.split():
+                label, sep, val = token.partition("=")
+                if sep and label and val:
+                    fields.append((label, val))
+            parsed.append(fields)
+            continue
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(field)
+    if intermediate:
+        return [grouped[key] for key in order]
     return parsed
 
 

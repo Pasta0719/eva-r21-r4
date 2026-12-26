@@ -242,13 +242,47 @@ def _native_features(task, skills, strategy, recipes=()):
                     and op.startswith(("research_", "general_")):
                 yield node(op, output_type, arg)
 
+    def mechanism_pairs():
+        # Two-step document tasks: a mechanism op over a mechanism
+        # op.  Without its own slot the pair stream (legacy features,
+        # signature order) never reaches e.g. missing->contradict
+        # inside the attempt budget, so supplied two-step material
+        # could not be learned however well it was supplied.  The
+        # pair the stated criterion names comes first -- the same
+        # form-level cue mechanism_ops uses for single families --
+        # then every other pair; training/holdout still decide.
+        ops = [op for op, (params, output_type) in SIGNATURES.items()
+               if params == (task.input_type,)
+               and output_type == task.output_type
+               and op.startswith(("research_", "general_"))]
+        pairs = [(inner, outer) for inner in ops for outer in ops
+                 if inner != outer]
+        try:
+            from ..cognition.criterion_general import chain_from_wording
+            acts, _error = chain_from_wording(task.description)
+        except Exception:
+            acts = None
+        if acts and len(acts) == 2:
+            def op_of(act):
+                return {"compare": "research_compare",
+                        "extract": "research_extract"}.get(
+                            act, f"general_{act}")
+            stated = (op_of(acts[0]), op_of(acts[1]))
+            if stated in pairs:
+                pairs.remove(stated)
+                pairs.insert(0, stated)
+        for inner, outer in pairs:
+            yield node(outer, task.output_type,
+                       node(inner, task.output_type, arg))
+
     def typed_search():
         if task.key in POLICY_SLOTS:
             return
         from .typed_search import search_candidates
         yield from search_candidates(task, skills)
 
-    families = [direct_skills(), iter(recipes[:8]), mechanism_ops()]
+    families = [direct_skills(), iter(recipes[:8]), mechanism_ops(),
+                mechanism_pairs()]
     if strategy == "reuse":
         if skills:
             families.append(composed_features(arg, task.output_type, skills))
