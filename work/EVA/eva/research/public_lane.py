@@ -303,6 +303,35 @@ def _carry_batches(state, epoch, provider):
     return carried[-WINDOW:]
 
 
+def _seeded_frontier(root, epoch, frontier):
+    """Borrow hint titles from the channels that are still fetching.
+
+    Bootstrap/reseed material comes only from already-public worker
+    titles, never from dialogue, model context, private training
+    corpora or the evaluation vault.
+    """
+    allowed = read(root / "permission.json").get("providers", [])
+    seeded = list(frontier)
+    seen = {(row.get("title"), row.get("url")) for row in seeded
+            if isinstance(row, dict)}
+    for name in ("Crossref", "Wikipedia", "arXiv"):
+        if name not in allowed:
+            continue
+        state = read(provider_state(root, name))
+        for batch in state.get("batches", [])[-3:]:
+            if not isinstance(batch, dict) or batch.get("epoch") != epoch:
+                continue
+            for row in batch.get("sources", []):
+                if not isinstance(row, dict) \
+                        or not isinstance(row.get("title"), str):
+                    continue
+                key = (row.get("title"), row.get("url"))
+                if key not in seen:
+                    seen.add(key)
+                    seeded.append(row)
+    return seeded
+
+
 async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provider="Crossref",
                web_frontend=None, edge_profile_dir=None):
     def permitted():
@@ -350,16 +379,15 @@ async def step(root, http, epoch, *, clock=time.time, interval=INTERVAL, provide
         frontier = state.get("frontier", [])
         query = choose(frontier, state.get("attempted_queries", state.get("queries", [])))
         if provider == "Web":
-            # Bootstrap from already-public worker titles, never from dialogue,
-            # model context, private training corpora or the evaluation vault.
-            if not frontier:
-                allowed = read(root / "permission.json").get("providers", [])
-                for name in ("Crossref", "Wikipedia", "arXiv"):
-                    if name in allowed:
-                        seeded = read(provider_state(root, name))
-                        frontier.extend(row for batch in seeded.get("batches", [])[-3:]
-                                        if batch.get("epoch") == epoch
-                                        for row in batch.get("sources", []))
+            # Reseed whenever the material at hand cannot form a new
+            # query, not only when it is empty: leftover titles whose
+            # terms never pair up (or whose phrases were all tried)
+            # otherwise park the channel in waiting_public_query
+            # forever while the other channels keep fetching hints.
+            # Like a person stuck for words, borrow a fresh hint from
+            # what was just read elsewhere and choose again.
+            if not query:
+                frontier = _seeded_frontier(root, epoch, frontier)
                 query = choose(frontier, state.get("attempted_queries", []))
             if not query:
                 publish(saved, {**state, "status": "waiting_public_query"})
