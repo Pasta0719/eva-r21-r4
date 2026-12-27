@@ -16,6 +16,21 @@ enter EVA-visible records, so the measurement does not leak the
 unseen evaluation into the learner.  The baseline is a measurement,
 not a gate: failure to measure never blocks learning, and the
 independent evaluation criteria are untouched.
+
+Format wall: a zero score is only evidence the model cannot do the
+task when the answers were readable in the requested form.  Answers
+that differ only in representation (a number written as a string,
+"true"/"false" for a boolean, surrounding whitespace, a lone value
+where a one-element list was asked) are normalised before scoring
+and counted as ``format_normalised``.  Answers whose shape cannot be
+read as the requested type at all (missing answer, wrong container,
+non-numeric text for a number) are counted as ``format_mismatch``;
+when more than half the trials are unreadable the instrument, not
+the model, failed, so the record is ``unmeasured`` instead of a
+beyond-model zero.  The answering model is recorded by its real
+model id / display name (the router returns a registry key, which
+is a digest, not a name), and rounds answered by different models
+are never averaged into one classification.
 """
 from __future__ import annotations
 
@@ -53,6 +68,102 @@ def exact_match(observed, expected):
     return type(observed) is type(expected) and observed == expected
 
 
+_BOOL_WORDS = {"true": True, "false": False, "yes": True, "no": False,
+               "はい": True, "いいえ": False, "真": True, "偽": False}
+
+
+def _normalise(observed, expected):
+    """(value, readable, normalised) for one answer.
+
+    Representation-only differences are folded to the expected
+    type; anything that cannot be read as that type is unreadable
+    (a format mismatch), which is not the same evidence as a
+    readable wrong answer.
+    """
+    if isinstance(expected, bool):
+        if isinstance(observed, bool):
+            return observed, True, False
+        if isinstance(observed, str) and \
+                observed.strip().lower() in _BOOL_WORDS:
+            return _BOOL_WORDS[observed.strip().lower()], True, True
+        return None, False, False
+    if type(expected) in (int, float):
+        if type(observed) in (int, float) and \
+                not isinstance(observed, bool):
+            return observed, True, False
+        if isinstance(observed, str):
+            try:
+                return float(observed.strip().replace(",", "")), \
+                    True, True
+            except ValueError:
+                return None, False, False
+        return None, False, False
+    if isinstance(expected, str):
+        if isinstance(observed, str):
+            return observed.strip(), True, observed != observed.strip()
+        return None, False, False
+    if isinstance(expected, list):
+        if not isinstance(observed, list):
+            if len(expected) == 1:
+                value, readable, _n = _normalise(observed, expected[0])
+                return ([value] if readable else None), readable, True
+            return None, False, False
+        if len(observed) != len(expected):
+            return None, False, False
+        values, normalised = [], False
+        for got, want in zip(observed, expected):
+            value, readable, folded = _normalise(got, want)
+            if not readable:
+                return None, False, False
+            values.append(value)
+            normalised = normalised or folded
+        return values, True, normalised
+    if isinstance(expected, dict):
+        if not isinstance(observed, dict) or \
+                set(observed) != set(expected):
+            return None, False, False
+        values, normalised = {}, False
+        for key, want in expected.items():
+            value, readable, folded = _normalise(observed[key], want)
+            if not readable:
+                return None, False, False
+            values[key] = value
+            normalised = normalised or folded
+        return values, True, normalised
+    if observed is None:
+        return None, False, False
+    return observed, type(observed) is type(expected), False
+
+
+def _model_identity(deliberation, returned):
+    """Real model identity behind the router's registry key.
+
+    The router returns the model_registry row key (a digest of
+    backend + model id).  Saving that as "model" records a hash,
+    not which model answered, so a later reader cannot tell a
+    Glimmer baseline from a Qwen fallback baseline.  Resolve it
+    through the registry; an unknown returned value (tests, other
+    deliberations) is kept as the name it claims to be.
+    """
+    if not returned:
+        return {"model": None, "model_id": None, "model_key": None,
+                "backend_id": None}
+    store = getattr(deliberation, "store", None)
+    row = None
+    if store is not None:
+        try:
+            row = store.get("model_registry", returned, None)
+        except Exception:
+            row = None
+    if isinstance(row, dict) and row.get("model_id"):
+        return {"model": row.get("display_name") or row["model_id"],
+                "model_id": row["model_id"],
+                "model_key": returned,
+                "backend_id": row.get("backend_id")}
+    return {"model": str(returned), "model_id": str(returned),
+            "model_key": None, "backend_id": None}
+
+
 def capability_claim(baseline, post_score, adopted):
     """What may be claimed, given baseline and post-learning score.
 
@@ -65,6 +176,13 @@ def capability_claim(baseline, post_score, adopted):
     baseline = baseline if isinstance(baseline, dict) else {}
     classification = baseline.get("classification") or classify(
         baseline.get("exact_rate"))
+    # A baseline whose answers were mostly unreadable in the
+    # requested form measured the format, not the model; it must
+    # not support a new-capability claim even if an older record
+    # labelled the zero beyond_model.
+    mismatch = baseline.get("format_mismatch_rate")
+    if type(mismatch) in (int, float) and mismatch > 0.5:
+        classification = "unmeasured"
     record = {
         "baseline_exact_rate": baseline.get("exact_rate"),
         "baseline_classification": classification,
@@ -101,6 +219,7 @@ def _answer_schema(output_type, count):
     }.get(output_type, {"type": "string", "maxLength": 2000})
     return {"type": "object",
             "properties": {"answers": {"type": "array", "items": item,
+                                       "minItems": count,
                                        "maxItems": count}},
             "required": ["answers"], "additionalProperties": False}
 
@@ -126,11 +245,14 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
     correct = 0
     trials = 0
     completed = 0
-    model = None
+    readable = 0
+    format_mismatch = 0
+    format_normalised = 0
+    identities = []
     failures = []
     for _ in range(rounds):
         try:
-            response, model = await deliberation.infer(
+            response, returned_model = await deliberation.infer(
                 "学習前ベースライン測定",
                 "次の課題を、既存スキルや教材なしで、素の推論だけで解いてください。"
                 "inputsの各入力に対する答えを、同じ順序でanswersに入れてください。"
@@ -153,31 +275,95 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
             failures.append("invalid_response")
             continue
         completed += 1
+        identities.append(_model_identity(deliberation,
+                                          returned_model))
         for index, want in enumerate(expected):
             trials += 1
             got = answers[index] if index < len(answers) else None
-            if exact_match(got, want):
+            value, is_readable, folded = _normalise(got, want)
+            if not is_readable:
+                format_mismatch += 1
+                continue
+            readable += 1
+            format_normalised += int(folded)
+            if exact_match(value, want):
                 correct += 1
+    identity = identities[0] if identities else _model_identity(
+        deliberation, None)
+    models_seen = sorted({item["model_id"] for item in identities
+                          if item.get("model_id")})
+    aggregate = {"correct": correct, "trials": trials,
+                 "readable": readable,
+                 "format_mismatch": format_mismatch,
+                 "format_normalised": format_normalised,
+                 "format_mismatch_rate": (
+                     round(format_mismatch / trials, 4)
+                     if trials else None),
+                 "content_rate": (round(correct / readable, 4)
+                                  if readable else None),
+                 "models": models_seen, **identity}
     if completed < 2 or not trials:
         return {"status": "unmeasured",
                 "reason": "model_unavailable:" + ",".join(failures[:3])
                 if failures else "insufficient_rounds",
                 "classification": "unmeasured", "exact_rate": None,
-                "rounds_completed": completed, "model": model,
-                "examples": len(pairs), "at": now()}
+                "rounds_completed": completed,
+                "examples": len(pairs), "at": now(), **aggregate}
+    if len(models_seen) > 1 or not models_seen:
+        # Rounds answered by different models (fallback swap) or by
+        # an unnamed model cannot be averaged into one model's
+        # baseline; remeasure instead of misattributing the score.
+        return {"status": "unmeasured",
+                "reason": "mixed_models" if len(models_seen) > 1
+                else "model_unknown",
+                "classification": "unmeasured", "exact_rate": None,
+                "rounds_completed": completed,
+                "examples": len(pairs), "at": now(), **aggregate}
+    if format_mismatch * 2 > trials:
+        return {"status": "unmeasured", "reason": "format_mismatch",
+                "classification": "unmeasured", "exact_rate": None,
+                "rounds_completed": completed,
+                "examples": len(pairs), "at": now(), **aggregate}
     rate = correct / trials
     return {"status": "measured", "exact_rate": round(rate, 4),
-            "correct": correct, "trials": trials,
             "rounds": completed, "examples": len(pairs),
-            "classification": classify(rate), "model": model,
+            "classification": classify(rate),
             "scope": "model_alone_no_skills_no_material_unseen_inputs",
-            "at": now()}
+            "at": now(), **aggregate}
 
 
 def cache_key(task):
     return "model-baseline:" + digest(
         [task.key, task.input_type, task.output_type,
          [pair[0] for pair in list(task.holdout)[:MAX_EXAMPLES]]])
+
+
+def _cache_usable(store, cached):
+    """A cached baseline is reusable only for the same model.
+
+    Records from before model names were saved carry a registry
+    digest (or nothing) as ``model`` and no ``model_id``: which
+    model they measured is unknown, so they are remeasured once.
+    When a model is configured for thinking, a baseline measured
+    by a different model (e.g. the fallback during a swap) is not
+    silently reused as the configured model's baseline.
+    """
+    if not cached.get("model_id"):
+        return False
+    mismatch = cached.get("format_mismatch_rate")
+    if type(mismatch) in (int, float) and mismatch > 0.5:
+        return False
+    try:
+        settings = store.get("operational", "inference", {}) or {}
+    except Exception:
+        return True
+    routes = settings.get("routes") or {}
+    configured = routes.get("think") or routes.get("chat")
+    if not configured:
+        return True
+    known = {cached.get("model_id"), cached.get("model"),
+             cached.get("model_key")}
+    return configured in known
 
 
 async def cached_measure(store, deliberation, task):
@@ -190,7 +376,8 @@ async def cached_measure(store, deliberation, task):
     """
     key = cache_key(task)
     cached = store.get("operational", key, {})
-    if cached.get("status") == "measured":
+    if cached.get("status") == "measured" and _cache_usable(
+            store, cached):
         return {**cached, "reused": True}
     record = await measure(deliberation, task)
     if record.get("status") == "measured":

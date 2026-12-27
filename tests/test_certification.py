@@ -14,8 +14,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..",
                                 "work", "EVA"))
 from eva.cognition import learning_flow as lf
 from eva.learning.certification import (
-    assess, certification_counts, certification_status,
-    certify_sweep, is_certified)
+    CERTIFICATION_VERSION, assess, certification_counts,
+    certification_status, certify_sweep,
+    generation_mark_discrepancies, is_certified)
+from eva.learning.practical_verification import (
+    JUDGE_VERSION, _program_digest)
 from eva.memory import Store
 
 
@@ -28,12 +31,18 @@ def _skill(**extra):
             "input_type": "texts", "output_type": "texts",
             "ast": {"op": "general_compare"}},
         "practical_verification": {
-            "status": "verified",
+            "status": "verified", "judge_version": JUDGE_VERSION,
+            "passed": 4, "cases": 4, "distinct_expected": 4,
             "stages": ["missing", "compare"]},
         "certification": {"status": "provisional",
                           "generation_counted": False},
         "certification_evidence": {
             "capability_claim": {"claim": "new_capability"},
+            "model_baseline": {
+                "status": "measured",
+                "classification": "beyond_model",
+                "model_id": "fake-model", "models": ["fake-model"],
+                "format_mismatch_rate": 0.0},
             "holdout_score": 1.0,
             "skill_precheck": {"status": "not_covered",
                                "covered_by": []},
@@ -52,6 +61,33 @@ def _skill(**extra):
         "evaluation_results": [],
     }
     skill.update(extra)
+    practical = skill.get("practical_verification") or {}
+    if practical.get("status") == "verified":
+        practical.setdefault(
+            "program_digest", _program_digest(skill, {}))
+    return skill
+
+
+def _certified_part(skill_id, parts, generation):
+    """A part that is itself certified on complete evidence."""
+    skill = _skill(id=skill_id)
+    skill["certification"] = {
+        "status": "certified", "version": CERTIFICATION_VERSION,
+        "generation_counted": True,
+        "generation_certified": generation,
+        "gates": {} if parts else {"part_contribution": {
+            "status": "pass",
+            "reason": "first_capability_exception"}}}
+    if parts:
+        skill["certification_evidence"]["part_claim"] = {
+            "part_skill_ids": parts,
+            "called_part_skill_ids": parts,
+            "missing_part_skill_ids": []}
+    else:
+        skill["certification_evidence"] = {
+            k: v for k, v in
+            skill["certification_evidence"].items()
+            if k not in ("part_claim", "contribution")}
     return skill
 
 
@@ -72,7 +108,7 @@ def test_single_builtin_equivalent_is_rejected_not_undetermined():
 
 def test_missing_baseline_is_undetermined_not_rejected():
     evidence = {k: v for k, v in _skill()["certification_evidence"].items()
-                if k != "capability_claim"}
+                if k not in ("capability_claim", "model_baseline")}
     skill = _skill(certification_evidence=evidence)
     verdict = assess(skill, skill["certification_evidence"])
     assert verdict["status"] == "undetermined"
@@ -108,9 +144,13 @@ def test_missing_record_reads_provisional_never_certified():
 def _store_with(skill, tmp_path):
     store = Store(tmp_path / 'eva.db')
     genome = store.genome()
+    parts = [_certified_part("p1", [], 2),
+             _certified_part("p2", ["p1"], 3)]
+    for part in parts:
+        store.put("skills", part["id"], part)
     store.put("skills", skill["id"], skill)
     child = {**genome,
-             "inherited_skill_ids": [skill["id"]]}
+             "inherited_skill_ids": ["p1", "p2", skill["id"]]}
     child.pop("genome_id", None)
     from eva.kernel import digest
     target = digest(child)
@@ -124,12 +164,16 @@ def test_certification_raises_generation_once(tmp_path):
     before = store.genome()["generation"]
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
-    assert store.genome()["generation"] == before + 1
     assert is_certified(store.get("skills", "s1"))
-    # Second sweep does not count it again.
+    # Exactly one rise for s1; a second sweep does not count it
+    # again.  (The fixture genome starts below 1 + certified
+    # because p1/p2 were counted in an earlier era; that mark
+    # discrepancy is enumerated, not silently renumbered.)
+    assert store.genome()["generation"] == before + 1
     certify_sweep(store)
     assert store.genome()["generation"] == before + 1
-    assert certification_counts(store)["certified"] == 1
+    # p1 and p2 were already certified parts; s1 is the third.
+    assert certification_counts(store)["certified"] == 3
 
 
 def test_legacy_skill_certification_does_not_double_count(tmp_path):
@@ -139,6 +183,7 @@ def test_legacy_skill_certification_does_not_double_count(tmp_path):
     before = store.genome()["generation"]
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
+    # No double count for the legacy skill itself.
     assert store.genome()["generation"] == before
 
 
@@ -323,5 +368,64 @@ def test_recertification_after_demotion_raises_generation(tmp_path):
     assert store.move_genome(genome["genome_id"], target)
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
-    assert certification_counts(store)["certified"] == 1
-    assert store.genome()["generation"] == 2
+    # p1/p2 certified parts plus s1; the version-change re-audit
+    # reconciles the generation to 1 + certified count.
+    assert certification_counts(store)["certified"] == 3
+    assert store.genome()["generation"] == 4
+
+
+def test_stale_practical_record_is_undetermined_not_pass():
+    evidence = {**_skill()["certification_evidence"],
+                "practical_current": False}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "undetermined"
+    assert verdict["gates"]["practical_transfer"]["reason"] == \
+        "practical_stale_judge_or_program"
+
+
+def test_baseline_without_model_name_is_undetermined():
+    evidence = dict(_skill()["certification_evidence"])
+    evidence["model_baseline"] = {
+        "classification": "beyond_model",
+        "format_mismatch_rate": 0.9}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "undetermined"
+    assert verdict["gates"]["beyond_prior"]["reason"] == \
+        "baseline_model_or_format_unresolved"
+
+
+def test_demoted_part_demotes_composite_to_provisional(tmp_path):
+    store = _store_with(_skill(), tmp_path)
+    certify_sweep(store)
+    assert is_certified(store.get("skills", "s1"))
+    # A later re-audit demotes p2; the composite built on it must
+    # not stay certified on the strength of the old part status.
+    part = store.get("skills", "p2")
+    part["certification"] = {
+        **part["certification"], "status": "rejected"}
+    store.put("skills", "p2", part)
+    judged = certify_sweep(store)
+    assert judged["s1"]["status"] == "provisional"
+    assert judged["s1"]["gates"]["part_contribution"]["reason"] == \
+        "named_parts_not_currently_certified"
+    assert not is_certified(store.get("skills", "s1"))
+
+
+def test_generation_mark_discrepancies_enumerated(tmp_path):
+    store = _store_with(_skill(), tmp_path)
+    certify_sweep(store)
+    row = store.get("operational", "generation-mark-discrepancies")
+    assert row["count"] == len(row["discrepancies"])
+    # Drift the genome mark away from 1 + certified count, as the
+    # adoption-era counting did: enumerated, not renumbered.
+    genome = store.genome()
+    child = {**genome, "generation": 15}
+    child.pop("genome_id", None)
+    from eva.kernel import digest
+    target = digest(child)
+    store.put("genomes", target, {**child, "genome_id": target})
+    assert store.move_genome(genome["genome_id"], target)
+    discrepancies = generation_mark_discrepancies(store)
+    kinds = {row["kind"] for row in discrepancies}
+    assert "genome_generation_differs_from_certified_count" in kinds
+    assert store.genome()["generation"] == 15

@@ -537,13 +537,19 @@ def chain_nondegenerate(acts):
     try:
         worlds = _probe_worlds(acts[0])
         composite = []
-        singles = {act: [] for act in acts}
+        # One comparison row per world per distinct act.  Iterating
+        # ``acts`` itself would append a repeated act's answer once
+        # per occurrence, shifting its rows against the composite
+        # answers (world0, world0, world1, world1, ...) and letting
+        # chains pass that a single act actually reproduces on the
+        # aligned worlds.
+        singles = {act: [] for act in dict.fromkeys(acts)}
         for world in worlds:
             value = world
             for act in acts:
                 value = _apply_act(act, value)
             composite.append(repr(value))
-            for act in acts:
+            for act in singles:
                 if DOCUMENT_ACTS[act][1] == DOCUMENT_ACTS[acts[0]][1]:
                     singles[act].append(repr(_apply_act(act, world)))
                 else:

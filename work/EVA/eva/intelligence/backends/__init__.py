@@ -463,7 +463,14 @@ class InferenceBackend:
         def no_room(count):
             record.update(wire_max_tokens=None,failure_stage="before_http_context_fit",
                           lamq_count_state="known_wire_cannot_fit",lamq_rejected_count_tokens=count,
-                          fit_reasons=["protected_input_and_generation_floor_exceed_context"])
+                          # Both names when structural: the old name
+                          # is what split-recovery gates match on, the
+                          # alone name is what the sweep expires on.
+                          fit_reasons=["protected_input_and_generation_floor_exceed_context"]
+                          + (["protected_input_alone_exceeds_context"]
+                             if count + MIN_COMPLETION_TOKENS
+                             + req.extra_prompt_guard > req.context_length
+                             else []))
             if req._prior_wire_completion:
                 record.update(failure_stage="before_http_retry_budget",length_cause="generation_budget")
                 raise IncompleteGeneration("計測済み入力に対して生成枠を増やせません")
@@ -600,7 +607,14 @@ class InferenceBackend:
                            (["completion_headroom_reclaimed_after_packing"] if reclaimed else [])+
                            (["exact_previous_wire_prompt_tokens_with_guard"] if exact_retry else [])+
                            (["optional_evidence_omitted_before_send"] if metrics["omitted_units"] else [])+
-                           (["protected_input_and_generation_floor_exceed_context"] if not fits else []))
+                           (["protected_input_and_generation_floor_exceed_context"]
+                            + (["protected_input_alone_exceeds_context"]
+                               if req.context_length
+                               and metrics["input_estimate"]
+                               + MIN_COMPLETION_TOKENS
+                               + req.extra_prompt_guard > req.context_length
+                               else [])
+                            if not fits else []))
         duplicate = bool(fits and req._prior_wire_completion and
                          req.token_budget <= req._prior_wire_completion)
         if req.diagnostics:

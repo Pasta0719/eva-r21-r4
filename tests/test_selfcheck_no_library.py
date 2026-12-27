@@ -35,8 +35,11 @@ def test_run_checks_never_asks_about_a_library(tmp_path):
         daily=daily, store=store, closed=False, chat_pending=set(),
         settings={"background_enabled": True})
     asked = []
+    day = datetime.now(timezone(timedelta(hours=9))).date()
     answers = {
-        "fx": ("1ドルは161.76円です。", "public_lookup_fx_rate"),
+        "fx": (f"1ドルは161.76円です（{day.year}年{day.month}月"
+               f"{day.day}日公表の基準レート）。",
+               "public_lookup_fx_rate"),
         "weather": ("明日の練馬区は晴れです。", "public_lookup_jma"),
         "news": ("野球の見出しです。「巨人が勝ちました」（NHK）",
                  "public_lookup_news_feed"),

@@ -29,7 +29,8 @@ from eva.kernel import digest
 from eva.learning import certification, practical_verification
 from eva.learning.certification import certify_sweep, is_certified
 from eva.learning.practical_verification import (
-    DATASETS, _STAGE_OPS, verify_skill, verify_unverified)
+    DATASETS, JUDGE_VERSION, _STAGE_OPS, _program_digest,
+    verify_skill, verify_unverified)
 from eva.memory import Store
 
 NOW = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
@@ -58,13 +59,15 @@ def _pause_again(store, ident, progress=False):
     """Back to paused after a resume, time passed, no progress.
 
     Journal timestamps are aged so the cooldown has elapsed;
-    the journal length is what the progress mark judges.
+    validated work-product entries are what the progress mark judges.
     """
     row = store.get("operational", ident)
     journal = [{"kind": entry.get("kind", "x"), "at": stamp(30)}
                for entry in row["journal"]]
     if progress:
-        journal.append({"kind": "reasoned", "at": stamp(29)})
+        # A validated plan is work product; failure/no-progress
+        # entries are activity, not progress (2026-12-28).
+        journal.append({"kind": "validated_plan", "at": stamp(29)})
     store.put("operational", ident,
               {**row, "state": "paused",
                "reason": "generation_incomplete",
@@ -179,8 +182,6 @@ def test_open_learning_acts_compose_both_ways():
         [("general_select", *texts), ("general_record", *texts)],
         [("general_dialogue", *texts),
          ("research_compare", *texts)],
-        [("general_record", *texts),
-         ("general_contradict", *texts)],
         # Sentinel output (行動なし) into a fact act.
         [("general_state_action", *texts),
          ("general_summarize", *texts)],
@@ -191,6 +192,15 @@ def test_open_learning_acts_compose_both_ways():
     for ops in chains:
         record = verify_skill(_chain_skill("s-chain", ops), {})
         assert record["status"] == "verified", (ops, record)
+    # record->contradict: the record act emits only the latest
+    # value per cell, so the contradiction stage answers 矛盾なし
+    # on every case.  A constant program would pass, so this is
+    # honestly unmeasured, never verified.
+    record = verify_skill(_chain_skill("s-chain", [
+        ("general_record", *texts),
+        ("general_contradict", *texts)]), {})
+    assert record["status"] == "unmeasured", record
+    assert record["reason"] == "non_discriminating_cases"
 
 
 class FakeStore:
@@ -326,12 +336,18 @@ def _cert_skill(skill_id, practical_status="verified", **extra):
             "ast": {"op": "general_compare"}},
         "practical_verification": {
             "status": practical_status,
+            "judge_version": JUDGE_VERSION,
+            "passed": 4, "cases": 4, "distinct_expected": 4,
             "stages": ["missing", "compare"]},
         "certification": {"status": "provisional",
                           "version": certification.CERTIFICATION_VERSION,
                           "generation_counted": False},
         "certification_evidence": {
             "capability_claim": {"claim": "new_capability"},
+            "model_baseline": {
+                "classification": "beyond_model",
+                "model_id": "fake-model", "models": ["fake-model"],
+                "format_mismatch_rate": 0.0},
             "holdout_score": 1.0,
             "skill_precheck": {"status": "not_covered",
                                "covered_by": []},
@@ -345,16 +361,35 @@ def _cert_skill(skill_id, practical_status="verified", **extra):
         "evaluation_results": [],
     }
     skill.update(extra)
+    practical = skill.get("practical_verification") or {}
+    if practical.get("status") in ("verified", "missed"):
+        practical.setdefault(
+            "program_digest", _program_digest(skill, {}))
     return skill
 
 
 def _cert_store(tmp_path, skills, generation=5):
     store = Store(tmp_path / "eva.db")
     genome = store.genome()
+    # The named part p1 is a real certified inherited skill
+    # (first-capability exception), not a dangling id.
+    part = _cert_skill("p1")
+    part["certification"] = {
+        "status": "certified",
+        "version": certification.CERTIFICATION_VERSION,
+        "generation_counted": True, "generation_certified": 2,
+        "gates": {"part_contribution": {
+            "status": "pass",
+            "reason": "first_capability_exception"}}}
+    part["certification_evidence"] = {
+        k: v for k, v in part["certification_evidence"].items()
+        if k not in ("part_claim", "contribution")}
+    store.put("skills", "p1", part)
     for skill in skills:
         store.put("skills", skill["id"], skill)
     child = {**genome, "generation": generation,
-             "inherited_skill_ids": [s["id"] for s in skills]}
+             "inherited_skill_ids": ["p1",
+                                     *[s["id"] for s in skills]]}
     child.pop("genome_id", None)
     target = digest(child)
     store.put("genomes", target, {"genome_id": target, **child})
@@ -371,7 +406,10 @@ def test_rejected_rejudged_when_practical_evidence_changes(tmp_path):
     assert certify_sweep(store) == {}
     skill = store.get("skills", "s1")
     skill["practical_verification"] = {
-        "status": "verified", "stages": ["missing", "compare"]}
+        "status": "verified", "judge_version": JUDGE_VERSION,
+        "passed": 4, "cases": 4, "distinct_expected": 4,
+        "program_digest": _program_digest(skill, {}),
+        "stages": ["missing", "compare"]}
     store.put("skills", "s1", skill)
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
@@ -390,13 +428,17 @@ def test_certified_demoted_when_practical_evidence_changes(tmp_path):
     assert certify_sweep(store) == {}
     skill = store.get("skills", "s1")
     skill["practical_verification"] = {
-        "status": "missed", "stages": ["missing", "compare"]}
+        "status": "missed", "judge_version": JUDGE_VERSION,
+        "passed": 0, "cases": 4, "distinct_expected": 4,
+        "program_digest": _program_digest(skill, {}),
+        "stages": ["missing", "compare"]}
     store.put("skills", "s1", skill)
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "rejected"
     assert not is_certified(store.get("skills", "s1"))
-    # Demotion reconciles the generation to 1 + certified count.
-    assert store.genome()["generation"] == 1
+    # Demotion reconciles the generation to 1 + certified count
+    # (the certified part p1 remains).
+    assert store.genome()["generation"] == 2
     assert judged["s1"]["history"][-1]["status"] == "certified"
     store.close()
 

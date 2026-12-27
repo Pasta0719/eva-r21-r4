@@ -18,8 +18,10 @@ def _source(title, excerpt):
 
 
 def test_fx_reason_splits_reference_and_current():
+    day = datetime.now(timezone(timedelta(hours=9))).date()
     ok, reason = selfcheck.judge(
-        "fx", "1ドルは161.95円です（2026年12月24日公表の基準レート）。",
+        "fx", f"1ドルは161.95円です（{day.year}年{day.month}月"
+        f"{day.day}日公表の基準レート）。",
         "public_lookup_fx_rate",
         [{"title": "ドル円相場 161.95", "url": "https://example.invalid/"}])
     assert ok

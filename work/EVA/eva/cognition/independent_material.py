@@ -31,6 +31,13 @@ SPLITS = ("training", "holdout", "replay")
 PENDING_REASON = "pending_independent_material"
 HELD_REASON = "independent_material_held"
 WAIT_LIMIT_SECONDS = 3 * 24 * 3600
+# A held request whose reason is not an acceptance/authorization state
+# (deterministic generation failure, wait limit, expired material) is
+# retried after this interval: supply code and policy change over
+# time, and a hold with no re-judgment path is a dead end even though
+# the request stays pending.  The retry resets the wait window once,
+# so it cannot churn every cycle.
+HELD_RETRY_SECONDS = 24 * 3600
 SUPPLY_NOTICE_FORMAT = "eva-independent-supply-notice/1"
 # Reason codes the independent supply side may report back to the
 # learner.  A notice carries only the code (plus request/identity/time):
@@ -533,6 +540,24 @@ def hold_request(store, wants, reason, *, at=None, rejection=None):
     return True
 
 
+def _request_started(wants):
+    """Epoch seconds the request started waiting, or None.
+
+    Falls back to the held/original stamps; a request with no
+    parseable stamp at all returns None and its callers must give it
+    an exit instead of skipping it on every scan forever.
+    """
+    for field in ("at", "original_at", "held_at"):
+        value = wants.get(field)
+        if isinstance(value, str) and value:
+            try:
+                return datetime.fromisoformat(
+                    value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
 def hold_expired(app, *, at=None):
     """Hold requests that have waited past the limit without supply.
 
@@ -555,11 +580,12 @@ def hold_expired(app, *, at=None):
     held = 0
     for _key, body in rows:
         wants = json.loads(body)
-        try:
-            started = datetime.fromisoformat(wants["at"]).timestamp()
-        except (KeyError, TypeError, ValueError):
-            continue
-        if started + WAIT_LIMIT_SECONDS <= moment:
+        started = _request_started(wants)
+        if started is None:
+            held += hold_request(
+                store, wants, "independent_material_timestamp_invalid",
+                at=moment)
+        elif started + WAIT_LIMIT_SECONDS <= moment:
             held += hold_request(store, wants, "independent_material_wait_limit_exceeded",
                                  at=moment)
     return held
@@ -632,15 +658,29 @@ def migrate_protected_requests(store):
     return migrated
 
 
-def rejudge_held(store):
+_ACCEPTANCE_HELD_REASONS = frozenset({
+    "criterion_triple_outside_approved_references",
+    "supply_authorization_missing_spec",
+    "supply_authorization_missing_research",
+    "supply_authorization_missing_general",
+    "supply_authorization_missing_paraphrase",
+    "supply_authorization_missing_references"})
+
+
+def rejudge_held(store, *, at=None):
     """Re-judge held requests against current acceptance, every cycle.
 
     Acceptance widens over time (new evaluation families); a request
     held as outside the approved references must not stay held until
-    the learner happens to re-propose the identical task.  Only the
-    outside-references hold is cleared here: an authorization-missing
-    hold is the deployed policy's state and clears when supply can
-    actually draft/issue (its stale notice is withdrawn then).
+    the learner happens to re-propose the identical task.  Those
+    acceptance/authorization holds clear as soon as the task is
+    authorized.  Every other hold (deterministic generation failure,
+    wait limit, expired material, invalid timestamp) also has an
+    exit: after HELD_RETRY_SECONDS it is cleared back to pending
+    with a fresh wait window, so a supply-side fix deployed since
+    the hold is actually retried instead of the request sitting
+    held until the session lifetime expires.  A task that is still
+    not authorized stays held with its reason.
     """
     from . import session
     migrated = migrate_protected_requests(store)
@@ -649,13 +689,6 @@ def rejudge_held(store):
         WHERE id>? AND json_extract(body,'$.kind')=?
         AND json_extract(body,'$.status')='pending_independent_material'
         AND json_extract(body,'$.supply_state')='held'
-        AND json_extract(body,'$.held_reason') IN
-            ('criterion_triple_outside_approved_references',
-             'supply_authorization_missing_spec',
-             'supply_authorization_missing_research',
-             'supply_authorization_missing_general',
-             'supply_authorization_missing_paraphrase',
-             'supply_authorization_missing_references')
         ORDER BY id LIMIT 49""", (cursor, REQUEST)).fetchall()
     store._rejudge_cursor = rows[47][0] if len(rows) > 48 else ""
     rows = rows[:48]
@@ -666,6 +699,14 @@ def rejudge_held(store):
         acceptance = criterion_acceptance(task)
         if acceptance["status"] != "criterion_triple_authorized":
             continue
+        retry = wants.get("held_reason") not in _ACCEPTANCE_HELD_REASONS
+        if retry:
+            moment = time.time() if at is None else at
+            held_since = _request_started(
+                {"at": wants.get("held_at")}) or _request_started(wants)
+            if held_since is not None and \
+                    held_since + HELD_RETRY_SECONDS > moment:
+                continue
         updated_task = task
         if (acceptance.get("canonical_criterion")
                 and wants.get("resume_when") != "protected_assessment"):
@@ -687,7 +728,12 @@ def rejudge_held(store):
             if store.get("operational", key) != wants:
                 continue
             store.put("operational", key, {
-                k: v for k, v in {**wants, "task": updated_task}.items()
+                k: v for k, v in {**wants, "task": updated_task,
+                                  **({"at": now(),
+                                      "held_retry_at": now()}
+                                     if retry else {})}.items()
+                # supply_rejection stays: it is what stops the stale
+                # notice file from re-holding a retried request.
                 if k not in {"supply_state", "held_reason", "held_at"}})
             current = store.get("operational", wants.get("session") or "", {})
             if current.get("independent_request") == wants["id"]:
@@ -1004,11 +1050,10 @@ def sweep_orphan_requests(app, *, at=None):
         (REQUEST,)).fetchall()
     for key, body in rows:
         wants = json.loads(body)
-        try:
-            started = datetime.fromisoformat(wants["at"]).timestamp()
-        except (KeyError, TypeError, ValueError):
-            continue
-        if started + 7 * 24 * 3600 > moment:
+        started = _request_started(wants)
+        # No parseable stamp: the session-ended check below is the
+        # exit; skipping would leave the request pending forever.
+        if started is not None and started + 7 * 24 * 3600 > moment:
             continue
         current = store.get("operational", wants.get("session") or "", {})
         if current.get("state") in ("ready", "paused", "waiting",

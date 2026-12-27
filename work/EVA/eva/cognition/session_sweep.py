@@ -35,7 +35,13 @@ KIND = "cognition_session"
 # Bump when resume-relevant code changes: technical pauses recorded
 # under an older revision become eligible immediately instead of
 # waiting out the cooldown.
-SWEEP_REVISION = "session-sweep-2"
+# Revision 3: progress means completed/validated work, not any
+# journal entry (technical failures and no_progress entries used to
+# reset the attempt count, so a session that only failed was resumed
+# forever and the backlog never digested); a protected input that
+# structurally exceeds the context expires after one repeated
+# failure instead of being resumed into the same refusal.
+SWEEP_REVISION = "session-sweep-3"
 # Revision 1 stored progress_mark from before the "resumed" journal
 # entry was appended, so the resume itself always looked like
 # progress at the next sweep and the no-progress attempt count
@@ -103,8 +109,67 @@ def last_activity(row):
     return max(times) if times else _parse(row.get("at"))
 
 
+# Journal kinds that are work product, not activity.  Counting every
+# entry made failure itself look like progress: a resumed session
+# that only recorded technical_failure / format_failure / no_progress
+# reset its attempt count at the next sweep, so
+# MAX_RESUMES_WITHOUT_PROGRESS never fired and paused sessions
+# cycled resume -> fail -> resume until the 7-day lifetime, eating
+# the inference the ready queue needed (real machine 2026-12-28:
+# 264 paused/waiting, 166 past the sweep horizon, 0 resumed because
+# new admissions kept the ready queue above its limit).
+PROGRESS_KINDS = frozenset({
+    "validated_plan", "skill_result", "measured_result",
+    "learning_task_acceptance", "inherited_holdout_result",
+    "self_rewrite_proposal", "pc_operation",
+})
+
+
 def progress_mark(row):
-    return len(row.get("journal") or []) + len(row.get("completed_intents") or [])
+    """Completed intents plus validated work-product entries.
+
+    Stored marks from revision <=2 counted every journal entry, so
+    they are larger than any mark computed here; comparing a new
+    mark against an old threshold therefore never invents progress
+    that did not happen, and the first revision-3 resume stores a
+    mark in the new units.
+    """
+    return (len(row.get("completed_intents") or [])
+            + sum(1 for e in row.get("journal") or []
+                  if isinstance(e, dict)
+                  and e.get("kind") in PROGRESS_KINDS))
+
+
+def _protected_input_exceeds(row):
+    """Last failure was a structural context fit refusal.
+
+    The protected input (instructions, schema, required evidence --
+    the parts the packer may not drop) plus the minimum generation
+    room exceeds the context, so resuming the same packet into the
+    same route refuses again before HTTP, every time.  That is not
+    a cooldown wait; it needs a route/revision change or an exit.
+    """
+    for entry in reversed(row.get("journal") or []):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") in PROGRESS_KINDS:
+            return False
+        if entry.get("kind") != "technical_failure":
+            continue
+        if entry.get("status") != "prompt_budget_exceeded":
+            return False
+        for diag in entry.get("diagnostics") or []:
+            # Only the structural name: the floor name also fires
+            # when a smaller generation room would have fit, and
+            # those rows keep the ordinary resume path.  Rows from
+            # before the split carry only the floor name and exit
+            # through the attempts-without-progress rule instead.
+            if isinstance(diag, dict) and (
+                    "protected_input_alone_exceeds_context"
+                    in (diag.get("fit_reasons") or [])):
+                return True
+        return False
+    return False
 
 
 def _attempts_without_progress(row, sweep):
@@ -235,9 +300,26 @@ def classify(row, moment, *, superseded_by=None):
     # 2026-12-27: 73 such sessions, none resumed).
     material_wait = reason in MATERIAL_WAIT_REASONS
     if material_wait:
-        if idle is not None and idle > MATERIAL_WAIT_LIMIT_SECONDS:
+        # Both supply-waiting states (pending and held) end here.
+        # The bound is the session's age, not only its idle time:
+        # journal activity while waiting (hold notices, re-judgment)
+        # must not push the exit out forever, and a row with no
+        # parseable timestamp cannot prove it is still young.
+        if age is None and idle is None:
+            return "expire", "material_wait_timestamp_missing"
+        if (age is not None and age > MATERIAL_WAIT_LIMIT_SECONDS) or \
+                (idle is not None and idle > MATERIAL_WAIT_LIMIT_SECONDS):
             return "expire", "material_wait_lifetime_exceeded"
         return "wait", "material_arrival_path"
+    if _protected_input_exceeds(row) and attempts >= 1 \
+            and sweep.get("revision") == SWEEP_REVISION:
+        # Already resumed once into the same structural refusal and
+        # produced no validated work: another resume is the same
+        # refusal.  Expire with the reason recorded (journal and
+        # seed material stay; supply may re-present it under a
+        # larger context), instead of holding the backlog slot for
+        # the 7-day lifetime.
+        return "expire", "protected_input_exceeds_context"
     if attempts >= MAX_RESUMES_WITHOUT_PROGRESS:
         return "expire", "resume_attempts_exhausted_without_progress"
     if (age is not None and age > EXPIRY_AGE_SECONDS
@@ -326,6 +408,7 @@ def sweep_sessions(app, *, moment=None, resume_cap=RESUME_CAP_PER_SWEEP,
               "skipped_human": 0, "resume_deferred_cap": 0,
               "resume_deferred_ready_queue": 0, "ready_queue": 0,
               "close_deferred_cap": 0, "oldest_open_hours": None,
+              "oldest_deferred_hours": None, "backlog_deferred": 0,
               "by_state_reason": {}}
     sessions = open_sessions(store)
     counts["scanned"] = len(sessions)
@@ -376,6 +459,15 @@ def sweep_sessions(app, *, moment=None, resume_cap=RESUME_CAP_PER_SWEEP,
                             counts["resume_deferred_cap"] += 1
                         else:
                             counts["resume_deferred_ready_queue"] += 1
+                        counts["backlog_deferred"] += 1
+                        last = last_activity(row)
+                        if last is not None:
+                            idle_h = round(
+                                (moment - last).total_seconds() / 3600, 1)
+                            if counts["oldest_deferred_hours"] is None \
+                                    or idle_h > counts[
+                                        "oldest_deferred_hours"]:
+                                counts["oldest_deferred_hours"] = idle_h
                         continue
                     _resume(store, current, detail)
                     resumed += 1

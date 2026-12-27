@@ -562,6 +562,8 @@ class _Search:
         self._bodies = {}
         self._quota = 0
         self._seq = 0
+        self.stopped_reason = None
+        self.max_size_reached = 1
 
     # -- bank ---------------------------------------------------------
     def _matches(self, values, kind):
@@ -979,8 +981,10 @@ class _Search:
         try:
             self.seed()
             if self.exact is not None:
+                self.stopped_reason = "exact_fit_found"
                 return
             for size in range(2, MAX_SIZE + 1):
+                self.max_size_reached = size
                 if self.nodes > self.budget:
                     break
                 # Family order inside a size layer: direct mechanism and
@@ -999,6 +1003,16 @@ class _Search:
                         break
         except _Found:
             pass
+        if self.stopped_reason is None:
+            # The distinction the caller needs: running out of node
+            # budget proves nothing about whether an exact expression
+            # exists in the space; exhausting every size layer does
+            # (within this mechanism's size/bank bounds).
+            self.stopped_reason = (
+                "exact_fit_found" if self.exact is not None
+                else "exploration_budget_exhausted"
+                if self.nodes > self.budget
+                else "search_space_exhausted_no_exact_fit")
 
     def ranked(self, limit=24):
         from ..laboratory import score
@@ -1119,8 +1133,23 @@ def _threshold_accuracy(values, targets):
 
 def search_candidates(task, skills, *, node_budget=NODE_BUDGET):
     """Ranked candidate ASTs for ``task`` from the typed search."""
+    return search_candidates_with_outcome(
+        task, skills, node_budget=node_budget)[0]
+
+
+def search_candidates_with_outcome(task, skills, *,
+                                   node_budget=NODE_BUDGET):
+    """(candidates, outcome): why the search stopped, in numbers.
+
+    ``outcome["kind"]`` is exact_fit_found /
+    exploration_budget_exhausted / search_space_exhausted_no_exact_fit
+    / no_training_rows, with nodes spent against the scaled budget.
+    Budget exhaustion must never be read as "the capability is not
+    there": the exact expression may simply not have been reached.
+    """
     if not task.training:
-        return []
+        return [], {"kind": "no_training_rows", "nodes": 0,
+                    "node_budget": node_budget, "exact_found": False}
     # Wider training sets make every signature costlier; scale the node
     # budget so total work stays bounded however many rows are supplied.
     return _cached_search(task, skills, node_budget)
@@ -1146,5 +1175,12 @@ def _cached_search(task, skills, node_budget):
         scaled = max(15000, node_budget * 12 // max(12, len(task.training)))
         search = _Search(task, skills, scaled)
         search.run()
-        _CACHE[key] = search.ranked()
-    return deepcopy(_CACHE[key])
+        outcome = {"kind": search.stopped_reason,
+                   "nodes": search.nodes, "node_budget": scaled,
+                   "exact_found": search.exact is not None,
+                   "max_size_reached": search.max_size_reached,
+                   "bank_sizes": {kind: len(rows) for kind, rows
+                                  in search.bank.items() if rows}}
+        _CACHE[key] = (search.ranked(), outcome)
+    candidates, outcome = _CACHE[key]
+    return deepcopy(candidates), deepcopy(outcome)

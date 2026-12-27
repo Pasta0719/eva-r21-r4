@@ -833,8 +833,36 @@ def _assess_news(answer, route_kind, sources, detail, moment,
                               + citation_judgement["label"]
                               + "（検証済み引用だけでは主張を"
                               "支えきれません）"}
+    # Acquisition failure vs wrong answer are different repairs:
+    # no usable (on-topic, fresh, known-kind) material means the
+    # lookup failed to obtain; usable material with a failing
+    # answer means the answer was wrong.  Recording both as plain
+    # 回答不合格 sent every repair to the wrong circuit (real
+    # machine 2026-12-28: news unavailable, zero sources, recorded
+    # identically to an off-topic answer).
+    if answer_judgement["ok"]:
+        failure_class = "none"
+    elif answer_judgement["status"] == "unjudged":
+        failure_class = "unjudged"
+    elif not usable:
+        failure_class = "acquisition_failure"
+    else:
+        failure_class = "wrong_answer"
+    answer_judgement["failure_class"] = failure_class
+    retrieval["failure_class"] = (
+        "acquisition_failure" if not usable and not answer_judgement["ok"]
+        else "none")
+    if failure_class == "acquisition_failure":
+        answer_judgement["label"] = "取得失敗"
+        if not answer_judgement["reason"].startswith("取得失敗"):
+            answer_judgement["reason"] = (
+                "取得失敗: " + answer_judgement["reason"])
+    elif failure_class == "wrong_answer":
+        if not answer_judgement["reason"].startswith("誤答"):
+            answer_judgement["reason"] = (
+                "誤答: " + answer_judgement["reason"])
     return (retrieval, answer_judgement, hard_gate, model_judge,
-            citation_judgement)
+            citation_judgement, failure_class)
 
 def assess(check_id, answer, route, sources=(), detail=None, *,
            now=None, model_verdict=None, model_status=None,
@@ -855,21 +883,29 @@ def assess(check_id, answer, route, sources=(), detail=None, *,
     route_kind = _normalize_route(route, check_id, detail)
     detail = _infer_detail(detail, route_kind)
     sources = _normalize_sources(sources)
+    fx_split = None
     if check_id == "news":
         (retrieval, answer_judgement, hard_gate, model_judge,
-         citation_judgement) = _assess_news(
+         citation_judgement, failure_class) = _assess_news(
             text, route_kind, sources, detail, moment,
             model_verdict, model_status)
     else:
-        ok, reason = _judge_direct(check_id, text, route_kind)
+        ok, reason, failure_class, fx_split = _judge_direct(
+            check_id, text, route_kind, sources, moment)
         retrieval = {
             "status": "ok" if ok else ("partial" if sources else "fail"),
             "ok": ok,
             "label": "取得合格" if ok else "取得不合格",
+            "failure_class": ("acquisition_failure"
+                              if failure_class == "acquisition_failure"
+                              else "none"),
             "reason": reason}
         answer_judgement = {
             "status": "ok" if ok else "fail", "ok": ok,
-            "label": "回答合格" if ok else "回答不合格",
+            "label": ("回答合格" if ok else
+                      "取得失敗" if failure_class == "acquisition_failure"
+                      else "回答不合格"),
+            "failure_class": failure_class,
             "reason": reason}
         hard_gate = {"passed": ok, "failures": [] if ok else [reason]}
         model_judge = {"required": False, "status": "not_required",
@@ -899,35 +935,107 @@ def assess(check_id, answer, route, sources=(), detail=None, *,
         "citation_judgement": citation_judgement,
         "sources": sources,
         "structured_result": detail,
+        "failure_class": failure_class,
+        "fx_split": fx_split,
     }
 
 
-def _judge_direct(check_id, text, route_kind):
-    """FX / weather judging, unchanged in substance."""
+def _judge_direct(check_id, text, route_kind, sources=(), moment=None):
+    """FX / weather judging: (ok, reason, failure_class, fx_split).
+
+    failure_class separates 取得失敗 (no usable material obtained;
+    repair the lookup) from 誤答 (material obtained, answer wrong;
+    repair the answer).  For FX the split is recorded whole:
+    reference-rate freshness is proved from the publication date in
+    the answer (the same 5-day cycle the acquisition side enforces;
+    a stale date passing was how a 2026-12-24 rate read as current
+    days later), and 現在値確認済み requires a value and a stated
+    time after the confirmation sentence, not the sentence alone.
+    """
+    moment = moment or datetime.now(JST)
     if not text:
-        return False, "答えが空でした"
+        return False, "取得失敗: 答えが空でした", "acquisition_failure", None
     if route_kind in {"public_lookup_unavailable",
                       "public_lookup_clarification"}:
-        return False, text[:200]
+        return (False, "取得失敗: " + text[:200],
+                "acquisition_failure", None)
     failed = [phrase for phrase in _FAIL_PHRASES if phrase in text]
-    if check_id == "fx" and re.search(
+    if check_id == "fx":
+        rate = re.search(
             r"1ドルは\s*\d+(?:[.,]\d+)?\s*円|ドル.{0,12}\d+(?:[.,]\d+)?\s*円",
-            text):
-        if "公開ページでも現在値を確認しました" in text:
-            return True, "基準レート合格／現在値確認済み"
-        if failed or "現在値も確認に行きましたが" in text:
-            return True, ("基準レート合格／現在値未確認"
-                          "（公開ページでの現在値確認はできませんでした）")
-        return True, ("基準レート合格／現在値未確認"
-                      "（自己点検では現在値検索をしません）")
+            text)
+        if rate:
+            published = re.search(
+                r"(\d{4})年(\d{1,2})月(\d{1,2})日公表", text)
+            if not published:
+                split = {"reference": "unconfirmed",
+                         "current": "unconfirmed",
+                         "published_date": None, "age_days": None}
+                return (False,
+                        "取得失敗: 基準レートの公表日が答えにありません"
+                        "（鮮度を証明できません）／現在値未確認",
+                        "acquisition_failure", split)
+            from datetime import date as _date
+            try:
+                day = _date(int(published[1]), int(published[2]),
+                            int(published[3]))
+            except ValueError:
+                day = None
+            age = (moment.astimezone(JST).date() - day).days \
+                if day else None
+            split = {"reference": "ok", "current": "unconfirmed",
+                     "published_date": day.isoformat() if day else None,
+                     "age_days": age}
+            if age is None or age > 5 or age < -1:
+                split["reference"] = "stale"
+                return (False,
+                        f"取得失敗: 基準レートが古いです"
+                        f"（{published[0]}、{age}日前）／現在値未確認",
+                        "acquisition_failure", split)
+            if "公開ページでも現在値を確認しました" in text:
+                tail = text.split("公開ページでも現在値を確認しました", 1)[1]
+                has_value = re.search(r"\d+(?:[.,]\d+)?\s*円", tail)
+                has_time = re.search(
+                    r"\d{1,2}:\d{2}|\d{1,2}時\d{1,2}分|"
+                    r"\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日",
+                    tail)
+                if has_value and has_time:
+                    split["current"] = "confirmed"
+                    return (True, "基準レート合格／現在値確認済み",
+                            "none", split)
+                return (True,
+                        "基準レート合格／現在値未確認"
+                        "（確認文の後に値と時刻がありません）",
+                        "none", split)
+            if failed or "現在値も確認に行きましたが" in text:
+                split["current"] = "failed"
+                return (True,
+                        "基準レート合格／現在値未確認"
+                        "（公開ページでの現在値確認はできませんでした）",
+                        "none", split)
+            return (True,
+                    "基準レート合格／現在値未確認"
+                    "（自己点検では現在値検索をしません）",
+                    "none", split)
+        # No rate in the answer: direct material obtained but not
+        # answered from is a wrong answer; nothing obtained is an
+        # acquisition failure.
+        if any(row.get("kind") == "direct_data" for row in sources):
+            return (False, "誤答: " + text[:200], "wrong_answer", None)
+        return (False, "取得失敗: " + text[:200],
+                "acquisition_failure", None)
     if failed:
-        return False, text[:200]
+        cls = "wrong_answer" if sources else "acquisition_failure"
+        prefix = "誤答: " if cls == "wrong_answer" else "取得失敗: "
+        return False, prefix + text[:200], cls, None
     missing = [pattern for pattern in _EXPECT.get(check_id, ())
                if not re.search(pattern, text)]
     if missing:
-        return False, f"答えに必要な内容がありません: {text[:200]}"
-    return True, ""
-
+        cls = "wrong_answer" if sources else "acquisition_failure"
+        prefix = "誤答: " if cls == "wrong_answer" else "取得失敗: "
+        return (False, f"{prefix}答えに必要な内容がありません: {text[:200]}",
+                cls, None)
+    return True, "", "none", None
 
 def judge(check_id, answer, route, sources=(), detail=None, *,
           now=None, model_verdict=None, question=""):
@@ -1194,9 +1302,20 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
             assessment = assess(check["id"], "", route, sources,
                                 detail, now=moment,
                                 question=question)
-            assessment["reason"] = error_reason
-            assessment["answer_judgement"]["reason"] = error_reason
-            assessment["retrieval"]["reason"] = error_reason
+            # A lookup that raised/timed out is an acquisition
+            # failure, whatever partial material it left behind;
+            # it is not a wrong answer.
+            assessment["reason"] = "取得失敗: " + error_reason
+            assessment["failure_class"] = "acquisition_failure"
+            assessment["answer_judgement"]["reason"] = \
+                "取得失敗: " + error_reason
+            assessment["answer_judgement"]["label"] = "取得失敗"
+            assessment["answer_judgement"]["failure_class"] = \
+                "acquisition_failure"
+            assessment["retrieval"]["failure_class"] = \
+                "acquisition_failure"
+            if not sources:
+                assessment["retrieval"]["reason"] = error_reason
         elif check["id"] == "news":
             # One extra model wait, only for a synthesis answer
             # that passed the hard gate, capped and recorded.
@@ -1224,6 +1343,8 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
             "model_judge": assessment["model_judge"],
             "citation_judgement": assessment["citation_judgement"],
             "structured_result": assessment["structured_result"],
+            "failure_class": assessment["failure_class"],
+            "fx_split": assessment["fx_split"],
             "route": assessment["route"],
             "reason": assessment["reason"],
             "answer": (answer or "")[:500],

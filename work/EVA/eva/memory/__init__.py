@@ -927,6 +927,55 @@ def search(store: Store, query: str, limit=6, *, space="local:ngram-v1", embedde
     return sorted(results, key=lambda row: -row["score"])[:limit]
 
 
+_CORRECTION_QUESTION = re.compile(
+    r"(?:？|\?|ですか|ますか|でしょうか|って何|とは何)\s*$")
+_CORRECTION_DECLARED = re.compile(
+    r"^\s*(?:訂正|修正|覚えて|メモ|記録して|確定)"
+    r"\s*(?:して|お願い)?\s*[:：、,]?\s*(.+)$", re.S)
+_CORRECTION_ACT = re.compile(
+    r"(?:正しくは|本当は|実は|違う[、。]|違います|間違って|間違いで|"
+    r"ではなく|じゃなくて|じゃなく|ではなくて|"
+    r"に(?:変えて|変更して|直して|訂正して)|"
+    r"(?:訂正|修正)(?:します|する|だ|です|ね|よ|。)|"
+    r"覚えて(?:おいて|いて|ください)|忘れないで)")
+
+
+def correction_from_dialogue(text):
+    """Owner correction stated in dialogue, or None.
+
+    Two entrances: an explicit declaration form (``訂正：…`` /
+    ``覚えて：…``), which always records, and a natural correction
+    speech act (``AではなくB`` / ``正しくは…`` / ``〜に変えて``).
+    Questions about corrections are not corrections.  The returned
+    text is the owner's own wording, never a paraphrase.
+    """
+    body = str(text or "").strip()
+    if not body or _CORRECTION_QUESTION.search(body):
+        return None
+    declared = _CORRECTION_DECLARED.match(body)
+    if declared and declared.group(1).strip():
+        return declared.group(1).strip()
+    if _CORRECTION_ACT.search(body):
+        return body
+    return None
+
+
+def recent_owner_corrections(store, limit=5):
+    """Latest confirmed owner corrections, newest first."""
+    out = []
+    try:
+        rows = store.rows("operational", 400, kind="owner_correction")
+    except Exception:
+        return out
+    for _key, row in rows:
+        if isinstance(row, dict) and row.get("status") in (
+                "active", "confirmed") and row.get("text"):
+            out.append(str(row["text"])[:300])
+        if len(out) >= limit:
+            break
+    return out
+
+
 class Knowledge:
     def __init__(self, store: Store):
         self.store = store
@@ -1030,17 +1079,35 @@ class Knowledge:
     def record_owner_correction(self, text, provenance=None):
         """Receiver for owner corrections/memos from dialogue.
 
-        The correction is stored as a first-class record that returns
-        to EVA's input (growth_state), instead of living only in the
-        recent conversation window.  Superseding a specific claim is
-        done by subject/predicate when EVA or the owner names it.
+        The correction is stored as a first-class confirmed record
+        that returns to EVA's input (growth_state and the dialogue
+        context), instead of living only in the recent conversation
+        window.  Recording is idempotent per dialogue turn (and per
+        identical text), so a retried turn cannot duplicate it.
+        Superseding a specific claim is done by subject/predicate
+        when EVA or the owner names it.
         """
-        key = digest(["owner_correction", text, now()])
+        body = " ".join(str(text or "").split())[:4000]
+        if not body:
+            return None
+        provenance = dict(provenance or {})
+        turn = provenance.get("turn_id")
+        key = digest(["owner_correction", turn or body])
+        existing = self.store.get("operational", "owner_correction:" + key)
+        if existing:
+            return key
+        for _key, row in self.store.rows(
+                "operational", 50, kind="owner_correction"):
+            if isinstance(row, dict) and row.get("text") == body \
+                    and row.get("status") in ("active", "confirmed"):
+                return _key.split(":", 1)[-1]
         self.store.put("operational", "owner_correction:" + key, {
-            "kind": "owner_correction", "text": str(text)[:4000],
-            "status": "active", "provenance": provenance or {},
-            "at": now()})
+            "kind": "owner_correction", "text": body,
+            "status": "confirmed", "confirmed": True,
+            "provenance": provenance, "at": now(),
+            "confirmed_at": now()})
         return key
+
 
     def supersede_claim(self, subject, predicate, value, provenance=None):
         key = self.claim(subject, predicate, value, kind="fact",

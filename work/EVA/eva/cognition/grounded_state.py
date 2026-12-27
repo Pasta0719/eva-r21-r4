@@ -55,12 +55,26 @@ def _growth_state(store, skill_ids):
     try:
         from ..learning.method_evidence import proposed_methods
         methods=proposed_methods(store)
-        adopted=[m for m in methods.values() if m.get("status")=="adopted"]
-        growth["learning_methods"]={"candidates":len(methods)-len(adopted),
-                                    "adopted":len(adopted),
-                                    "note":"adopted methods are eligible for selection; "
-                                           "candidates need 3 trials, 2 shapes, quality>=0.8, "
-                                           "no-degradation evidence"}
+        adopted=[(mid,m) for mid,m in methods.items()
+                 if m.get("status")=="adopted"]
+        # Counts alone do not let EVA reason about its own methods:
+        # name each adopted method with the evidence that adopted it.
+        growth["learning_methods"]={
+            "candidates":len(methods)-len(adopted),
+            "adopted":len(adopted),
+            "adopted_methods":[
+                {"id":mid,
+                 "declaration":str(m.get("declaration") or "")[:200],
+                 "stages":m.get("stages"),
+                 **{field:m[field] for field in (
+                     "evidence_trials","evidence_shapes",
+                     "evidence_successes","evidence_quality",
+                     "evidence_preserved_successes",
+                     "evidence_degraded_successes") if field in m}}
+                for mid,m in adopted[:8]],
+            "note":"adopted methods are eligible for selection; "
+                   "candidates need 3 trials, 2 shapes, quality>=0.8, "
+                   "no-degradation evidence"}
     except Exception as error:
         growth["learning_methods"]={"unavailable":type(error).__name__}
     try:
@@ -80,7 +94,7 @@ def _growth_state(store, skill_ids):
     try:
         corrections=[]
         for _,row in store.rows("operational",400,kind="owner_correction"):
-            if isinstance(row,dict) and row.get("status")=="active":
+            if isinstance(row,dict) and row.get("status") in ("active","confirmed"):
                 corrections.append(str(row.get("text") or "")[:300])
             if len(corrections)>=5:
                 break

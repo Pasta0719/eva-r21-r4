@@ -243,7 +243,8 @@ def _native_features(task, skills, strategy, recipes=()):
                 yield node(op, output_type, arg)
 
     def mechanism_pairs():
-        # Two-step document tasks: a mechanism op over a mechanism
+        # Document chains: the stated chain (2-7 acts) first, then
+        # two-step pairs -- a mechanism op over a mechanism
         # op.  Without its own slot the pair stream (legacy features,
         # signature order) never reaches e.g. missing->contradict
         # inside the attempt budget, so supplied two-step material
@@ -262,19 +263,40 @@ def _native_features(task, skills, strategy, recipes=()):
             acts, _error = chain_from_wording(task.description)
         except Exception:
             acts = None
-        if acts and len(acts) == 2:
-            def op_of(act):
-                # The stated pair in this task's own input/output
-                # form (text>text included), from the shared table.
+        if acts and len(acts) >= 2:
+            # The stated chain itself, any length the supply side
+            # accepts (2-7 acts), is the first candidate: pairs alone
+            # could never express a 4+-stage chain, so supplied
+            # material for one was unlearnable however well it was
+            # generated.  Intermediate types come from the shared
+            # act table; training/holdout still decide.
+            from ..cognition.criterion_general import DOCUMENT_ACTS
+            expr = arg
+            valid = DOCUMENT_ACTS[acts[0]][1] == task.input_type
+            for act in acts:
+                _name, source, target = DOCUMENT_ACTS[act]
+                if expr["type"] != source:
+                    valid = False
+                    break
                 if act in ("compare", "extract"):
                     from ..cognition.criterion_research import research_op
-                    return research_op(act, task.input_type,
-                                       task.output_type)
-                return f"general_{act}"
-            stated = (op_of(acts[0]), op_of(acts[1]))
-            if stated in pairs:
-                pairs.remove(stated)
-                pairs.insert(0, stated)
+                    op = research_op(act, source, target)
+                else:
+                    op = f"general_{act}"
+                expr = node(op, target, expr)
+            if valid and expr["type"] == task.output_type:
+                yield expr
+            if len(acts) == 2:
+                def op_of(act):
+                    if act in ("compare", "extract"):
+                        from ..cognition.criterion_research import research_op
+                        return research_op(act, task.input_type,
+                                           task.output_type)
+                    return f"general_{act}"
+                stated = (op_of(acts[0]), op_of(acts[1]))
+                if stated in pairs:
+                    pairs.remove(stated)
+                    pairs.insert(0, stated)
         for inner, outer in pairs:
             yield node(outer, task.output_type,
                        node(inner, task.output_type, arg))
@@ -721,7 +743,17 @@ def _composed_possible(task, skills):
 
 
 def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=(),
-               method_spec=None, part_skill_ids=()):
+               method_spec=None, part_skill_ids=(), diagnostics=None):
+    """Candidate frontier + attempts; diagnostics names why it stopped.
+
+    When ``diagnostics`` is a dict it is filled with the exploration
+    outcome: perfect_fit_found, exploration_budget_exhausted (the
+    attempt/examined cap stopped the search -- nothing is proven
+    about whether a fitting candidate exists beyond it), or
+    search_space_exhausted_no_fit (the whole candidate stream was
+    examined and none fit).  Conflating the last two reads a budget
+    shortage as a capability shortage.
+    """
     inputs, targets = map(list, zip(*task.training))
     ranking = []
     concrete = set()
@@ -817,8 +849,10 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
     stream = features(task, skills, strategy, recipes)
     if method_spec is not None:
         stream = _method_ordered(stream, method_spec, budget)
+    stop_reason = "search_space_exhausted_no_fit"
     for feature in stream:
         if attempts >= main_cap or examined >= budget * 4:
+            stop_reason = "exploration_budget_exhausted"
             break
         examined += 1
         if evaluate_feature(feature) is None:
@@ -876,6 +910,25 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
     # tie to a cheaper primitive. Quality still decides first.
     ranking.sort(key=lambda row: (
         -row[0], 0 if "call" in _ast_ops(row[2]["ast"]) else 1, row[1]))
+    if diagnostics is not None:
+        best = max((row[0] for row in ranking), default=None)
+        kind = ("perfect_fit_found"
+                if best is not None and best >= .999999
+                else stop_reason)
+        # A part-bound slice that ran out of budget without a fit is
+        # also budget exhaustion, not proof the parts cannot compose.
+        if (kind == "search_space_exhausted_no_fit" and part_bound
+                and attempts >= budget
+                and (named_best is None or named_best < .999999)):
+            kind = "exploration_budget_exhausted"
+        diagnostics.update({
+            "kind": kind, "attempts": attempts, "budget": budget,
+            "examined": examined, "examined_cap": budget * 4,
+            "best_train_score": best,
+            "named_best_train_score": named_best,
+            "budget_exhausted": kind == "exploration_budget_exhausted",
+            "capability_proven_absent":
+                kind == "search_space_exhausted_no_fit"})
     return _finalists(ranking, named_parts), attempts
 
 

@@ -56,6 +56,22 @@ adoption, so their certification does not count them twice).
 Content judgement is by behaviour and recorded evidence, never by
 string matching of names.  The independent evaluation criteria are
 unchanged; certification adds conditions, it relaxes none.
+
+Gate validity (version 5): a gate passes only on evidence that is
+current and internally consistent, not on a stale label.  The
+practical result must be from the current judge version over the
+current program (digest) with discriminating cases; the baseline
+must name the model it measured and not be mostly format
+mismatch; named parts must still be certified at judgement time
+(a part demoted by a re-audit demotes the composite built on it
+back to provisional, because the cumulative claim no longer
+stands); and a reproducibility "pass" is re-derived from its
+trial counts and rates instead of trusting the verdict string.
+``generation_mark_discrepancies`` enumerates every place the
+generation marks disagree (genome vs certified count, duplicate
+or missing certified generations, acquired vs certified marks,
+history rows naming uncertified skills) instead of letting the
+numbers drift silently.
 """
 from __future__ import annotations
 
@@ -64,7 +80,7 @@ import json
 
 from ..kernel import digest, now
 
-CERTIFICATION_VERSION = 4
+CERTIFICATION_VERSION = 5
 
 STATUS_PROVISIONAL = "provisional"
 STATUS_CERTIFIED = "certified"
@@ -129,20 +145,34 @@ def assess(skill, evidence=None):
     gates = {}
 
     # 1. Claim fixed.
-    if (skill.get("description") and skill.get("input_type")
-            and skill.get("output_type")
-            and isinstance(skill.get("executable_representation"),
-                           dict)):
+    executable = skill.get("executable_representation")
+    ast = executable.get("ast") if isinstance(executable, dict) \
+        else None
+    if (isinstance(skill.get("description"), str)
+            and skill["description"].strip()
+            and skill.get("input_type") and skill.get("output_type")
+            and isinstance(executable, dict)
+            and isinstance(ast, dict)
+            and isinstance(ast.get("op"), str) and ast["op"]
+            and executable.get("input_type") in (
+                None, skill.get("input_type"))
+            and executable.get("output_type") in (
+                None, skill.get("output_type"))):
         gates["claim_fixed"] = _gate("pass", "claim_on_skill_row")
     else:
         gates["claim_fixed"] = _gate(
-            "undetermined", "claim_fields_missing")
+            "undetermined", "claim_fields_missing_or_inconsistent")
 
     # 2. Not equivalent to what already exists.
     precheck = evidence.get("skill_precheck") or {}
     practical = skill.get("practical_verification") or {}
     stages = practical.get("stages") or []
-    if precheck.get("covered_by"):
+    if isinstance(ast, dict) and ast.get("op") in ("const", "input"):
+        # A constant / identity program does not become a
+        # capability by carrying stage labels in a stale record.
+        gates["non_equivalent"] = _gate(
+            "fail", "constant_or_identity_equivalent")
+    elif precheck.get("covered_by"):
         gates["non_equivalent"] = _gate(
             "fail", "existing_skill_reproduced_it")
     elif len(stages) == 1:
@@ -170,37 +200,62 @@ def assess(skill, evidence=None):
     # 3. Not already within the model alone before learning.
     claim = (evidence.get("capability_claim") or {}).get("claim")
     baseline = evidence.get("model_baseline") or {}
-    if claim == "new_capability":
-        gates["beyond_prior"] = _gate("pass", "new_capability_claim")
-    elif claim == "already_within_model":
+    mismatch = baseline.get("format_mismatch_rate")
+    if claim == "already_within_model" or \
+            baseline.get("classification") == "already_capable":
         gates["beyond_prior"] = _gate(
             "fail", "already_within_model_alone")
-    elif baseline.get("classification") == "beyond_model":
+    elif baseline.get("classification") == "beyond_model" and \
+            baseline.get("model_id") and \
+            not (type(mismatch) in (int, float) and mismatch > 0.5) \
+            and len(baseline.get("models") or [baseline["model_id"]]) == 1:
         gates["beyond_prior"] = _gate(
             "pass", "baseline_beyond_model")
-    elif baseline.get("classification") == "already_capable":
+    elif baseline.get("classification") == "beyond_model":
+        # Measured, but by an unnamed/mixed model or through a
+        # format wall: which model could not do it is unknown.
         gates["beyond_prior"] = _gate(
-            "fail", "baseline_already_capable")
+            "undetermined", "baseline_model_or_format_unresolved")
     else:
         gates["beyond_prior"] = _gate(
             "undetermined", "pre_learning_baseline_missing")
 
     # 4. Stable on unseen inputs (independent evaluation).
     holdout = evidence.get("holdout_score")
-    if evidence.get("experiment_passed"):
+    holdout_ok = type(holdout) in (int, float) and \
+        0.8 <= holdout <= 1.0
+    holdout_bad = type(holdout) in (int, float) and \
+        0 <= holdout < 0.8
+    if evidence.get("experiment_passed") and not holdout_bad:
         gates["unseen_stable"] = _gate(
             "pass", "independent_evaluation_passed")
-    elif isinstance(holdout, (int, float)) and holdout >= 0.8:
+    elif holdout_ok:
         gates["unseen_stable"] = _gate("pass", "holdout_passed")
-    elif isinstance(holdout, (int, float)):
+    elif holdout_bad and not evidence.get("experiment_passed"):
         gates["unseen_stable"] = _gate("fail", "holdout_below_gate")
     else:
+        # Missing, out of range, a boolean, or experiment/holdout
+        # contradicting each other: not evidence either way.
         gates["unseen_stable"] = _gate(
-            "undetermined", "unseen_evidence_missing")
+            "undetermined", "unseen_evidence_missing_or_inconsistent")
 
     # 5. Practical transfer on real data.
     practical_status = practical.get("status")
-    if practical_status == "verified":
+    if evidence.get("practical_current") is False:
+        # Judged under an older judge version or over a program
+        # that has since changed: neither a pass nor a miss
+        # stands until the practical sweep rechecks it.
+        gates["practical_transfer"] = _gate(
+            "undetermined", "practical_stale_judge_or_program")
+    elif practical_status == "verified" and (
+            (type(practical.get("cases")) is int
+             and type(practical.get("passed")) is int
+             and practical["passed"] < practical["cases"])
+            or (type(practical.get("distinct_expected")) is int
+                and practical["distinct_expected"] < 2)):
+        gates["practical_transfer"] = _gate(
+            "undetermined", "practical_record_inconsistent")
+    elif practical_status == "verified":
         gates["practical_transfer"] = _gate(
             "pass", "practical_verified")
     elif practical_status == "missed":
@@ -217,6 +272,14 @@ def assess(skill, evidence=None):
     missing = [value for value in
                part_claim.get("missing_part_skill_ids") or []
                if isinstance(value, str) and value]
+    called = part_claim.get("called_part_skill_ids")
+    if isinstance(called, list):
+        missing = sorted(set(missing) | {
+            value for value in named if value not in called})
+    part_statuses = evidence.get("part_certification") or {}
+    uncertified_parts = [value for value in named
+                         if part_statuses.get(value) not in (
+                             None, STATUS_CERTIFIED)]
     contribution = evidence.get("contribution") or {}
     if not named:
         if evidence.get("first_capability"):
@@ -232,6 +295,13 @@ def assess(skill, evidence=None):
     elif missing:
         gates["part_contribution"] = _gate(
             "blocked", "named_parts_not_all_called")
+    elif uncertified_parts:
+        # The part was certified when named but a re-audit has
+        # since demoted it (or it was never inherited): the
+        # composite's cumulative claim does not stand until the
+        # part is certified again.  Provisional, not rejected.
+        gates["part_contribution"] = _gate(
+            "blocked", "named_parts_not_currently_certified")
     elif not contribution or contribution.get("status") in (
             None, "unmeasured"):
         gates["part_contribution"] = _gate(
@@ -239,7 +309,23 @@ def assess(skill, evidence=None):
     else:
         reproducibility = contribution.get("reproducibility") or {}
         verdict = reproducibility.get("verdict")
-        if verdict == "pass":
+        trials = reproducibility.get("trials")
+        with_rate = reproducibility.get("with_success_rate")
+        without_rate = reproducibility.get("without_success_rate")
+        if verdict == "pass" and (
+                (type(trials) is int and trials < 3)
+                or (type(with_rate) in (int, float)
+                    and with_rate < 0.75)
+                or (type(without_rate) in (int, float)
+                    and without_rate > 0.5)
+                or (type(with_rate) in (int, float)
+                    and type(without_rate) in (int, float)
+                    and with_rate - without_rate < 0.4)):
+            # The verdict string contradicts its own numbers
+            # under the reproducibility ruler; remeasure.
+            gates["part_contribution"] = _gate(
+                "undetermined", "reproducibility_record_inconsistent")
+        elif verdict == "pass":
             gates["part_contribution"] = _gate(
                 "pass", "reproducibility_gained_with_named_parts")
         elif verdict == "blocked":
@@ -310,6 +396,55 @@ def _contribution_evidence(store, skill):
     return None
 
 
+def _part_certification(store, evidence):
+    """Current certification status of every named part."""
+    named = [value for value in
+             (evidence.get("part_claim") or {}).get(
+                 "part_skill_ids") or []
+             if isinstance(value, str) and value]
+    if not named:
+        return {}
+    try:
+        inherited = set(store.genome().get(
+            "inherited_skill_ids") or [])
+    except Exception:
+        inherited = set()
+    statuses = {}
+    for part_id in named:
+        if part_id not in inherited:
+            statuses[part_id] = "not_inherited"
+            continue
+        part = store.get("skills", part_id)
+        statuses[part_id] = certification_status(part) \
+            if isinstance(part, dict) else "missing"
+    return statuses
+
+
+def _practical_current(store, skill):
+    """Whether the practical record judges the current program
+    under the current judge version."""
+    practical = skill.get("practical_verification") or {}
+    if practical.get("status") not in ("verified", "missed"):
+        return None
+    try:
+        from .practical_verification import (
+            JUDGE_VERSION, _program_digest)
+        if practical.get("judge_version") != JUDGE_VERSION:
+            return False
+        genome = store.genome()
+        programs = {}
+        for skill_id in genome.get("inherited_skill_ids") or []:
+            row = store.get("skills", skill_id)
+            if isinstance(row, dict) and isinstance(
+                    row.get("executable_representation"), dict):
+                programs[skill_id] = \
+                    row["executable_representation"]
+        return practical.get("program_digest") == \
+            _program_digest(skill, programs)
+    except Exception:
+        return False
+
+
 def _evidence_for(store, skill):
     evidence = dict(skill.get("certification_evidence") or {})
     # Experiment records named on the skill row.
@@ -353,6 +488,9 @@ def _evidence_for(store, skill):
         contribution = _contribution_evidence(store, skill)
         if contribution is not None:
             evidence["contribution"] = contribution
+    evidence["practical_current"] = _practical_current(store, skill)
+    evidence["part_certification"] = _part_certification(
+        store, evidence)
     return evidence
 
 def certification_counts(store):
@@ -478,7 +616,9 @@ def _evidence_digest(skill, evidence):
             field: practical.get(field) for field in (
                 "status", "stages", "kind", "judge_version",
                 "score", "passed", "cases", "reason",
-                "program_digest")},
+                "program_digest", "distinct_expected",
+                "sides", "forms")},
+        "dependencies": (skill or {}).get("dependencies"),
         "evidence": evidence or {},
     }
     text = json.dumps(payload, sort_keys=True, default=str,
@@ -527,8 +667,16 @@ def _judge_one(store, skill_id, skill, evidence,
         # changed practical result or gate record re-judges
         # under the same version.
         return None, False, False
+    # A re-audit is re-judging a skill that already carried a
+    # judgement under an older ruler.  A provisional skill (never
+    # counted, possibly with no version stamp) certifying is the
+    # normal one-step rise, not a re-audit that recomputes the
+    # generation from the certified count.
     reaudit = bool(record and record.get("version")
-                   != CERTIFICATION_VERSION)
+                   != CERTIFICATION_VERSION
+                   and record.get("status") in (
+                       STATUS_CERTIFIED, STATUS_REJECTED,
+                       STATUS_UNDETERMINED))
     verdict = {**assess(skill, evidence),
                "evidence_digest": evidence_digest}
     if record:
@@ -591,6 +739,97 @@ def _judge_one(store, skill_id, skill, evidence,
     return verdict, demoted, reaudit
 
 
+def generation_mark_discrepancies(store):
+    """Enumerate every disagreement among the generation marks.
+
+    Marks that can drift apart: the genome generation, the
+    certified count (generation is 1 + certified after a
+    re-audit), each certified skill's ``generation_certified``,
+    its older ``generation_acquired`` (adoption-era semantics:
+    counted at adoption before certification existed, the
+    then-current generation after), ``generation_counted`` on
+    non-certified skills, and generation_history rows naming
+    skills that are not certified.  Nothing is rewritten here;
+    the list is the audit trail a reconcile decision needs.
+    """
+    genome = store.genome()
+    generation = genome.get("generation")
+    inherited = list(genome.get("inherited_skill_ids") or [])
+    discrepancies = []
+    certified = []
+    certified_generations = {}
+    for skill_id in inherited:
+        skill = store.get("skills", skill_id)
+        if not isinstance(skill, dict):
+            discrepancies.append({
+                "kind": "inherited_skill_missing",
+                "skill_id": skill_id})
+            continue
+        record = certification_record(skill) or {}
+        status = certification_status(skill)
+        if status == STATUS_CERTIFIED:
+            certified.append(skill_id)
+            mark = record.get("generation_certified")
+            if type(mark) is not int:
+                discrepancies.append({
+                    "kind": "certified_without_generation_mark",
+                    "skill_id": skill_id})
+            else:
+                certified_generations.setdefault(mark, []).append(
+                    skill_id)
+                if type(generation) is int and mark > generation:
+                    discrepancies.append({
+                        "kind": "certified_mark_above_genome",
+                        "skill_id": skill_id,
+                        "generation_certified": mark,
+                        "genome_generation": generation})
+            acquired = skill.get("generation_acquired")
+            if type(acquired) is int and type(mark) is int \
+                    and acquired != mark:
+                discrepancies.append({
+                    "kind": "acquired_mark_differs_from_certified",
+                    "skill_id": skill_id,
+                    "generation_acquired": acquired,
+                    "generation_certified": mark})
+        elif record.get("generation_counted") is True:
+            discrepancies.append({
+                "kind": "non_certified_generation_counted",
+                "skill_id": skill_id, "status": status})
+    for mark, skill_ids in sorted(certified_generations.items()):
+        if len(skill_ids) > 1:
+            discrepancies.append({
+                "kind": "duplicate_certified_generation",
+                "generation_certified": mark,
+                "skill_ids": skill_ids})
+    expected = 1 + len(certified)
+    if type(generation) is int and generation != expected:
+        discrepancies.append({
+            "kind": "genome_generation_differs_from_certified_count",
+            "genome_generation": generation,
+            "certified_count": len(certified),
+            "expected_generation": expected})
+    try:
+        history = store.rows("generation_history", 400)
+    except Exception:
+        history = []
+    certified_set = set(certified)
+    for _key, row in history or []:
+        if not isinstance(row, dict):
+            continue
+        named = [value for value in row.get("skills") or []
+                 if isinstance(value, str)]
+        uncertified = [value for value in named
+                       if value not in certified_set]
+        if uncertified and row.get("transition") in (
+                "certified", "certification_reaudit"):
+            discrepancies.append({
+                "kind": "history_names_uncertified_skill",
+                "generation": row.get("generation"),
+                "transition": row.get("transition"),
+                "skill_ids": uncertified})
+    return discrepancies
+
+
 def certify_sweep(store, *, limit=None):
     """Re-audit skills; certify passers, demote non-passers.
 
@@ -633,6 +872,16 @@ def certify_sweep(store, *, limit=None):
                 continue
             evidence = _evidence_for(store, skill)
             evidence_by_id[skill_id] = evidence
+            record = certification_record(skill) or {}
+            if first_capability_id is None and \
+                    record.get("status") == STATUS_CERTIFIED and \
+                    ((record.get("gates") or {}).get(
+                        "part_contribution") or {}).get("reason") == \
+                    "first_capability_exception":
+                # The exception already belongs to this skill; a
+                # re-audit must not hand it to an earlier skill
+                # whose evidence arrived later.
+                first_capability_id = skill_id
             if first_capability_id is None and not exception_blocked:
                 probe = assess(skill, {**evidence,
                                        "first_capability": True})
@@ -678,6 +927,15 @@ def certify_sweep(store, *, limit=None):
                 evidence = evidence_by_id.get(skill_id)
                 if evidence is None:
                     evidence = _evidence_for(store, skill)
+                else:
+                    # Parts judged earlier in this sweep may have
+                    # been demoted since the first pass; the
+                    # composite is judged against the parts as
+                    # they stand now, not as they stood then.
+                    evidence = {**evidence,
+                                "part_certification":
+                                    _part_certification(
+                                        store, evidence)}
                 verdict, was_demoted, was_reaudit = _judge_one(
                     store, skill_id, skill, evidence,
                     first_capability_id)
@@ -728,4 +986,12 @@ def certify_sweep(store, *, limit=None):
                          "status": "cleared", "at": now()})
                 except Exception:
                     pass
+    try:
+        discrepancies = generation_mark_discrepancies(store)
+        store.put("operational", "generation-mark-discrepancies", {
+            "kind": "generation_mark_discrepancies",
+            "discrepancies": discrepancies,
+            "count": len(discrepancies), "at": now()})
+    except Exception:
+        pass
     return judged

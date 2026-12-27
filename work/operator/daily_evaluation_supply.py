@@ -802,7 +802,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 return fact_docs(entities, used, values, head=head,
                                  conflict_count=conflicts)
             if family == "infer":
-                nodes = [stok(j) for j in range(4 + draw(3))]
+                nodes = [stok(j) for j in range(2 + draw(5))]
                 pairs = [(a, b) for a in range(len(nodes))
                          for b in range(a + 1, len(nodes))]
                 rules = sample(pairs, min(len(pairs), 2 + draw(4)))
@@ -815,7 +815,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                           for a, b in shuffled(rules)]
                 return ["".join(parts)]
             if family == "explain":
-                nodes = [stok(j) for j in range(4 + draw(3))]
+                nodes = [stok(j) for j in range(2 + draw(5))]
                 goal = draw(len(nodes))
                 pairs = [(a, b) for a in range(len(nodes))
                          for b in range(a + 1, len(nodes))]
@@ -828,7 +828,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 parts.append(f"質問は{nodes[goal]}の原因である。")
                 return "".join(parts)
             if family == "verify":
-                entities = [stok(j) for j in range(2 + draw(2))]
+                entities = [stok(j) for j in range(1 + draw(3))]
                 used = attrs[:1 + draw(2)]
                 values = matrix(entities, used, 85, shared_pct=20)
                 parts = [sentence(e, a, values[(e, a)])
@@ -851,7 +851,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                              f"{claim[2]}であること。")
                 return "".join(parts)
             if family == "plan":
-                states = [stok(j) for j in range(4 + draw(3))]
+                states = [stok(j) for j in range(2 + draw(5))]
                 actions = [stok(10 + j) for j in range(6)]
                 goal = 1 + draw(len(states) - 1)
                 if chance(10):
@@ -878,7 +878,15 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                                  f"{states[eff]}にする。")
                 return "".join(parts)
             if family == "procedure":
-                steps = [stok(j) for j in range(3 + draw(3))]
+                # Step count from one, and sometimes a cyclic
+                # order constraint (the undecidable shape): a
+                # following stage that crushes the step list into
+                # counts/verdicts saturates at three or more steps
+                # (compare agrees, extract+claims outgrows the
+                # labelled-entry bound), so one-step, two-step and
+                # undecidable worlds are the shapes that keep
+                # distinct answers reachable within the bound.
+                steps = [stok(j) for j in range(1 + draw(5))]
                 order = shuffled(steps)
                 parts = [f"手順は{'、'.join(order)}である。"]
                 for j in range(len(steps) - 1):
@@ -890,10 +898,15 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                         if chance(25):
                             parts.append(
                                 f"{steps[a]}は{steps[b]}より前に行う。")
+                if len(steps) > 1 and chance(12):
+                    parts.append(
+                        f"{steps[0]}は{steps[-1]}より前に行う。")
+                    parts.append(
+                        f"{steps[-1]}は{steps[0]}より前に行う。")
                 return "".join(parts)
             if family == "predict":
                 base = 10000 + draw(9000)
-                length = 3 + draw(2)
+                length = 1 + draw(4)
                 if chance(50):
                     factor = 2 + draw(2)
                     history = [base * factor ** j
@@ -903,12 +916,17 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                     step = 1111 + draw(8000)
                     history = [base + j * step for j in range(length)]
                     rule = f"規則は前の値に{step}を加えることである。"
+                if chance(10):
+                    # No-rule shape: the act reports 規則が無い,
+                    # a distinct answer a crushing stage can reach
+                    # instead of only numeric predictions.
+                    rule = ""
                 return (rule + "履歴は"
                         + "、".join(str(v) for v in history) + "である。")
             if family == "choose":
                 limit = 15 + draw(75)
                 parts = []
-                for j in range(3 + draw(3)):
+                for j in range(1 + draw(5)):
                     cost = 5 + draw(90)
                     effect = 5 + draw(95)
                     parts.append(f"案{stok(j)}の費用は{cost}、"
@@ -916,7 +934,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 parts.append(f"制約は費用が{limit}以下であること。")
                 return "".join(parts)
             if family == "translate":
-                count = 2 + draw(3)
+                count = 1 + draw(4)
                 words = [stok(j) for j in range(count)]
                 mapped = [stok(10 + j) for j in range(count)]
                 pairs = "、".join(f"{a}が{b}"
@@ -934,9 +952,9 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             if family == "table":
                 if chance(10):
                     return [f"{stok(70)}は沈黙である。"]
-                cats = [stok(20 + j) for j in range(2 + draw(3))]
+                cats = [stok(20 + j) for j in range(1 + draw(4))]
                 parts = ["集計は分類ごとの件数と数量の合計である。"]
-                for j in range(3 + draw(4)):
+                for j in range(1 + draw(6)):
                     row = stok(j)
                     parts.append(
                         f"{row}の分類は{cats[draw(len(cats))]}である。")
@@ -946,7 +964,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                         parts.append(f"{row}の数量は{qty}である。")
                 return ["".join(parts)]
             if family == "state_action":
-                states = [stok(j) for j in range(3 + draw(3))]
+                states = [stok(j) for j in range(2 + draw(4))]
                 actions = [stok(10 + j) for j in range(5)]
                 current = draw(len(states))
                 goal = draw(len(states))
@@ -1001,7 +1019,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             if family == "procedure_record":
                 if chance(10):
                     return [f"{stok(70)}は沈黙である。"]
-                steps = [stok(j) for j in range(2 + draw(4))]
+                steps = [stok(j) for j in range(1 + draw(5))]
                 if chance(20):
                     stamps = [10] * len(steps)
                 elif chance(45):
@@ -1024,9 +1042,25 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             if family == "record":
                 if chance(10):
                     return [f"{stok(70)}は沈黙である。"]
-                entities = [stok(j) for j in range(2 + draw(2))]
-                used = attrs[:2 + draw(2)]
+                entities = [stok(j) for j in range(1 + draw(3))]
+                used = attrs[:1 + draw(3)]
                 pool = [stok(10 + j) for j in range(5)]
+                if chance(20):
+                    # Value shared across attributes per entity
+                    # (numeric by entity): every attribute then
+                    # carries the same set of values across
+                    # entities, so a following extract+contradict
+                    # stage reports the same conflict string for
+                    # each attribute and a compare after it can
+                    # agree.  Fresh or pool values per cell made
+                    # that agreement practically unreachable.
+                    parts = ["記録順は1である。"]
+                    for index, entity in enumerate(entities):
+                        for attr in used:
+                            parts.append(
+                                f"{entity}の{attr}は"
+                                f"{20 + 10 * index}である。")
+                    return ["".join(parts)]
                 if chance(25):
                     # Complete matrix: every attribute carries the
                     # same count, so a following table+compare can
@@ -1038,7 +1072,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                                 f"{entity}の{attr}は{stok(20)}である。")
                     return ["".join(parts)]
                 docs = []
-                for _d in range(2 + draw(3)):
+                for _d in range(1 + draw(4)):
                     parts = [f"記録順は{1 + draw(4)}である。"]
                     for _f in range(1 + draw(3)):
                         entity = entities[draw(len(entities))]
@@ -1072,7 +1106,15 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             attrs = [labels[(start + j) % len(labels)]
                      for j in range(len(labels))]
             if acts[0] in ("compare", "extract"):
-                fields = attrs[:3 + draw(3)]
+                if chance(8):
+                    # Report-nothing shape, as in the fact branch
+                    # below: extract answers 抽出なし and compare
+                    # 判定なし, the sentinel answer a following
+                    # crushing stage needs as its third distinct
+                    # value.  Without it every document carried a
+                    # field and that answer was unreachable.
+                    return [f"{stok(70)}は沈黙である。"]
+                fields = attrs[:1 + draw(5)]
                 mode = draw(10)
                 shared = {label: mode == 0
                           or (mode != 1 and chance(40))
@@ -1100,8 +1142,15 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                            "missing", "select"):
                 if chance(5):
                     return [f"{stok(70)}は沈黙である。"]
-                entity_count = 2 + draw(3)
-                attr_count = 2 + draw(3)
+                # Counts from one entity / one attribute: the
+                # small shapes are where a crushing later stage
+                # answers differently (one entity: nothing
+                # missing; two: a single missing line; three or
+                # more: agreement), and they are the shapes whose
+                # labelled entry still fits the size bound when a
+                # later extract+claims stage expands every label.
+                entity_count = 1 + draw(4)
+                attr_count = 1 + draw(4)
                 while entity_count * attr_count > 12:
                     attr_count -= 1
                 entities = [stok(j) for j in range(entity_count)]
@@ -1140,10 +1189,22 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                             "となっている。")
 
                 cond_attr = used[draw(len(used))]
-                present_values = [v for (_e, a), v in values.items()
-                                  if a == cond_attr]
-                cond_value = sample(present_values, 1)[0] \
-                    if present_values and chance(82) else stok(60)
+                # Plant how many entities meet the condition,
+                # drawn uniformly from none to all: sampling the
+                # condition value from a present cell almost
+                # always selected exactly one entity (a fresh
+                # token value is unique), so a following stage
+                # that counts the selected entities could rarely
+                # or never reach its two- and three-entity
+                # answers.  The planted count is the shape a
+                # select stage judges, so it is drawn as a shape.
+                cond_value = stok(60)
+                chosen = sample(entities, draw(entity_count + 1))
+                for entity in entities:
+                    if entity in chosen:
+                        values[(entity, cond_attr)] = cond_value
+                    elif values.get((entity, cond_attr)) == cond_value:
+                        values[(entity, cond_attr)] = stok(61)
                 order_attr = used[draw(len(used))]
                 head = (f"必要な項目は{'、'.join(used)}である。"
                         f"条件は{cond_attr}が{cond_value}"
@@ -1154,8 +1215,22 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                     for e in entities for a in used
                     if (e, a) in values)]
                 cells = sorted(values)
-                conflicts = sample(cells, min(draw(4), len(cells)))
-                for d in range(1, 2 + draw(2)):
+                # A rival value for a condition cell would
+                # silently un-select that entity in a select-first
+                # chain, undoing the planted count above; native
+                # select material rivals only the order attribute.
+                conflict_cells = [cell for cell in cells
+                                  if acts[0] != "select"
+                                  or cell[1] != cond_attr]
+                conflicts = sample(
+                    conflict_cells,
+                    min(draw(4), len(conflict_cells)))
+                # One-document shape a quarter of the time: it is
+                # the small world whose entry fits the bound when
+                # later stages expand the table, and the shape
+                # where compare cannot agree across documents.
+                doc_total = 1 if chance(25) else 2 + draw(2)
+                for d in range(1, doc_total):
                     parts = []
                     for e, a in cells:
                         if (e, a) in conflicts and d == 1:

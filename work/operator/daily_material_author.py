@@ -1233,7 +1233,24 @@ def reference(value, reference_id="ascii-trim-lower/1", _internal=False):
             if acts[0] in ("compare", "extract"):
                 from eva.cognition.daily_wire_exposure import \
                     research_atoms
-                if research_atoms(value) is None:
+                # The report-nothing world supply plants for every
+                # first act (one prose document stating silence):
+                # extract answers 抽出なし and compare 判定なし on
+                # it, and its planted token is exposure-tracked by
+                # the general atom reader.  Without recognising
+                # that one shape here, a compare/extract-first
+                # chain could never reach the sentinel answer the
+                # rich shape probe counts as reachable, however
+                # the labelled documents varied.  Any other prose
+                # input stays out of scope.
+                report_nothing = (
+                    isinstance(value, list) and len(value) == 1
+                    and isinstance(value[0], str)
+                    and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9-]{5,59}は沈黙である。",
+                        value[0]) is not None)
+                if research_atoms(value) is None \
+                        and not report_nothing:
                     raise ValueError("out_of_reference_scope")
             else:
                 from eva.cognition.daily_wire_exposure import \

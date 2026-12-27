@@ -116,3 +116,56 @@ def recent(store, limit=5):
     except Exception:
         return []
     return out
+
+
+def archive_declared(store, row, proposed):
+    """Archive a growth hypothesis declared in any session.
+
+    The verified-outcome route above only opens in outcome-research
+    sessions, which normal operation may never create, so a declared
+    hypothesis had no entrance at all.  This route archives the
+    declaration as a hypothesis only: evidence stays ``declared``,
+    nothing is applied or evaluated, and the finding returns in the
+    next input (``recent``) so EVA can revisit it.  A bare target
+    with no hypothesis or next action is not a hypothesis.
+    """
+    if type(row) is not dict or type(proposed) is not dict:
+        return None
+    if not {"target", "contrast", "prediction"} <= set(proposed):
+        return None
+    if set(proposed) - {"target", "contrast", "prediction",
+                        "hypothesis", "next_action"}:
+        return None
+    if not all(type(v) is str for v in proposed.values()):
+        return None
+    if proposed["prediction"] not in (
+            "improves", "worsens", "no_change", "uncertain"):
+        return None
+    if not (proposed.get("hypothesis", "").strip()
+            or proposed.get("next_action", "").strip()):
+        return None
+    if not _ref(row.get("id"), "cognition-session:"):
+        return None
+    key = PREFIX + digest([FORMAT, "declared", row["id"],
+                           proposed["target"], proposed["contrast"],
+                           proposed.get("hypothesis", "")])
+    finding = {
+        "format": FORMAT, "kind": KIND, "_local_experience": True,
+        "layer": "self_design", "evidence": "declared",
+        "scope": "archived_not_applied_or_evaluated",
+        "session": row["id"],
+        "target": proposed["target"][:200],
+        "counterfactual": proposed["contrast"][:2000],
+        "observable": "declared_by_eva",
+        "failure_impact": "declared_by_eva",
+        "hypothesis": proposed.get("hypothesis", "")[:4000],
+        "next_action": proposed.get("next_action", "")[:2000],
+        "prediction": proposed["prediction"], "apply_allowed": False,
+    }
+    before = store.get("operational", key)
+    if before is None:
+        with store.local_experience():
+            store.put("operational", key, finding)
+    elif before != finding:
+        return None
+    return key

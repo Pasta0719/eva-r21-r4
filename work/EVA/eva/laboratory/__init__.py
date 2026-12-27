@@ -29,6 +29,15 @@ WORKER_TIMEOUT_SECONDS = 12
 # so a timeout there is evaluator-side slowness, never a candidate verdict.
 # Retry it with a growing allowance instead of failing the learning run.
 WORKER_TIMEOUT_ESCALATION = (30, 60, 120, 240)
+# One independent evaluation run (Laboratory.evaluate: candidate,
+# replicate and baseline arms together, however the batch splits and
+# retries) is capped at 240 seconds of wall time.  Splitting used to
+# hand every sub-batch a fresh allowance and a single execution could
+# retry for 12+30+60+120+240s, so one evaluation had no upper bound at
+# all.  Past the cap the run raises EvaluationTimeout -- a system-side
+# stop with diagnostics, never a candidate verdict -- instead of
+# occupying the learning lane indefinitely.
+INDEPENDENT_EVALUATION_LIMIT_SECONDS = 240.0
 
 _worker_diagnostics: ContextVar = ContextVar("eva_worker_diagnostics", default=None)
 
@@ -184,7 +193,7 @@ def _merge_input_chunks(chunks):
 
 async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_check=None,
                           record_calls=False, stage=None, diagnostics=None,
-                          timeout=WORKER_TIMEOUT_SECONDS):
+                          timeout=WORKER_TIMEOUT_SECONDS, deadline=None):
     """Evaluate a batch, completing the evaluation even when a worker run
     times out.
 
@@ -216,6 +225,14 @@ async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_che
             diagnostics = []
     programs = list(programs)
     inputs = list(inputs)
+    # No single worker run may exceed the independent-evaluation cap,
+    # whatever allowance a caller asks for.
+    timeout = min(timeout, INDEPENDENT_EVALUATION_LIMIT_SECONDS)
+    if deadline is None:
+        # Default: this one evaluation run -- splits and retries
+        # included -- also ends within the cap.  Recursive splits pass
+        # the same deadline down, so it is never refreshed per batch.
+        deadline = time.perf_counter() + INDEPENDENT_EVALUATION_LIMIT_SECONDS
 
     def record(action, allowance, elapsed):
         if diagnostics is not None:
@@ -232,17 +249,20 @@ async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_che
             middle = len(programs) // 2
             left = await evaluate_worker(programs[:middle], inputs, skills, scratch,
                                          source_check=source_check, record_calls=record_calls,
-                                         stage=stage, diagnostics=diagnostics, timeout=timeout)
+                                         stage=stage, diagnostics=diagnostics, timeout=timeout,
+                                         deadline=deadline)
             right = await evaluate_worker(programs[middle:], inputs, skills, scratch,
                                           source_check=source_check, record_calls=record_calls,
-                                          stage=stage, diagnostics=diagnostics, timeout=timeout)
+                                          stage=stage, diagnostics=diagnostics, timeout=timeout,
+                                         deadline=deadline)
             return left + right
         middle = len(inputs) // 2
         chunks = []
         for part in (inputs[:middle], inputs[middle:]):
             chunks.append(await evaluate_worker(programs, part, skills, scratch,
                                                 source_check=source_check, record_calls=record_calls,
-                                                stage=stage, diagnostics=diagnostics, timeout=timeout))
+                                                stage=stage, diagnostics=diagnostics, timeout=timeout,
+                                                deadline=deadline))
         return _merge_input_chunks(chunks)
 
     splittable = len(programs) > 1 or len(inputs) > 1
@@ -253,6 +273,17 @@ async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_che
         return await split("batch_limit_split_batch", timeout, 0.0)
     allowances = (timeout,) if splittable else (timeout, *WORKER_TIMEOUT_ESCALATION)
     for index, allowance in enumerate(allowances):
+        if deadline is not None:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                record("evaluation_deadline_exceeded", allowance, 0.0)
+                raise EvaluationTimeout(
+                    f"independent evaluation exceeded its "
+                    f"{INDEPENDENT_EVALUATION_LIMIT_SECONDS:.0f}s limit "
+                    f"at stage {stage} ({len(programs)} programs x "
+                    f"{len(inputs)} inputs)",
+                    diagnostics or ())
+            allowance = min(allowance, remaining)
         started = time.perf_counter()
         try:
             return await _evaluate_worker_once(
@@ -326,6 +357,7 @@ class Laboratory:
         if baseline:
             batch.append(baseline)
         started = time.perf_counter()
+        deadline = started + INDEPENDENT_EVALUATION_LIMIT_SECONDS
         workers = self.resources.budget().experiment_workers if self.resources else 1
 
         worker_diagnostics = []
@@ -333,6 +365,7 @@ class Laboratory:
             return await evaluate_worker(programs,inputs,skills,self.scratch,
                                          stage="independent_evaluation",
                                          diagnostics=worker_diagnostics,
+                                         deadline=deadline,
                                          **inherited_gate)
 
         if admitted is not None:
@@ -360,9 +393,11 @@ class Laboratory:
         elif workers >= 2:
             primary, verify = await asyncio.gather(
                 evaluate_worker([batch[0], *batch[2:]], inputs, skills, self.scratch,
-                                stage="independent_evaluation", diagnostics=worker_diagnostics),
+                                stage="independent_evaluation", diagnostics=worker_diagnostics,
+                                deadline=deadline),
                 evaluate_worker([batch[1]], inputs, skills, self.scratch,
-                                stage="independent_evaluation", diagnostics=worker_diagnostics),
+                                stage="independent_evaluation", diagnostics=worker_diagnostics,
+                                deadline=deadline),
             )
             candidate, *previous = primary
             replicate, = verify
@@ -372,7 +407,8 @@ class Laboratory:
         else:
             candidate, replicate, *previous = await evaluate_worker(
                 batch, inputs, skills, self.scratch,
-                stage="independent_evaluation", diagnostics=worker_diagnostics)
+                stage="independent_evaluation", diagnostics=worker_diagnostics,
+                deadline=deadline)
         runtime = time.perf_counter() - started
         ambient = _worker_diagnostics.get()
         if ambient is not None and worker_diagnostics:

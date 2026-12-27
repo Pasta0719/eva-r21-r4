@@ -42,6 +42,27 @@ How a case is built, without giving the conclusion away:
   pending signal candidate, so "cannot use it on real data" becomes
   the next learning task instead of a silent label.
 
+Discriminative power (judge version 5): cases alternate the
+differing side (conflict / omission / 分岐) with the agreeing side
+(complete consistent documents, identical labelled documents, no
+derivable fact), so a program that always answers the differing
+side -- or always the sentinel -- cannot pass.  Labelled material
+is rendered not only as ``label=value`` tables but also as the
+fact-sentence and colon line forms the research operations read
+natively.  Case offsets vary in parity, so verify/procedure cases
+are not always the false/reversed side.  World size also rotates
+by case (judge version 6): labelled documents vary in document
+and label count, causal chains in length, plans in action count
+and procedures in step count, so a following table stage --
+which counts what the first stage left -- does not answer the
+same count on every case merely because the world was always
+built the same size (compare/explain/plan/procedure followed by
+table were constant for exactly that reason, although other
+counts are reachable).  If every expected answer is nevertheless
+identical, the cases cannot distinguish a working skill from a
+constant answer, so the skill is ``unmeasured``
+(``non_discriminating_cases``), never verified.
+
 Judgement versioning: every record carries ``JUDGE_VERSION``.  When
 the version changes, skills judged under an older version -- missed
 ones included, verified ones too, since a wrong case can pass as
@@ -88,11 +109,21 @@ STATUS_UNMEASURED = "unmeasured"
 #    entities, plan/procedure steps, the chosen案, a predicted
 #    value, a causal chain) carry the same facts into a following
 #    stage that the mechanism reads from them.
+# 5: agreeing/negative side alternates with the differing side,
+#    labelled material also in fact-sentence / colon line forms,
+#    offset parity varies, and constant expected answers are
+#    unmeasured instead of a pass a constant program could earn.
+# 6: world size rotates by case (labelled document/label counts,
+#    causal chain length, plan action count, procedure step
+#    count); at a fixed size, compare / compare_text / explain /
+#    plan / procedure followed by table answered one constant
+#    count and stayed unmeasured although other answers are
+#    reachable.  The constant-answer gate itself is unchanged.
 # Bump whenever case construction or the oracle changes meaningfully;
 # records judged under an older version are rechecked, and learning
 # candidates created by a judgement that no longer stands are marked
 # invalidated instead of deleted.
-JUDGE_VERSION = 4
+JUDGE_VERSION = 6
 
 # Public real-data tables.  Values are stable public facts; each
 # dataset names its source so a source EVA already saw in dialogue can
@@ -471,12 +502,16 @@ def _conflict_value(dataset, attr, current, offset):
     raise _Unsupported("no_conflict_value")
 
 
-def _fact_world(dataset, offset):
+def _fact_world(dataset, offset, agree=False,
+                extra_required=False):
     """Prose fact documents with omissions and one conflict.
 
     Three real entities, two attributes.  Each entity omits a
-    different cell (rotating), a second document carries a
-    conflicting real value for one cell, and the head document
+    different cell (rotating), a second document carries
+    conflicting real values for two cells (different entities and
+    attributes, so a following missing/compare stage still has
+    varying work instead of a constant sentinel), and the head
+    document
     states the required items and the selection condition/order --
     rich enough that claims, summarize, contradict, missing and
     select each have something to bite on, in any order after them.
@@ -490,57 +525,123 @@ def _fact_world(dataset, offset):
                 (name_a, attr_y, fields_a[attr_y]),
                 (name_b, attr_x, fields_b[attr_x]),
                 (name_c, attr_y, fields_c[attr_y])]
-        conflict = (name_a, attr_x, _conflict_value(
-            dataset, attr_x, fields_a[attr_x], offset + 3))
+        conflicts = [(name_a, attr_x, _conflict_value(
+            dataset, attr_x, fields_a[attr_x], offset + 3)),
+            (name_c, attr_y, _conflict_value(
+                dataset, attr_y, fields_c[attr_y], offset + 4))]
     elif pattern == 1:
         doc1 = [(name_a, attr_x, fields_a[attr_x]),
                 (name_a, attr_y, fields_a[attr_y]),
                 (name_b, attr_y, fields_b[attr_y]),
                 (name_c, attr_x, fields_c[attr_x])]
-        conflict = (name_b, attr_y, _conflict_value(
-            dataset, attr_y, fields_b[attr_y], offset + 3))
+        conflicts = [(name_b, attr_y, _conflict_value(
+            dataset, attr_y, fields_b[attr_y], offset + 3)),
+            (name_c, attr_x, _conflict_value(
+                dataset, attr_x, fields_c[attr_x], offset + 4))]
     else:
         doc1 = [(name_a, attr_x, fields_a[attr_x]),
                 (name_b, attr_x, fields_b[attr_x]),
                 (name_b, attr_y, fields_b[attr_y]),
                 (name_c, attr_y, fields_c[attr_y])]
-        conflict = (name_c, attr_y, _conflict_value(
-            dataset, attr_y, fields_c[attr_y], offset + 3))
-    return {"form": "facts", "docs": [doc1, [conflict]],
-            "required": [attr_x, attr_y],
+        conflicts = [(name_c, attr_y, _conflict_value(
+            dataset, attr_y, fields_c[attr_y], offset + 3)),
+            (name_a, attr_x, _conflict_value(
+                dataset, attr_x, fields_a[attr_x], offset + 4))]
+    if agree:
+        # Agreeing side: complete documents, the second document
+        # repeats facts exactly (no conflict, nothing missing),
+        # and the selection condition matches nobody.  A program
+        # that always reports a contradiction / a missing item /
+        # a selected entity fails here.
+        rows = [(name_a, fields_a), (name_b, fields_b),
+                (name_c, fields_c)]
+        doc1 = [(name, attr, fields[attr]) for name, fields in rows
+                for attr in (attr_x, attr_y)]
+        doc2 = [(name_a, attr_x, fields_a[attr_x]),
+                (name_b, attr_y, fields_b[attr_y])]
+        present = {fields[attr_x] for _name, fields in rows}
+        absent = next((fields[attr_x] for _name, fields
+                       in dataset["rows"]
+                       if fields[attr_x] not in present),
+                      fields_a[attr_x])
+        return {"form": "facts", "docs": [doc1, doc2],
+                "required": [attr_x, attr_y]
+                + (["備考"] if extra_required else []),
+                "condition": (attr_x, absent),
+                "order_attr": attr_y}
+    return {"form": "facts", "docs": [doc1, conflicts],
+            "required": [attr_x, attr_y]
+            + (["備考"] if extra_required else []),
             "condition": (attr_x, fields_a[attr_x]),
             "order_attr": attr_y}
 
 
-def _labelled_world(dataset, offset):
-    """Labelled-field documents with a rotating omitted field."""
-    rows = _pick(dataset, offset, 3)
-    attr_x, attr_y = dataset["attrs"]
-    patterns = ((attr_x, attr_y), (attr_x,), (attr_x, attr_y)), \
-        ((attr_x, attr_y), (attr_x, attr_y), (attr_y,)), \
-        ((attr_x,), (attr_x, attr_y), (attr_x, attr_y)), \
-        ((attr_x, attr_y), (attr_y,), (attr_x, attr_y))
-    pattern = patterns[offset % len(patterns)]
-    docs = [[(attr, fields[attr]) for attr in pattern[index]]
-            for index, (_entity, fields) in enumerate(rows)]
+def _labelled_world(dataset, offset, agree=False, case_index=0):
+    """Labelled-field documents; document/label counts rotate.
+
+    Sizes cycle (documents, labels) = (3, 2), (3, 1), (2, 2),
+    (4, 1), so a following stage that counts verdicts or
+    extracted fields (table after compare) answers a different
+    count per case instead of the one constant count a fixed
+    3-document/2-label world always produced.  The differing
+    side omits one field from one document when there are two
+    labels to omit from; a one-label world differs by its values
+    (distinct per row for the first attribute).  No document is
+    ever empty, so the sentence and colon renderings keep the
+    same document count the oracle judges.
+    """
+    doc_count, label_count = ((3, 2), (3, 1), (2, 2), (4, 1))[
+        case_index % 4]
+    rows = _pick(dataset, offset, doc_count)
+    labels = dataset["attrs"][:label_count]
+    if agree:
+        # Agreeing side: every document carries the same fields
+        # with the same real values, so compare must answer 一致
+        # for every label -- the side the differing cases never
+        # produce (omitted fields and differing values made every
+        # verdict 分岐).
+        fields = rows[0][1]
+        docs = [[(attr, fields[attr]) for attr in labels]
+                for _row in rows]
+        return {"form": "labelled", "docs": docs}
+    docs = []
+    for index, (_entity, fields) in enumerate(rows):
+        doc = [(attr, fields[attr]) for attr in labels]
+        if label_count > 1 and index == offset % doc_count:
+            omit = labels[(offset // doc_count) % label_count]
+            doc = [field for field in doc if field[0] != omit]
+        docs.append(doc)
     return {"form": "labelled", "docs": docs}
 
 
-def _text_world(act, dataset, offset):
-    """Native text template for a text-input first stage."""
+def _text_world(act, dataset, offset, case_index=0):
+    """Native text template for a text-input first stage.
+
+    World size rotates by case for the acts whose answer a
+    following table stage counts: causal chain length
+    (explain), action count (plan) and step count (procedure).
+    At the old fixed sizes those chains answered one constant
+    count and stayed unmeasured although other counts are
+    reachable.
+    """
     (name_a, fields_a), (name_b, fields_b), (name_c, fields_c) = \
         _pick(dataset, offset, 3)
     attr_x, attr_y = dataset["attrs"]
     if act == "procedure":
         steps, _label = PROCEDURE_CASES[offset % len(PROCEDURE_CASES)]
+        # A prefix of the real procedure: 5, 3, 4, then 2 steps.
+        steps = steps[: (5, 3, 4, 2)[case_index % 4]]
         shuffled = list(reversed(steps)) if offset % 2 else list(steps)
         text = f"手順は{'、'.join(shuffled)}である。" + "".join(
             f"{steps[j]}は{steps[j + 1]}より前に行う。"
             for j in range(len(steps) - 1))
     elif act == "explain":
-        text = (f"{name_a}が起きると{name_b}が起きる。"
-                f"{name_b}が起きると{name_c}が起きる。"
-                f"質問は{name_c}の原因である。")
+        # Causal chain of 3, 2, 4, then 5 real entities.
+        names = [entity for entity, _fields in _pick(
+            dataset, offset, (3, 2, 4, 5)[case_index % 4])]
+        text = "".join(f"{cause}が起きると{effect}が起きる。"
+                       for cause, effect in zip(names, names[1:]))
+        text += f"質問は{names[-1]}の原因である。"
     elif act == "verify":
         claim = fields_a[attr_x] if offset % 2 == 0 else _conflict_value(
             dataset, attr_x, fields_a[attr_x], offset + 3)
@@ -548,9 +649,22 @@ def _text_world(act, dataset, offset):
                 f"{name_a}の{attr_y}は{fields_a[attr_y]}である。"
                 f"主張は{name_a}の{attr_x}が{claim}であること。")
     elif act == "plan":
-        text = (f"現在は{name_a}である。目標は{name_c}である。"
-                f"行動{attr_x}は{name_a}のときに{name_b}にする。"
-                f"行動{attr_y}は{name_b}のときに{name_c}にする。")
+        # Plan of 2, 1, 3, then 4 actions between real entities;
+        # action names stay distinct when the plan grows past the
+        # two attribute names.
+        action_count = (2, 1, 3, 4)[case_index % 4]
+        states = [entity for entity, _fields in _pick(
+            dataset, offset, action_count + 1)]
+        names = []
+        for index in range(action_count):
+            base = attr_x if index % 2 == 0 else attr_y
+            names.append(base if index < 2
+                         else f"{base}{index // 2 + 1}")
+        text = (f"現在は{states[0]}である。"
+                f"目標は{states[-1]}である。")
+        text += "".join(
+            f"行動{name}は{pre}のときに{eff}にする。"
+            for name, pre, eff in zip(names, states, states[1:]))
     elif act == "predict":
         # Atomic numbers are the real numeric column; the rule adds
         # another real atomic number to the last history value.
@@ -745,17 +859,27 @@ def _record_world(dataset, offset, shape):
     return {"form": "record", "entries": entries, "docs": docs}
 
 
-def _initial_state(act, variant, dataset, offset, case_index=0):
+def _initial_state(act, variant, dataset, offset, case_index=0,
+                   extra_required=False):
+    # Alternate sides: odd cases are the agreeing/negative side
+    # for the acts whose differing side was previously the only
+    # one built.  Other acts already rotate shapes/parity.
+    agree = case_index % 2 == 1
     if act in ("claims", "summarize", "contradict", "missing",
                "select"):
-        return _fact_world(dataset, offset)
+        return _fact_world(dataset, offset, agree=agree,
+                           extra_required=extra_required)
     if act == "infer":
         (name_a, _fa), (name_b, _fb), (name_c, _fc) = \
             _pick(dataset, offset, 3)
-        return {"form": "infer", "known": [name_a],
+        # Agreeing side: only the conclusion is known, so nothing
+        # is derivable (導ける事実なし).
+        return {"form": "infer",
+                "known": [name_c] if agree else [name_a],
                 "rules": [(name_a, name_b), (name_b, name_c)]}
     if act in ("compare", "extract"):
-        return _labelled_world(dataset, offset)
+        return _labelled_world(dataset, offset, agree=agree,
+                               case_index=case_index)
     shape = case_index % 4
     if act == "table":
         return _table_world(dataset, offset, shape)
@@ -767,13 +891,13 @@ def _initial_state(act, variant, dataset, offset, case_index=0):
         return _procedure_record_world(offset, shape)
     if act == "record":
         return _record_world(dataset, offset, shape)
-    return _text_world(act, dataset, offset)
+    return _text_world(act, dataset, offset, case_index=case_index)
 
 
-def _render_input(state, act, variant, offset):
+def _render_input(state, act, variant, offset, form="table"):
     """Structured initial state -> the value the skill receives."""
-    form = state["form"]
-    if form == "facts":
+    state_form = state["form"]
+    if state_form == "facts":
         docs = []
         for index, facts in enumerate(state["docs"]):
             prose = "".join(
@@ -789,17 +913,30 @@ def _render_input(state, act, variant, offset):
                 doc = head + doc
             docs.append(doc)
         return docs
-    if form == "labelled":
-        docs = [" ".join(f"{label}={value}" for label, value in fields)
+    if state_form == "labelled":
+        if variant in ("text", "text_join"):
+            docs = [" ".join(f"{label}={value}"
+                             for label, value in fields)
+                    for fields in state["docs"]]
+            return " | ".join(docs)
+        if form == "sentence":
+            # Fact-sentence lines, grouped by 資料N entity when
+            # read back: the same documents, not a table.
+            return [f"資料{index + 1}の{label}は{value}"
+                    for index, fields in enumerate(state["docs"])
+                    for label, value in fields]
+        if form == "colon":
+            return [f"資料{index + 1}の{label}: {value}"
+                    for index, fields in enumerate(state["docs"])
+                    for label, value in fields]
+        return [" ".join(f"{label}={value}" for label, value in fields)
                 for fields in state["docs"]]
-        return " | ".join(docs) if variant in ("text", "text_join") \
-            else docs
-    if form == "infer":
+    if state_form == "infer":
         text = "".join(f"{fact}である。" for fact in state["known"])
         text += "".join(f"{premise}ならば{conclusion}である。"
                         for premise, conclusion in state["rules"])
         return [text]
-    if form in ("table", "state_action", "dialogue",
+    if state_form in ("table", "state_action", "dialogue",
                 "procedure_record", "record"):
         return list(state["docs"])
     return state["text"]
@@ -1727,6 +1864,7 @@ def _lengths_case(dataset, offset):
     names = [entity for entity, _fields in rows]
     return {"input": names,
             "expected": sum(len(name) for name in names),
+            "side": "differ", "form": "names",
             "dataset": dataset["id"], "source_url": dataset["source_url"]}
 
 
@@ -1734,6 +1872,12 @@ def _lengths_case(dataset, offset):
 # choose need the real numeric column (atomic numbers).  Procedure
 # uses real procedures and no table at all.
 _NUMERIC_FIRST_ACTS = ("predict", "choose")
+
+
+def _expected_key(expected):
+    import json
+    return json.dumps(expected, sort_keys=True, ensure_ascii=False,
+                      default=str)
 
 
 def _build_cases(skill, seen_urls=(), count=4, programs=None):
@@ -1766,16 +1910,32 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
         return plan, [], "all_sources_seen"
     program = (skill or {}).get("executable_representation") or {}
     cases = []
-    try:
+    # Expanded line forms do not align document-by-document with
+    # the structured state, so a pre-stage adapter (which permutes
+    # documents) keeps the table form it can permute exactly.
+    has_pre_adapter = any(item[0] == "adapter"
+                          for item in plan["items"][:next(
+                              i for i, item in enumerate(plan["items"])
+                              if item[0] == "stage")])
+    render_forms = ("table", "sentence", "colon", "table")
+
+    def build(extra_required):
+        built = []
         for index in range(count):
             dataset = datasets[index % len(datasets)]
-            offset = index * 2 + 1
+            # Stride 5: parity alternates (verify claim true/false,
+            # procedure shuffled/ordered) and the fact/labelled
+            # patterns cycle instead of repeating two of them.
+            offset = index * 5 + 1
             state = _initial_state(
                 act, variant,
                 dataset if dataset is not None else DATASETS[0],
                 offset if dataset is not None else index,
-                case_index=index)
-            rendered = _render_input(state, act, variant, offset)
+                case_index=index, extra_required=extra_required)
+            render_form = "table" if has_pre_adapter else \
+                render_forms[index % len(render_forms)]
+            rendered = _render_input(state, act, variant, offset,
+                                     form=render_form)
             state, rendered = _apply_pre_stage_adapters(
                 plan["items"], state, rendered)
             expected = _oracle(plan["items"], state)
@@ -1787,13 +1947,35 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
                             "bool": False, "nums": [],
                             "graph": {}}.get(
                                 program.get("input_type"), [])
-            cases.append({
+            built.append({
                 "input": rendered, "expected": expected,
+                "side": "agree" if index % 2 == 1 else "differ",
+                "form": render_form if state["form"] == "labelled"
+                else state["form"],
                 "dataset": dataset["id"] if dataset else "procedure",
                 "source_url": dataset["source_url"] if dataset
                 else None})
+        return built
+
+    try:
+        cases = build(False)
+        if len({_expected_key(case["expected"])
+                for case in cases}) < 2 and act in (
+                "claims", "summarize", "contradict", "missing",
+                "select"):
+            # A chain like missing->contradict answers the same
+            # sentinel on every ordinary case.  Adding a required
+            # item nobody carries makes the differing side produce
+            # varying work; only if that still cannot discriminate
+            # is the skill unmeasured below.
+            cases = build(True)
     except _Unsupported:
         return plan, [], "unsupported_shape"
+    if len({_expected_key(case["expected"]) for case in cases}) < 2:
+        # Every expected answer is the same: a constant program
+        # would pass without doing the work, so these cases
+        # cannot verify anything.
+        return plan, [], "non_discriminating_cases"
     return plan, cases, None
 
 
@@ -1852,6 +2034,7 @@ _RECHECK_CONDITIONS = {
     "unknown_call": "called_skill_inherited",
     "all_sources_seen": "unseen_source_available",
     "unsupported_shape": "program_or_judge_change",
+    "non_discriminating_cases": "program_or_judge_change",
 }
 
 
@@ -1893,6 +2076,12 @@ def verify_skill(skill, skills_by_id, *, seen_urls=()):
             else STATUS_MISSED,
             "cases": len(cases), "passed": passed, "errors": errors,
             "score": round(passed / len(cases), 4),
+            "distinct_expected": len(
+                {_expected_key(case["expected"]) for case in cases}),
+            "sides": sorted({case.get("side") for case in cases
+                             if case.get("side")}),
+            "forms": sorted({case.get("form") for case in cases
+                             if case.get("form")}),
             "datasets": sorted({case["dataset"] for case in cases})}
 
 
@@ -2114,6 +2303,9 @@ def _verify_one(store, skill_id, skill, programs, seen):
         "stages": record.get("stages"),
         "judge_version": record.get("judge_version"),
         "program_digest": record.get("program_digest"),
+        **{field: record[field] for field in (
+            "distinct_expected", "sides", "forms")
+           if record.get(field) is not None},
         **({"reason": record["reason"]}
            if record.get("reason") else {}),
         **({"recheck_condition": record["recheck_condition"]}

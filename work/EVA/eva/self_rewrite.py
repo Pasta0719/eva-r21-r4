@@ -2401,10 +2401,15 @@ def recent_results(store, *, limit=3, root=None, query="") -> dict:
     proposal outcomes and source-read excerpt, so results reach EVA
     without re-proposing."""
     proposals, reads = [], []
-    try:
-        rows = store.rows("operational", 300)
-    except Exception:
-        rows = []
+    # Kind-filtered reads: a newest-300 window over all operational
+    # rows lets unrelated records push proposal results and intake
+    # feedback out of EVA's next input entirely.
+    rows = []
+    for kind in (KIND, "self_rewrite_source_read"):
+        try:
+            rows.extend(store.rows("operational", 300, kind=kind))
+        except Exception:
+            pass
     for key, record in rows:
         if not isinstance(record, dict):
             continue
@@ -2483,7 +2488,9 @@ def evaluate_pending(store, *, root=None, limit=3):
     root = root or Path(__file__).resolve().parent
     judged = []
     try:
-        rows = store.rows("operational", 400)
+        # Kind-filtered, oldest first: pending proposals are a work
+        # queue and must not fall out of a newest-first window.
+        rows = store.rows("operational", 400, kind=KIND, oldest=True)
     except Exception:
         return judged
     for key, row in rows:
@@ -2495,7 +2502,11 @@ def evaluate_pending(store, *, root=None, limit=3):
             continue
         if row.get("status") not in ("proposed", INCONCLUSIVE_STATUS):
             continue
-        payload = row.get("payload") or {}
+        # archive_proposal persists the payload as proposal_payload;
+        # reading a different key here left every accepted proposal
+        # unjudged forever while the guide promised automatic
+        # judgement.
+        payload = row.get("proposal_payload") or row.get("payload") or {}
         if not payload.get("target"):
             continue
         gate = SelfRewriteGate(root)
@@ -2508,7 +2519,11 @@ def evaluate_pending(store, *, root=None, limit=3):
                                           "verification")})
         if record.get("status") == "proposed":
             record = gate.evaluate(record["id"])
-        updated = {**row, **record, "payload": payload}
+        updated = {**row, **record, "proposal_payload": payload,
+                   "proposal_payload_sha256":
+                       row.get("proposal_payload_sha256"),
+                   "session": row.get("session"),
+                   "apply_allowed": False}
         store.put("operational", key, updated)
         judged.append({"id": record.get("id"),
                        "status": record.get("status")})

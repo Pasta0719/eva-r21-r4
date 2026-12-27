@@ -63,7 +63,15 @@ LEDGER_TABLE = "work_ledger"
 # goals and repair proposals are pools/parked with the same numeric
 # visibility and a lifetime deadline, so waiting is never hidden.
 # certification_history rows are history records, not open work.
-RULES_VERSION = 4
+# v5 (2026-12-28): the audit reads one SQLite snapshot.  Without a
+# read transaction each SELECT saw a different commit, so a row
+# updated (body + ledger entry, atomically) between the ledger scan
+# and the row scan read as a hash mismatch / missing ledger /
+# phantom -- "記録が壊れている" manufactured by the audit itself
+# while EVA was writing normally.  One BEGIN..ROLLBACK snapshot
+# makes every comparison inside the audit refer to the same commit;
+# a mismatch inside a snapshot is a real bypass, not a race.
+RULES_VERSION = 5
 
 # Generic (id, body, updated) tables. Mirrors memory.TABLES; kept here so
 # the audit can run standalone (watch side) without importing the app.
@@ -691,7 +699,17 @@ def audit(db_path, now: datetime | None = None, status_path=None) -> dict:
     try:
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
         try:
-            result = _audit_db(db, now)
+            # One snapshot for the whole audit (see RULES_VERSION v5):
+            # BEGIN takes the read mark at the first SELECT and holds
+            # it, so concurrent Store.put commits (body + ledger in
+            # one transaction) are either wholly inside or wholly
+            # outside every comparison below.
+            db.execute("BEGIN")
+            try:
+                result = _audit_db(db, now)
+            finally:
+                db.execute("ROLLBACK")
+            result["snapshot"] = True
         finally:
             db.close()
     except sqlite3.Error as exc:
@@ -759,6 +777,66 @@ def _synthetic_db(path: Path, rows, ledger=True, direct_write=False,
                    (json.dumps({**body, "tampered": True}), row_id))
     db.commit()
     db.close()
+
+
+def _snapshot_case(tmp: Path, now: datetime) -> bool:
+    """Audit while a writer commits body+ledger atomically.
+
+    Known answer: never 記録が壊れている.  Before v5 the audit's
+    separate SELECTs straddled commits and manufactured hash
+    mismatches from normal writing; the snapshot must make that
+    impossible, not merely unlikely, so the writer flips one row
+    for the whole audit over a few thousand rows.
+    """
+    import threading
+
+    path = tmp / "snapshot.db"
+    fresh = "2026-12-27T11:50:00+00:00"
+    rows = [("operational", f"r{i}",
+             {"kind": "signal_candidate", "state": "pending",
+              "created_at": fresh, "last_presented_at": fresh}, fresh)
+            for i in range(3000)]
+    _synthetic_db(path, rows)
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.commit()
+    db.close()
+    stop = threading.Event()
+    errors = []
+
+    def writer():
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            flip = False
+            while not stop.is_set():
+                flip = not flip
+                body = json.dumps(
+                    {"kind": "signal_candidate", "state": "pending",
+                     "created_at": fresh, "last_presented_at": fresh,
+                     "flip": flip}, ensure_ascii=False)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE operational SET body=?, updated=? WHERE id='r0'",
+                    (body, fresh))
+                append_ledger(conn, "operational", "r0", "put", body, fresh)
+                conn.commit()
+        except Exception as exc:  # surfaced as a failed case below
+            errors.append(type(exc).__name__)
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    try:
+        for _ in range(3):
+            result = audit(path, now=now)
+            if result["conclusion"] == "記録が壊れている" \
+                    or result.get("hash_mismatch_count"):
+                return False
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+    return not errors and not thread.is_alive()
 
 
 def self_test() -> dict:
@@ -921,7 +999,12 @@ def self_test() -> dict:
             got = audit(path, now=now)["conclusion"]
             if got != expected:
                 failures.append({"case": name, "expected": expected, "got": got})
-    return {"ok": not failures, "cases": len(cases), "failures": failures}
+        if not _snapshot_case(Path(tmp), now):
+            failures.append({"case": "audit during concurrent writing",
+                             "expected": "動いている",
+                             "got": "記録が壊れている"})
+    return {"ok": not failures, "cases": len(cases) + 1,
+            "failures": failures}
 
 
 def audit_with_self_test(db_path, now=None, status_path=None) -> dict:

@@ -105,11 +105,55 @@ def test_measure_failure_is_unmeasured_not_zero():
     assert record["classification"] == "unmeasured"
 
 
-def test_measure_missing_answers_count_incorrect():
+def test_measure_missing_answers_are_format_mismatch():
+    # Three of four answers missing in every round: the zero is
+    # mostly unreadable form, not evidence about the task, so the
+    # measurement is unmeasured instead of beyond_model.
     fake = FakeDeliberation([[4], [4], [4]])
     record = asyncio.run(measure(fake, _task()))
-    assert record["exact_rate"] == 0.25
-    assert record["classification"] == "beyond_model"
+    assert record["status"] == "unmeasured"
+    assert record["reason"] == "format_mismatch"
+    assert record["classification"] == "unmeasured"
+    assert record["format_mismatch"] == 9
+    assert record["content_rate"] == 1.0
+
+
+def test_measure_normalises_representation_only_differences():
+    fake = FakeDeliberation([["4", " 3 ", 4.0, "5"]] * 3)
+    record = asyncio.run(measure(fake, _task()))
+    assert record["status"] == "measured"
+    assert record["exact_rate"] == 1.0
+    assert record["format_normalised"] == 9
+    assert record["format_mismatch"] == 0
+    assert record["model_id"] == "fake-model"
+
+
+def test_measure_mixed_models_is_unmeasured():
+    class Swapping(FakeDeliberation):
+        async def infer(self, name, instructions, packet, schema,
+                        **kw):
+            answers = self.rounds.pop(0)
+            model = "model-a" if len(self.rounds) % 2 else "model-b"
+            return {"answers": answers}, model
+
+    fake = Swapping([[4, 3, 4, 5]] * 3)
+    record = asyncio.run(measure(fake, _task()))
+    assert record["status"] == "unmeasured"
+    assert record["reason"] == "mixed_models"
+    assert record["models"] == ["model-a", "model-b"]
+
+
+def test_cached_baseline_without_model_name_is_remeasured():
+    store = FakeStore()
+    from eva.learning.model_baseline import cache_key
+    store.put("operational", cache_key(_task()), {
+        "status": "measured", "exact_rate": 0.0,
+        "classification": "beyond_model", "model": "deadbeef"})
+    fake = FakeDeliberation([[4, 3, 4, 5]] * 3)
+    record = asyncio.run(cached_measure(store, fake, _task()))
+    assert record["exact_rate"] == 1.0
+    assert record["model_id"] == "fake-model"
+    assert "reused" not in record
 
 
 def test_claim_rules():

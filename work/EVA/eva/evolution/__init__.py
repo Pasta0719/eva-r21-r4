@@ -19,6 +19,54 @@ from ..perception.file_access import ReadDenied
 from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, calls_all_named_parts, commit_method_recipe, named_part_claim, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
 
 
+# Every way the adoption interval (independent evaluation through
+# commit) can fail, classified once: (side, counts_as_task_attempt).
+# "candidate" failures are verdicts on the candidate/task and count;
+# "system" failures say nothing about the candidate, never count, and
+# leave the task retryable once repaired; "authority" failures abort
+# the run outright (ReadDenied / admission change) because continuing
+# would act without authority.  A failure kind not in this table is a
+# bug in this classification, not a new verdict.
+ADOPTION_FAILURE_KINDS = {
+    # Candidate verdicts.
+    "holdout_failed": ("candidate", True),
+    "regression_mismatch": ("candidate", True),
+    "named_part_candidate_below_training_bar": ("candidate", True),
+    "no_candidate_calling_all_named_parts": ("candidate", True),
+    "no_new_training_candidate": ("candidate", True),
+    "no_candidate_evaluated": ("candidate", True),
+    "exploration_budget_exhausted": ("exploration", False),
+    "already_covered_by_inherited_skill": ("candidate", False),
+    # System-side: evaluation/regression machinery, missing cases,
+    # principle/admission state, malformed results, commit failure.
+    "evaluation_worker_error": ("system", False),
+    "evaluation_result_malformed": ("system", False),
+    "regression_worker_error": ("system", False),
+    "regression_cases_missing": ("system", False),
+    "protected_regression_unresolved": ("system", False),
+    "principle_mismatch": ("system", False),
+    "regression_admission_changed": ("system", False),
+    "regression_failed": ("system", False),
+    "adoption_commit_error": ("system", False),
+    # Authority: abort, never convert into a verdict.
+    "read_denied": ("authority", False),
+    "evaluation_admission_changed": ("authority", False),
+    "automatic_teacher_evidence_superseded": ("authority", False),
+}
+
+# Regression-gate reasons that are system-side (candidate passed
+# holdout; adoption stopped for a reason outside the candidate).
+SYSTEM_REGRESSION_REASONS = frozenset(
+    kind for kind, (side, _counts) in ADOPTION_FAILURE_KINDS.items()
+    if side == "system")
+
+
+def adoption_failure_kind(reason):
+    """(side, counts_attempt) for a rejection reason, by prefix."""
+    kind = str(reason or "").split(":", 1)[0]
+    return ADOPTION_FAILURE_KINDS.get(kind, ("system", False))
+
+
 def initial_tasks():
     rng = random.Random(711)
     numeric = rng.sample(range(-140, 140), 32)
@@ -765,6 +813,7 @@ class Evolution:
         regression_repairs = []
         evaluation_errors = []
         evaluated_candidates = 0
+        exploration = {}
 
         def note_system_block(reason):
             nonlocal system_blocked
@@ -837,11 +886,13 @@ class Evolution:
                     return stop_teacher("automatic_teacher_fit_receipt_changed",interrupted=True)
                 candidates,attempts=[fit_choice],fit_record["feature_attempts"]
             else:
+                stage_exploration = {}
                 candidates, stage_attempts = await asyncio.to_thread(
                     synthesize, training_only, available, strategy,
                     int(method_spec.get("budget", 40)), recipes,
                     method_spec if str(chosen_method).startswith("method:") else None,
-                    named_parts)
+                    named_parts, stage_exploration)
+                exploration = {**stage_exploration, "strategy": strategy}
                 total_attempts += stage_attempts
                 attempts = total_attempts
             check_pending_nomination()
@@ -1005,6 +1056,7 @@ class Evolution:
                           if part_binding_base else {}),
                        **({"evaluation_errors": list(evaluation_errors)}
                           if evaluation_errors else {}),
+                       **({"exploration": exploration} if exploration else {}),
                        "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
                        **({"component_revision":component_trace} if component_trace else {}),
                        **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
@@ -1152,6 +1204,18 @@ class Evolution:
                     outcome = {**outcome,
                                "evaluation_errors": list(evaluation_errors)}
                     continue
+                if not isinstance(result, dict) or not {
+                        "score", "passed", "baseline_score", "steps",
+                        "repeatable"} <= set(result):
+                    evaluation_errors.append(
+                        {"error_type": "evaluation_result_malformed",
+                         "message": str(result)[:200],
+                         "program_digest": digest(program),
+                         "stage": strategy})
+                    last_rejection_reason = "evaluation_result_malformed"
+                    outcome = {**outcome,
+                               "evaluation_errors": list(evaluation_errors)}
+                    continue
                 evaluated_candidates += 1
                 if automatic_teacher is not None:
                     if not teacher_ready():
@@ -1287,10 +1351,8 @@ class Evolution:
                     or "regression_failed")
                 last_rejection_reason = candidate["rejection_reason"]
                 system_reason = bool(result["passed"]) and (
-                    candidate["rejection_reason"].split(":", 1)[0] in {
-                        "regression_cases_missing",
-                        "protected_regression_unresolved",
-                        "regression_worker_error"})
+                    candidate["rejection_reason"].split(":", 1)[0]
+                    in SYSTEM_REGRESSION_REASONS)
                 if system_reason:
                     # The candidate passed holdout; adoption stopped
                     # because an existing skill's regression cases are
@@ -1402,8 +1464,37 @@ class Evolution:
                     self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
                     raise
                 except Exception as exc:
+                    # Commit-side failure after a passing evaluation:
+                    # the transaction rolled back, so nothing was
+                    # adopted, but the candidate received no verdict
+                    # against it either.  Record a system-side block
+                    # (no task attempt consumed, retryable) instead of
+                    # propagating an unexplained crash that seals or
+                    # kills the session.  Authority failures above
+                    # still abort.
                     self.store.put("evolution_candidates", key, {**candidate, "status": "rolled_back", "error": str(exc)})
-                    raise
+                    reason = "adoption_commit_error:" + type(exc).__name__
+                    refused = {"status": "rejected", "task": task.key,
+                               "reason": reason, "system_blocked": True,
+                               "holdout_score": outcome.get("holdout_score", 0.),
+                               "adoption_error": {"error_type": type(exc).__name__,
+                                                  "message": str(exc)[:200]},
+                               **({k: outcome[k] for k in (
+                                   "part_binding", "part_claim", "exploration")
+                                   if outcome.get(k) is not None})}
+                    with guarded_commit():
+                        check_attempt_source()
+                        prior = self.store.get("operational", learned_key, {})
+                        self.store.put("operational", learned_key,
+                                       {**prior, "status": "rejected",
+                                        "attempts": attempts_so_far(),
+                                        "reason": reason,
+                                        "system_blocked": True})
+                        self.store.put("learning_results", uid(),
+                                       {**refused, "method": chosen_method,
+                                        "attempts": attempts,
+                                        "recorded_at": now()})
+                    return refused
                 return self.store.get("learning_results", result_id)
             if system_blocked:
                 break
@@ -1413,7 +1504,9 @@ class Evolution:
             prior_learned=self.store.get("operational",learned_key,{})
             rejection_reason=(last_rejection_reason
                               or ("holdout_failed" if performed else
-                                  "no_candidate_evaluated"))
+                                  "exploration_budget_exhausted"
+                                  if exploration.get("budget_exhausted")
+                                  else "no_candidate_evaluated"))
             current_fingerprint=capability_fingerprint(self.store)
             # Count a reopening past three rejections here too, unless
             # the experience path already counted it (it records the
@@ -1425,7 +1518,8 @@ class Evolution:
             # evaluation worker failed before any verdict, consumed no
             # task attempt: the task stays retryable once repaired.
             count_attempt = not system_blocked and not (
-                evaluation_errors and not evaluated_candidates)
+                evaluation_errors and not evaluated_candidates) and \
+                adoption_failure_kind(rejection_reason)[1]
             if (count_attempt
                     and prior_learned.get("status")=="rejected"
                     and prior_learned.get("attempts",0)>=3
@@ -1460,7 +1554,7 @@ class Evolution:
                 "task_attempts": task_attempts,
                 **({k: outcome[k] for k in (
                     "part_binding", "part_claim", "used_skills",
-                    "prior_capabilities_preserved")
+                    "prior_capabilities_preserved", "exploration")
                     if outcome.get(k) is not None}),
                 **({"system_blocked": True,
                     "regression_repair": list(regression_repairs),
@@ -1476,10 +1570,15 @@ class Evolution:
                 # host can resolve, missing legacy cases) is named, not
                 # collapsed into a generic rejection: adoption stops, and
                 # the reason says exactly what would unblock it.
+                # Budget exhaustion is named as itself: it is not
+                # evidence the capability cannot be acquired, and
+                # must not be read (or sealed) as an ability failure.
                 "reason": ("no_new_training_candidate"
                            if previously_rejected and not performed else
                            last_rejection_reason
                            or ("holdout_failed" if performed
+                               else "exploration_budget_exhausted"
+                               if exploration.get("budget_exhausted")
                                else "no_candidate_evaluated"))}
 
     async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None):
@@ -1489,6 +1588,7 @@ class Evolution:
             return False
         for key in genome["inherited_skill_ids"]:
             if admitted is not None and not admitted():
+                self._regression_reason = "regression_admission_changed"
                 return False
             saved = self.store.get("skills", key)
             if saved.get("protected_regression_ref") is not None:
@@ -1507,8 +1607,12 @@ class Evolution:
             result, = await evaluate_worker([skills[key]], inputs, skills, self.lab.scratch,
                                             stage="regression_check",
                                             **worker_authority(source_check,admitted,transaction=self.store.transaction))
-            if ((admitted is not None and not admitted())
-                    or score(result.get("outputs", []), expected) < .99999):
+            if admitted is not None and not admitted():
+                # Admission lost during the gate is not a mismatch:
+                # labelling it one recorded false degradation evidence.
+                self._regression_reason = "regression_admission_changed"
+                return False
+            if score(result.get("outputs", []), expected) < .99999:
                 self._regression_reason = "regression_mismatch:" + key
                 return False
         return True

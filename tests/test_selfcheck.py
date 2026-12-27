@@ -14,8 +14,10 @@ from eva import selfcheck
 
 ROOT = Path(__file__).resolve().parents[1]
 
+_DAY = datetime.now(timezone(timedelta(hours=9))).date()
 GOOD = {
-    "fx": ("1ドルは161.76円です（2026年12月23日公表の基準レート）",
+    "fx": (f"1ドルは161.76円です（{_DAY.year}年{_DAY.month}月"
+           f"{_DAY.day}日公表の基準レート）",
            "public_lookup_fx_rate"),
     "weather": ("明日の練馬区は晴れで、最高気温は12度です。",
                 "public_lookup_jma"),
@@ -183,7 +185,8 @@ def test_partial_success_is_a_pass_with_the_failure_noted():
     # the search gate refused the extra look.
     ok, reason = selfcheck.judge(
         "fx",
-        "1ドルは161.76円です（2026年12月23日公表の基準レート）。"
+        f"1ドルは161.76円です（{_DAY.year}年{_DAY.month}月"
+        f"{_DAY.day}日公表の基準レート）。"
         "公開ページの現在値も確認に行きましたが、今回は根拠のある値を"
         "取れませんでした。公開情報を確認できませんでした"
         "（検索先へ間隔を空けています）。",

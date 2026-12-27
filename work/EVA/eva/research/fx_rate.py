@@ -226,9 +226,17 @@ async def rate(base, quote, permitted, *, reader_factory=None,
                on_failure=None):
     """The latest published reference rate, or None with reasons kept.
 
-    Each source gets its own short budget and every failure is
-    reported through on_failure(host, code), so the caller can say
-    why instead of ending in a bare failure sentence.
+    Both sources run concurrently and the preferred source
+    (Frankfurter) wins when it answers; the fallback is already in
+    flight when the preferred one times out, instead of starting
+    only then and being killed by the caller's outer budget before
+    it can answer (real machine 2026-12-28 self-check: Frankfurter
+    timed out at 10s, the fallback never finished inside the 25s
+    outer budget, and the FX check fell through to Web search).
+    Each source keeps its own budget (robots gate + pacing + GET),
+    and failures are reported in source order either way, so the
+    caller can say why instead of ending in a bare failure sentence.
+    Only the currency pair leaves the machine, to both hosts.
     """
     reader = (reader_factory or browser_web.Reader)(permitted)
 
@@ -236,25 +244,51 @@ async def rate(base, quote, permitted, *, reader_factory=None,
         if on_failure is not None:
             on_failure(urlsplit(url).hostname, code)
 
-    try:
-        for fetch, url in ((_frankfurter, FRANKFURTER),
-                           (_er_api, ER_API + base)):
+    async def attempt(fetch, url):
+        browser_web.check(permitted)
+        try:
+            async with asyncio.timeout(12):
+                found = await fetch(reader, base, quote)
             browser_web.check(permitted)
-            try:
-                async with asyncio.timeout(10):
-                    found = await fetch(reader, base, quote)
-                browser_web.check(permitted)
+            return found, None
+        except TimeoutError:
+            return None, "TimeoutError"
+        except PermissionError:
+            raise
+        except (httpx.HTTPError, OSError, ValueError, KeyError,
+                TypeError, AttributeError, OverflowError) as error:
+            # A malformed payload from one source (a list where
+            # an object belongs, an absurd timestamp) moves to
+            # the fallback instead of crashing the turn.
+            return None, browser_web.failure_reason(error)
+
+    sources = ((_frankfurter, FRANKFURTER), (_er_api, ER_API + base))
+    tasks = [asyncio.ensure_future(attempt(fetch, url))
+             for fetch, url in sources]
+    try:
+        # Preferred source gets a short grace period to win; a
+        # fallback that already answered is not held hostage to a
+        # hanging preferred source for its whole budget.
+        try:
+            results = [await asyncio.wait_for(
+                asyncio.shield(tasks[0]), timeout=3)]
+        except TimeoutError:
+            fallback = await tasks[1]
+            if fallback[0] is not None:
+                report(sources[0][1], "superseded_by_fallback")
+                return fallback[0]
+            results = [await tasks[0], fallback]
+        if results[0][0] is None and len(results) == 1:
+            results.append(await tasks[1])
+        for (_fetch, url), (_found, code) in zip(sources, results):
+            if code is not None:
+                report(url, code)
+        for found, _code in results:
+            if found is not None:
                 return found
-            except TimeoutError:
-                report(url, "TimeoutError")
-            except PermissionError:
-                raise
-            except (httpx.HTTPError, OSError, ValueError, KeyError,
-                    TypeError, AttributeError, OverflowError) as error:
-                # A malformed payload from one source (a list where
-                # an object belongs, an absurd timestamp) moves to
-                # the fallback instead of crashing the turn.
-                report(url, browser_web.failure_reason(error))
         return None
     finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await reader.http.aclose()

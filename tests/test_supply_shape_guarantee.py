@@ -9,8 +9,10 @@ crushes tokens into verdicts/counts (compare, missing, dialogue,
 table, ...) answered with at most two distinct values however the
 tokens varied, the repair loop resampled the same shapes, and
 generation died as input_generation_exhausted (measured before the
-fix: 7 of 157 accepted two-step chains, 186 of 1476 accepted
-three-step chains, and the seven-step chain
+fix: 7 of 157 accepted two-step chains, 186 of the then-counted
+1476 accepted three-step chains (1466 under the corrected
+repeated-act alignment in chain_nondegenerate), and the
+seven-step chain
 claims+missing+compare+extract+missing+compare+dialogue).
 
 The supply worlds now draw their structural shape from the bank
@@ -43,7 +45,11 @@ bound as the three-answer standard, so a constant guess still
 cannot pass the unseen split and a 7/1 split still fails.
 
 The full enumeration is opt-in (EVA_SUPPLY_ENUMERATION=1) because it
-generates material for every accepted two- and three-step chain;
+generates material for every accepted two-, three- and four-step
+chain (157 / 1466 / 12087 accepted, recounted 2026-12-28 after
+fixing the repeated-act alignment in chain_nondegenerate; the
+two-step count is unchanged, as an accepted two-step chain
+cannot repeat an act);
 the representative chains below run in the normal suite.
 """
 import itertools
@@ -100,6 +106,48 @@ REPRESENTATIVE = [
     ["select", "table", "missing"],
     ["state_action", "compare", "table"],
     ["extract", "contradict", "compare"],
+    # Four- to six-stage chains (accepted; generation measured
+    # 2026-12-28 on a stratified sample of 38 chains per length for
+    # lengths 4, 5 and 6 with no failures -- the full enumeration below
+    # covers length 4 opt-in, lengths 5-7 remain sample-verified).
+    ["claims", "missing", "compare", "dialogue"],
+    ["extract", "missing", "compare", "table"],
+    ["summarize", "contradict", "missing", "compare"],
+    ["claims", "missing", "compare", "extract", "dialogue"],
+    ["infer", "missing", "compare", "extract", "table"],
+    ["claims", "missing", "compare", "extract", "missing", "dialogue"],
+    ["explain", "missing", "compare", "extract", "missing", "compare"],
+    # Four-step chains that exhausted generation in the full
+    # enumeration (2026-12-28): the first act's output count never
+    # took the small values (procedure always planted 3-5 steps,
+    # select almost always selected one entity), and the large
+    # counts that would have answered differently outgrew the
+    # 1024-byte labelled-entry bound once extract+claims expanded
+    # every label, leaving one reachable answer inside the bound.
+    # The supply shape draws now cover one/two-entity worlds, the
+    # undecidable procedure shape, a planted selected count from
+    # none to all, and one-document worlds.
+    ["procedure", "state_action", "missing", "compare"],
+    ["procedure", "state_action", "extract", "claims"],
+    ["procedure", "procedure_record", "extract", "claims"],
+    ["select", "claims", "extract", "contradict"],
+    ["select", "state_action", "extract", "claims"],
+    ["select", "state_action", "extract", "missing"],
+    ["select", "procedure_record", "extract", "claims"],
+    ["select", "record", "extract", "contradict"],
+    # Remaining four-step failures from the same enumeration: the
+    # research-chain world never reported nothing, so the sentinel
+    # answer (判定なし) a final compare needed was unreachable, and
+    # record values were never shared across attributes per entity,
+    # so extract+contradict+compare could practically never agree.
+    ["record", "extract", "contradict", "compare"],
+    ["extract", "summarize", "state_action", "compare"],
+    ["extract", "select", "claims", "compare"],
+    ["extract", "select", "record", "compare"],
+    ["extract", "select", "summarize", "compare"],
+    ["extract", "select", "state_action", "compare"],
+    ["extract", "select", "dialogue", "compare"],
+    ["extract", "select", "procedure_record", "compare"],
 ]
 
 
@@ -214,7 +262,7 @@ def _accepted_chains(length):
 @pytest.mark.skipif(os.environ.get("EVA_SUPPLY_ENUMERATION") != "1",
                     reason="full chain enumeration is opt-in: "
                            "EVA_SUPPLY_ENUMERATION=1")
-@pytest.mark.parametrize("length,expected", [(2, 157), (3, 1476)])
+@pytest.mark.parametrize("length,expected", [(2, 157), (3, 1466), (4, 12087)])
 def test_every_accepted_chain_generates(tmp_path, length, expected):
     chains = _accepted_chains(length)
     assert len(chains) == expected
@@ -260,3 +308,30 @@ def test_chain_with_reachable_third_answer_keeps_three_standard():
         ref = "general/1:" + "+".join(acts)
         assert not answers_diverse(ref, ["a"] * 4 + ["b"] * 4), acts
         assert answers_diverse(ref, ["a"] * 6 + ["b", "c"]), acts
+
+
+def test_repeated_act_comparison_rows_stay_aligned():
+    # A repeated act used to append its single-act answer once per
+    # occurrence, so the composite answers were compared against
+    # world0, world0, world1, world1 and these ten three-step
+    # chains passed acceptance although one act reproduces each of
+    # them on the aligned worlds.  They are the whole difference
+    # between the old three-step count (1476) and the corrected
+    # one (1466); the four- and five-step counts drop by 66 and
+    # 412 the same way, and the two-step count does not move.
+    for acts in (["contradict", "claims", "contradict"],
+                 ["contradict", "summarize", "contradict"],
+                 ["record", "claims", "record"],
+                 ["record", "summarize", "record"],
+                 ["select", "claims", "select"],
+                 ["select", "dialogue", "select"],
+                 ["select", "procedure_record", "select"],
+                 ["select", "record", "select"],
+                 ["select", "summarize", "select"],
+                 ["summarize", "claims", "summarize"]):
+        assert not chain_nondegenerate(acts), acts
+    # A repeated act is not itself degenerate: this chain still
+    # differs from every single act on the aligned worlds.
+    assert chain_nondegenerate(
+        ["claims", "missing", "compare", "extract", "missing",
+         "dialogue"])

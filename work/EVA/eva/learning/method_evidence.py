@@ -553,7 +553,14 @@ def proposed_methods(store):
                 "declarations": list(row.get("declarations")
                                      or [declaration]),
                 "directives": row.get("directives") or _directives(declaration),
-                "status": row.get("status", "candidate")}
+                "status": row.get("status", "candidate"),
+                **{field: row.get(field) for field in (
+                    "evidence_trials", "evidence_shapes",
+                    "evidence_successes", "evidence_quality",
+                    "evidence_wilson_lower",
+                    "evidence_preserved_successes",
+                    "evidence_degraded_successes")
+                   if row.get(field) is not None}}
             # Rows written before phases/focus terms entered the plan
             # carry directives with neither; rebuild them from the
             # declaration so an old candidate runs its own steps and

@@ -228,8 +228,26 @@ def test_compare_then_extract_judged_in_stage_order():
     kind, cases = build_cases(skill)
     assert kind == "compare+extract"
     for case in cases:
-        docs = [dict(token.split("=", 1) for token in doc.split())
-                for doc in case["input"]]
+        # Labelled material arrives as label=value tables, fact
+        # sentences, or colon lines; derive the documents from
+        # whichever form the case carries.
+        if case["form"] == "table":
+            docs = [dict(token.split("=", 1)
+                         for token in doc.split())
+                    for doc in case["input"]]
+        else:
+            docs = []
+            for line in case["input"]:
+                if case["form"] == "sentence":
+                    head, value = line.rsplit("は", 1)
+                    entity, label = head.split("の", 1)
+                else:
+                    head, value = line.split(": ", 1)
+                    entity, label = head.split("の", 1)
+                index = int(entity.removeprefix("資料")) - 1
+                while len(docs) <= index:
+                    docs.append({})
+                docs[index][label] = value
         labels = []
         for doc in docs:
             for label in doc:
@@ -475,3 +493,119 @@ def test_unknown_call_rechecked_once_part_is_inherited():
     checked = verify_unverified(store)
     assert checked["s-waits-part"]["status"] == "verified"
     assert checked["s-waits-part"]["kind"] == "contradict+missing"
+
+
+def test_compare_cases_include_agreeing_side_and_forms():
+    kind, cases = build_cases(COMPARE)
+    assert kind == "compare"
+    verdicts = [line for case in cases for line in case["expected"]]
+    assert any(line.endswith("=一致") for line in verdicts)
+    assert any(line.endswith("=分岐") for line in verdicts)
+    assert {case["side"] for case in cases} == {"agree", "differ"}
+    assert {case["form"] for case in cases} == {
+        "table", "sentence", "colon"}
+    record = verify_skill(COMPARE, {})
+    assert record["status"] == "verified"
+    assert record["distinct_expected"] >= 2
+    assert record["sides"] == ["agree", "differ"]
+
+
+def test_missing_and_contradict_cases_include_negative_side():
+    for skill, sentinel in ((MISSING, ["不足なし"]),):
+        _kind, cases = build_cases(skill)
+        assert sentinel in [case["expected"] for case in cases]
+        assert verify_skill(skill, {})["status"] == "verified"
+    contradict = _skill(
+        "s-contradict", "資料間の矛盾の特定 [docs]",
+        _program("general_contradict", "texts", "texts"))
+    _kind, cases = build_cases(contradict)
+    assert ["矛盾なし"] in [case["expected"] for case in cases]
+    assert verify_skill(contradict, {})["status"] == "verified"
+
+
+def test_constant_answer_cannot_pass_practical():
+    # A program that always answers the differing side fails the
+    # agreeing cases; a constant expected set is unmeasured.
+    always_differ = _skill(
+        "s-const", "資料間の条件一致・分岐の列挙 [docs]",
+        {"input_type": "texts", "output_type": "texts",
+         "ast": node("research_compare", "texts",
+                     node("const", "texts",
+                          value=["県庁所在地=札幌市",
+                                 "県庁所在地=仙台市"]))})
+    assert verify_skill(always_differ, {})["status"] == "missed"
+
+
+def _stage_chain(skill_id, ops):
+    """Chain skill from [(op, input_type, output_type), ...]."""
+    ast = node("input", ops[0][1])
+    for op, _source, target in ops:
+        ast = node(op, target, ast)
+    return _skill(skill_id, "→".join(op for op, _s, _t in ops),
+                  {"input_type": ops[0][1],
+                   "output_type": ops[-1][2], "ast": ast})
+
+
+def test_table_after_formerly_fixed_size_worlds_discriminates():
+    # compare / compare_text / explain / plan / procedure worlds
+    # used to be built at one fixed size (3 labelled documents
+    # with 2 labels, a 3-entity causal chain, a 2-action plan, a
+    # 5-step procedure), so a following table stage counted the
+    # same number on every case and these chains stayed
+    # unmeasured (non_discriminating_cases) although other
+    # answers are reachable and acceptance passes them.  World
+    # size now rotates by case, so the expected answers split.
+    table = ("general_table", "texts", "texts")
+    for first, kind, distinct in (
+            (("research_compare", "texts", "texts"),
+             "compare+table", 2),
+            (("research_compare_text", "text", "texts"),
+             "compare_text+table", 2),
+            (("general_explain", "text", "texts"),
+             "explain+table", 4),
+            (("general_plan", "text", "texts"),
+             "plan+table", 4),
+            (("general_procedure", "text", "texts"),
+             "procedure+table", 4)):
+        skill = _stage_chain(f"s-{kind}", [first, table])
+        built_kind, cases = build_cases(skill)
+        assert built_kind == kind
+        assert len(cases) == 4, kind
+        # compare+table counts the labels the real tables carry
+        # (one or two); the text worlds rotate through four
+        # sizes, so all four expected answers differ.
+        assert len({tuple(case["expected"])
+                    for case in cases}) == distinct, (kind, cases)
+        record = verify_skill(skill, {})
+        assert record["status"] == "verified", (kind, record)
+        assert record["passed"] == record["cases"] == 4
+        assert record["distinct_expected"] == distinct
+
+
+def test_constant_cases_stay_unmeasured_and_constant_misses():
+    # The gate itself is not relaxed: a chain whose expected
+    # answer is still the same on every case (compare verdicts
+    # always carry 判定, so missing always answers 不足なし)
+    # remains unmeasured, never verified.
+    skill = _stage_chain("s-compare-missing", [
+        ("research_compare", "texts", "texts"),
+        ("general_missing", "texts", "texts")])
+    kind, cases = build_cases(skill)
+    assert kind == "compare+missing" and cases == []
+    record = verify_skill(skill, {})
+    assert record["status"] == "unmeasured"
+    assert record["reason"] == "non_discriminating_cases"
+    # And a constant program cannot pass the newly discriminating
+    # compare+table cases: it answers the two-label count on the
+    # one-label cases too.
+    constant = _skill(
+        "s-const-table", "compare+table",
+        {"input_type": "texts", "output_type": "texts",
+         "ast": node("general_table", "texts",
+                     node("research_compare", "texts",
+                          node("const", "texts",
+                               value=["県庁所在地=札幌市 地方=北海道",
+                                      "県庁所在地=仙台市 地方=東北"])))})
+    record = verify_skill(constant, {})
+    assert record["status"] == "missed"
+    assert record["passed"] < record["cases"] == 4
