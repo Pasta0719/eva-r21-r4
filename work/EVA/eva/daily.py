@@ -1176,12 +1176,13 @@ class Daily:
                 # reproducibility ruler, replaying the recorded
                 # acquisition.  Under the learning lock so the
                 # replay never contends with a live acquisition;
-                # if learning holds it, this cycle is skipped.
+                # waiting for the gap between learning sessions
+                # rather than skipping on a busy lock.
                 owner = getattr(app, "experience_learning", None)
                 if owner is not None:
                     try:
                         await asyncio.wait_for(
-                            owner.lock.acquire(), timeout=5)
+                            owner.lock.acquire(), timeout=240)
                     except (asyncio.TimeoutError, TimeoutError):
                         pass
                     else:
