@@ -43,7 +43,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 LEDGER_TABLE = "work_ledger"
-RULES_VERSION = 1
+# v2 (2026-12-27): public_intent deadline aligned to its designed
+# 7-day lifetime (was 2h, so normally-waiting intents counted as
+# stagnation), boundary-parked intents are parked not open, and
+# exhausted/orphaned are closed states.
+RULES_VERSION = 2
 
 # Generic (id, body, updated) tables. Mirrors memory.TABLES; kept here so
 # the audit can run standalone (watch side) without importing the app.
@@ -74,7 +78,8 @@ OPEN_STATES = frozenset("""
 CLOSED_STATES = frozenset("""
     finished superseded invalidated judged filled dropped_over_cap switched
     adopted rejected already_covered certified verified measured complete
-    completed processed born applied refused expired failed done closed
+    completed processed born applied refused expired exhausted orphaned
+    failed done closed
     known online offline disabled available ok decoded resumed reproduced
     no_new_sources independent_material_registered positive negative
     unmeasured invalid_proposal ae_arm_constructed
@@ -90,8 +95,9 @@ STATE_FIELDS = ("state", "status", "repair_status")
 DEADLINE_HOURS = {
     "signal_candidate": 24.0,        # learning candidate -> presented/learned
     "cognition_session": 2.0,        # session -> next progress
-    "public_intent": 2.0,            # search intent -> filled
-    "reranker_review": 2.0,          # boundary review -> judged
+    "public_intent": 24.0 * 7,       # designed lifetime (TTL_SECONDS);
+                                     # explicit expires_at wins when set
+    "reranker_review": 24.0,         # boundary review TTL is 24h
     "daily-evaluation-request": 24.0,
     "daily-evaluation-ticket": 24.0,  # expiry field wins when present
     "self_rewrite_proposal": 24.0,
@@ -114,6 +120,12 @@ def body_hash(body: str) -> str:
 
 
 def parse_time(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # Epoch seconds (e.g. public_intent first_seen).
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -161,6 +173,10 @@ def classify(table: str, body) -> tuple[str, str, float]:
             return circuit, "defect", deadline
     if not values:
         return circuit, "record", deadline
+    if circuit == "public_intent" and "parked" in values:
+        # Waiting on EVA's boundary judgement, which has its own
+        # 24h-expiry circuit; age here is not stagnation.
+        return circuit, "parked", deadline
     if any(v in OPEN_STATES for v in values):
         return circuit, "open", deadline
     if any(v in PARKED_STATES for v in values):
@@ -522,6 +538,29 @@ def self_test() -> dict:
          [("operational", "a", {"kind": "signal_candidate", "state": "pending",
                                 "created_at": fresh}, fresh)],
          {"ledger": False}, "記録が壊れている"),
+        # public_intent designed lifetime is 7 days: 2.5 days queued
+        # is normal waiting, not stagnation.
+        ("public intent within designed lifetime",
+         [("operational", "public-intent:a",
+           {"kind": "public_intent", "state": "queued", "at": old},
+           old)], {}, "動いている"),
+        ("public intent past designed lifetime",
+         [("operational", "public-intent:a",
+           {"kind": "public_intent", "state": "queued",
+            "at": "2026-12-19T00:00:00+00:00"},
+           "2026-12-19T00:00:00+00:00")], {}, "止まっている"),
+        ("public intent parked for boundary judgement",
+         [("operational", "public-intent:a",
+           {"kind": "public_intent", "state": "parked", "at": old},
+           old)], {}, "仕事がない"),
+        ("public intent exhausted is closed",
+         [("operational", "public-intent:a",
+           {"kind": "public_intent", "state": "exhausted", "at": old},
+           old)], {}, "仕事がない"),
+        ("public intent orphaned is closed",
+         [("operational", "public-intent:a",
+           {"kind": "public_intent", "state": "orphaned", "at": old},
+           old)], {}, "仕事がない"),
     ]
     failures = []
     with tempfile.TemporaryDirectory() as tmp:

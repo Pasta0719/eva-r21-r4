@@ -53,6 +53,15 @@ MAX_QUEUE = 32
 MAX_ATTEMPTS = 3
 # An intent EVA wrote long ago no longer describes a current gap.
 TTL_SECONDS = 7 * 24 * 3600
+# Registry sweep (daily.harvest_public_intents): an open registry row
+# whose origin no longer harvests as a candidate and which is not
+# waiting on a boundary judgement is closed as "orphaned" after this
+# grace, instead of staying queued forever.  Orphaned is re-receivable:
+# if the same intent harvests again it re-enters with a fresh
+# first_seen.  Without the sweep, every query rewrite or vanished
+# thought left one permanently-queued row behind (2026-12-27:
+# 34 -> 112 overdue in 4.5h, never decreasing).
+ORPHAN_GRACE_SECONDS = 2 * 3600
 
 _LIMITS = {"query": 160, "target": 120, "gap": 240,
            "question": 400, "goal": 400}

@@ -378,3 +378,99 @@ def test_revocation_empties_queue(tmp_path):
         assert queue["epoch"] is None and queue["intents"] == []
     finally:
         asyncio.run(app.close())
+
+
+# -- registry sweep: orphan / parked / expiry (2026-12-27滞留) ---------
+
+def _registry_row(app, intent_id, **overrides):
+    row = {"kind": "public_intent", "state": "queued",
+           "first_seen": time.time(), "origin": "public_source",
+           "question": "q", "source_ids": [], "at": "2026-12-27T00:00:00+00:00"}
+    row.update(overrides)
+    app.store.put("operational", "public-intent:" + intent_id, row)
+    return row
+
+
+def test_sweep_closes_orphan_after_grace_and_counts(tmp_path):
+    _path, daily, app = _app(tmp_path)
+    try:
+        now_ts = time.time()
+        # Origin gone long ago: closed as orphaned by the sweep even
+        # though it never harvests as a candidate again.
+        _registry_row(app, "gone-old",
+                      first_seen=now_ts - intent_mod.ORPHAN_GRACE_SECONDS - 60)
+        # Origin gone just now: still inside the grace period.
+        _registry_row(app, "gone-new", first_seen=now_ts - 60)
+        # Past the designed lifetime, origin also gone: expired.
+        _registry_row(app, "too-old",
+                      first_seen=now_ts - intent_mod.TTL_SECONDS - 60)
+        daily.publish_public_intents(app, force=True)
+        states = {key: app.store.get("operational", "public-intent:" + key)
+                  ["state"]
+                  for key in ("gone-old", "gone-new", "too-old")}
+        assert states == {"gone-old": "orphaned", "gone-new": "queued",
+                          "too-old": "expired"}
+        counts = daily._intent_sweep_counts
+        assert counts["orphaned"] == 1 and counts["expired"] == 1
+        assert counts["orphan_grace"] == 1
+        # Second sweep does not re-close or resurrect anything.
+        daily.publish_public_intents(app, force=True)
+        assert daily._intent_sweep_counts["orphaned"] == 0
+        assert app.store.get(
+            "operational", "public-intent:gone-old")["state"] == "orphaned"
+    finally:
+        asyncio.run(app.close())
+
+
+def test_sweep_parks_boundary_blocked_intent(tmp_path):
+    _path, daily, app = _app(tmp_path)
+    try:
+        source = _public_source(app)
+        _thought(app, "public", evidence_ids=[source])
+        intent = daily.publish_public_intents(app, force=True)[0]
+        # Boundary candidate waiting for EVA's judgement.
+        app.store.put("operational", "reranker-review:r1", {
+            "kind": "reranker_review", "state": "pending",
+            "intent_id": intent["id"],
+            "expires_at": time.time() + 3600})
+        assert daily.publish_public_intents(app, force=True) == []
+        record = app.store.get("operational",
+                               "public-intent:" + intent["id"])
+        assert record["state"] == "parked"
+        assert daily._intent_sweep_counts["parked"] == 1
+        assert record["expires_at"]  # designed lifetime is explicit
+        # Judgement done (review closed): intent returns to the queue.
+        app.store.put("operational", "reranker-review:r1", {
+            "kind": "reranker_review", "state": "judged",
+            "intent_id": intent["id"],
+            "expires_at": time.time() + 3600})
+        assert [item["id"] for item in
+                daily.publish_public_intents(app, force=True)] == [intent["id"]]
+        assert app.store.get("operational",
+                             "public-intent:" + intent["id"])["state"] == "queued"
+    finally:
+        asyncio.run(app.close())
+
+
+def test_orphaned_intent_is_re_received_when_origin_returns(tmp_path):
+    _path, daily, app = _app(tmp_path)
+    try:
+        source = _public_source(app)
+        _thought(app, "public", evidence_ids=[source])
+        intent = daily.publish_public_intents(app, force=True)[0]
+        key = "public-intent:" + intent["id"]
+        record = app.store.get("operational", key)
+        # Simulate the sweep having closed it while the origin was gone.
+        app.store.put("operational", key, {
+            **record, "state": "orphaned",
+            "first_seen": time.time() - intent_mod.TTL_SECONDS - 60,
+            "closed_reason": "origin_gone"})
+        # Origin is back: re-received with a fresh lifetime, not
+        # stuck behind the old first_seen expiry.
+        intents = daily.publish_public_intents(app, force=True)
+        assert [item["id"] for item in intents] == [intent["id"]]
+        record = app.store.get("operational", key)
+        assert record["state"] == "queued"
+        assert time.time() - record["first_seen"] < 60
+    finally:
+        asyncio.run(app.close())

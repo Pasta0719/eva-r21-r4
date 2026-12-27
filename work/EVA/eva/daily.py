@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -542,13 +543,106 @@ class Daily:
                 candidates.append(candidate)
         return candidates
 
+    @staticmethod
+    def _intent_expiry_iso(first_seen):
+        return datetime.fromtimestamp(
+            first_seen + public_intent.TTL_SECONDS,
+            tz=timezone.utc).isoformat()
+
+    def _sweep_intent_registry(self, store, *, candidate_ids, blocked,
+                               now_ts):
+        """Close registry rows whose origin is gone; park blocked ones.
+
+        Every open (queued/parked) ``public-intent:<id>`` row is
+        classified structurally, never by name enumeration:
+        * past the designed 7-day lifetime -> ``expired``, whether
+          or not it still harvests as a candidate;
+        * waiting on a boundary judgement -> ``parked`` (the review
+          circuit has its own 24h expiry; this age is not stagnation);
+        * still harvesting as a candidate -> stays ``queued``
+          (``last_seen`` refreshed at most hourly to bound writes);
+        * origin gone (thought no longer a candidate, query rewritten
+          to a new id, ...) -> ``orphaned`` after the grace period.
+          Orphaned rows are re-receivable if the intent returns.
+        Returns the classification counts so the sweep is visible in
+        numbers, including the first sweep over a pre-existing backlog.
+        """
+        counts = {"candidate": 0, "parked": 0, "orphan_grace": 0,
+                  "orphaned": 0, "expired": 0, "closed": 0}
+        rows = store.db.execute(
+            "SELECT id, body FROM operational WHERE id LIKE ? "
+            "AND json_extract(body,'$.kind')=?",
+            ("public-intent:%", "public_intent")).fetchall()
+        for key, body_text in rows:
+            try:
+                record = json.loads(body_text)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            state = record.get("state")
+            if state not in {"queued", "parked"}:
+                counts["closed"] += 1
+                continue
+            intent_id = key[len("public-intent:"):]
+            first_seen = record.get("first_seen")
+            if not isinstance(first_seen, (int, float)) \
+                    or isinstance(first_seen, bool):
+                first_seen = now_ts
+            expiry = self._intent_expiry_iso(first_seen)
+            if now_ts - first_seen > public_intent.TTL_SECONDS:
+                store.put("operational", key, {
+                    **record, "kind": "public_intent", "state": "expired",
+                    "first_seen": first_seen, "expires_at": expiry,
+                    "closed_reason": "ttl", "at": now()})
+                counts["expired"] += 1
+            elif intent_id in blocked:
+                counts["parked"] += 1
+                if state != "parked" or record.get("expires_at") != expiry:
+                    store.put("operational", key, {
+                        **record, "kind": "public_intent",
+                        "state": "parked", "first_seen": first_seen,
+                        "expires_at": expiry, "last_seen": now_ts,
+                        "at": now()})
+            elif intent_id in candidate_ids:
+                counts["candidate"] += 1
+                last_seen = record.get("last_seen")
+                stale = not isinstance(last_seen, (int, float)) \
+                    or now_ts - last_seen >= 3600
+                if state != "queued" or stale \
+                        or record.get("expires_at") != expiry:
+                    store.put("operational", key, {
+                        **record, "kind": "public_intent",
+                        "state": "queued", "first_seen": first_seen,
+                        "expires_at": expiry, "last_seen": now_ts,
+                        "at": now()})
+            else:
+                basis = record.get("last_seen")
+                if not isinstance(basis, (int, float)) \
+                        or isinstance(basis, bool):
+                    basis = first_seen
+                if now_ts - basis > public_intent.ORPHAN_GRACE_SECONDS:
+                    store.put("operational", key, {
+                        **record, "kind": "public_intent",
+                        "state": "orphaned", "first_seen": first_seen,
+                        "expires_at": expiry,
+                        "closed_reason": "origin_gone", "at": now()})
+                    counts["orphaned"] += 1
+                else:
+                    counts["orphan_grace"] += 1
+        self._intent_sweep_counts = counts
+        return counts
+
     def harvest_public_intents(self, app, *, now_ts=None):
         """Queued intents in order, registry-filtered.
 
         The registry (operational ``public-intent:<id>``) pins
         first-seen time for expiry and remembers filled/exhausted
         intents so they are not re-queued; EVA rewriting the query
-        or question mints a new id and flows again.
+        or question mints a new id and flows again.  Each harvest
+        first sweeps the whole registry (see
+        ``_sweep_intent_registry``) so rows whose origin vanished
+        close instead of accumulating as permanent queued work.
         """
         now_ts = time.time() if now_ts is None else now_ts
         store = app.store
@@ -560,6 +654,10 @@ class Daily:
             store, now_ts=now_ts)
         ordered = sorted(self._harvest_intent_candidates(app),
                          key=lambda item: -item["priority"])
+        self._sweep_intent_registry(
+            store,
+            candidate_ids={item["intent"]["id"] for item in ordered},
+            blocked=blocked, now_ts=now_ts)
         intents, seen = [], set()
         for candidate in ordered:
             intent = candidate["intent"]
@@ -571,17 +669,25 @@ class Daily:
             if record.get("state") in {"filled", "exhausted", "expired"}:
                 continue
             first_seen = record.get("first_seen")
-            if not isinstance(first_seen, (int, float)):
+            if record.get("state") == "orphaned" \
+                    or not isinstance(first_seen, (int, float)) \
+                    or isinstance(first_seen, bool):
+                # First reception, or re-reception after the origin
+                # vanished and came back: fresh lifetime.
                 first_seen = now_ts
                 store.put("operational", key, {
                     "kind": "public_intent", "state": "queued",
-                    "first_seen": first_seen, "origin": intent["origin"],
+                    "first_seen": first_seen, "last_seen": now_ts,
+                    "expires_at": self._intent_expiry_iso(first_seen),
+                    "origin": intent["origin"],
                     "question": intent["question"],
                     "source_ids": candidate["source_ids"], "at": now()})
             if now_ts - first_seen > public_intent.TTL_SECONDS:
                 store.put("operational", key, {
                     **record, "kind": "public_intent", "state": "expired",
-                    "first_seen": first_seen, "at": now()})
+                    "first_seen": first_seen,
+                    "expires_at": self._intent_expiry_iso(first_seen),
+                    "closed_reason": "ttl", "at": now()})
                 continue
             intents.append({**intent, "created_at": first_seen,
                             "expires_at": first_seen
@@ -720,6 +826,8 @@ class Daily:
                            "error": latest.get("error") if self.epoch else None,
                            "intents": len(read(self.public / public_intent.QUEUE_FILE).get("intents", []))
                            if self.epoch else 0,
+                           "intent_registry": getattr(
+                               self, "_intent_sweep_counts", None),
                            "providers": {name: {k: v for k, v in read(provider_state(self.public, name)).items()
                                                if k in {"status", "error", "next", "empty_streak"}}
                                          for name in self.public_providers} if self.epoch else {},
