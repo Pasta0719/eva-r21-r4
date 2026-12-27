@@ -50,7 +50,7 @@ BUDGET_COOLDOWN_SECONDS = 3600
 MATERIAL_WAIT_LIMIT_SECONDS = 7 * 24 * 3600
 EXPIRY_AGE_SECONDS = 7 * 24 * 3600
 EXPIRY_IDLE_SECONDS = 24 * 3600
-MAX_RESUMES_WITHOUT_PROGRESS = 6
+MAX_RESUMES_WITHOUT_PROGRESS = 3
 STALE_INFLIGHT_SECONDS = 2 * 3600
 
 # Reasons that mean "waiting on independent material supply".  These
@@ -216,8 +216,10 @@ def classify(row, moment, *, superseded_by=None):
     if attempts >= MAX_RESUMES_WITHOUT_PROGRESS:
         return "expire", "resume_attempts_exhausted_without_progress"
     if (age is not None and age > EXPIRY_AGE_SECONDS
-            and idle is not None and idle > EXPIRY_IDLE_SECONDS
-            and (sweep.get("attempts") or 0) >= 1):
+            and idle is not None and idle > EXPIRY_IDLE_SECONDS):
+        # Past the designed lifetime with no progress for a day:
+        # expire even if the queue never reached it, so a backlog
+        # cannot outlive its lifetime by starvation.
         return "expire", "lifetime_exceeded_without_progress"
     if row.get("pending") or row.get("inference_inflight"):
         if idle is not None and idle > STALE_INFLIGHT_SECONDS:

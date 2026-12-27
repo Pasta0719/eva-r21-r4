@@ -100,7 +100,7 @@ CLOSED_STATES = frozenset("""
     known online offline disabled available ok decoded resumed reproduced
     no_new_sources independent_material_registered positive negative
     unmeasured invalid_proposal ae_arm_constructed
-    abandoned achieved missed interrupted expired_unrepaired retired
+    abandoned achieved missed interrupted expired_unrepaired retired cancelled
     superseded_by_canonical_triple superseded_session_closed
     superseded_no_approval_required registered_without_owner_decision
 """.split())
