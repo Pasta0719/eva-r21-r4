@@ -509,7 +509,8 @@ class ExperienceLearning:
                                       acquisition_method_trial=result.get("acquisition_method_trial"),
                                       **({"component_revision":result["component_revision"]} if "component_revision" in result else {}),
                                       **({k:result[k] for k in ("summary","skill_precheck","used_skills",
-                                          "covered_skill_names","composite_candidate") if result.get(k)}))
+                                          "covered_skill_names","composite_candidate",
+                                          "worker_diagnostics") if result.get(k)}))
                 if ticket and not existing:
                     from .independent_material import reserved
                     from ..learning.daily_growth import assess
@@ -520,7 +521,9 @@ class ExperienceLearning:
                                  **baseline_row,
                                  holdout_score=current_score, evaluation=observed,
                                       acquisition_method_trial=result.get("acquisition_method_trial"),
-                                 **({"component_revision":result["component_revision"]} if "component_revision" in result else {}))
+                                 **({"component_revision":result["component_revision"]} if "component_revision" in result else {}),
+                                 **({"worker_diagnostics":result["worker_diagnostics"]}
+                                    if result.get("worker_diagnostics") else {}))
                 applied = [self.evolution.apply(skill["id"], pair[0]) for pair in entries["replay"]]
         except asyncio.CancelledError:
             self._save(row,"interrupted",reason="experiment_cancelled")
@@ -528,7 +531,12 @@ class ExperienceLearning:
         except ReadDenied:
             return self._save(row,"access_unavailable",reason="selected_dataset_access_changed")
         except (ValueError, LookupError, RuntimeError, ArithmeticError, TimeoutError) as exc:
-            return self._save(row,"failed", reason=type(exc).__name__)
+            return self._save(row,"failed", reason=type(exc).__name__,
+                              failure_detail={"type":type(exc).__name__,
+                                              "message":str(exc)[:300],
+                                              "worker_diagnostics":
+                                                  getattr(exc,"worker_diagnostics",None)
+                                                  or getattr(exc,"diagnostics",None) or []})
         origin_row = self.store.get(row["origin_table"],row["origin_id"],{})
         if not origin_row:
             return self._save(row,"adopted",reason="origin_not_available_for_replay")

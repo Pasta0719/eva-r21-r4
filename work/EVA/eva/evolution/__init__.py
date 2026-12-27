@@ -12,7 +12,8 @@ from time import perf_counter
 
 from ..dsl import execute, validate
 from ..kernel import PRINCIPLE, CognitiveEvent, canonical, digest, now, uid
-from ..laboratory import EvaluationAdmissionChanged, Laboratory, evaluate_worker, score, worker_authority
+from ..laboratory import (EvaluationAdmissionChanged, Laboratory, collect_worker_diagnostics,
+                          evaluate_worker, score, worker_authority)
 from ..laboratory.guarded_input import bound_source
 from ..perception.file_access import ReadDenied
 from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
@@ -246,12 +247,23 @@ class Evolution:
                             if callable(founder_capture) else None)
         genome = self.store.genome()
         standalone = local_only(genome)
-        with self.store.local_experience(standalone):
-            return await self._improve(task,genome,standalone,explore=explore,cognition_origin=cognition_origin,
+        with self.store.local_experience(standalone), collect_worker_diagnostics() as worker_diagnostics:
+            try:
+                result = await self._improve(task,genome,standalone,explore=explore,cognition_origin=cognition_origin,
                                        automatic_teacher=automatic_teacher,experience_attempt=experience_attempt,
                                        source_check=source_check,automatic_teacher_admitted=automatic_teacher_admitted,
                                        cost_admitted=cost_admitted, typed_scope_ref=_typed_scope_ref,
                                        founder_admitted=founder_admitted, component=component,rejected_programs=rejected_programs)
+            except BaseException as exc:
+                # A failure record must say which evaluation stage was
+                # running, how large the batch was and how long it took;
+                # a bare exception type name is not a diagnosis.
+                if worker_diagnostics and not getattr(exc, "worker_diagnostics", None):
+                    exc.worker_diagnostics = list(worker_diagnostics)
+                raise
+            if worker_diagnostics and isinstance(result, dict):
+                result = {**result, "worker_diagnostics": list(worker_diagnostics)}
+            return result
 
     async def _improve(self, task, genome, standalone, *, explore=False, cognition_origin=None,
                        automatic_teacher=None, experience_attempt=None, source_check=None,
@@ -402,7 +414,7 @@ class Evolution:
                     for _offset in range(0, len(programs), _width):
                         entries.extend(await evaluate_worker(
                             programs[_offset:_offset + _width], inputs,
-                            skills, self.lab.scratch, **guarded))
+                            skills, self.lab.scratch, stage="skill_precheck", **guarded))
                     return entries
                 _entries = await _run(list(compatible.values()), _inputs)
                 check_source()
@@ -554,6 +566,7 @@ class Evolution:
                 return await asyncio.to_thread(synthesize,view,inherited,method,cap)
             async def check_visible(programs,inputs,inherited):
                 return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,
+                                             stage="teacher_fit_check",
                                              **worker_authority(source_check,teacher_lease_ready,transaction=self.store.transaction))
             fit_choice,fit_method,fit_record=await teacher_fit.select(training_only,available,stages,
                                                     fit_visible,check_visible,teacher_ready)
@@ -586,7 +599,8 @@ class Evolution:
                 return await asyncio.to_thread(synthesize,view,inherited,strategy,cap,seeds)
 
             async def check(programs, inputs, inherited):
-                return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,**guarded)
+                return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,
+                                             stage="recipe_contrast_check",**guarded)
 
             recipe_trace = await recipe_grounding.contrast(training_only,available,chosen,recipe,recipe_trace,
                                                             fit=fit,check=check,ready=ready)
@@ -687,7 +701,8 @@ class Evolution:
                     component_trace={**component_trace,"status":"previously_rejected_exact_program"}
                 if component_program:
                     xs,ys = map(list,zip(*training_only.training))
-                    fit = await evaluate_worker([component_program],xs,available,self.lab.scratch,**guarded)
+                    fit = await evaluate_worker([component_program],xs,available,self.lab.scratch,
+                                                stage="component_training_fit",**guarded)
                     check_attempt_source()
                     exact = len(fit)==1 and fit[0].get("outputs")==ys and not fit[0].get("error")
                     component_trace={**component_trace,"status":"training_fit_only" if exact else "not_exact_on_training"}
@@ -785,7 +800,8 @@ class Evolution:
                     equivalent = []
                     for offset in range(0, len(programs), width):
                         equivalent.extend(await evaluate_worker(programs[offset:offset + width], inputs, skills,
-                                                               self.lab.scratch, **pending_guarded))
+                                                               self.lab.scratch, stage="existing_skill_equivalence",
+                                                               **pending_guarded))
                     check_pending_nomination()
                     if any(score(entry.get("outputs",[]),expected) >= .999999999 for entry in equivalent):
                         covered_by = [ident for ident,entry in zip(compatible,equivalent)
@@ -812,7 +828,9 @@ class Evolution:
                             reproduced = []
                             for offset in range(0, len(programs), width):
                                 reproduced.extend(await evaluate_worker(programs[offset:offset + width], inputs,
-                                                                        skills, self.lab.scratch, **pending_guarded))
+                                                                        skills, self.lab.scratch,
+                                                                        stage="existing_skill_reproduction",
+                                                                        **pending_guarded))
                             repeated={k:origin for (k,origin),entry in zip(matched.items(),reproduced)
                                       if entry.get("outputs")==expected}
                         verified=[]
@@ -1261,6 +1279,7 @@ class Evolution:
                 self._regression_reason = "regression_cases_missing:" + key
                 return False
             result, = await evaluate_worker([skills[key]], inputs, skills, self.lab.scratch,
+                                            stage="regression_check",
                                             **worker_authority(source_check,admitted,transaction=self.store.transaction))
             if ((admitted is not None and not admitted())
                     or score(result.get("outputs", []), expected) < .99999):

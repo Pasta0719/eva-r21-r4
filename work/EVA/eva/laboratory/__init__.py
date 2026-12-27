@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import math
 import os
@@ -10,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..dsl import skills_for_batch
+from ..dsl import MAX_BATCH_EXECUTIONS, skills_for_batch
 from ..kernel import canonical, digest, now, uid
 from .guarded_input import TransactionalInput, bound_source, send_guarded
 
@@ -19,6 +22,40 @@ PAIRED_TRIAL_BUDGET = 24
 PAIRED_TRIAL_ROLES = ("without_recipe", "with_recipe")
 
 INTERPRETER = (Path(__file__).resolve().parent.parent / "dsl.py")
+
+
+WORKER_TIMEOUT_SECONDS = 12
+# A single program on a single input is finite work (the DSL caps steps),
+# so a timeout there is evaluator-side slowness, never a candidate verdict.
+# Retry it with a growing allowance instead of failing the learning run.
+WORKER_TIMEOUT_ESCALATION = (30, 60, 120, 240)
+
+_worker_diagnostics: ContextVar = ContextVar("eva_worker_diagnostics", default=None)
+
+
+@contextmanager
+def collect_worker_diagnostics():
+    """Collect every worker timeout/split event in this scope.
+
+    Events carry the stage name, batch size, allowance and elapsed time so
+    a slow evaluation is recorded as evaluator behaviour, with evidence,
+    instead of surfacing as an unexplained learning failure.
+    """
+    events = []
+    token = _worker_diagnostics.set(events)
+    try:
+        yield events
+    finally:
+        _worker_diagnostics.reset(token)
+
+
+class EvaluationTimeout(TimeoutError):
+    """Evaluation could not finish even split to one execution and retried
+    with the largest allowance. Carries the diagnostic events."""
+
+    def __init__(self, message, diagnostics=()):
+        super().__init__(message)
+        self.diagnostics = list(diagnostics)
 
 
 class EvaluationAdmissionChanged(RuntimeError):
@@ -63,7 +100,7 @@ def score(observed, expected):
     return statistics.fmean(a == b for a, b in zip(observed, expected))
 
 
-async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_check=None, record_calls=False):
+async def _evaluate_worker_once(programs, inputs, skills, scratch: Path, *, source_check=None, record_calls=False, timeout=WORKER_TIMEOUT_SECONDS):
     if source_check is not None:
         source_check()
     raw = canonical({"programs": programs, "inputs": inputs,
@@ -114,7 +151,7 @@ async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_che
         return response
 
     try:
-        out, err = await asyncio.wait_for(process.communicate(raw) if source_check is None else exchange(),12)
+        out, err = await asyncio.wait_for(process.communicate(raw) if source_check is None else exchange(),timeout)
     except BaseException:
         await reap(process)
         raise
@@ -124,6 +161,126 @@ async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_che
     if not isinstance(response, list) or len(response) != len(programs):
         raise ValueError(f"実験応答が無効です: {response}")
     return response
+
+
+
+def _merge_input_chunks(chunks):
+    """Merge per-program results from input-split worker runs, in order."""
+    merged = []
+    for index in range(len(chunks[0])):
+        parts = [chunk[index] for chunk in chunks]
+        error = next((part["error"] for part in parts if "error" in part), None)
+        if error is not None:
+            merged.append({"error": error})
+            continue
+        entry = {"outputs": [value for part in parts for value in part.get("outputs", [])],
+                 "steps": [value for part in parts for value in part.get("steps", [])]}
+        if any("called_skills" in part for part in parts):
+            entry["called_skills"] = [value for part in parts
+                                      for value in part.get("called_skills", [])]
+        merged.append(entry)
+    return merged
+
+
+async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_check=None,
+                          record_calls=False, stage=None, diagnostics=None,
+                          timeout=WORKER_TIMEOUT_SECONDS):
+    """Evaluate a batch, completing the evaluation even when a worker run
+    times out.
+
+    A timeout is evaluator-side slowness, not evidence about the candidate,
+    so it must never fail the surrounding learning run. The batch is split
+    (programs first, then inputs) and retried until each worker run holds
+    one program on one input; that last shape is retried with a growing
+    allowance. Every timeout/split is recorded as a diagnostic event with
+    the stage, batch size, allowance and elapsed time. Only when a single
+    execution still cannot finish at the largest allowance does this raise
+    EvaluationTimeout, carrying those events. Cancellation from outside
+    (a caller's own deadline) is never converted into a retry.
+    """
+    if stage is None:
+        # Name the calling route so a diagnostic event always says which
+        # stage was evaluating, even where no explicit stage was passed.
+        frame = inspect.currentframe()
+        try:
+            caller = frame.f_back if frame is not None else None
+            while caller is not None and caller.f_globals.get("__name__") == __name__:
+                caller = caller.f_back
+            stage = (f"{caller.f_globals.get('__name__', '?')}.{caller.f_code.co_name}"
+                     if caller is not None else "evaluate_worker")
+        finally:
+            del frame
+    if diagnostics is None:
+        diagnostics = _worker_diagnostics.get()
+        if diagnostics is None:
+            diagnostics = []
+    programs = list(programs)
+    inputs = list(inputs)
+
+    def record(action, allowance, elapsed):
+        if diagnostics is not None:
+            diagnostics.append({
+                "stage": stage, "action": action,
+                "programs": len(programs), "inputs": len(inputs),
+                "executions": len(programs) * len(inputs),
+                "timeout_s": allowance, "elapsed_s": round(elapsed, 3),
+                "timestamp": now()})
+
+    async def split(action, allowance, elapsed):
+        record(action, allowance, elapsed)
+        if len(programs) > 1:
+            middle = len(programs) // 2
+            left = await evaluate_worker(programs[:middle], inputs, skills, scratch,
+                                         source_check=source_check, record_calls=record_calls,
+                                         stage=stage, diagnostics=diagnostics, timeout=timeout)
+            right = await evaluate_worker(programs[middle:], inputs, skills, scratch,
+                                          source_check=source_check, record_calls=record_calls,
+                                          stage=stage, diagnostics=diagnostics, timeout=timeout)
+            return left + right
+        middle = len(inputs) // 2
+        chunks = []
+        for part in (inputs[:middle], inputs[middle:]):
+            chunks.append(await evaluate_worker(programs, part, skills, scratch,
+                                                source_check=source_check, record_calls=record_calls,
+                                                stage=stage, diagnostics=diagnostics, timeout=timeout))
+        return _merge_input_chunks(chunks)
+
+    splittable = len(programs) > 1 or len(inputs) > 1
+    if splittable and (len(programs) > 12 or len(inputs) > 120
+                       or len(programs) * len(inputs) > MAX_BATCH_EXECUTIONS):
+        # The worker's own batch caps are evaluator-side limits too:
+        # split first instead of letting the batch be refused.
+        return await split("batch_limit_split_batch", timeout, 0.0)
+    allowances = (timeout,) if splittable else (timeout, *WORKER_TIMEOUT_ESCALATION)
+    for index, allowance in enumerate(allowances):
+        started = time.perf_counter()
+        try:
+            return await _evaluate_worker_once(
+                programs, inputs, skills, scratch, source_check=source_check,
+                record_calls=record_calls, timeout=allowance)
+        except TimeoutError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            elapsed = time.perf_counter() - started
+            if splittable:
+                return await split("timeout_split_batch", allowance, elapsed)
+            if index + 1 < len(allowances):
+                record("timeout_retry_single_execution", allowance, elapsed)
+                continue
+            record("timeout_exhausted_single_execution", allowance, elapsed)
+            raise EvaluationTimeout(
+                f"evaluation worker timed out at stage {stage} "
+                f"({len(programs)} programs x {len(inputs)} inputs, "
+                f"largest allowance {allowance}s)",
+                diagnostics or ())
+        except ValueError as exc:
+            # An oversized packet is the same evaluator-side shape: split
+            # the batch instead of failing the learning run.
+            if splittable and str(exc) == "実験データの容量上限":
+                return await split("oversized_split_batch", allowance,
+                                   time.perf_counter() - started)
+            raise
 
 
 class Laboratory:
@@ -171,8 +328,11 @@ class Laboratory:
         started = time.perf_counter()
         workers = self.resources.budget().experiment_workers if self.resources else 1
 
+        worker_diagnostics = []
         async def local(programs):
             return await evaluate_worker(programs,inputs,skills,self.scratch,
+                                         stage="independent_evaluation",
+                                         diagnostics=worker_diagnostics,
                                          **inherited_gate)
 
         if admitted is not None:
@@ -199,8 +359,10 @@ class Laboratory:
             replicate,=verify
         elif workers >= 2:
             primary, verify = await asyncio.gather(
-                evaluate_worker([batch[0], *batch[2:]], inputs, skills, self.scratch),
-                evaluate_worker([batch[1]], inputs, skills, self.scratch),
+                evaluate_worker([batch[0], *batch[2:]], inputs, skills, self.scratch,
+                                stage="independent_evaluation", diagnostics=worker_diagnostics),
+                evaluate_worker([batch[1]], inputs, skills, self.scratch,
+                                stage="independent_evaluation", diagnostics=worker_diagnostics),
             )
             candidate, *previous = primary
             replicate, = verify
@@ -208,8 +370,13 @@ class Laboratory:
             candidate, *previous = await local([batch[0], *batch[2:]])
             replicate, = await local([batch[1]])
         else:
-            candidate, replicate, *previous = await evaluate_worker(batch, inputs, skills, self.scratch)
+            candidate, replicate, *previous = await evaluate_worker(
+                batch, inputs, skills, self.scratch,
+                stage="independent_evaluation", diagnostics=worker_diagnostics)
         runtime = time.perf_counter() - started
+        ambient = _worker_diagnostics.get()
+        if ambient is not None and worker_diagnostics:
+            ambient.extend(worker_diagnostics)
         valid = "error" not in candidate and candidate == replicate
         achieved = score(candidate.get("outputs", []), expected)
         baseline_score = (score(previous[0].get("outputs", []), expected) if previous else
@@ -234,6 +401,7 @@ class Laboratory:
                 achieved > baseline_score + (.025 if policy else .004)
                 or (baseline_steps > 0 and achieved >= baseline_score and steps < baseline_steps * .85)),
             "timestamp": now(), "peer_replication": external,
+            **({"worker_diagnostics": worker_diagnostics} if worker_diagnostics else {}),
         }
         key = uid()
         if record_local:
