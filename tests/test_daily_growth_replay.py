@@ -5,7 +5,8 @@ from dataclasses import replace
 from eva.dsl import node
 from eva.kernel import digest
 from eva.learning import Task, synthesize
-from eva.learning.daily_growth import paired, schedule_for
+from eva.learning.daily_growth import (
+    paired, reproducibility_verdict, schedule_for)
 
 
 def test_schedule_for_recorded_and_legacy_traces():
@@ -74,3 +75,36 @@ def test_paired_rejects_tampered_recorded_conditions(tmp_path):
         report = _measure(task, prior, program, tampered, blind, tmp_path)
         assert report == {"status": "unmeasured",
                           "reason": "factual_acquisition_not_reproduced"}, field
+
+
+def _trial(exact):
+    return ([], 1, None, exact, [], 0, 1.0 if exact else 0.0)
+
+
+def test_reproducibility_verdict_thresholds():
+    stable = [_trial(True)] * 5
+    rare = [_trial(True), _trial(False), _trial(False),
+            _trial(False), _trial(False)]
+    assert reproducibility_verdict(stable, rare)["verdict"] == "pass"
+    # Stable without the parts: measured negative, not missing.
+    assert reproducibility_verdict(stable, stable)["verdict"] == \
+        "blocked"
+    # Not stable even with the parts.
+    assert reproducibility_verdict(rare, rare)["verdict"] == "blocked"
+    # Borderline gap: undetermined, never decided by one trial.
+    borderline = [_trial(True)] * 4 + [_trial(False)]
+    mostly = [_trial(True)] * 3 + [_trial(False)] * 2
+    assert reproducibility_verdict(
+        borderline, mostly)["verdict"] == "undetermined"
+    # Too few trials is undetermined even when all succeed/fail.
+    assert reproducibility_verdict(
+        stable[:2], rare[:2])["verdict"] == "undetermined"
+
+
+def test_paired_records_reproducibility_trials(tmp_path):
+    task, prior, program, trace, blind = _acquired()
+    report = _measure(task, prior, program, trace, blind, tmp_path)
+    assert report["reproducibility"]["trials"] == 5
+    assert len(report["with_trials"]) == 5
+    assert len(report["without_trials"]) == 5
+    assert report["with_trials"][0]["exact"] is True

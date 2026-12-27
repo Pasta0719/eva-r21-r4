@@ -42,7 +42,13 @@ def _skill(**extra):
                            "missing_part_skill_ids": []},
             "contribution": {
                 "status": "positive",
-                "necessary_for_acquisition": True}},
+                "necessary_for_acquisition": True,
+                "reproducibility": {
+                    "verdict": "pass", "trials": 5,
+                    "with_success_rate": 1.0,
+                    "without_success_rate": 0.2,
+                    "reason":
+                        "reproducibility_gained_with_parts"}}},
         "evaluation_results": [],
     }
     skill.update(extra)
@@ -218,11 +224,41 @@ def test_contribution_unmeasured_is_undetermined():
 def test_acquired_without_parts_stops_at_provisional():
     evidence = dict(_skill()["certification_evidence"])
     evidence["contribution"] = {
-        "status": "tie", "necessary_for_acquisition": False}
+        "status": "tie", "necessary_for_acquisition": False,
+        "reproducibility": {
+            "verdict": "blocked", "trials": 5,
+            "with_success_rate": 1.0, "without_success_rate": 0.8,
+            "reason": "reproducible_without_parts"}}
     verdict = assess(_skill(), evidence)
     assert verdict["status"] == "provisional"
     assert verdict["gates"]["part_contribution"]["reason"] == \
-        "acquired_without_named_parts"
+        "reproducible_without_parts"
+
+
+def test_old_one_trial_record_is_undetermined_not_pass():
+    # A pre-reproducibility record (one removal trial, necessity
+    # only) must not certify under the new ruler.
+    evidence = dict(_skill()["certification_evidence"])
+    evidence["contribution"] = {
+        "status": "positive", "necessary_for_acquisition": True}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "undetermined"
+    assert verdict["gates"]["part_contribution"]["reason"] == \
+        "reproducibility_unmeasured"
+
+
+def test_borderline_reproducibility_is_undetermined():
+    evidence = dict(_skill()["certification_evidence"])
+    evidence["contribution"] = {
+        "status": "positive", "necessary_for_acquisition": True,
+        "reproducibility": {
+            "verdict": "undetermined", "trials": 5,
+            "with_success_rate": 0.8, "without_success_rate": 0.6,
+            "reason": "reproducibility_borderline"}}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "undetermined"
+    assert verdict["gates"]["part_contribution"]["status"] == \
+        "undetermined"
 
 
 def test_reaudit_demotes_and_reconciles_generation(tmp_path):

@@ -21,6 +21,130 @@ STRATEGIES = ("reuse", "compose", "novelty")
 MAX_MEASUREMENT_ARMS = 12
 MAX_MEASUREMENT_ATTEMPT_BUDGET = 12800
 
+# Reproducibility measurement (owner, 2026-12-27): a capability is
+# not one successful acquisition but stable reacquisition when the
+# task varies slightly.  Each condition is therefore replayed
+# several times under paired variations (training-material
+# subsample and inventory order, identical across arms per trial;
+# trial 0 is the exact recorded replay).  The parts earn their
+# statement only when acquisition succeeds stably with them and
+# unstably or rarely without them.  One trial never decides.
+REPRODUCIBILITY_TRIALS = 5
+MIN_REPRODUCIBILITY_TRIALS = 3
+REPRODUCIBLE_RATE = 0.75
+UNSTABLE_RATE = 0.5
+MIN_RATE_GAP = 0.4
+
+
+def reproducibility_verdict(with_results, without_results):
+    """Success-rate comparison over paired reacquisition trials.
+
+    A trial succeeds when the reacquired program is exact on the
+    blind comparison cases.  Pass needs stable success with the
+    parts, at most unstable success without them, and a clear gap.
+    Stable success without the parts, or no stability even with
+    them, is a measured negative (blocked), not missing evidence.
+    Anything between is undetermined: more trials could decide it,
+    so it must not certify and must not reject.
+    """
+    def rate(results):
+        if not results:
+            return None
+        return sum(1 for result in results
+                   if result[3] is True) / len(results)
+    with_rate = rate(with_results)
+    without_rate = rate(without_results)
+    trials = min(len(with_results), len(without_results))
+    record = {
+        "trials": trials,
+        "with_successes": sum(1 for result in with_results
+                              if result[3] is True),
+        "without_successes": sum(1 for result in without_results
+                                 if result[3] is True),
+        "with_success_rate": (round(with_rate, 4)
+                              if with_rate is not None else None),
+        "without_success_rate": (round(without_rate, 4)
+                                 if without_rate is not None else None),
+        "thresholds": {"reproducible_rate": REPRODUCIBLE_RATE,
+                       "unstable_rate": UNSTABLE_RATE,
+                       "min_rate_gap": MIN_RATE_GAP,
+                       "min_trials": MIN_REPRODUCIBILITY_TRIALS},
+    }
+    if trials < MIN_REPRODUCIBILITY_TRIALS or with_rate is None \
+            or without_rate is None:
+        record.update(verdict="undetermined",
+                      reason="reproducibility_trials_insufficient")
+    elif with_rate >= REPRODUCIBLE_RATE \
+            and without_rate <= UNSTABLE_RATE \
+            and with_rate - without_rate >= MIN_RATE_GAP:
+        record.update(verdict="pass",
+                      reason="reproducibility_gained_with_parts")
+    elif without_rate >= REPRODUCIBLE_RATE:
+        record.update(verdict="blocked",
+                      reason="reproducible_without_parts")
+    elif with_rate <= UNSTABLE_RATE:
+        record.update(verdict="blocked",
+                      reason="not_reproducible_even_with_parts")
+    else:
+        record.update(verdict="undetermined",
+                      reason="reproducibility_borderline")
+    return record
+
+
+def _trial_variant(task, inventories, trial):
+    """Paired variation for one reproducibility trial.
+
+    Trial 0 is the recorded acquisition exactly.  Later trials
+    drop a deterministic quarter of the training rows and permute
+    the inventory order; the same variation applies to every arm,
+    so arms differ only in which skills are available.
+    """
+    if trial == 0:
+        return task, inventories
+    training = list(task.training)
+    if len(training) >= 4:
+        drop_count = max(1, len(training) // 4)
+        ranked = sorted(range(len(training)),
+                        key=lambda index: digest(
+                            ["reproducibility-trial", trial, index]))
+        dropped = set(ranked[:drop_count])
+        training = [row for index, row in enumerate(training)
+                    if index not in dropped]
+    variant = replace(task, training=training)
+    permuted = []
+    for inventory in inventories:
+        order = sorted(inventory, key=lambda ident: digest(
+            ["reproducibility-trial", trial, ident]))
+        permuted.append({ident: inventory[ident] for ident in order})
+    return variant, permuted
+
+
+async def _replay_trials(task, trace, program, inventories, schedule,
+                         blind, scratch, check, *, trials,
+                         training_only=False):
+    """Replay every inventory once per trial; trial-major results.
+
+    Returns one list of per-trial results per inventory.  Trial 0
+    is the exact recorded replay used for the factual check.
+    """
+    per_inventory = [[] for _ in inventories]
+    for trial in range(trials):
+        variant, varied = _trial_variant(task, inventories, trial)
+        results = await _replay(
+            variant, trace, program, varied, schedule, blind,
+            scratch, check, training_only=training_only)
+        for bucket, result in zip(per_inventory, results):
+            bucket.append(result)
+    return per_inventory
+
+
+def _trial_records(results):
+    return [{"trial": index, "exact": result[3] is True,
+             "exact_rate": (round(result[6], 4)
+                            if result[6] is not None else None),
+             "attempts": result[1]}
+            for index, result in enumerate(results)]
+
 
 def transitive_dependencies(inventory, direct):
     """Direct calls plus everything those skills themselves call."""
@@ -354,14 +478,21 @@ async def paired(task,trace,program,a,with_a,without_a,schedule,blind,comparison
                  *,training_only=False):
     """Single-part form of the ablation, kept for existing callers."""
     try:
-        factual, absent = await _replay(
+        factual_trials, absent_trials = await _replay_trials(
             task, trace, program, [with_a, without_a], schedule, blind,
-            scratch, check, training_only=training_only)
+            scratch, check, trials=REPRODUCIBILITY_TRIALS,
+            training_only=training_only)
+        factual, absent = factual_trials[0], absent_trials[0]
         if (not _factual_reproduced(trace, program, factual)
                 or not any(a in row for row in factual[4])):
             return save(reason="factual_acquisition_not_reproduced")
         compared = _compare(factual, absent)
+        reproducibility = reproducibility_verdict(
+            factual_trials, absent_trials)
         return save(status=compared["verdict"], reason="exact_independent_cases_then_attempts_stage_program_size",
+                    reproducibility=reproducibility,
+                    with_trials=_trial_records(factual_trials),
+                    without_trials=_trial_records(absent_trials),
                     prior_skill=a,
                     with_skill_exact_rate=(round(compared["with_rate"], 4)
                                            if compared["with_rate"] is not None else None),
@@ -420,10 +551,20 @@ async def ablation(task, trace, program, conditions, schedule, blind,
                     transitive_dependencies=list(transitive),
                     certified_dependencies=list(certified),
                     conditions=public)
-    estimated = per_arm_budget * len(arms)
+    # Reproducibility trials multiply the cost; shrink the trial
+    # count toward the minimum before giving up, and record the
+    # count actually run.  Below the minimum the measurement is
+    # unmeasured, never a one-trial verdict.
+    trials = REPRODUCIBILITY_TRIALS
+    while trials > MIN_REPRODUCIBILITY_TRIALS and \
+            per_arm_budget * len(arms) * trials \
+            > MAX_MEASUREMENT_ATTEMPT_BUDGET:
+        trials -= 1
+    estimated = per_arm_budget * len(arms) * trials
     cost = {"arms_run": len(arms), "arms_cap": MAX_MEASUREMENT_ARMS,
             "conditions_requested": len(conditions),
             "per_arm_attempt_budget": per_arm_budget,
+            "reproducibility_trials": trials,
             "estimated_attempt_budget": estimated,
             "attempt_budget_cap": MAX_MEASUREMENT_ATTEMPT_BUDGET}
     if len(arms) > MAX_MEASUREMENT_ARMS or \
@@ -434,10 +575,12 @@ async def ablation(task, trace, program, conditions, schedule, blind,
                     certified_dependencies=list(certified),
                     conditions=public, measurement_cost=cost)
     try:
-        results = await _replay(
+        trial_results = await _replay_trials(
             task, trace, program,
             [condition["skills"] for condition in arms], schedule, blind,
-            scratch, check, training_only=training_only)
+            scratch, check, trials=trials,
+            training_only=training_only)
+        results = [bucket[0] for bucket in trial_results]
     except (OSError, ValueError, RuntimeError, TimeoutError,
             ArithmeticError):
         return save(reason="counterfactual_not_reproduced",
@@ -447,6 +590,9 @@ async def ablation(task, trace, program, conditions, schedule, blind,
                     conditions=public, measurement_cost=cost)
     by_removal = {frozenset(condition["removed_skills"]): result
                   for condition, result in zip(arms, results)}
+    trials_by_removal = {
+        frozenset(condition["removed_skills"]): bucket
+        for condition, bucket in zip(arms, trial_results)}
     factual = by_removal[frozenset()]
     if not _factual_reproduced(trace, program, factual):
         return save(reason="factual_acquisition_not_reproduced",
@@ -467,6 +613,15 @@ async def ablation(task, trace, program, conditions, schedule, blind,
             continue
         result = by_removal[frozenset(condition["removed_skills"])]
         compared = _compare(factual, result)
+        bucket = trials_by_removal[
+            frozenset(condition["removed_skills"])]
+        entry["trials"] = _trial_records(bucket)
+        entry["success_rate"] = round(
+            sum(1 for item in bucket if item[3] is True)
+            / len(bucket), 4) if bucket else None
+        if condition["name"] != "all_in":
+            entry["reproducibility"] = reproducibility_verdict(
+                trials_by_removal[frozenset()], bucket)
         entry.update(
             status="measured",
             verdict_vs_all_in=(None if condition["name"] == "all_in"
@@ -516,6 +671,8 @@ async def ablation(task, trace, program, conditions, schedule, blind,
             "cases_using": cases_using.get(ident, 0),
             "exercised_on_comparison_cases":
                 cases_using.get(ident, 0) > 0,
+            "reproducibility": entry.get("reproducibility"),
+            "success_rate_without": entry.get("success_rate"),
             "removed_skills": entry["removed_skills"],
             "removed_via_closure": entry["removed_via_closure"],
             "removal_reasons": entry["removal_reasons"],

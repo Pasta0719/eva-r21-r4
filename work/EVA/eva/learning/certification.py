@@ -24,16 +24,24 @@ their named parts):
                          test).
 6. part_contribution  -- it actually calls every certified part
                          named at proposal acceptance, and the
-                         contribution measurement shows it could
-                         not be acquired with those parts removed.
-                         The only exception is the first capability
+                         reproducibility measurement shows stable
+                         reacquisition with those parts and
+                         unstable or rare reacquisition without
+                         them, over several paired trials (owner,
+                         2026-12-27: a capability is reproducibility,
+                         not one successful acquisition; principled
+                         impossibility without the part would mean
+                         the capability could never be born).  The
+                         only exception is the first capability
                          (no certified part existed to name).  A
-                         skill that did not use its named parts, or
-                         was acquired just as well without them,
-                         stops at provisional: that is not a
-                         content rejection.  Unmeasured contribution
-                         is undetermined and can be re-judged when
-                         the measurement arrives.
+                         skill that did not use its named parts, is
+                         reproducible without them, or is not
+                         reproducible even with them, stops at
+                         provisional: that is not a content
+                         rejection.  Unmeasured or borderline
+                         reproducibility (including old one-trial
+                         records) is undetermined and can be
+                         re-judged when the measurement arrives.
 
 Each gate is pass / fail / undetermined.  ``undetermined`` means
 only that evidence is insufficient; it is never a pass and never a
@@ -53,7 +61,7 @@ from __future__ import annotations
 
 from ..kernel import digest, now
 
-CERTIFICATION_VERSION = 2
+CERTIFICATION_VERSION = 3
 
 STATUS_PROVISIONAL = "provisional"
 STATUS_CERTIFIED = "certified"
@@ -225,15 +233,25 @@ def assess(skill, evidence=None):
             None, "unmeasured"):
         gates["part_contribution"] = _gate(
             "undetermined", "contribution_unmeasured")
-    elif contribution.get("necessary_for_acquisition") is True:
-        gates["part_contribution"] = _gate(
-            "pass", "not_acquired_without_named_parts")
-    elif contribution.get("necessary_for_acquisition") is False:
-        gates["part_contribution"] = _gate(
-            "blocked", "acquired_without_named_parts")
     else:
-        gates["part_contribution"] = _gate(
-            "undetermined", "contribution_unmeasured")
+        reproducibility = contribution.get("reproducibility") or {}
+        verdict = reproducibility.get("verdict")
+        if verdict == "pass":
+            gates["part_contribution"] = _gate(
+                "pass", "reproducibility_gained_with_named_parts")
+        elif verdict == "blocked":
+            gates["part_contribution"] = _gate(
+                "blocked",
+                reproducibility.get("reason")
+                or "reproducibility_not_gained_with_named_parts")
+        else:
+            # Missing, borderline, or an old one-trial record:
+            # evidence is insufficient under the reproducibility
+            # ruler, never a pass and never a rejection.
+            gates["part_contribution"] = _gate(
+                "undetermined",
+                reproducibility.get("reason")
+                or "reproducibility_unmeasured")
 
     statuses = [gates[name]["status"] for name in GATES]
     if "fail" in statuses:
@@ -252,14 +270,15 @@ def assess(skill, evidence=None):
 
 
 def _contribution_evidence(store, skill):
-    """Necessity verdict from the growth-attribution record.
+    """Reproducibility verdict from the growth-attribution record.
 
-    The attribution measurement re-runs acquisition with the
-    certified parts removed (collectively and one at a time).
-    Certification needs the collective statement: with the named
-    parts removed, the capability was not acquired under the same
-    conditions.  A positive-but-acquired verdict (higher cost /
-    lower exact rate) is not necessity.
+    The attribution measurement re-runs acquisition several times
+    with the certified parts removed (collectively and one at a
+    time) under paired task variations.  Certification needs the
+    collective statement: stable reacquisition with the named
+    parts, unstable or rare reacquisition without them.  Records
+    from before the reproducibility ruler carry no such verdict
+    and read as undetermined.
     """
     try:
         rows = store.rows("operational", 64,
@@ -278,6 +297,7 @@ def _contribution_evidence(store, skill):
         return {
             "status": row.get("status"),
             "reason": row.get("reason"),
+            "reproducibility": collective.get("reproducibility"),
             "necessary_for_acquisition": necessary,
             "certified_dependencies":
                 row.get("certified_dependencies"),
