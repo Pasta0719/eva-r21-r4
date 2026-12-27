@@ -339,11 +339,31 @@ class Evolution:
         # cannot ground a composite claim, and the search below
         # must know the parts to reserve its dedicated budget.
         from ..learning.certification import is_certified as _is_certified
-        named_parts = [skill_id for skill_id in dict.fromkeys(
+        requested_parts = list(dict.fromkeys(
             str(value) for value in part_skill_ids or []
-            if isinstance(value, str) and value)
+            if isinstance(value, str) and value))
+        named_parts = [skill_id for skill_id in requested_parts
             if skill_id in available
             and _is_certified(self.store.get("skills", skill_id, {}) or {})]
+        # A named part that is not inherited or not certified cannot
+        # bind the composite claim.  Dropping it silently would let
+        # EVA believe the composite route ran; record every drop and
+        # its reason so the learning result says what actually bound.
+        dropped_parts = [
+            {"skill_id": skill_id,
+             "reason": ("not_inherited" if skill_id not in skills
+                        else "not_available_as_part"
+                        if skill_id not in available
+                        else "not_certified")}
+            for skill_id in requested_parts if skill_id not in named_parts]
+        part_binding_base = (
+            {"requested_part_skill_ids": requested_parts,
+             "part_skill_ids": list(named_parts),
+             "dropped_parts": dropped_parts,
+             "bound": bool(named_parts),
+             **({"reason": "all_named_parts_dropped"}
+                if dropped_parts and not named_parts else {})}
+            if requested_parts else None)
         method_trial = None
         method_trace=(policy_sample(self.store,"policy:method_search",
                      strategy_inputs(task,any(s["input_type"]==task.input_type for s in available.values()),explore),0.)[1]
@@ -516,6 +536,8 @@ class Evolution:
                     "outcome_kind": "already_covered",
                     "holdout_score": None,
                     "used_skills": _covered,
+                    **({"part_binding": part_binding_base}
+                       if part_binding_base else {}),
                     "covered_skill_names": _names,
                     "skill_precheck": skill_precheck,
                     "summary": _summary,
@@ -734,6 +756,36 @@ class Evolution:
         complete_setback_evidence = True
         performed = False
         last_rejection_reason = None
+        # System-side adoption blockers (missing/unresolved regression
+        # cases for an existing skill, regression worker failure) and
+        # per-candidate evaluation worker errors.  Neither is evidence
+        # against the candidate, so neither may consume the bounded
+        # task attempts or seal the task.
+        system_blocked = False
+        regression_repairs = []
+        evaluation_errors = []
+        evaluated_candidates = 0
+
+        def note_system_block(reason):
+            nonlocal system_blocked
+            system_blocked = True
+            kind, _, skill_id = reason.partition(":")
+            if kind not in ("regression_cases_missing",
+                            "protected_regression_unresolved"):
+                skill_id = ""
+            entry = {"kind": kind, "skill_id": skill_id or None,
+                     "task": task.key, "reason": reason,
+                     "status": "repair_needed", "at": now()}
+            if all(old["reason"] != reason for old in regression_repairs):
+                regression_repairs.append(entry)
+            with guarded_commit():
+                check_attempt_source()
+                self.store.put(
+                    "operational",
+                    "regression-repair:" + (skill_id or task.key),
+                    {**entry, "kind": "regression_repair",
+                     "blocker_kind": entry["kind"]})
+            return entry
 
         def setback_ready():
             return callable(founder_admitted) and founder_admitted()
@@ -760,6 +812,8 @@ class Evolution:
             def stop_unmeasured(reason, attempts):
                 trace["holdout_eligibility"] = reason
                 refused = {"task":task.key,"status":"rejected","reason":"independent_recipe_"+reason,
+                           **({"part_binding": part_binding_base}
+                              if part_binding_base else {}),
                            **baseline_fields(None, False),
                            "holdout_score":None,"recipe_policy":trace,"method":strategy,
                            "attempts":attempts,"recorded_at":now()}
@@ -821,6 +875,8 @@ class Evolution:
                                       if entry.get("outputs")==expected]
                         result = {"status":"rejected","reason":"already_covered_by_inherited_skill","holdout_score":1.,
                                   "outcome_kind":"already_covered",
+                                  **({"part_binding": part_binding_base}
+                                     if part_binding_base else {}),
                                   "used_skills":covered_by,
                                   **baseline_fields(1., False),
                                   "recipe_policy":trace}
@@ -898,11 +954,21 @@ class Evolution:
                     cold, cold_attempts = await asyncio.to_thread(synthesize,training_only,{},"compose")
                     check_pending_nomination()
                     if cold:
-                        _, cold_result = await self.lab.evaluate(cold[0]["program"],task.holdout,{},policy=task.key in POLICY_SLOTS,
-                                                    local_examples=standalone or experiential or task.key in BOOLEAN_POLICIES,
-                                                    **pending_guarded,**local_record)
+                        try:
+                            _, cold_result = await self.lab.evaluate(cold[0]["program"],task.holdout,{},policy=task.key in POLICY_SLOTS,
+                                                        local_examples=standalone or experiential or task.key in BOOLEAN_POLICIES,
+                                                        **pending_guarded,**local_record)
+                        except EvaluationAdmissionChanged:
+                            raise
+                        except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
+                            # The without-skill comparison is a
+                            # measurement, not a gate: its worker
+                            # failure leaves it unmeasured instead of
+                            # aborting the real candidates.
+                            cold_result = None
                         check_pending_nomination()
-                        comparison = {"attempts":cold_attempts,"holdout_score":cold_result["score"],"steps":cold_result["steps"]}
+                        if cold_result is not None:
+                            comparison = {"attempts":cold_attempts,"holdout_score":cold_result["score"],"steps":cold_result["steps"]}
             # The existing paired attribution has independent eligibility and
             # receives holdout only after the normal candidates are frozen.
             if method_trial is None and task.key not in BOOLEAN_POLICIES:
@@ -911,10 +977,16 @@ class Evolution:
                 except recipe_grounding.SOFT_FAILURE:
                     diagnostic_recipes = ()
                 if diagnostic_recipes:
-                    method_trial=await self.compare_acquisition_methods(task, available, diagnostic_recipes,
-                                                                         **pending_guarded,**local_record)
+                    try:
+                        method_trial=await self.compare_acquisition_methods(task, available, diagnostic_recipes,
+                                                                             **pending_guarded,**local_record)
+                    except EvaluationAdmissionChanged:
+                        raise
+                    except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
+                        method_trial=None
                     check_pending_nomination()
-                    method_trial.update(features=strategy_inputs(task,bool(diagnostic_recipes),False),family=task.features)
+                    if method_trial is not None:
+                        method_trial.update(features=strategy_inputs(task,bool(diagnostic_recipes),False),family=task.features)
             outcome = {"holdout_score": best_outcome[0] if best_outcome else 0.,
                        **({"skill_precheck": skill_precheck}
                           if skill_precheck is not None else {}),
@@ -929,6 +1001,10 @@ class Evolution:
                        "reuse_comparison": reuse_comparison(candidates),
                        **({"part_claim": named_part_claim(named_parts, None)}
                           if named_parts else {}),
+                       **({"part_binding": part_binding_base}
+                          if part_binding_base else {}),
+                       **({"evaluation_errors": list(evaluation_errors)}
+                          if evaluation_errors else {}),
                        "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
                        **({"component_revision":component_trace} if component_trace else {}),
                        **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
@@ -1013,6 +1089,7 @@ class Evolution:
                                    and isinstance(p.get("train_score"),
                                                   (int, float))]
                 part_binding = {
+                    **(part_binding_base or {}),
                     "part_skill_ids": list(named_parts),
                     "bound": True,
                     "best_named_train_score":
@@ -1059,10 +1136,23 @@ class Evolution:
                     if automatic_teacher is None:
                         raise
                     return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
-                except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
+                except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError) as exc:
                     if automatic_teacher is not None:
                         return stop_teacher("automatic_teacher_foreign_replay_unavailable")
-                    raise
+                    # One candidate's evaluation worker failure is not
+                    # a verdict on it or on the remaining candidates:
+                    # record it and move to the next candidate.
+                    evaluation_errors.append(
+                        {"error_type": type(exc).__name__,
+                         "message": str(exc)[:200],
+                         "program_digest": digest(program),
+                         "stage": strategy})
+                    last_rejection_reason = (
+                        "evaluation_worker_error:" + type(exc).__name__)
+                    outcome = {**outcome,
+                               "evaluation_errors": list(evaluation_errors)}
+                    continue
+                evaluated_candidates += 1
                 if automatic_teacher is not None:
                     if not teacher_ready():
                         return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
@@ -1150,6 +1240,13 @@ class Evolution:
                         raise
                     self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
                     return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
+                except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError) as exc:
+                    # The regression gate re-runs existing skills, not
+                    # the candidate: its worker failure is system-side
+                    # and handled like a missing regression case below.
+                    preserved = False
+                    self._regression_reason = (
+                        "regression_worker_error:" + type(exc).__name__)
                 if automatic_teacher is not None and not teacher_ready():
                     self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
                     return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
@@ -1189,7 +1286,24 @@ class Evolution:
                     else getattr(self, "_regression_reason", None)
                     or "regression_failed")
                 last_rejection_reason = candidate["rejection_reason"]
-                if result["passed"]:
+                system_reason = bool(result["passed"]) and (
+                    candidate["rejection_reason"].split(":", 1)[0] in {
+                        "regression_cases_missing",
+                        "protected_regression_unresolved",
+                        "regression_worker_error"})
+                if system_reason:
+                    # The candidate passed holdout; adoption stopped
+                    # because an existing skill's regression cases are
+                    # missing/unresolved (or the gate worker failed).
+                    # That is a repair target on the system side, not
+                    # degradation evidence and not a task attempt.
+                    note_system_block(candidate["rejection_reason"])
+                    outcome = {**outcome, "system_blocked": True,
+                               "regression_repair": list(regression_repairs),
+                               "regression_gate": {
+                                   "status": "unresolved_system_side",
+                                   "reason": candidate["rejection_reason"]}}
+                elif result["passed"]:
                     # Passed holdout but failed the regression gate:
                     # degradation evidence on the trial record. A
                     # later preserved candidate overwrites this.
@@ -1198,9 +1312,18 @@ class Evolution:
                     check_attempt_source()
                     self.store.put("evolution_candidates", key, candidate)
                 if automatic_teacher is not None:
+                    if system_reason:
+                        return stop_teacher(candidate["rejection_reason"],
+                                            interrupted=True,
+                                            score=result["score"])
                     why=("automatic_teacher_prior_capability_regression" if result["passed"]
                          else "automatic_teacher_frozen_candidate_failed_foreign_gate")
                     return stop_teacher(why,score=result["score"])
+                if system_reason:
+                    # The gate is candidate-independent: no later
+                    # candidate or stage can be adopted until the
+                    # missing cases are repaired.
+                    break
             # One task, one method record: intermediate stages are
             # part of the same trial, so recording each stage would
             # count the task (and its cumulative attempts) once per
@@ -1208,10 +1331,12 @@ class Evolution:
             method = None
             learning = None
             result_id = None
-            if accepted or stage_index == len(stages) - 1:
+            if accepted or system_blocked or stage_index == len(stages) - 1:
                 with guarded_commit():
                     check_attempt_source()
-                    method = (None if (automatic_teacher is not None or source_check is not None) and accepted else
+                    no_candidate_judged = bool(evaluation_errors) and not evaluated_candidates
+                    method = (None if ((automatic_teacher is not None or source_check is not None) and accepted)
+                              or (not accepted and (system_blocked or no_candidate_judged)) else
                               record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
                                             admit_recipe=False))
                     learning = {"task": task.key,
@@ -1280,6 +1405,8 @@ class Evolution:
                     self.store.put("evolution_candidates", key, {**candidate, "status": "rolled_back", "error": str(exc)})
                     raise
                 return self.store.get("learning_results", result_id)
+            if system_blocked:
+                break
         with guarded_commit():
             check_attempt_source()
             from ..learning.method_evidence import capability_fingerprint
@@ -1294,16 +1421,28 @@ class Evolution:
             # evolution-only path could reopen on every material change
             # and the cap in next_task would never bind.
             reopenings=prior_learned.get("reopen_count",0)
-            if (prior_learned.get("status")=="rejected"
+            # A system-side block, or a run where every candidate's
+            # evaluation worker failed before any verdict, consumed no
+            # task attempt: the task stays retryable once repaired.
+            count_attempt = not system_blocked and not (
+                evaluation_errors and not evaluated_candidates)
+            if (count_attempt
+                    and prior_learned.get("status")=="rejected"
                     and prior_learned.get("attempts",0)>=3
                     and prior_learned.get("capability_fingerprint")
                     !=current_fingerprint):
                 reopenings+=1
+            task_attempts = attempts_so_far() + (1 if count_attempt else 0)
             self.store.put("operational", learned_key,
                            {**prior_learned,"status": "rejected",
-                            "attempts": attempts_so_far() + 1,
+                            "attempts": task_attempts,
                             "reopen_count": reopenings,
                             "reason": rejection_reason,
+                            **({"system_blocked": True,
+                                "regression_repair": list(regression_repairs)}
+                               if system_blocked else {}),
+                            **({"evaluation_errors": list(evaluation_errors)}
+                               if evaluation_errors else {}),
                             "capability_fingerprint":
                                 current_fingerprint})
             if complete_setback_evidence and setback_proofs and setback_ready():
@@ -1318,6 +1457,17 @@ class Evolution:
         return {"status": "rejected", "task": task.key,
                 **baseline_fields(outcome.get("holdout_score", 0.), False),
                 "holdout_score": outcome.get("holdout_score", 0.),
+                "task_attempts": task_attempts,
+                **({k: outcome[k] for k in (
+                    "part_binding", "part_claim", "used_skills",
+                    "prior_capabilities_preserved")
+                    if outcome.get(k) is not None}),
+                **({"system_blocked": True,
+                    "regression_repair": list(regression_repairs),
+                    "regression_gate": outcome.get("regression_gate")}
+                   if system_blocked else {}),
+                **({"evaluation_errors": list(evaluation_errors)}
+                   if evaluation_errors else {}),
                 "recipe_policy":trace,**({"component_revision":component_trace} if component_trace else {}),
                 # Only emitted after this ordinary search finished. A worker
                 # exception/interruption never claims a completed assessment.
@@ -1541,4 +1691,3 @@ class Evolution:
             for old in sorted(order,key=lambda ident:-ranks[ident])[storage.CAPACITY:]:
                 self.store.delete("archive",old)
         return novelty
-

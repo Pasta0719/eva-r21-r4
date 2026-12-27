@@ -301,7 +301,10 @@ def auto_review_problems(root, envelope, request, profile=None):
                    if isinstance(row, list) and len(row) == 2]
         # The same diversity predicate supply generation repairs
         # against, including intrinsically small answer spaces
-        # (bool, sign selection) judged by their space.
+        # (bool, sign selection) judged by their space and
+        # document chains the rich shape probe measures as
+        # two-valued, judged by both values appearing with the
+        # minority in at least two of eight rows.
         from daily_material_author import answers_diverse
         if not answers_diverse(envelope.get("reference"), answers):
             if triple is not None and triple[2] == "bool":

@@ -47,6 +47,8 @@ How a task becomes evaluable here, without relaxing any criterion:
 """
 from __future__ import annotations
 
+import hashlib
+import itertools
 import re
 
 GRAMMAR_ID = "general/1"
@@ -555,6 +557,606 @@ def chain_nondegenerate(acts):
         result = False
     _CHAIN_PROBE_CACHE[key] = result
     return result
+
+
+# --- Rich shape probe: intrinsically two-valued chains ------------------
+# Acceptance (chain_nondegenerate) passes a chain whose probe answers
+# take two distinct values, while supply diversity normally requires
+# three distinct answers per split.  Some chains cannot reach a third
+# answer however the world is shaped: infer+compare, for example, can
+# only answer [根拠=分岐, 帰結=分岐] or 判定なし, because a derivation
+# root never carries 根拠 and a leaf never carries 帰結, so 一致 is
+# unreachable.  Requiring three answers there does not test diversity;
+# it makes an accepted chain unsupplyable, which is a form refusal.
+#
+# chain_two_valued() recognises that situation by measuring the
+# reachable answer set over rich probe worlds, not over supply
+# generator draws.  The probe worlds enumerate, deterministically and
+# exhaustively at small sizes, every structural dimension the first
+# act reads: entity/attribute/document counts, presence matrices,
+# value sharing (fresh / shared per attribute / numeric, including
+# numeric for only some attributes), conflicts, required items and
+# selection conditions, graph edges and known sets, causal edges and
+# goals, moves and costs, vote and intent patterns, completion and
+# timestamp patterns, record order, and the report-nothing sentinel.
+# Larger pattern families (chains, stars, full matrices) cover count
+# dependence beyond the exhaustive bound.  Planted tokens are fresh
+# distinct atoms except where a sharing pattern identifies them, the
+# same planting discipline supply material uses, so an equality that
+# only a token collision could produce is not counted as a shape.
+#
+# Three further passes vary what a shape enumeration with fixed
+# tokens cannot see: fresh token identities (an answer carrying a
+# planted token is then a new answer), reversed token order (sorted
+# answer lines and tie-breaking read token order), and label
+# rotation through the other half of the label pool (an answer
+# carrying a label name changes with the label).  A chain is
+# two-valued only when all passes together reach exactly two answers.
+#
+# That is what distinguishes "the generator is poor" from
+# "intrinsically two-valued": a poor generator fixes a few shapes and
+# re-rolls tokens, so the probe -- which varies the shape itself,
+# including extremes the generator draws rarely or never -- finds a
+# third answer.  Only when every shape, token identity, token order
+# and label rotation still gives the same two answers is the answer
+# space itself two-valued under the current act output forms.  No
+# chain list is consulted; the same measurement judges any chain.
+
+_RICH_ENTITIES = ("Za", "Zb", "Zc", "Zd", "Ze")
+_RICH_ATTRS = ("温度", "圧力", "所属", "状態")
+_RICH_LABEL_ROTATION = {"温度": "種類", "圧力": "期間",
+                        "所属": "所在地", "状態": "評価尺度"}
+_RICH_TOKEN = re.compile(r"Z[a-z]+[0-9]*")
+
+
+def _rich_fact_worlds(act):
+    """Fact-matrix worlds: presence x value sharing x conflicts."""
+    worlds = [["Zxは沈黙である。"]]
+    for entities in range(1, 4):
+        for attrs in range(1, 4):
+            cells = [(e, a) for e in range(entities)
+                     for a in range(attrs)]
+            for mask in range(1, 1 << len(cells)):
+                present = [cells[i] for i in range(len(cells))
+                           if mask >> i & 1]
+                for mode in range(6):
+                    def value(e, a, mode=mode):
+                        if mode == 0:
+                            return f"Zv{e}{a}"
+                        if mode == 1:
+                            return f"Zs{a}"
+                        if mode == 2:
+                            return str(20 + 10 * e)
+                        if mode == 3:
+                            return str(20 + 10 * a)
+                        if mode == 4:
+                            return str(20 + 10 * e) if a == 0 \
+                                else f"Zv{e}{a}"
+                        return str(20 + 10 * e) if a == 2 \
+                            else f"Zs{a}"
+
+                    def rival(e, a):
+                        # A conflict rival keeps the value's kind:
+                        # numeric rivals stay numeric, so a following
+                        # table stage can sum one attribute and not
+                        # another.
+                        original = value(e, a)
+                        return str(int(original) + 5) \
+                            if original.isdigit() else f"Zr{e}{a}"
+
+                    facts = "".join(
+                        f"{_RICH_ENTITIES[e]}の{_RICH_ATTRS[a]}は"
+                        f"{value(e, a)}である。" for e, a in present)
+                    for conflict in range(3):
+                        docs = [facts]
+                        if conflict:
+                            targets = present[:1] if conflict == 1 \
+                                else present
+                            docs.append("".join(
+                                f"{_RICH_ENTITIES[e]}の{_RICH_ATTRS[a]}は"
+                                f"{rival(e, a)}である。"
+                                for e, a in targets))
+                        heads = [""]
+                        if act == "missing":
+                            heads = [
+                                "必要な項目は"
+                                + "、".join(_RICH_ATTRS[:attrs])
+                                + "である。",
+                                f"必要な項目は{_RICH_ATTRS[0]}である。",
+                                "必要な項目は"
+                                + "、".join(_RICH_ATTRS[:attrs + 1])
+                                + "である。"]
+                        elif act == "select":
+                            e0, a0 = present[0]
+                            order = _RICH_ATTRS[1] if attrs > 1 \
+                                else _RICH_ATTRS[0]
+                            heads = [
+                                f"条件は{_RICH_ATTRS[a0]}が"
+                                f"{value(e0, a0)}であること。"
+                                f"並び順は{order}の小さい順。",
+                                f"条件は{_RICH_ATTRS[0]}がZabsentである"
+                                f"こと。並び順は{order}の小さい順。"]
+                        for head in heads:
+                            worlds.append([head + docs[0]] + docs[1:])
+    return worlds
+
+
+def _rich_research_worlds(act):
+    """Labelled-document worlds: presence x agreement per label."""
+    worlds = [["Zxは沈黙である。"], []]
+    for docs_count in range(1, 4):
+        for labels in range(1, 4):
+            cells = [(d, label) for d in range(docs_count)
+                     for label in range(labels)]
+            for mask in range(1, 1 << len(cells)):
+                present = [cells[i] for i in range(len(cells))
+                           if mask >> i & 1]
+                if any(not any(d == doc for d, _ in present)
+                       for doc in range(docs_count)):
+                    continue
+                for mode in range(6):
+                    def value(d, label, mode=mode):
+                        if mode == 0:
+                            return f"Zv{d}{label}"
+                        if mode == 1:
+                            return f"Zs{label}"
+                        if mode == 2:
+                            return str(10 + 10 * d + label)
+                        if mode == 3:
+                            return str(10 + 10 * label)
+                        if mode == 4:
+                            return str(10 + 10 * d) if label == 0 \
+                                else f"Zv{d}{label}"
+                        return str(10 + 10 * d) if label == 2 \
+                            else f"Zs{label}"
+
+                    worlds.append([
+                        " ".join(f"{_RICH_ATTRS[label]}={value(d, label)}"
+                                 for doc, label in present if doc == d)
+                        for d in range(docs_count)])
+    return worlds
+
+
+def _rich_graph_worlds(act):
+    """infer / explain worlds: edges x known set / goal."""
+    worlds = []
+    for nodes_count in range(2, 5):
+        nodes = [f"Zn{i}" for i in range(nodes_count)]
+        pairs = [(a, b) for a in range(nodes_count)
+                 for b in range(nodes_count) if a < b]
+        for mask in range(1 << len(pairs)):
+            edges = [pairs[i] for i in range(len(pairs))
+                     if mask >> i & 1]
+            if act == "infer":
+                for known_mask in range(1 << nodes_count):
+                    parts = [f"{nodes[i]}である。"
+                             for i in range(nodes_count)
+                             if known_mask >> i & 1]
+                    parts += [f"{nodes[a]}ならば{nodes[b]}である。"
+                              for a, b in edges]
+                    worlds.append(["".join(parts)])
+            else:
+                for goal in range(nodes_count):
+                    parts = [f"{nodes[a]}が起きると{nodes[b]}が起きる。"
+                             for a, b in edges]
+                    parts.append(f"質問は{nodes[goal]}の原因である。")
+                    worlds.append("".join(parts))
+    for nodes_count in range(5, 8):
+        nodes = [f"Zn{i}" for i in range(nodes_count)]
+        edge_sets = ([(i, i + 1) for i in range(nodes_count - 1)],
+                     [(0, i) for i in range(1, nodes_count)],
+                     [(i, nodes_count - 1)
+                      for i in range(nodes_count - 1)],
+                     [],
+                     [(a, b) for a in range(nodes_count)
+                      for b in range(a + 1, nodes_count)])
+        for edges in edge_sets:
+            if act == "infer":
+                for known in ([0], [nodes_count - 1],
+                              list(range(nodes_count)), [],
+                              [0, nodes_count - 1]):
+                    parts = [f"{nodes[i]}である。" for i in known]
+                    parts += [f"{nodes[a]}ならば{nodes[b]}である。"
+                              for a, b in edges]
+                    worlds.append(["".join(parts)])
+            else:
+                parts = [f"{nodes[a]}が起きると{nodes[b]}が起きる。"
+                         for a, b in edges]
+                parts.append(f"質問は{nodes[-1]}の原因である。")
+                worlds.append("".join(parts))
+    if act == "explain":
+        worlds.append("Zxは沈黙である。")
+    return worlds
+
+
+def _rich_text_worlds(act):
+    """verify / plan / procedure / predict / choose / translate."""
+    worlds = []
+    if act == "verify":
+        for entities in range(1, 3):
+            for attrs in range(1, 3):
+                cells = [(e, a) for e in range(entities)
+                         for a in range(attrs)]
+                for mask in range(1 << len(cells)):
+                    present = [cells[i] for i in range(len(cells))
+                               if mask >> i & 1]
+                    facts = "".join(
+                        f"{_RICH_ENTITIES[e]}の{_RICH_ATTRS[a]}は"
+                        f"Zv{e}{a}である。" for e, a in present)
+                    claims = ((_RICH_ENTITIES[0], _RICH_ATTRS[0], "Zv00"),
+                              (_RICH_ENTITIES[0], _RICH_ATTRS[0], "Zother"),
+                              ("Zfresh", _RICH_ATTRS[0], "Zv00"),
+                              (_RICH_ENTITIES[0], "状態", "Zv00"))
+                    for entity, attr, val in claims:
+                        worlds.append(
+                            facts + f"主張は{entity}の{attr}が{val}"
+                                    "であること。")
+    elif act == "plan":
+        for states_count in range(2, 5):
+            states = [f"Zs{i}" for i in range(states_count)]
+            pairs = [(a, b) for a in range(states_count)
+                     for b in range(states_count) if a != b]
+            if states_count <= 3:
+                move_sets = [[pairs[i] for i in range(len(pairs))
+                              if mask >> i & 1]
+                             for mask in range(1 << len(pairs))]
+            else:
+                move_sets = ([(i, i + 1)
+                              for i in range(states_count - 1)],
+                             [(0, i) for i in range(1, states_count)],
+                             [(i, 0) for i in range(1, states_count)],
+                             [], pairs,
+                             [(0, 1), (0, 2), (1, 3), (2, 3)],
+                             [(0, 1), (2, 3)])
+            for moves in move_sets:
+                for goal in range(states_count):
+                    parts = [f"現在は{states[0]}である。",
+                             f"目標は{states[goal]}である。"]
+                    for index, (pre, eff) in enumerate(moves):
+                        parts.append(
+                            f"行動Zact{index}は{states[pre]}のときに"
+                            f"{states[eff]}にする。")
+                    worlds.append("".join(parts))
+    elif act == "procedure":
+        for steps_count in range(1, 5):
+            steps = [f"Zs{i}" for i in range(steps_count)]
+            pairs = [(a, b) for a in range(steps_count)
+                     for b in range(steps_count) if a < b]
+            for mask in range(1 << len(pairs)):
+                edges = [pairs[i] for i in range(len(pairs))
+                         if mask >> i & 1]
+                for order in (steps, list(reversed(steps))):
+                    parts = [f"手順は{'、'.join(order)}である。"]
+                    parts += [f"{steps[a]}は{steps[b]}より前に行う。"
+                              for a, b in edges]
+                    worlds.append("".join(parts))
+            if steps_count > 1:
+                worlds.append(
+                    f"手順は{'、'.join(steps)}である。"
+                    f"{steps[-1]}は{steps[0]}より前に行う。"
+                    f"{steps[0]}は{steps[-1]}より前に行う。")
+    elif act == "predict":
+        for rule in ("規則は前の値に3000を加えることである。",
+                     "規則は前の値を2倍することである。",
+                     "規則は前の値に-1000を加えることである。", ""):
+            for history in ("12000、15000、18000",
+                            "11000、22000、44000",
+                            "10000", "10000、20000"):
+                worlds.append(rule + f"履歴は{history}である。")
+    elif act == "choose":
+        patterns = ([(30, 80), (60, 90)], [(20, 40), (25, 70)],
+                    [(10, 10)], [(90, 10), (80, 20)],
+                    [(10, 50), (20, 50), (30, 50)],
+                    [(10, 30), (10, 20)],
+                    [(5, 5), (6, 6), (7, 7), (8, 8)], [])
+        for options in patterns:
+            for limit in (5, 15, 50, 100):
+                parts = [f"案Zopt{index}の費用は{cost}、効果は{effect}"
+                         "である。"
+                         for index, (cost, effect) in enumerate(options)]
+                parts.append(f"制約は費用が{limit}以下であること。")
+                worlds.append("".join(parts))
+    else:  # translate
+        for count in range(1, 4):
+            words = [f"Zw{i}" for i in range(count)]
+            mapped = [f"Zm{i}" for i in range(count)]
+            glossary = "、".join(f"{a}が{b}"
+                                 for a, b in zip(words, mapped))
+            for sentence in (words, words[:1], words + ["Zunknown"],
+                             list(reversed(words)), ["Zunknown"]):
+                worlds.append(
+                    f"用語対応は{glossary}である。"
+                    f"文は{' '.join(sentence)}である。")
+    worlds.append("Zxは沈黙である。")
+    return worlds
+
+
+def _rich_open_worlds(act):
+    """table / state_action / dialogue / procedure_record / record."""
+    worlds = [["Zxは沈黙である。"]]
+    if act == "table":
+        for categories in range(1, 4):
+            cats = [f"Zcat{i}" for i in range(categories)]
+            for rows in range(1, 5):
+                assignments = {tuple(0 for _ in range(rows)),
+                               tuple(i % categories for i in range(rows)),
+                               tuple(min(i, categories - 1)
+                                     for i in range(rows))}
+                if categories ** rows <= 81:
+                    assignments.update(itertools.product(
+                        range(categories), repeat=rows))
+                for assignment in assignments:
+                    for mode in range(4):
+                        parts = ["集計は分類ごとの件数と数量の合計である。"]
+                        for index in range(rows):
+                            parts.append(
+                                f"Zrow{index}の分類は"
+                                f"{cats[assignment[index]]}である。")
+                            quantity = (None, 10, 10 * (index + 1),
+                                        10 if index % 2 == 0 else None
+                                        )[mode]
+                            if quantity is not None:
+                                parts.append(
+                                    f"Zrow{index}の数量は{quantity}"
+                                    "である。")
+                        worlds.append(["".join(parts)])
+    elif act == "state_action":
+        for states_count in range(2, 5):
+            states = [f"Zsta{i}" for i in range(states_count)]
+            candidates = list(dict.fromkeys(
+                [(0, i) for i in range(states_count)]
+                + [(1, 0), (1, states_count - 1)]))
+            for mask in range(1 << len(candidates)):
+                moves = [candidates[i] for i in range(len(candidates))
+                         if mask >> i & 1]
+                if len(moves) > 4:
+                    continue
+                for goal in range(states_count):
+                    for mode in range(4):
+                        parts = [f"現在は{states[0]}である。",
+                                 f"目標は{states[goal]}である。"]
+                        for index, (pre, eff) in enumerate(moves):
+                            parts.append(
+                                f"行動Zact{index}は{states[pre]}のときに"
+                                f"{states[eff]}にする。")
+                            cost = (None, 5, index + 1,
+                                    5 if index % 2 == 0 else None)[mode]
+                            if cost is not None:
+                                parts.append(
+                                    f"Zact{index}の費用は{cost}である。")
+                        worlds.append(["".join(parts)])
+    elif act == "dialogue":
+        for utterances in range(1, 4):
+            for cue_counts in itertools.product(
+                    range(4), repeat=utterances):
+                if not 1 <= sum(cue_counts) <= 6:
+                    continue
+                cues, cue_utterance, parts = [], [], []
+                for utterance, count in enumerate(cue_counts):
+                    for _ in range(count):
+                        cue = f"Zcue{len(cues)}"
+                        cues.append(cue)
+                        cue_utterance.append(utterance)
+                        parts.append(
+                            f"Zutt{utterance}の手がかりは{cue}である。")
+                # Vote patterns, then which utterances have a known
+                # intent at all (an utterance without one lacks the
+                # 根拠 line a following missing stage judges).
+                intent_sets = []
+                for mode in range(5):
+                    intent_sets.append([
+                        ("Zint0", f"Zint{index % 2}", f"Zint{index}",
+                         None,
+                         "Zint0" if index % 2 == 0 else None)[mode]
+                        for index in range(len(cues))])
+                for known_mask in range(1 << utterances):
+                    for same in (True, False):
+                        intent_sets.append([
+                            ("Zint0" if same
+                             else f"Zint{cue_utterance[index]}")
+                            if known_mask >> cue_utterance[index] & 1
+                            else None
+                            for index in range(len(cues))])
+                for intents in intent_sets:
+                    world = list(parts)
+                    for cue, intent in zip(cues, intents):
+                        if intent is not None:
+                            world.append(f"{cue}の意図は{intent}である。")
+                    worlds.append(["".join(world)])
+    elif act == "procedure_record":
+        for steps_count in range(1, 5):
+            steps = [f"Zstp{i}" for i in range(steps_count)]
+            for mask in range(1 << steps_count):
+                done = [i for i in range(steps_count) if mask >> i & 1]
+                for mode in range(4):
+                    parts = [f"手順は{'、'.join(steps)}である。"]
+                    for index in done:
+                        parts.append(f"{steps[index]}の記録は完了である。")
+                        stamp = (10 * (index + 1), 10,
+                                 10 * (steps_count - index), None)[mode]
+                        if stamp is not None:
+                            parts.append(
+                                f"{steps[index]}の時刻は{stamp}である。")
+                    worlds.append(["".join(parts)])
+    else:  # record
+        for entities in range(1, 4):
+            for attrs in range(1, 4):
+                cells = [(e, a) for e in range(entities)
+                         for a in range(attrs)]
+                for mask in range(1, 1 << len(cells)):
+                    present = [cells[i] for i in range(len(cells))
+                               if mask >> i & 1]
+                    for mode in range(3):
+                        def value(e, a, mode=mode):
+                            if mode == 0:
+                                return f"Zv{e}{a}"
+                            if mode == 1:
+                                return f"Zs{a}"
+                            return str(20 + 10 * e)
+
+                        def render(cells_subset):
+                            return "".join(
+                                f"{_RICH_ENTITIES[e]}の{_RICH_ATTRS[a]}は"
+                                f"{value(e, a)}である。"
+                                for e, a in cells_subset)
+
+                        worlds.append(["記録順は1である。"
+                                       + render(present)])
+                        half = len(present) // 2
+                        worlds.append([
+                            "記録順は1である。"
+                            + render(present[:half]),
+                            "記録順は2である。" + render(present[half:])])
+                        e0, a0 = present[0]
+                        worlds.append([
+                            "記録順は1である。" + render(present),
+                            f"記録順は2である。{_RICH_ENTITIES[e0]}の"
+                            f"{_RICH_ATTRS[a0]}はZnewである。"])
+    return worlds
+
+
+_RICH_BUILDERS = {
+    "claims": _rich_fact_worlds, "summarize": _rich_fact_worlds,
+    "contradict": _rich_fact_worlds, "missing": _rich_fact_worlds,
+    "select": _rich_fact_worlds,
+    "compare": _rich_research_worlds, "extract": _rich_research_worlds,
+    "infer": _rich_graph_worlds, "explain": _rich_graph_worlds,
+    "verify": _rich_text_worlds, "plan": _rich_text_worlds,
+    "procedure": _rich_text_worlds, "predict": _rich_text_worlds,
+    "choose": _rich_text_worlds, "translate": _rich_text_worlds,
+    "table": _rich_open_worlds, "state_action": _rich_open_worlds,
+    "dialogue": _rich_open_worlds,
+    "procedure_record": _rich_open_worlds, "record": _rich_open_worlds,
+}
+_RICH_WORLDS_CACHE = {}
+_RICH_FIRST_OUTPUTS_CACHE = {}
+_CHAIN_TWO_VALUED_CACHE = {}
+
+
+def _rich_worlds(act):
+    """Rich probe worlds for a first act, hash-ordered.
+
+    The deterministic hash order interleaves parameter combinations,
+    so a chain with a reachable third answer usually reaches it in
+    the first few worlds; only a two-valued candidate exhausts the
+    enumeration.
+    """
+    if act not in _RICH_WORLDS_CACHE:
+        worlds = _RICH_BUILDERS[act](act)
+        worlds.sort(key=lambda world: hashlib.sha256(
+            repr(world).encode()).hexdigest())
+        _RICH_WORLDS_CACHE[act] = worlds
+    return _RICH_WORLDS_CACHE[act]
+
+
+def _rich_variant_world(world, variant):
+    """One probe world under a token/label variant pass."""
+    def transform(text):
+        if variant == 1:
+            # Fresh token identities, order preserved.
+            return _RICH_TOKEN.sub(
+                lambda match: "Zq" + match.group(0)[1:], text)
+        if variant == 2:
+            # Token order reversed.
+            tokens = sorted(set(_RICH_TOKEN.findall(text)))
+            mapping = {token: f"Zr{99 - index:02d}"
+                       for index, token in enumerate(tokens)}
+            return _RICH_TOKEN.sub(
+                lambda match: mapping[match.group(0)], text)
+        # Label rotation through the other half of the label pool.
+        return re.sub("|".join(_RICH_LABEL_ROTATION),
+                      lambda match: _RICH_LABEL_ROTATION[match.group(0)],
+                      text)
+
+    if variant == 2 and isinstance(world, list):
+        # Rank tokens across the whole world, not per document, so
+        # the reversal is one consistent renaming.
+        tokens = sorted(set(_RICH_TOKEN.findall(" ".join(world))))
+        mapping = {token: f"Zr{99 - index:02d}"
+                   for index, token in enumerate(tokens)}
+        return [_RICH_TOKEN.sub(lambda match: mapping[match.group(0)],
+                                doc) for doc in world]
+    if isinstance(world, list):
+        return [transform(doc) for doc in world]
+    return transform(world)
+
+
+def _rich_first_outputs(act, variant):
+    """Deduplicated first-act outputs over one variant pass, cached."""
+    key = (act, variant)
+    if key not in _RICH_FIRST_OUTPUTS_CACHE:
+        seen, outputs = set(), []
+        for world in _rich_worlds(act):
+            value = _apply_act(act, _rich_variant_world(world, variant))
+            marker = repr(value)
+            if marker not in seen:
+                seen.add(marker)
+                outputs.append(value)
+        _RICH_FIRST_OUTPUTS_CACHE[key] = outputs
+    return _RICH_FIRST_OUTPUTS_CACHE[key]
+
+
+def chain_reachable_answers(acts, limit=3):
+    """Final answers reachable over the rich probe, up to ``limit``.
+
+    Stops as soon as ``limit`` distinct answers are reached; a
+    smaller returned set means the whole probe (every shape, token
+    identity, token order and label rotation) was exhausted.
+    """
+    answers = set()
+    first_outputs = _RICH_FIRST_OUTPUTS_CACHE.get((acts[0], 0))
+    if first_outputs is None:
+        seen, collected = set(), []
+        for world in _rich_worlds(acts[0]):
+            value = _apply_act(acts[0], world)
+            marker = repr(value)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            collected.append(value)
+            for act in acts[1:]:
+                value = _apply_act(act, value)
+            answers.add(repr(value))
+            if len(answers) >= limit:
+                return answers
+        # Exhausted: the collected outputs are the whole base pass,
+        # reusable by the next chain with this first act.
+        _RICH_FIRST_OUTPUTS_CACHE[(acts[0], 0)] = collected
+    else:
+        for first in first_outputs:
+            value = first
+            for act in acts[1:]:
+                value = _apply_act(act, value)
+            answers.add(repr(value))
+            if len(answers) >= limit:
+                return answers
+    for variant in (1, 2, 3):
+        for first in _rich_first_outputs(acts[0], variant):
+            value = first
+            for act in acts[1:]:
+                value = _apply_act(act, value)
+            answers.add(repr(value))
+            if len(answers) >= limit:
+                return answers
+    return answers
+
+
+def chain_two_valued(acts):
+    """True when the chain's reachable answer set is exactly two.
+
+    Measured by the rich shape probe above; see its comment for why
+    exhausting that probe distinguishes an intrinsically two-valued
+    answer space from a poor supply generator.  A constant chain
+    (one reachable answer) is not two-valued: acceptance already
+    holds those degenerate, and diversity must not pass them.
+    """
+    if not acts or any(act not in DOCUMENT_ACTS for act in acts):
+        return False
+    key = tuple(acts)
+    if key not in _CHAIN_TWO_VALUED_CACHE:
+        _CHAIN_TWO_VALUED_CACHE[key] = \
+            len(chain_reachable_answers(list(acts))) == 2
+    return _CHAIN_TWO_VALUED_CACHE[key]
 
 
 def taste_only(criterion, operation):

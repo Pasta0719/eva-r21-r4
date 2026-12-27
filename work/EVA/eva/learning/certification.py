@@ -59,6 +59,9 @@ unchanged; certification adds conditions, it relaxes none.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+
 from ..kernel import digest, now
 
 CERTIFICATION_VERSION = 4
@@ -453,106 +456,111 @@ def _reconcile_generation(store, *, previous_generation, demoted):
     return target_generation
 
 
-def certify_sweep(store, *, limit=None):
-    """Re-audit skills; certify passers, demote non-passers.
+def _evidence_digest(skill, evidence):
+    """Digest of everything assess() judges from.
 
-    Returns {skill_id: record} for skills judged this time.
-    Certified and rejected skills are not re-judged unless the
-    certification version changes; a version change re-judges
-    everyone under the new ruler, preserving the previous record
-    in the new record's history and in an operational history
-    row.  Undetermined and provisional stay open: when missing
-    evidence arrives (practical verification, contribution
-    measurement), the next sweep judges again.
-
-    The first-capability exception goes to the earliest inherited
-    skill that passes every other gate; only that one may certify
-    without named parts.
+    Certified and rejected are terminal only while the evidence
+    is unchanged: when the practical result, a gate record, the
+    claim fields or the first-capability assignment changes, the
+    digest changes and the skill is re-judged under the same
+    certification version instead of staying fixed forever.
+    Volatile stamps (judgement times) are excluded so an
+    unchanged re-verification does not look like new evidence.
     """
-    genome = store.genome()
-    skill_ids = list(genome.get("inherited_skill_ids") or [])
-    previous_generation = genome["generation"]
-    # First pass: who passes the other five gates, in adoption
-    # order, so the exception is assigned deterministically.
-    first_capability_id = None
-    evidence_by_id = {}
-    for skill_id in skill_ids:
-        skill = store.get("skills", skill_id)
-        if not isinstance(skill, dict):
-            continue
-        evidence = _evidence_for(store, skill)
-        evidence_by_id[skill_id] = evidence
-        if first_capability_id is None:
-            probe = assess(skill, {**evidence,
-                                   "first_capability": True})
-            if probe["status"] == STATUS_CERTIFIED:
-                first_capability_id = skill_id
-    judged = {}
-    demoted = []
-    reaudit = False
-    for skill_id in skill_ids:
-        skill = store.get("skills", skill_id)
-        if not isinstance(skill, dict):
-            continue
-        record = certification_record(skill)
-        if record and record.get("version") == CERTIFICATION_VERSION \
-                and record.get("status") in (STATUS_CERTIFIED,
-                                              STATUS_REJECTED):
-            continue
-        if record and record.get("version") != CERTIFICATION_VERSION:
-            reaudit = True
-        evidence = dict(evidence_by_id.get(skill_id)
-                        or _evidence_for(store, skill))
-        evidence["first_capability"] = (
-            skill_id == first_capability_id)
-        verdict = assess(skill, evidence)
-        if record:
-            verdict = {**verdict,
-                       "history": [*(record.get("history") or []),
-                                   {key: record.get(key) for key in
-                                    ("status", "version", "gates",
-                                     "at", "generation_counted",
-                                     "generation_certified")
-                                    if record.get(key) is not None}]}
-            with store.transaction():
-                store.put(
-                    "operational",
-                    f"certification-history:{skill_id}:"
-                    f"{record.get('version')}:{record.get('at')}",
-                    {**record, "kind": "certification_history",
-                     "skill_id": skill_id,
-                     "skill_task": skill.get("task")})
-        if (record and record.get("status") == STATUS_CERTIFIED
-                and verdict["status"] != STATUS_CERTIFIED):
-            demoted.append(skill_id)
-        if verdict["status"] == STATUS_CERTIFIED:
-            if record and record.get("status") == STATUS_CERTIFIED:
-                # Re-audit confirms it; generation is reconciled
-                # once at the end, not counted again here.
-                verdict = {**verdict, "generation_counted": True,
-                           "generation_certified":
-                               record.get("generation_certified"),
-                           "certified_at":
-                               record.get("certified_at")
-                               or verdict.get("at")}
-                with store.transaction():
-                    current = store.get("skills", skill_id) or skill
-                    store.put("skills", skill_id,
-                              {**current, "certification": verdict})
-                    store.put("operational",
-                              f"certification:{skill_id}", {
-                                  **verdict, "kind": "certification",
-                                  "skill_id": skill_id,
-                                  "skill_task": skill.get("task")})
-            else:
-                verdict = _certify_transition(store, skill_id, verdict)
-        else:
-            previous = record or {}
-            verdict = {**verdict,
-                       "generation_counted":
-                           False if previous.get("status")
-                           == STATUS_CERTIFIED else
-                           previous.get("generation_counted", True)}
+    practical = (skill or {}).get("practical_verification") or {}
+    payload = {
+        "description": (skill or {}).get("description"),
+        "input_type": (skill or {}).get("input_type"),
+        "output_type": (skill or {}).get("output_type"),
+        "executable_representation":
+            (skill or {}).get("executable_representation"),
+        "practical_verification": {
+            field: practical.get(field) for field in (
+                "status", "stages", "kind", "judge_version",
+                "score", "passed", "cases", "reason",
+                "program_digest")},
+        "evidence": evidence or {},
+    }
+    text = json.dumps(payload, sort_keys=True, default=str,
+                      ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _certification_error(store, skill_id, exc, phase):
+    """Record one skill's failure without touching its judgement.
+
+    The skill's certification record is left as it was, so the
+    next sweep retries it; the error is visible in the returned
+    record and in an operational row.  Recording the error must
+    not itself stop the sweep.
+    """
+    record = {"status": "error", "skill_id": skill_id,
+              "phase": phase, "error_type": type(exc).__name__,
+              "error": str(exc)[:300],
+              "version": CERTIFICATION_VERSION, "at": now()}
+    try:
+        store.put("operational", f"certification-error:{skill_id}",
+                  {**record, "kind": "certification_error"})
+    except Exception:
+        pass
+    return record
+
+
+
+def _judge_one(store, skill_id, skill, evidence,
+               first_capability_id):
+    """Judge one skill; (verdict, demoted, reaudit).
+
+    Verdict is None when a certified/rejected judgement stands
+    on unchanged evidence at the current version.
+    """
+    record = certification_record(skill)
+    evidence = dict(evidence)
+    evidence["first_capability"] = (
+        skill_id == first_capability_id)
+    evidence_digest = _evidence_digest(skill, evidence)
+    if record and record.get("version") == CERTIFICATION_VERSION \
+            and record.get("status") in (STATUS_CERTIFIED,
+                                          STATUS_REJECTED) \
+            and record.get("evidence_digest") == evidence_digest:
+        # Terminal only while the evidence is unchanged; a
+        # changed practical result or gate record re-judges
+        # under the same version.
+        return None, False, False
+    reaudit = bool(record and record.get("version")
+                   != CERTIFICATION_VERSION)
+    verdict = {**assess(skill, evidence),
+               "evidence_digest": evidence_digest}
+    if record:
+        verdict = {**verdict,
+                   "history": [*(record.get("history") or []),
+                               {key: record.get(key) for key in
+                                ("status", "version", "gates",
+                                 "at", "generation_counted",
+                                 "generation_certified",
+                                 "evidence_digest")
+                                if record.get(key) is not None}]}
+        with store.transaction():
+            store.put(
+                "operational",
+                f"certification-history:{skill_id}:"
+                f"{record.get('version')}:{record.get('at')}",
+                {**record, "kind": "certification_history",
+                 "skill_id": skill_id,
+                 "skill_task": skill.get("task")})
+    demoted = bool(record
+                   and record.get("status") == STATUS_CERTIFIED
+                   and verdict["status"] != STATUS_CERTIFIED)
+    if verdict["status"] == STATUS_CERTIFIED:
+        if record and record.get("status") == STATUS_CERTIFIED:
+            # Re-audit confirms it; generation is reconciled
+            # once at the end, not counted again here.
+            verdict = {**verdict, "generation_counted": True,
+                       "generation_certified":
+                           record.get("generation_certified"),
+                       "certified_at":
+                           record.get("certified_at")
+                           or verdict.get("at")}
             with store.transaction():
                 current = store.get("skills", skill_id) or skill
                 store.put("skills", skill_id,
@@ -562,10 +570,130 @@ def certify_sweep(store, *, limit=None):
                               **verdict, "kind": "certification",
                               "skill_id": skill_id,
                               "skill_task": skill.get("task")})
-        judged[skill_id] = verdict
+        else:
+            verdict = _certify_transition(store, skill_id, verdict)
+    else:
+        previous = record or {}
+        verdict = {**verdict,
+                   "generation_counted":
+                       False if previous.get("status")
+                       == STATUS_CERTIFIED else
+                       previous.get("generation_counted", True)}
+        with store.transaction():
+            current = store.get("skills", skill_id) or skill
+            store.put("skills", skill_id,
+                      {**current, "certification": verdict})
+            store.put("operational",
+                      f"certification:{skill_id}", {
+                          **verdict, "kind": "certification",
+                          "skill_id": skill_id,
+                          "skill_task": skill.get("task")})
+    return verdict, demoted, reaudit
+
+
+def certify_sweep(store, *, limit=None):
+    """Re-audit skills; certify passers, demote non-passers.
+
+    Returns {skill_id: record} for skills judged this time.
+    Certified and rejected skills are re-judged when the
+    certification version changes or when their evidence changes
+    (practical result, gate records, claim fields, first-
+    capability assignment), preserving the previous record in
+    the new record's history and in an operational history row;
+    on unchanged evidence they stand.  Undetermined and
+    provisional stay open: when missing evidence arrives
+    (practical verification, contribution measurement), the next
+    sweep judges again.
+
+    The first-capability exception goes to the earliest inherited
+    skill that passes every other gate; only that one may certify
+    without named parts.
+
+    One skill raising does not stop the sweep: its error is
+    recorded (operational certification-error row, status
+    ``error`` in the returned record), its judgement is left
+    untouched so the next sweep retries it, and the remaining
+    skills are still judged.  If the earliest skills error before
+    the first capability is found, no exception is assigned this
+    sweep rather than handing it to a later skill by accident.
+    """
+    genome = store.genome()
+    skill_ids = list(genome.get("inherited_skill_ids") or [])
+    previous_generation = genome["generation"]
+    # First pass: who passes the other five gates, in adoption
+    # order, so the exception is assigned deterministically.
+    first_capability_id = None
+    exception_blocked = False
+    evidence_by_id = {}
+    errors = {}
+    for skill_id in skill_ids:
+        try:
+            skill = store.get("skills", skill_id)
+            if not isinstance(skill, dict):
+                continue
+            evidence = _evidence_for(store, skill)
+            evidence_by_id[skill_id] = evidence
+            if first_capability_id is None and not exception_blocked:
+                probe = assess(skill, {**evidence,
+                                       "first_capability": True})
+                if probe["status"] == STATUS_CERTIFIED:
+                    first_capability_id = skill_id
+        except Exception as exc:
+            errors[skill_id] = _certification_error(
+                store, skill_id, exc, "evidence")
+            if first_capability_id is None:
+                exception_blocked = True
+    judged = {}
+    demoted = []
+    reaudit = False
+    # A reconcile that failed on an earlier sweep is retried even
+    # when nothing demotes this time, so the generation cannot
+    # stay inconsistent behind a swallowed error.
+    try:
+        pending = store.get(
+            "operational", "certification-reconcile-pending", {})
+    except Exception:
+        pending = {}
+    reconcile_pending = isinstance(pending, dict) and \
+        pending.get("status") == "pending"
+    for skill_id in skill_ids:
+        if skill_id in errors:
+            judged[skill_id] = errors[skill_id]
+        else:
+            try:
+                skill = store.get("skills", skill_id)
+                if not isinstance(skill, dict):
+                    continue
+                if exception_blocked:
+                    # The first-capability assignment is unknown
+                    # this sweep; do not let that alone demote or
+                    # re-judge a terminal record.  It is retried
+                    # next sweep, when the error may be gone.
+                    record = certification_record(skill)
+                    if record and record.get("version") == \
+                            CERTIFICATION_VERSION and \
+                            record.get("status") in (
+                                STATUS_CERTIFIED, STATUS_REJECTED):
+                        continue
+                evidence = evidence_by_id.get(skill_id)
+                if evidence is None:
+                    evidence = _evidence_for(store, skill)
+                verdict, was_demoted, was_reaudit = _judge_one(
+                    store, skill_id, skill, evidence,
+                    first_capability_id)
+            except Exception as exc:
+                judged[skill_id] = _certification_error(
+                    store, skill_id, exc, "judge")
+            else:
+                if verdict is None:
+                    continue
+                judged[skill_id] = verdict
+                if was_demoted:
+                    demoted.append(skill_id)
+                reaudit = reaudit or was_reaudit
         if limit is not None and len(judged) >= limit:
             break
-    if reaudit or demoted:
+    if reaudit or demoted or reconcile_pending:
         # Generation is 1 + certified count after a re-audit, so a
         # skill recertified after demotion (its generation was
         # already counted once under an older ruler) still lands
@@ -573,7 +701,31 @@ def certify_sweep(store, *, limit=None):
         # generation.  Version 4 is the re-measurement ruler: the
         # gates are unchanged, but undetermined skills can now be
         # judged after replaying their recorded acquisition.
-        _reconcile_generation(
-            store, previous_generation=previous_generation,
-            demoted=demoted)
+        try:
+            _reconcile_generation(
+                store, previous_generation=previous_generation,
+                demoted=demoted)
+        except Exception as exc:
+            _certification_error(store, "reconcile", exc,
+                                 "reconcile")
+            try:
+                store.put(
+                    "operational",
+                    "certification-reconcile-pending",
+                    {"kind": "certification_reconcile_pending",
+                     "status": "pending",
+                     "error_type": type(exc).__name__,
+                     "error": str(exc)[:300], "at": now()})
+            except Exception:
+                pass
+        else:
+            if reconcile_pending:
+                try:
+                    store.put(
+                        "operational",
+                        "certification-reconcile-pending",
+                        {"kind": "certification_reconcile_pending",
+                         "status": "cleared", "at": now()})
+                except Exception:
+                    pass
     return judged

@@ -1177,68 +1177,101 @@ class Daily:
         誤判定により無効 there.  Failure here is recorded, never
         fatal to the daily loop.
         """
-        from .learning.practical_verification import verify_unverified
         while not app.closed:
+            # Each phase is isolated: a failure in practical
+            # verification must not skip re-measurement or
+            # certification (and vice versa).  Errors are recorded
+            # per phase and the loop continues to the next sweep.
+            checked = {}
+            judged = {}
             try:
+                from .learning.practical_verification import (
+                    verify_unverified)
                 checked = verify_unverified(app.store)
-                # Re-measure skills left undetermined only because
-                # their contribution record predates the
-                # reproducibility ruler, replaying the recorded
-                # acquisition.  Under the learning lock so the
-                # replay never contends with a live acquisition;
-                # waiting for the gap between learning sessions
-                # rather than skipping on a busy lock.
-                owner = getattr(app, "experience_learning", None)
-                if owner is not None:
-                    try:
-                        await asyncio.wait_for(
-                            owner.lock.acquire(), timeout=240)
-                    except (asyncio.TimeoutError, TimeoutError):
-                        pass
-                    else:
-                        try:
-                            from .learning.daily_growth import (
-                                remeasure_undetermined)
-                            await remeasure_undetermined(owner)
-                        finally:
-                            owner.lock.release()
-                # Certification re-audit: provisional skills are
-                # judged on the six gates; only a certified
-                # capability raises the generation and counts as
-                # a part.  Undetermined (evidence missing) stays
-                # open for the next sweep.
-                from .learning.certification import certify_sweep
-                judged = certify_sweep(app.store)
-                # Self-rewrite proposals must actually be judged in
-                # normal operation, not stay 'proposed' forever.
-                try:
-                    from .self_rewrite import evaluate_pending
-                    evaluate_pending(app.store)
-                except Exception:
-                    pass
-                certified = [skill_id for skill_id, record
-                             in judged.items()
-                             if record.get("status") == "certified"]
-                if certified:
-                    app.store.episode(
-                        "observation",
-                        "能力として認定しました: "
-                        + "、".join(certified),
-                        {"origin": "certification"})
-                if checked:
-                    app.store.episode(
-                        "observation",
-                        "実資料確認を行いました: " + "、".join(
-                            f"{record['status']} {record.get('passed')}"
-                            f"/{record.get('cases')}"
-                            for record in checked.values()),
-                        {"origin": "practical_verification"})
-                self.loop_errors.pop("practical_verification", None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.loop_errors["practical_verification"] = (
                     f"{type(exc).__name__}: {exc}"[:300])
+            else:
+                self.loop_errors.pop("practical_verification", None)
+            # Re-measure skills left undetermined only because
+            # their contribution record predates the
+            # reproducibility ruler, replaying the recorded
+            # acquisition.  Under the learning lock so the
+            # replay never contends with a live acquisition;
+            # waiting for the gap between learning sessions
+            # rather than skipping on a busy lock.
+            owner = getattr(app, "experience_learning", None)
+            if owner is not None:
+                try:
+                    await asyncio.wait_for(
+                        owner.lock.acquire(), timeout=240)
+                except (asyncio.TimeoutError, TimeoutError):
+                    pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.loop_errors["remeasure_undetermined"] = (
+                        f"{type(exc).__name__}: {exc}"[:300])
+                else:
+                    try:
+                        from .learning.daily_growth import (
+                            remeasure_undetermined)
+                        await remeasure_undetermined(owner)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.loop_errors[
+                            "remeasure_undetermined"] = (
+                            f"{type(exc).__name__}: {exc}"[:300])
+                    else:
+                        self.loop_errors.pop(
+                            "remeasure_undetermined", None)
+                    finally:
+                        owner.lock.release()
+            # Certification re-audit: provisional skills are
+            # judged on the six gates; only a certified
+            # capability raises the generation and counts as
+            # a part.  Undetermined (evidence missing) stays
+            # open for the next sweep.
+            try:
+                from .learning.certification import certify_sweep
+                judged = certify_sweep(app.store)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.loop_errors["certification"] = (
+                    f"{type(exc).__name__}: {exc}"[:300])
+            else:
+                self.loop_errors.pop("certification", None)
+            # Self-rewrite proposals must actually be judged in
+            # normal operation, not stay 'proposed' forever.
+            try:
+                from .self_rewrite import evaluate_pending
+                evaluate_pending(app.store)
+            except Exception:
+                pass
+            certified = [skill_id for skill_id, record
+                         in judged.items()
+                         if isinstance(record, dict)
+                         and record.get("status") == "certified"]
+            if certified:
+                app.store.episode(
+                    "observation",
+                    "能力として認定しました: "
+                    + "、".join(certified),
+                    {"origin": "certification"})
+            if checked:
+                app.store.episode(
+                    "observation",
+                    "実資料確認を行いました: " + "、".join(
+                        f"{record.get('status')} "
+                        f"{record.get('passed')}"
+                        f"/{record.get('cases')}"
+                        for record in checked.values()
+                        if isinstance(record, dict)),
+                    {"origin": "practical_verification"})
             await asyncio.sleep(600)
 
     async def run(self, app):

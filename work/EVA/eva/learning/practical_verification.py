@@ -81,11 +81,18 @@ STATUS_UNMEASURED = "unmeasured"
 # 3: derived lines read from both ends (conclusion's 根拠 and
 #    premise's 帰結, matching the mechanism), and compare/extract
 #    of an empty table answer a sentinel line instead of [].
+# 4: the open-learning acts (table / state_action / dialogue /
+#    procedure_record / record) are measurable stages with native
+#    real-data worlds and intermediate-line meanings, instead of
+#    unsupported_shape forever; bare-token answer lines (selected
+#    entities, plan/procedure steps, the chosen案, a predicted
+#    value, a causal chain) carry the same facts into a following
+#    stage that the mechanism reads from them.
 # Bump whenever case construction or the oracle changes meaningfully;
 # records judged under an older version are rechecked, and learning
 # candidates created by a judgement that no longer stands are marked
 # invalidated instead of deleted.
-JUDGE_VERSION = 3
+JUDGE_VERSION = 4
 
 # Public real-data tables.  Values are stable public facts; each
 # dataset names its source so a source EVA already saw in dialogue can
@@ -198,7 +205,8 @@ _STAGE_OPS = {
        and (params[0], output) in _RESEARCH_VARIANTS},
     **{f"general_{act}": (act, "texts") for act in (
         "claims", "summarize", "infer", "contradict", "missing",
-        "select")},
+        "select", "table", "state_action", "dialogue",
+        "procedure_record", "record")},
     **{f"general_{act}": (act, "text") for act in (
         "explain", "verify", "plan", "procedure", "predict",
         "choose", "translate")},
@@ -568,7 +576,176 @@ def _text_world(act, dataset, offset):
     return {"form": "text", "text": text}
 
 
-def _initial_state(act, variant, dataset, offset):
+# Native worlds for the open-learning acts.  Tokens are real table
+# entities/values; the structure each act judges (grouping, state
+# transitions and costs, cue->intent codebook, procedure record,
+# record order) is stated in the documents, as the plan/choose/
+# translate templates already state theirs.  Four structural shapes
+# per act rotate by case index: a group with no quantity, a
+# goal-reaching action that is not the cheapest, tied intent votes,
+# an unknown cue, a skipped/inverted procedure step, a record whose
+# latest entry is not the last document, and the sentinel shape
+# where the act reports nothing.
+def _table_world(dataset, offset, shape):
+    attr_x, attr_y = dataset["attrs"]
+    entries = []
+    for entity, fields in _pick(dataset, offset, 6):
+        if dataset["id"] == "elements":
+            category, quantity = "元素", int(fields[attr_y])
+        else:
+            category = fields[attr_y]
+            quantity = len(fields[attr_x])
+        entries.append([entity, category, quantity])
+    if shape == 1:
+        entries[-1][2] = None       # a row with no quantity
+        entries[-2][1] = None       # a row with no category: skipped
+    elif shape == 2:
+        first = entries[0][1]
+        for entry in entries:
+            if entry[1] == first:
+                entry[2] = None     # a whole group with no quantity
+    elif shape == 3:
+        entries = entries[:3]
+    docs = []
+    for chunk in (entries[:3], entries[3:]):
+        if not chunk:
+            continue
+        parts = ["集計は分類ごとの件数と数量の合計である。"] \
+            if not docs else []
+        for entity, category, quantity in chunk:
+            if category is not None:
+                parts.append(f"{entity}の分類は{category}である。")
+            if quantity is not None:
+                parts.append(f"{entity}の数量は{quantity}である。")
+        docs.append("".join(parts))
+    return {"form": "table",
+            "entries": [tuple(entry) for entry in entries],
+            "docs": docs}
+
+
+def _state_action_world(dataset, offset, shape):
+    rows = _pick(dataset, offset, 4)
+    names = [entity for entity, _fields in rows]
+    attr_x = dataset["attrs"][0]
+    acts = [fields[attr_x] for _entity, fields in rows]
+    a, b, c, d = names
+    if shape == 0:
+        # Reaching the goal wins over being cheapest.
+        actions = [(acts[0], a, b, 9), (acts[1], a, c, 1),
+                   (acts[2], b, d, 1)]
+        current, goal = a, b
+    elif shape == 1:
+        actions = [(acts[0], a, b, 5)]
+        current, goal = a, b
+    elif shape == 2:
+        # No candidate reaches the goal; cheapest wins, ties to
+        # the smallest action name.  The third action is not
+        # available from the current state but is still judged.
+        actions = [(acts[0], a, b, 4), (acts[1], a, c, 4),
+                   (acts[2], b, d, 1)]
+        current, goal = a, d
+    else:
+        actions = [(acts[0], b, c, 3), (acts[1], c, d, 3)]
+        current, goal = a, d     # nothing to do from here
+    parts = [f"現在は{current}である。", f"目標は{goal}である。"]
+    for name, pre, eff, cost in actions:
+        parts.append(f"行動{name}は{pre}のときに{eff}にする。")
+        parts.append(f"{name}の費用は{cost}である。")
+    return {"form": "state_action", "current": current,
+            "goal": goal, "actions": actions,
+            "docs": ["".join(parts)]}
+
+
+def _dialogue_world(dataset, offset, shape):
+    rows = _pick(dataset, offset, 8)
+    attr_x, attr_y = dataset["attrs"]
+    utterances = [entity for entity, _fields in rows[:3]]
+    cues = [fields[attr_x] for _entity, fields in rows[3:8]]
+    intents = []
+    for _entity, fields in dataset["rows"]:
+        if fields[attr_y] not in intents:
+            intents.append(fields[attr_y])
+    intent_a, intent_b = intents[0], intents[1]
+    a, b, c = utterances
+    if shape == 0:
+        heard = [(a, cues[:3]), (b, cues[3:4])]
+        mapping = [(cues[0], intent_a), (cues[1], intent_a),
+                   (cues[2], intent_b), (cues[3], intent_b)]
+    elif shape == 1:
+        heard = [(a, cues[:2]), (b, cues[:2])]
+        mapping = [(cues[0], intent_a), (cues[1], intent_b)]
+    elif shape == 2:
+        heard = [(a, cues[4:5]), (b, cues[1:2])]
+        mapping = [(cues[0], intent_a), (cues[1], intent_b)]
+    else:
+        heard = [(a, cues[:1]), (b, cues[1:2]), (c, cues[2:4])]
+        mapping = [(cues[0], intent_a), (cues[1], intent_a),
+                   (cues[2], intent_b), (cues[3], intent_b)]
+    cue_doc = "".join(f"{utt}の手がかりは{cue}である。"
+                      for utt, heard_cues in heard
+                      for cue in heard_cues)
+    map_doc = "".join(f"{cue}の意図は{intent}である。"
+                      for cue, intent in mapping)
+    return {"form": "dialogue", "heard": heard,
+            "mapping": mapping, "docs": [cue_doc, map_doc]}
+
+
+def _procedure_record_world(offset, shape):
+    steps, _label = PROCEDURE_CASES[offset % len(PROCEDURE_CASES)]
+    if shape == 0:
+        stamps = {step: (index + 1) * 10
+                  for index, step in enumerate(steps)}
+    elif shape == 1:
+        stamps = {step: (index + 1) * 10
+                  for index, step in enumerate(steps) if index != 2}
+    elif shape == 2:
+        stamps = {step: (index + 1) * 10
+                  for index, step in enumerate(steps)}
+        stamps[steps[0]], stamps[steps[1]] = 30, 20
+    else:
+        stamps = {}
+    parts = [f"手順は{'、'.join(steps)}である。"]
+    for step in steps:
+        if step in stamps:
+            parts.append(f"{step}の記録は完了である。")
+            parts.append(f"{step}の時刻は{stamps[step]}である。")
+    return {"form": "procedure_record", "steps": list(steps),
+            "recorded": {step: "完了" for step in stamps},
+            "stamps": stamps, "docs": ["".join(parts)]}
+
+
+def _record_world(dataset, offset, shape):
+    (name_a, fields_a), (name_b, fields_b) = _pick(dataset, offset, 2)
+    attr_x, attr_y = dataset["attrs"]
+    updated = _conflict_value(dataset, attr_x, fields_a[attr_x],
+                              offset + 3)
+    if shape == 0:
+        entries = [(2, [(name_a, attr_x, updated)]),
+                   (1, [(name_a, attr_x, fields_a[attr_x]),
+                        (name_a, attr_y, fields_a[attr_y])]),
+                   (3, [(name_b, attr_x, fields_b[attr_x])])]
+    elif shape == 1:
+        entries = [(1, [(name_a, attr_x, fields_a[attr_x]),
+                        (name_b, attr_x, fields_b[attr_x])]),
+                   (2, [(name_a, attr_x, fields_a[attr_x]),
+                        (name_b, attr_y, fields_b[attr_y])])]
+    elif shape == 2:
+        entries = [(1, [(name_a, attr_x, fields_a[attr_x])]),
+                   (2, [(name_a, attr_y, fields_a[attr_y])]),
+                   (3, [(name_a, attr_x, updated),
+                        (name_b, attr_x, fields_b[attr_x])])]
+    else:
+        entries = [(1, [(name_a, attr_x, fields_a[attr_x]),
+                        (name_a, attr_y, fields_a[attr_y])]),
+                   (1, [(name_a, attr_x, updated)])]
+    docs = [f"記録順は{seq}である。" + "".join(
+                f"{entity}の{attr}は{value}である。"
+                for entity, attr, value in facts)
+            for seq, facts in entries]
+    return {"form": "record", "entries": entries, "docs": docs}
+
+
+def _initial_state(act, variant, dataset, offset, case_index=0):
     if act in ("claims", "summarize", "contradict", "missing",
                "select"):
         return _fact_world(dataset, offset)
@@ -579,6 +756,17 @@ def _initial_state(act, variant, dataset, offset):
                 "rules": [(name_a, name_b), (name_b, name_c)]}
     if act in ("compare", "extract"):
         return _labelled_world(dataset, offset)
+    shape = case_index % 4
+    if act == "table":
+        return _table_world(dataset, offset, shape)
+    if act == "state_action":
+        return _state_action_world(dataset, offset, shape)
+    if act == "dialogue":
+        return _dialogue_world(dataset, offset, shape)
+    if act == "procedure_record":
+        return _procedure_record_world(offset, shape)
+    if act == "record":
+        return _record_world(dataset, offset, shape)
     return _text_world(act, dataset, offset)
 
 
@@ -611,6 +799,9 @@ def _render_input(state, act, variant, offset):
         text += "".join(f"{premise}ならば{conclusion}である。"
                         for premise, conclusion in state["rules"])
         return [text]
+    if form in ("table", "state_action", "dialogue",
+                "procedure_record", "record"):
+        return list(state["docs"])
     return state["text"]
 
 
@@ -630,16 +821,22 @@ def _apply_pre_stage_adapters(items, state, rendered):
                 isinstance(rendered, str):
             state = {**state, "text": state["text"].strip()}
         elif op in ("sort_texts", "reverse_texts") and \
-                state["form"] in ("facts", "labelled", "infer") and \
-                isinstance(rendered, list):
+                isinstance(rendered, list) and (
+                    state["form"] in ("facts", "labelled", "infer")
+                    or isinstance(state.get("docs"), list)):
             if op == "sort_texts":
                 order = sorted(range(len(rendered)),
                                key=lambda i: rendered[i])
             else:
                 order = list(reversed(range(len(rendered))))
-            if state["form"] in ("facts", "labelled"):
+            if isinstance(state.get("docs"), list):
                 state = {**state,
                          "docs": [state["docs"][i] for i in order]}
+                if state["form"] == "record":
+                    # Record entries are aligned with their
+                    # documents; the tie-break is document order.
+                    state = {**state, "entries": [
+                        state["entries"][i] for i in order]}
         else:
             raise _Unsupported(op)
     return state, rendered
@@ -669,7 +866,9 @@ _SENTINELS = ("矛盾なし", "不足なし", "該当なし", "条件が無い",
               "根拠なし", "現在か目標が無い", "到達できない",
               "規則が無い", "制約が無い", "条件を満たす案が無い",
               "文が無い", "既に目標", "支持される", "反する",
-              "事実なし", "判定なし", "抽出なし")
+              "事実なし", "判定なし", "抽出なし",
+              "集計なし", "行動なし", "意図なし", "記録なし",
+              "履歴が無い")
 
 
 def _lines(pairs):
@@ -702,9 +901,38 @@ def _state_facts(state):
     if state["form"] != "lines":
         raise _Unsupported(state["form"])
     facts = []
-    for index, (_text, tag) in enumerate(state["lines"]):
+    for index, (text, tag) in enumerate(state["lines"]):
         kind = tag[0]
-        if kind in ("claim", "fact"):
+        if kind == "plain":
+            # Bare answer lines carry facts too, exactly as the
+            # mechanism reads them back: a selected entity / plan
+            # or procedure step / chosen案 is listed at a position,
+            # a predicted value stands alone, an explanation is a
+            # causal chain, and a choice verdict carries its
+            # cost/effect.  Sentinel lines carry nothing.
+            if text in _SENTINELS:
+                continue
+            match = re.fullmatch(
+                r"費用(-?\d+(?:\.\d+)?)、効果(-?\d+(?:\.\d+)?)", text)
+            if match:
+                facts.append((index, "選定案", "費用", match.group(1)))
+                facts.append((index, "選定案", "効果", match.group(2)))
+            elif "→" in text and not re.search(r"[\s、。]", text):
+                parts = [part for part in text.split("→") if part]
+                if len(parts) >= 2:
+                    facts.extend(
+                        (index, effect, "原因", cause)
+                        for cause, effect in zip(parts, parts[1:]))
+                    facts.append((index, parts[-1], "根源", parts[0]))
+                    facts.append((index, parts[0], "根源", parts[0]))
+            elif re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+                facts.append((index, "予測", "値", text))
+            elif re.fullmatch(r"[^\s、。：:=|]+", text):
+                name = text[1:] if text.startswith("案") \
+                    and len(text) > 1 else text
+                facts.append((index, name, "順序", str(index + 1)))
+                facts.append((index, name, "該当", "有"))
+        elif kind in ("claim", "fact"):
             facts.append((index, tag[1], tag[2], tag[3]))
         elif kind == "missing":
             facts.append((index, tag[1], "不足", tag[2]))
@@ -833,7 +1061,11 @@ def _fact_act(act, state):
                     ("claim", entity, attr, value))
             if pair not in seen:
                 seen.append(pair)
-        return _lines(sorted(seen))
+        # An empty table answers the sentinel, not an empty list:
+        # a previous stage that reported nothing still leaves a
+        # checkable final answer.
+        return _lines(sorted(seen)) if seen \
+            else _plain_lines(["事実なし"])
     if act == "summarize":
         seen = []
         for _index, entity, attr, value in facts:
@@ -841,7 +1073,8 @@ def _fact_act(act, state):
                     ("fact", entity, attr, value))
             if pair not in seen:
                 seen.append(pair)
-        return _lines(sorted(seen))
+        return _lines(sorted(seen)) if seen \
+            else _plain_lines(["事実なし"])
     if act == "contradict":
         by_key = {}
         for _index, entity, attr, value in facts:
@@ -955,6 +1188,286 @@ def _infer_act(state):
              for fact in sorted(derived) if fact not in initial]
     return _lines(pairs) if pairs else _plain_lines(["導ける事実なし"])
 
+
+
+def _fmt_number(number):
+    return str(int(number)) if float(number) == int(number) \
+        else str(float(number))
+
+
+def _numeric(raw):
+    return float(raw) if isinstance(raw, str) and re.fullmatch(
+        r"-?\d+(?:\.\d+)?", raw) else None
+
+
+def _table_lines(rows, facts):
+    """Aggregate by category, or by attribute without categories.
+
+    Native rows carry 分類/数量; an intermediate table without
+    them is aggregated by attribute instead (entries per attribute,
+    summed when every value is numeric) -- the question is derived
+    from the table the previous stage left, as missing/select do.
+    """
+    if any("分類" in fields for fields in rows.values()):
+        groups = {}
+        for fields in rows.values():
+            category = fields.get("分類")
+            if category is None:
+                continue
+            count, total, seen = groups.get(category, (0, 0.0, False))
+            quantity = _numeric(fields.get("数量", ""))
+            groups[category] = (
+                count + 1, total + (quantity or 0.0),
+                seen or quantity is not None)
+        out = []
+        for category in sorted(groups):
+            count, total, seen = groups[category]
+            out.append(f"{category}の件数は{count}")
+            if seen:
+                out.append(f"{category}の合計は{_fmt_number(total)}")
+        return _plain_lines(out)
+    if not facts:
+        return _plain_lines(["集計なし"])
+    by_attr = {}
+    for _index, entity, attr, value in facts:
+        by_attr.setdefault(attr, set()).add((entity, value))
+    out = []
+    for attr in sorted(by_attr):
+        entries = by_attr[attr]
+        out.append(f"{attr}の件数は{len(entries)}")
+        numbers = [_numeric(value) for _entity, value in entries]
+        if all(number is not None for number in numbers):
+            out.append(f"{attr}の合計は{_fmt_number(sum(numbers))}")
+    return _plain_lines(out)
+
+
+def _state_action_lines(current, goal, actions, costs):
+    """Goal-reaching first, then cheapest, then smallest name.
+
+    Every stated action also gets a 判定 line, so a following
+    stage sees the whole decision, not only the winner.
+    """
+    candidates = [(name, eff) for name, (pre, eff) in actions.items()
+                  if pre == current]
+    if not candidates:
+        return _plain_lines(["行動なし"])
+    name, eff = sorted(
+        candidates,
+        key=lambda item: (0 if item[1] == goal else 1,
+                          costs.get(item[0], float("inf")),
+                          item[0]))[0]
+    cost = costs.get(name)
+    out = [f"{current}の行動は{name}", f"{current}の遷移先は{eff}",
+           f"{current}の費用は"
+           f"{_fmt_number(cost) if cost is not None else '不明'}"]
+    for other in sorted(actions):
+        other_cost = costs.get(other)
+        out.append(f"{other}の判定は"
+                   f"{'採用' if other == name else '不採用'}")
+        out.append(f"{other}の遷移先は{actions[other][1]}")
+        out.append(f"{other}の費用は"
+                   f"{_fmt_number(other_cost) if other_cost is not None else '不明'}")
+    return _plain_lines(out)
+
+
+def _dialogue_lines(cues, intent_of):
+    """Majority intent per utterance, ties to the smallest intent.
+
+    The smallest winning cue is the 根拠; an utterance whose cues
+    name no intent is 不明 with no 根拠 line, not dropped.
+    """
+    out = []
+    for utterance in sorted(cues):
+        votes = {}
+        for cue in cues[utterance]:
+            intent = intent_of.get(cue)
+            if intent is not None:
+                votes.setdefault(intent, []).append(cue)
+        if not votes:
+            out.append(f"{utterance}の意図は不明")
+            out.append(f"{utterance}の手がかり数は{len(cues[utterance])}")
+            continue
+        intent = sorted(votes, key=lambda i: (-len(votes[i]), i))[0]
+        out.append(f"{utterance}の意図は{intent}")
+        out.append(f"{utterance}の根拠は{sorted(votes[intent])[0]}")
+        out.append(f"{utterance}の手がかり数は{len(cues[utterance])}")
+    return _plain_lines(out)
+
+
+def _procedure_record_lines(steps, recorded, stamps):
+    out = []
+    for position, step in enumerate(steps):
+        status = recorded.get(step, "未了")
+        if status != "完了":
+            verdict = "未了"
+        elif any(recorded.get(earlier) != "完了"
+                 for earlier in steps[:position]):
+            verdict = "順序違反"
+        elif step in stamps and any(
+                stamps.get(earlier, float("-inf")) > stamps[step]
+                for earlier in steps[:position]):
+            verdict = "順序違反"
+        else:
+            verdict = "順序通り"
+        out.append(f"{step}の順序は{position + 1}")
+        out.append(f"{step}の状態は{status}")
+        if step in stamps:
+            out.append(f"{step}の時刻は{_fmt_number(stamps[step])}")
+        out.append(f"{step}の判定は{verdict}")
+    return _plain_lines(out or ["記録なし"])
+
+
+def _record_lines(pairs):
+    """One current value per entity/attribute; latest record wins.
+
+    ``pairs`` are ((sequence, document_index), entity, attr,
+    value); ties go to the later document.  Intermediate lines
+    carry no 記録順, so their line order is the record order --
+    the same rule, not a special case.
+    """
+    best = {}
+    for key, entity, attr, value in pairs:
+        if (entity, attr) not in best or \
+                key >= best[(entity, attr)][0]:
+            best[(entity, attr)] = (key, value)
+    out = [f"{entity}の{attr}は{best[(entity, attr)][1]}"
+           for entity, attr in sorted(best)]
+    return _plain_lines(out or ["記録なし"])
+
+
+def _open_act(act, state):
+    """Open-learning act over its native world or intermediate lines."""
+    form = state["form"]
+    if act == "table":
+        if form == "table":
+            rows, facts = {}, []
+            for entity, category, quantity in state["entries"]:
+                fields = rows.setdefault(entity, {})
+                if category is not None:
+                    fields["分類"] = category
+                    facts.append((0, entity, "分類", category))
+                if quantity is not None:
+                    fields["数量"] = str(quantity)
+                    facts.append((0, entity, "数量", str(quantity)))
+            return _table_lines(rows, facts)
+        facts, _question = _state_facts(state)
+        rows = {}
+        for _index, entity, attr, value in facts:
+            rows.setdefault(entity, {})[attr] = value
+        return _table_lines(rows, facts)
+    if act == "state_action":
+        if form == "state_action":
+            actions = {}
+            costs = {}
+            for name, pre, eff, cost in state["actions"]:
+                actions.setdefault(name, (pre, eff))
+                costs[name] = float(cost)
+            return _state_action_lines(
+                state["current"], state["goal"], actions, costs)
+        facts, _question = _state_facts(state)
+        if not facts:
+            return _plain_lines(["行動なし"])
+        # Without the native sentences, the intermediate table's
+        # fullest entity is the state and its first attribute the
+        # action taken from it.
+        fields = {}
+        for _index, entity, attr, value in facts:
+            fields.setdefault(entity, []).append((attr, value))
+        here = sorted(fields, key=lambda e: (-len(fields[e]), e))[0]
+        attr, value = sorted(fields[here])[0]
+        out = [f"{here}の行動は{attr}", f"{here}の遷移先は{value}",
+               f"{here}の費用は{len(fields[here])}"]
+        for other in sorted(fields):
+            other_attr, other_value = sorted(fields[other])[0]
+            out.append(f"{other}の判定は"
+                       f"{'採用' if other == here else '不採用'}")
+            out.append(f"{other}の遷移先は{other_value}")
+            out.append(f"{other}の費用は{len(fields[other])}")
+        return _plain_lines(out)
+    if act == "dialogue":
+        if form == "dialogue":
+            cues = {}
+            for utterance, heard in state["heard"]:
+                cues.setdefault(utterance, []).extend(heard)
+            return _dialogue_lines(cues, dict(state["mapping"]))
+        facts, _question = _state_facts(state)
+        cues, intent_of = {}, {}
+        for _index, entity, attr, value in facts:
+            if attr == "手がかり":
+                cues.setdefault(entity, []).append(value)
+            elif attr == "意図":
+                intent_of[entity] = value
+        if cues:
+            return _dialogue_lines(cues, intent_of)
+        if not facts:
+            return _plain_lines(["意図なし"])
+        # Without cue facts, each entity is classified by its most
+        # frequent value; the smallest attribute carrying it is
+        # the 根拠.
+        fields = {}
+        for _index, entity, attr, value in facts:
+            fields.setdefault(entity, []).append((attr, value))
+        out = []
+        for entity in sorted(fields):
+            counts = {}
+            for _attr, value in fields[entity]:
+                counts[value] = counts.get(value, 0) + 1
+            intent = sorted(counts,
+                            key=lambda v: (-counts[v], v))[0]
+            root = sorted(attr for attr, value in fields[entity]
+                          if value == intent)[0]
+            out.append(f"{entity}の意図は{intent}")
+            out.append(f"{entity}の根拠は{root}")
+            out.append(f"{entity}の手がかり数は{len(fields[entity])}")
+        return _plain_lines(out)
+    if act == "procedure_record":
+        if form == "procedure_record":
+            return _procedure_record_lines(
+                state["steps"], state["recorded"], state["stamps"])
+        facts, _question = _state_facts(state)
+        if not facts:
+            return _plain_lines(["記録なし"])
+        # Without the 手順 sentence, entities are ordered by their
+        # 順序 fact when present and judged against their position.
+        fields = {}
+        for _index, entity, attr, value in facts:
+            fields.setdefault(entity, {})[attr] = value
+
+        def order_key(entity):
+            number = _numeric(fields[entity].get("順序", ""))
+            return (number if number is not None else float("inf"),
+                    entity)
+
+        out = []
+        for position, entity in enumerate(
+                sorted(fields, key=order_key)):
+            status = fields[entity].get("状態", "完了")
+            declared = _numeric(fields[entity].get("順序", ""))
+            if status != "完了":
+                verdict = "未了"
+            elif declared is not None and declared != position + 1:
+                verdict = "順序違反"
+            else:
+                verdict = "順序通り"
+            out.append(f"{entity}の順序は{position + 1}")
+            out.append(f"{entity}の状態は{status}")
+            stamp = _numeric(fields[entity].get("時刻", ""))
+            if stamp is not None:
+                out.append(f"{entity}の時刻は{_fmt_number(stamp)}")
+            out.append(f"{entity}の判定は{verdict}")
+        return _plain_lines(out)
+    if act == "record":
+        if form == "record":
+            return _record_lines(
+                ((seq, index), entity, attr, value)
+                for index, (seq, entry_facts)
+                in enumerate(state["entries"])
+                for entity, attr, value in entry_facts)
+        facts, _question = _state_facts(state)
+        return _record_lines(
+            ((index, index), entity, attr, value)
+            for index, entity, attr, value in facts)
+    raise _Unsupported(act)  # pragma: no cover
 
 
 def _text_act(act, state):
@@ -1159,6 +1672,9 @@ def _oracle(items, state):
             state = _research_act(act, variant, state)
         elif act == "infer":
             state = _infer_act(state)
+        elif act in ("table", "state_action", "dialogue",
+                     "procedure_record", "record"):
+            state = _open_act(act, state)
         else:
             state = _text_act(act, state)
     if state["form"] == "lines":
@@ -1236,7 +1752,8 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
                       for offset in range(count)], None
     first = next(item for item in plan["items"] if item[0] == "stage")
     _tag, act, variant = first
-    if act == "procedure":
+    if act in ("procedure", "procedure_record"):
+        # Real procedures, no table: source exclusion does not apply.
         datasets = [None]
     elif act in _NUMERIC_FIRST_ACTS:
         datasets = [dataset for dataset in DATASETS
@@ -1253,9 +1770,11 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
         for index in range(count):
             dataset = datasets[index % len(datasets)]
             offset = index * 2 + 1
-            state = _initial_state(act, variant, dataset, offset) \
-                if dataset is not None else _text_world(
-                    act, DATASETS[0], index)
+            state = _initial_state(
+                act, variant,
+                dataset if dataset is not None else DATASETS[0],
+                offset if dataset is not None else index,
+                case_index=index)
             rendered = _render_input(state, act, variant, offset)
             state, rendered = _apply_pre_stage_adapters(
                 plan["items"], state, rendered)
@@ -1290,6 +1809,52 @@ def build_cases(skill, *, seen_urls=(), count=4, programs=None):
     return plan["kind"], cases
 
 
+def _call_targets(ast, found=None):
+    found = set() if found is None else found
+    if isinstance(ast, dict):
+        if ast.get("op") == "call" and isinstance(
+                ast.get("skill"), str):
+            found.add(ast["skill"])
+        for value in ast.values():
+            _call_targets(value, found)
+    elif isinstance(ast, list):
+        for value in ast:
+            _call_targets(value, found)
+    return found
+
+
+def _program_digest(skill, programs):
+    """Digest of the program (and called parts) that was judged.
+
+    An unmeasured shape stays unmeasured only while this digest
+    and the judge version are unchanged; a changed program is a
+    new shape and is measured again without waiting for a judge
+    version bump.
+    """
+    program = (skill or {}).get("executable_representation") or {}
+    targets = _call_targets(program.get("ast"))
+    parts = [program, {target: (programs or {}).get(target)
+                       for target in sorted(targets)}]
+    try:
+        return digest(parts)
+    except Exception:
+        # A non-JSON program still needs a change detector, or an
+        # unmeasured shape would park forever.
+        import hashlib
+        return hashlib.sha256(
+            repr(parts).encode("utf-8")).hexdigest()
+
+
+# Why an unmeasured skill becomes measurable again.  Recorded on
+# the judgement so the exit condition is visible in numbers, not
+# only in this code.
+_RECHECK_CONDITIONS = {
+    "unknown_call": "called_skill_inherited",
+    "all_sources_seen": "unseen_source_available",
+    "unsupported_shape": "program_or_judge_change",
+}
+
+
 def verify_skill(skill, skills_by_id, *, seen_urls=()):
     """Run one adopted skill over real-data cases for its stages.
 
@@ -1303,11 +1868,14 @@ def verify_skill(skill, skills_by_id, *, seen_urls=()):
     plan, cases, reason = _build_cases(
         skill, seen_urls=seen_urls, programs=skills_by_id)
     record = {"kind": plan["kind"], "stages": plan["stages"],
-              "judge_version": JUDGE_VERSION, "at": now()}
+              "judge_version": JUDGE_VERSION, "at": now(),
+              "program_digest": _program_digest(skill, skills_by_id)}
     if not cases:
+        reason = reason or "unsupported_shape"
         return {**record, "status": STATUS_UNMEASURED, "cases": 0,
-                "passed": 0, "score": None,
-                "reason": reason or "unsupported_shape"}
+                "passed": 0, "score": None, "reason": reason,
+                "recheck_condition": _RECHECK_CONDITIONS.get(
+                    reason, "next_sweep")}
     program = skill.get("executable_representation") or {}
     passed = 0
     errors = 0
@@ -1432,19 +2000,30 @@ def _record_summary(record):
         return None
     return {field: record.get(field) for field in (
         "status", "kind", "case_kind", "stages", "judge_version",
-        "score", "cases", "passed", "reason", "at")
+        "score", "cases", "passed", "reason", "recheck_condition",
+        "program_digest", "at")
         if record.get(field) is not None}
 
 
-def _needs_recheck(previous):
+def _needs_recheck(previous, skill=None, programs=None,
+                   seen_urls=None):
     """Whether a skill's recorded judgement must be rechecked.
 
-    Unverified skills always; unmeasured ones only when a later
-    sweep could measure them (an unknown called skill may since
-    have been inherited) or the judge version moved; and any skill
-    judged under an older judge version -- missed and verified
-    alike, because a wrong case can pass as easily as fail.
-    Records with no judge version predate versioning (version 1).
+    Unverified skills always, and any skill judged under an older
+    judge version -- missed and verified alike, because a wrong
+    case can pass as easily as fail.  Records with no judge
+    version predate versioning (version 1).
+
+    An unmeasured skill is not parked until the next judge
+    version: each reason has its own exit condition, checked
+    against the current state every sweep.  ``unknown_call``
+    rechecks once every called skill is inherited;
+    ``all_sources_seen`` once a source in its dataset pool is
+    unseen again; ``unsupported_shape`` once the program (or a
+    called part) changed, which the program digest detects.  A
+    judgement recorded before digests existed rechecks once so
+    the digest is stamped.  An unknown reason rechecks rather
+    than parking the skill.
     """
     if not isinstance(previous, dict) or \
             previous.get("status") not in (
@@ -1452,8 +2031,106 @@ def _needs_recheck(previous):
         return True
     if previous.get("judge_version") != JUDGE_VERSION:
         return True
-    return previous.get("status") == STATUS_UNMEASURED and \
-        previous.get("reason") == "unknown_call"
+    if skill is not None and previous.get("program_digest") != \
+            _program_digest(skill, programs or {}):
+        return True
+    if previous.get("status") != STATUS_UNMEASURED:
+        return False
+    reason = previous.get("reason")
+    if reason == "unknown_call":
+        if programs is None or skill is None:
+            return True
+        program = skill.get("executable_representation") or {}
+        targets = _call_targets(program.get("ast"))
+        return bool(targets) and targets <= set(programs)
+    if reason == "all_sources_seen":
+        if seen_urls is None:
+            return True
+        stages = previous.get("stages") or []
+        if stages and stages[0] in _NUMERIC_FIRST_ACTS:
+            pool = [dataset for dataset in DATASETS
+                    if dataset["id"] == "elements"]
+        elif stages and stages[0] in ("procedure",
+                                      "procedure_record"):
+            return True
+        else:
+            pool = list(DATASETS)
+        return any(dataset["source_url"] not in seen_urls
+                   for dataset in pool)
+    if reason == "unsupported_shape":
+        # Program and judge changes are handled above; with no
+        # skill to compare, recheck rather than park it.
+        return skill is None
+    return True
+
+
+
+def _verify_one(store, skill_id, skill, programs, seen):
+    """Judge one skill and record it; None when no recheck is due."""
+    previous = skill.get("practical_verification")
+    if not _needs_recheck(previous, skill, programs, seen):
+        return None
+    previous = previous if isinstance(previous, dict) else {}
+    record = verify_skill(skill, programs, seen_urls=seen)
+    # History: every earlier judgement stays on record.  An
+    # unchanged judgement rechecked again (e.g. unmeasured
+    # while a called part is still missing) is not stacked
+    # repeatedly.
+    prior_operational = store.get(
+        "operational", f"practical:{skill_id}")
+    history = []
+    summary = None
+    if isinstance(prior_operational, dict):
+        history = [entry for entry in
+                   prior_operational.get("history") or []
+                   if isinstance(entry, dict)]
+        summary = _record_summary(prior_operational)
+        if summary and prior_operational.get("case_kind"):
+            # The operational row's "kind" is the row kind; the
+            # judgement kind lives in "case_kind".
+            summary["kind"] = prior_operational["case_kind"]
+    elif previous.get("status") in (
+            STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
+        summary = _record_summary(previous)
+    if summary and summary.get("status") in (
+            STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
+        def _judgement(entry):
+            return {field: entry.get(field) for field in (
+                "status", "kind", "judge_version", "score",
+                "reason", "program_digest")}
+        if _judgement(summary) != _judgement(record) and (
+                not history or _judgement(history[-1]) !=
+                _judgement(summary)):
+            history.append(summary)
+    invalidated = []
+    if previous.get("status") == STATUS_MISSED and \
+            record["status"] != STATUS_MISSED:
+        invalidated = _invalidate_miss_candidates(
+            store, skill, previous, record)
+    updated = {**skill, "practical_verification": {
+        "status": record["status"], "at": record["at"],
+        "score": record.get("score"), "cases": record.get("cases"),
+        "passed": record.get("passed"), "kind": record.get("kind"),
+        "stages": record.get("stages"),
+        "judge_version": record.get("judge_version"),
+        "program_digest": record.get("program_digest"),
+        **({"reason": record["reason"]}
+           if record.get("reason") else {}),
+        **({"recheck_condition": record["recheck_condition"]}
+           if record.get("recheck_condition") else {}),
+        "evidence_ref": f"practical:{skill_id}"}}
+    store.put("skills", skill_id, updated)
+    store.put("operational", f"practical:{skill_id}", {
+        **record, "kind": "practical_verification",
+        "case_kind": record.get("kind"), "skill_id": skill_id,
+        "skill_task": skill.get("task"),
+        "previous_status": previous.get("status"),
+        "previous_judge_version": previous.get("judge_version"),
+        "history": history,
+        "invalidated_candidates": invalidated})
+    if record["status"] == STATUS_MISSED:
+        _miss_candidate(store, skill, record)
+    return record
 
 
 def verify_unverified(store, *, limit=None):
@@ -1469,12 +2146,22 @@ def verify_unverified(store, *, limit=None):
     candidates the misjudgement created are marked
     誤判定により無効 (history kept, pending ones un-pended).
     Returns {skill_id: record} for the skills checked this time.
+    One skill raising does not stop the sweep: its error is
+    recorded (operational practical-error row, status ``error``
+    in the returned record), its previous judgement is left
+    untouched so the next sweep retries it, and the remaining
+    skills are still checked.
     """
     genome = store.genome()
     inherited_ids = list(genome.get("inherited_skill_ids") or [])
     skills = {}
+    load_errors = {}
     for skill_id in inherited_ids:
-        row = store.get("skills", skill_id)
+        try:
+            row = store.get("skills", skill_id)
+        except Exception as exc:
+            load_errors[skill_id] = exc
+            continue
         if isinstance(row, dict):
             skills[skill_id] = row
     programs = {skill_id: row["executable_representation"]
@@ -1484,68 +2171,31 @@ def verify_unverified(store, *, limit=None):
     checked = {}
     for skill_id in inherited_ids:
         skill = skills.get(skill_id)
-        if skill is None:
+        if skill is None and skill_id not in load_errors:
             continue
-        previous = skill.get("practical_verification")
-        if not _needs_recheck(previous):
+        try:
+            if skill_id in load_errors:
+                raise load_errors[skill_id]
+            record = _verify_one(store, skill_id, skill, programs,
+                                 seen)
+        except Exception as exc:
+            # Isolate the failure to this skill; recording the
+            # error must not itself stop the sweep either.
+            record = {"status": "error", "skill_id": skill_id,
+                      "error_type": type(exc).__name__,
+                      "error": str(exc)[:300],
+                      "judge_version": JUDGE_VERSION,
+                      "cases": 0, "passed": 0, "score": None,
+                      "at": now()}
+            try:
+                store.put("operational",
+                          f"practical-error:{skill_id}",
+                          {**record,
+                           "kind": "practical_verification_error"})
+            except Exception:
+                pass
+        if record is None:
             continue
-        previous = previous if isinstance(previous, dict) else {}
-        record = verify_skill(skill, programs, seen_urls=seen)
-        # History: every earlier judgement stays on record.  An
-        # unchanged judgement rechecked again (e.g. unmeasured
-        # while a called part is still missing) is not stacked
-        # repeatedly.
-        prior_operational = store.get(
-            "operational", f"practical:{skill_id}")
-        history = []
-        summary = None
-        if isinstance(prior_operational, dict):
-            history = [entry for entry in
-                       prior_operational.get("history") or []
-                       if isinstance(entry, dict)]
-            summary = _record_summary(prior_operational)
-            if summary and prior_operational.get("case_kind"):
-                # The operational row's "kind" is the row kind; the
-                # judgement kind lives in "case_kind".
-                summary["kind"] = prior_operational["case_kind"]
-        elif previous.get("status") in (
-                STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
-            summary = _record_summary(previous)
-        if summary and summary.get("status") in (
-                STATUS_VERIFIED, STATUS_MISSED, STATUS_UNMEASURED):
-            def _judgement(entry):
-                return {field: entry.get(field) for field in (
-                    "status", "kind", "judge_version", "score",
-                    "reason")}
-            if _judgement(summary) != _judgement(record) and (
-                    not history or _judgement(history[-1]) !=
-                    _judgement(summary)):
-                history.append(summary)
-        invalidated = []
-        if previous.get("status") == STATUS_MISSED and \
-                record["status"] != STATUS_MISSED:
-            invalidated = _invalidate_miss_candidates(
-                store, skill, previous, record)
-        updated = {**skill, "practical_verification": {
-            "status": record["status"], "at": record["at"],
-            "score": record.get("score"), "cases": record.get("cases"),
-            "passed": record.get("passed"), "kind": record.get("kind"),
-            "stages": record.get("stages"),
-            "judge_version": record.get("judge_version"),
-            **({"reason": record["reason"]}
-               if record.get("reason") else {}),
-            "evidence_ref": f"practical:{skill_id}"}}
-        store.put("skills", skill_id, updated)
-        store.put("operational", f"practical:{skill_id}", {
-            **record, "kind": "practical_verification",
-            "case_kind": record.get("kind"), "skill_id": skill_id,
-            "skill_task": skill.get("task"),
-            "previous_status": previous.get("status"),
-            "previous_judge_version": previous.get("judge_version"),
-            "history": history,
-            "invalidated_candidates": invalidated})
-        if record["status"] == STATUS_MISSED:
-            _miss_candidate(store, skill, record)
         checked[skill_id] = record
         if limit is not None and len(checked) >= limit:
             break

@@ -35,7 +35,14 @@ KIND = "cognition_session"
 # Bump when resume-relevant code changes: technical pauses recorded
 # under an older revision become eligible immediately instead of
 # waiting out the cooldown.
-SWEEP_REVISION = "session-sweep-1"
+SWEEP_REVISION = "session-sweep-2"
+# Revision 1 stored progress_mark from before the "resumed" journal
+# entry was appended, so the resume itself always looked like
+# progress at the next sweep and the no-progress attempt count
+# reset forever.  Rows still carrying that revision have a mark
+# that is exactly one short; the threshold below compensates for
+# that one entry and no more.
+_POISONED_PROGRESS_REVISIONS = frozenset({"session-sweep-1"})
 
 RESUME_CAP_PER_SWEEP = 12
 # Resuming into an already-long ready queue only moves the backlog:
@@ -98,6 +105,25 @@ def last_activity(row):
 
 def progress_mark(row):
     return len(row.get("journal") or []) + len(row.get("completed_intents") or [])
+
+
+def _attempts_without_progress(row, sweep):
+    """Resume attempts, reset only by progress after the resume.
+
+    The stored mark is taken after the resume's own journal entry,
+    so merely being resumed again (paused/waiting with no new
+    journal or completed intent since) keeps counting toward
+    MAX_RESUMES_WITHOUT_PROGRESS instead of resetting it.
+    """
+    attempts = sweep.get("attempts") or 0
+    if not attempts:
+        return 0
+    threshold = sweep.get("progress_mark") or 0
+    if sweep.get("revision") in _POISONED_PROGRESS_REVISIONS:
+        threshold += 1
+    if progress_mark(row) > threshold:
+        return 0
+    return attempts
 
 
 def open_sessions(store, states=("paused", "waiting")):
@@ -198,10 +224,9 @@ def classify(row, moment, *, superseded_by=None):
     age = (moment - first).total_seconds() if first else None
     idle = (moment - last).total_seconds() if last else None
     sweep = row.get("sweep") or {}
-    attempts = sweep.get("attempts") or 0
-    # Progress since the last sweep resume resets the no-progress count.
-    if attempts and progress_mark(row) > (sweep.get("progress_mark") or 0):
-        attempts = 0
+    # Progress since the last sweep resume resets the no-progress
+    # count; the resume entry itself is not progress.
+    attempts = _attempts_without_progress(row, sweep)
     # Only the supply circuit's own held states are material waits.
     # A research_unresolved session that also has a learning
     # preparation is EVA's own decision to wait; treating it as a
@@ -266,17 +291,19 @@ def _close(store, row, state, detail, moment):
 def _resume(store, row, detail):
     from . import session
     sweep = dict(row.get("sweep") or {})
-    attempts = sweep.get("attempts") or 0
-    if attempts and progress_mark(row) > (sweep.get("progress_mark") or 0):
-        attempts = 0
+    attempts = _attempts_without_progress(row, sweep)
     sweep.update(revision=SWEEP_REVISION, last_attempt_at=kernel_now(),
-                 attempts=attempts + 1, progress_mark=progress_mark(row),
+                 attempts=attempts + 1,
                  decision="resume", decision_reason=detail,
                  previous_state=row.get("state"),
                  previous_reason=row.get("reason"))
     row = session.record(store, row, "resumed", status="sweep_resume",
                          reason=detail, previous_reason=row.get("reason"),
                          sweep_attempt=sweep["attempts"])
+    # Mark progress only after recording the resume: storing the
+    # pre-record mark made the resume's own journal entry count as
+    # progress at the next sweep, resetting attempts forever.
+    sweep["progress_mark"] = progress_mark(row)
     return session.save(store, row, state="ready", stage="reason",
                         reason=None, pending=None, inference_inflight=None,
                         reason_calls=0, action_calls=0, failures=0,

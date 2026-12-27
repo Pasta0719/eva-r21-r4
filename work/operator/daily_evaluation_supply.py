@@ -604,312 +604,449 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             # any-negative/all-nonnegative answers were constant and
             # could never pass the both-outcomes diversity check.
             return (10000+next(numbers)%90000)*(-1 if next(numbers)%2 else 1)
+        def draw(n):
+            return next(numbers) % n
+        def chance(pct):
+            return draw(100) < pct
+        def shuffled(items):
+            items = list(items)
+            for k in range(len(items) - 1, 0, -1):
+                j = draw(k + 1)
+                items[k], items[j] = items[j], items[k]
+            return items
+        def sample(items, count):
+            return shuffled(items)[:count]
         def make_research(i):
             # Unseen synthetic documents with planted labelled fields.
-            # Values come from this split's bank stream only; agreement
-            # and divergence both occur so a constant answer cannot pass.
+            # The structural shape (field count, document count, which
+            # fields each document carries, which labels agree) is
+            # drawn from this split's bank stream, not rotated through
+            # a few fixed shapes: a following stage that crushes the
+            # planted tokens (compare verdicts, counts, missing
+            # patterns) can only answer diversely if the shape itself
+            # varies, however the tokens vary.
             labels = ["場強", "温度", "散乱", "対象者", "評価尺度", "用量",
                       "期間", "所在地", "所属", "結論", "条件", "定義"]
-            start = next(numbers) % len(labels)
+            start = draw(len(labels))
             fields = [labels[(start + j) % len(labels)]
-                      for j in range(3 + i % 2)]
+                      for j in range(3 + draw(3))]
+            mode = draw(10)
+            shared = {}
+            for label in fields:
+                shared[label] = mode == 0 or (mode != 1 and chance(40))
             base = {label: token(j) for j, label in enumerate(fields)}
             docs = []
-            for d in range(2 + i % 2):
-                order = fields[d % len(fields):] + fields[:d % len(fields)]
+            for d in range(2 + draw(3)):
+                present = [label for label in fields if chance(75)]
+                if not present:
+                    present = [fields[draw(len(fields))]]
                 parts = []
-                for label in order:
-                    value = base[label]
-                    if d and (fields.index(label) + i) % 2 == 0:
+                for label in shuffled(present):
+                    if shared[label]:
+                        value = base[label]
+                    elif chance(20):
+                        value = str(10 + draw(80))
+                    else:
                         value = token(10 + d)
                     parts.append(f"{label}={value}")
                 docs.append(" ".join(parts))
             return docs if source == "texts" else " | ".join(docs)
         def make_general(i, family=None):
-            # Unseen prose world with planted structure.  Values come
-            # from this split's bank stream only; outcomes vary across
-            # rows so a constant answer cannot pass the unseen split.
+            # Unseen prose world with planted structure.  Values and
+            # the structural shape both come from this split's bank
+            # stream: entity/attribute counts, presence and conflict
+            # patterns, shared versus distinct values, graph shape,
+            # reachability and vote distribution are drawn per row.
+            # A fixed shape repeated with fresh tokens answers
+            # constantly once a later chain stage crushes the tokens
+            # into verdicts/counts, so shape variation is what keeps
+            # three distinct answers reachable; the diversity
+            # standard itself is unchanged.
             family = family or ref.rsplit(":", 1)[1]
-            # Short tokens and a two-entity fact world: a labelled entry
-            # is bounded to 1024 canonical bytes by the manifest parser,
-            # and the earlier three-entity prose exceeded it, so claims /
-            # summarize drafts died as material_schema_invalid before
-            # review.  The evaluated act and answers are unchanged.
             def stok(n):
                 return ("Z" if n % 2 else "z") + format(
                     next(numbers), "x")[:6]
             labels = ["温度", "圧力", "所属", "状態", "種類", "期間",
                       "所在地", "評価尺度"]
-            start = next(numbers) % len(labels)
-            attrs = [labels[(start + j) % len(labels)] for j in range(4)]
+            start = draw(len(labels))
+            attrs = [labels[(start + j) % len(labels)]
+                     for j in range(len(labels))]
 
-            def sentence(entity, attr, value, variant):
-                if variant % 3 == 0:
+            def sentence(entity, attr, value):
+                variant = draw(3)
+                if variant == 0:
                     return f"{entity}の{attr}は{value}である。"
-                if variant % 3 == 1:
+                if variant == 1:
                     return f"{attr}について、{entity}では{value}と報告されている。"
                 return f"記録では{entity}の{attr}が{value}となっている。"
 
-            def fact_docs(entities, fields, conflict=False):
-                docs = []
-                for d in range(2):
+            def matrix(entities, used, present_pct, shared_pct):
+                """{(entity, attr): value} with shared/numeric values."""
+                shared_val = {attr: stok(30 + j)
+                              for j, attr in enumerate(used)}
+                numeric_attr = used[draw(len(used))] if chance(60) \
+                    else None
+                values = {}
+                for entity in entities:
+                    for attr in used:
+                        if not chance(present_pct):
+                            continue
+                        if attr == numeric_attr and chance(75):
+                            value = str(sample(
+                                (20, 30, 40, 50, 60), 1)[0])
+                        elif chance(shared_pct):
+                            value = shared_val[attr]
+                        else:
+                            value = stok(10)
+                        values[(entity, attr)] = value
+                for entity in entities:
+                    if not any(e == entity for e, _a in values):
+                        attr = used[draw(len(used))]
+                        values[(entity, attr)] = stok(11)
+                return values
+
+            def fact_docs(entities, used, values, head="",
+                          conflict_count=0, doc_count=None):
+                """Render a fact matrix as 2-3 documents.
+
+                Later documents repeat a subset, carry rival values
+                for some cells (conflicts) and occasionally add a
+                cell the first document lacks, so claims/missing/
+                contradict/compare downstream each see a different
+                presence/agreement pattern per row.
+                """
+                if doc_count is None:
+                    doc_count = 2 + draw(2)
+                docs = [head + "".join(
+                    sentence(e, a, values[(e, a)])
+                    for e in entities for a in used
+                    if (e, a) in values)]
+                cells = sorted(values)
+                conflicts = sample(cells, min(conflict_count,
+                                               len(cells))) \
+                    if conflict_count else []
+                for d in range(1, doc_count):
                     parts = []
-                    for e_index, entity in enumerate(entities):
-                        for a_index, attr in enumerate(fields):
-                            if conflict and d and e_index == 0 and a_index == 0:
-                                value = stok(40 + d)
-                            else:
-                                value = fields[attr][entity]
-                            parts.append(sentence(
-                                entity, attr, value, i + d + e_index + a_index))
-                    parts.append(f"{entities[0]}については別の記録もある。")
+                    for e, a in cells:
+                        if (e, a) in conflicts and d == 1:
+                            old = values[(e, a)]
+                            rival = str(int(old) + 5) \
+                                if old.isdigit() else stok(40)
+                            parts.append(sentence(e, a, rival))
+                        elif chance(35):
+                            parts.append(sentence(e, a, values[(e, a)]))
+                    if chance(30):
+                        e = entities[draw(len(entities))]
+                        a = used[draw(len(used))]
+                        if (e, a) not in values:
+                            parts.append(sentence(e, a, stok(41)))
+                    if not parts:
+                        e, a = cells[draw(len(cells))]
+                        parts.append(sentence(e, a, values[(e, a)]))
+                    if chance(50):
+                        parts.append(
+                            f"{entities[0]}については別の記録もある。")
                     docs.append("".join(parts))
                 return docs
 
-            if family in ("claims", "summarize", "contradict"):
-                entities = [stok(j) for j in range(2)]
-                fields = {attr: {entity: stok(10 + j)
-                                 for j, entity in enumerate(entities)}
-                          for attr in attrs[:2]}
-                return fact_docs(entities, fields,
-                                 conflict=(family == "contradict"
-                                           and i % 2 == 0))
-            if family == "missing":
-                entities = [stok(j) for j in range(3)]
-                required = attrs[:3]
-                fields = {}
-                for a_index, attr in enumerate(required):
-                    fields[attr] = {
-                        entity: stok(10 + j)
-                        for j, entity in enumerate(entities)
-                        if not (i % 2 == 0 and j == a_index % 3)}
-                docs = [f"必要な項目は{'、'.join(required)}である。"]
-                parts = []
-                for attr in required:
-                    for entity, value in fields[attr].items():
-                        parts.append(sentence(entity, attr, value, i))
-                docs.append("".join(parts))
-                return docs
-            if family == "select":
-                entities = [stok(j) for j in range(4)]
-                wanted = stok(20)
-                parts = [f"条件は{attrs[0]}が{wanted}であること。"
-                         f"並び順は{attrs[1]}の小さい順。"]
-                for j, entity in enumerate(entities):
-                    parts.append(sentence(
-                        entity, attrs[0],
-                        wanted if j % 2 == 0 else stok(21 + j), i + j))
-                    parts.append(sentence(
-                        entity, attrs[1], str(30 + (j * 7 + i) % 50),
-                        i + j + 1))
-                return ["".join(parts)]
+            if family in ("claims", "summarize", "contradict",
+                          "missing", "select"):
+                if chance(5):
+                    return [f"{stok(70)}は沈黙である。"]
+                entity_count = 2 + draw(3)
+                attr_count = 2 + draw(3)
+                while entity_count * attr_count > 12:
+                    attr_count -= 1
+                entities = [stok(j) for j in range(entity_count)]
+                used = attrs[:attr_count]
+                if family == "select":
+                    entities = [stok(j) for j in range(3 + draw(3))]
+                    wanted = stok(20)
+                    head = (f"条件は{used[0]}が{wanted}であること。"
+                            f"並び順は{used[1]}の小さい順。")
+                    parts = [head]
+                    for entity in entities:
+                        if chance(85):
+                            parts.append(sentence(
+                                entity, used[0],
+                                wanted if chance(50) else stok(21)))
+                        parts.append(sentence(
+                            entity, used[1],
+                            str(sample((10, 20, 30, 40, 50, 60, 70),
+                                       1)[0] + draw(9))))
+                        for attr in used[2:]:
+                            if chance(50):
+                                parts.append(sentence(
+                                    entity, attr, stok(22)))
+                    docs = ["".join(parts)]
+                    if chance(50):
+                        extra = [sentence(e, used[1], str(15 + draw(60)))
+                                 for e in sample(entities,
+                                                 1 + draw(2))]
+                        docs.append("".join(extra))
+                    return docs
+                present_pct = {"claims": 80, "summarize": 80,
+                               "contradict": 75,
+                               "missing": 45 + draw(40)}[family]
+                if family == "missing" and chance(12):
+                    present_pct = 100
+                values = matrix(entities, used, present_pct,
+                                shared_pct=35)
+                head = ""
+                if family == "missing":
+                    head = f"必要な項目は{'、'.join(used)}である。"
+                if family == "contradict":
+                    conflicts = 0 if chance(15) else 1 + draw(3)
+                else:
+                    conflicts = draw(3)
+                return fact_docs(entities, used, values, head=head,
+                                 conflict_count=conflicts)
             if family == "infer":
-                nodes = [stok(j) for j in range(5)]
-                # Rotate the derivation shape, not only the
-                # tokens (same reason as explain below): a fixed
-                # shape makes a following missing/compare stage
-                # answer constantly, so a chain through infer
-                # into those acts could never reach three
-                # distinct answers however nondegenerate it is
-                # on probe worlds.
-                shapes = (
-                    # chain + branch
-                    ((0, 3), ((0, 1), (1, 2), (3, 4))),
-                    # converging, then onward
-                    ((0,), ((0, 2), (1, 2), (2, 3))),
-                    # branching from one premise
-                    ((0,), ((0, 1), (0, 2), (3, 4))),
-                    # no derivation: sentinel answer
-                    ((0,), ((1, 2), (3, 4))),
-                )
-                known, rules = shapes[i % 4]
-                parts = [f"{nodes[j]}である。" for j in known]
+                nodes = [stok(j) for j in range(4 + draw(3))]
+                pairs = [(a, b) for a in range(len(nodes))
+                         for b in range(a + 1, len(nodes))]
+                rules = sample(pairs, min(len(pairs), 2 + draw(4)))
+                if chance(15):
+                    known = [len(nodes) - 1]
+                else:
+                    known = sample(range(len(nodes)), 1 + draw(3))
+                parts = [f"{nodes[j]}である。" for j in sorted(known)]
                 parts += [f"{nodes[a]}ならば{nodes[b]}である。"
-                          for a, b in rules]
+                          for a, b in shuffled(rules)]
                 return ["".join(parts)]
             if family == "explain":
-                nodes = [stok(j) for j in range(5)]
-                # Rotate the causal shape, not only the tokens:
-                # a fixed four-node chain makes every later stage
-                # of a chain through explain answer constantly
-                # (same missing/compare/select pattern), so such
-                # material could never reach three distinct
-                # answers however nondegenerate the chain is on
-                # probe worlds.  Shorter and branching shapes
-                # exercise the same act.
-                shapes = (
-                    ((0, 1), (1, 2), (2, 3), (4, 2)),
-                    ((0, 3), (1, 3), (2, 1)),
-                    ((0, 1), (1, 3), (2, 3)),
-                    # No cause reaches the goal: the sentinel
-                    # answer is part of the act, and chains
-                    # through it need that shape too.
-                    ((0, 1), (3, 4)),
-                )
-                goals = (3, 3, 3, 2)
-                variant = i % 4
+                nodes = [stok(j) for j in range(4 + draw(3))]
+                goal = draw(len(nodes))
+                pairs = [(a, b) for a in range(len(nodes))
+                         for b in range(a + 1, len(nodes))]
+                edges = set(sample(pairs, min(len(pairs),
+                                               2 + draw(4))))
+                if goal and chance(60):
+                    edges.update((j, j + 1) for j in range(goal))
                 parts = [f"{nodes[a]}が起きると{nodes[b]}が起きる。"
-                         for a, b in shapes[variant]]
-                parts.append(
-                    f"質問は{nodes[goals[variant]]}の原因である。")
+                         for a, b in shuffled(sorted(edges))]
+                parts.append(f"質問は{nodes[goal]}の原因である。")
                 return "".join(parts)
             if family == "verify":
-                entity, other = stok(0), stok(1)
-                value, rival = stok(2), stok(3)
-                claim_value = (value if i % 3 == 0 else
-                               rival if i % 3 == 1 else stok(4))
-                claim_entity = entity if i % 3 != 2 else stok(5)
-                return (sentence(entity, attrs[0], value, i)
-                        + sentence(other, attrs[0], rival, i + 1)
-                        + f"主張は{claim_entity}の{attrs[0]}が"
-                          f"{claim_value}であること。")
+                entities = [stok(j) for j in range(2 + draw(2))]
+                used = attrs[:1 + draw(2)]
+                values = matrix(entities, used, 85, shared_pct=20)
+                parts = [sentence(e, a, values[(e, a)])
+                         for e in entities for a in used
+                         if (e, a) in values]
+                entity, attr = sample(sorted(values), 1)[0]
+                mode = draw(5)
+                if mode == 0:
+                    claim = (entity, attr, values[(entity, attr)])
+                elif mode == 1:
+                    claim = (entity, attr, stok(3))
+                elif mode == 2:
+                    claim = (stok(5), attr, values[(entity, attr)])
+                elif mode == 3:
+                    other = [a for a in attrs if a not in used][0]
+                    claim = (entity, other, values[(entity, attr)])
+                else:
+                    claim = (entity, attr, stok(4))
+                parts.append(f"主張は{claim[0]}の{claim[1]}が"
+                             f"{claim[2]}であること。")
+                return "".join(parts)
             if family == "plan":
-                states = [stok(j) for j in range(5)]
-                actions = [stok(10 + j) for j in range(4)]
+                states = [stok(j) for j in range(4 + draw(3))]
+                actions = [stok(10 + j) for j in range(6)]
+                goal = 1 + draw(len(states) - 1)
+                if chance(10):
+                    goal = 0
+                moves = []
+                if goal and chance(65):
+                    path = [0] + sorted(sample(
+                        range(1, len(states)),
+                        min(goal, 1 + draw(3)))) 
+                    if path[-1] != goal:
+                        path.append(goal)
+                    moves += [(path[j], path[j + 1])
+                              for j in range(len(path) - 1)]
+                pairs = [(a, b) for a in range(len(states))
+                         for b in range(len(states)) if a != b]
+                moves += sample(pairs, draw(4))
+                moves = list(dict.fromkeys(moves))[:6]
+                if not moves:
+                    moves = [(0, 1)]
                 parts = [f"現在は{states[0]}である。",
-                         f"目標は{states[3]}である。"]
-                for j in range(3):
-                    parts.append(f"行動{actions[j]}は{states[j]}のときに"
-                                 f"{states[j + 1]}にする。")
-                parts.append(f"行動{actions[3]}は{states[0]}のときに"
-                             f"{states[4]}にする。")
-                if i % 4 == 3:
-                    parts[1] = f"目標は{stok(30)}である。"
+                         f"目標は{states[goal]}である。"]
+                for j, (pre, eff) in enumerate(shuffled(moves)):
+                    parts.append(f"行動{actions[j]}は{states[pre]}のときに"
+                                 f"{states[eff]}にする。")
                 return "".join(parts)
             if family == "procedure":
-                steps = [stok(j) for j in range(4)]
-                order = steps[::] if i % 2 else steps[::-1]
+                steps = [stok(j) for j in range(3 + draw(3))]
+                order = shuffled(steps)
                 parts = [f"手順は{'、'.join(order)}である。"]
-                parts += [f"{steps[j]}は{steps[j + 1]}より前に行う。"
-                          for j in range(3)]
+                for j in range(len(steps) - 1):
+                    if chance(75):
+                        parts.append(
+                            f"{steps[j]}は{steps[j + 1]}より前に行う。")
+                for a in range(len(steps)):
+                    for b in range(a + 2, len(steps)):
+                        if chance(25):
+                            parts.append(
+                                f"{steps[a]}は{steps[b]}より前に行う。")
                 return "".join(parts)
             if family == "predict":
-                base = 10000 + next(numbers) % 9000
-                if i % 2:
-                    factor = 2
-                    history = [base, base * factor, base * factor * factor]
+                base = 10000 + draw(9000)
+                length = 3 + draw(2)
+                if chance(50):
+                    factor = 2 + draw(2)
+                    history = [base * factor ** j
+                               for j in range(length)]
                     rule = f"規則は前の値を{factor}倍することである。"
                 else:
-                    step = 1111 + next(numbers) % 8000
-                    history = [base, base + step, base + 2 * step]
+                    step = 1111 + draw(8000)
+                    history = [base + j * step for j in range(length)]
                     rule = f"規則は前の値に{step}を加えることである。"
                 return (rule + "履歴は"
                         + "、".join(str(v) for v in history) + "である。")
             if family == "choose":
-                limit = 40 + next(numbers) % 30
+                limit = 15 + draw(75)
                 parts = []
-                for j in range(4):
-                    cost = 10 + next(numbers) % 70
-                    effect = 10 + next(numbers) % 90
+                for j in range(3 + draw(3)):
+                    cost = 5 + draw(90)
+                    effect = 5 + draw(95)
                     parts.append(f"案{stok(j)}の費用は{cost}、"
                                  f"効果は{effect}である。")
                 parts.append(f"制約は費用が{limit}以下であること。")
                 return "".join(parts)
             if family == "translate":
-                words = [stok(j) for j in range(3)]
-                mapped = [stok(10 + j) for j in range(3)]
-                pairs = "、".join(f"{a}が{b}" for a, b in zip(words, mapped))
+                count = 2 + draw(3)
+                words = [stok(j) for j in range(count)]
+                mapped = [stok(10 + j) for j in range(count)]
+                pairs = "、".join(f"{a}が{b}"
+                                   for a, b in zip(words, mapped))
+                sentence_words = [words[draw(count)]
+                                  for _ in range(2 + draw(3))]
+                if chance(25):
+                    sentence_words.append(stok(30))
                 return (f"用語対応は{pairs}である。"
-                        f"文は{' '.join(words[::-1])}である。")
-            # Open-learning families.  Structural shape rotates with
-            # i (not only the tokens), as infer/explain do: a chain
-            # through one of these acts is judged by the following
-            # stage on counts/agreement/missing patterns, and a fixed
-            # shape would answer constantly there however the tokens
-            # varied.  Sentence forms carry である。 and planted
-            # tokens, so exposure atoms pass general_atoms.
+                        f"文は{' '.join(sentence_words)}である。")
+            # Open-learning families: same shape-draw principle --
+            # counts, agreement and vote patterns vary per row so a
+            # following verdict/count stage still has distinct
+            # answers to reach.
             if family == "table":
-                cats = [stok(20 + j) for j in range(3)]
-                shapes = (
-                    ((0, 10), (0, 20), (1, None)),
-                    ((0, 7), (1, 7), (1, 7)),
-                    ((0, 3), (1, None), (2, 9), (2, 1)),
-                    ((0, 6), (0, 6), (0, 6), (1, 18)),
-                )
+                if chance(10):
+                    return [f"{stok(70)}は沈黙である。"]
+                cats = [stok(20 + j) for j in range(2 + draw(3))]
                 parts = ["集計は分類ごとの件数と数量の合計である。"]
-                for j, (cat, qty) in enumerate(shapes[i % 4]):
+                for j in range(3 + draw(4)):
                     row = stok(j)
-                    parts.append(f"{row}の分類は{cats[cat]}である。")
-                    if qty is not None:
+                    parts.append(
+                        f"{row}の分類は{cats[draw(len(cats))]}である。")
+                    if chance(80):
+                        qty = sample((1, 2, 3, 5, 6, 7, 9, 10, 12,
+                                      18, 20), 1)[0] + draw(4)
                         parts.append(f"{row}の数量は{qty}である。")
                 return ["".join(parts)]
             if family == "state_action":
-                states = [stok(j) for j in range(4)]
-                actions = [stok(10 + j) for j in range(3)]
-                shapes = (
-                    (((0, 0, 1, 9), (1, 0, 2, 1), (2, 1, 3, 1)), 0, 1),
-                    (((0, 0, 1, 5),), 0, 1),
-                    (((0, 0, 1, 4), (1, 0, 2, 4), (2, 0, 3, 7)), 0, 3),
-                    (((0, 1, 2, 3), (1, 2, 3, 3), (2, 3, 1, 2)), 0, 3),
-                )
-                moves, current, goal = shapes[i % 4]
+                states = [stok(j) for j in range(3 + draw(3))]
+                actions = [stok(10 + j) for j in range(5)]
+                current = draw(len(states))
+                goal = draw(len(states))
+                moves = []
+                if chance(55) and goal != current:
+                    moves.append((current, goal, 1 + draw(9)))
+                for _ in range(draw(5)):
+                    pre = draw(len(states))
+                    eff = draw(len(states))
+                    if eff != pre:
+                        moves.append((pre, eff, 1 + draw(9)))
+                if chance(18):
+                    moves = [m for m in moves if m[0] != current]
+                moves = list(dict.fromkeys(moves))[:5]
                 parts = [f"現在は{states[current]}である。",
                          f"目標は{states[goal]}である。"]
-                for name, pre, eff, cost in moves:
+                # Cost shape varies too: all-equal costs make a
+                # following compare agree on 費用, and an omitted
+                # cost (不明) removes the numeric 合計 a following
+                # table stage would otherwise always emit.
+                equal_cost = 1 + draw(9) if chance(25) else None
+                for j, (pre, eff, cost) in enumerate(shuffled(moves)):
                     parts.append(
-                        f"行動{actions[name]}は{states[pre]}のときに"
+                        f"行動{actions[j]}は{states[pre]}のときに"
                         f"{states[eff]}にする。")
-                    parts.append(
-                        f"{actions[name]}の費用は{cost}である。")
+                    if not chance(25):
+                        parts.append(
+                            f"{actions[j]}の費用は"
+                            f"{equal_cost or cost}である。")
                 return ["".join(parts)]
             if family == "dialogue":
-                utterances = [stok(j) for j in range(3)]
-                cues = [stok(10 + j) for j in range(5)]
-                intents = [stok(20 + j) for j in range(2)]
-                shapes = (
-                    (((0, 1, 2), (3,)),
-                     ((0, 0), (1, 0), (2, 1), (3, 1))),
-                    (((0, 1), (0, 1)),
-                     ((0, 0), (1, 0), (2, 1), (3, 1))),
-                    (((4,), (1,)),
-                     ((0, 0), (1, 1))),
-                    (((0,), (1,), (2, 3)),
-                     ((0, 0), (1, 0), (2, 1), (3, 1))),
-                )
-                heard, mapping = shapes[i % 4]
+                if chance(10):
+                    return [f"{stok(70)}は沈黙である。"]
+                utterances = [stok(j) for j in range(1 + draw(4))]
+                cues = [stok(10 + j) for j in range(3 + draw(4))]
+                intents = [stok(20 + j) for j in range(2 + draw(2))]
                 parts = []
-                for j, cue_indexes in enumerate(heard):
-                    for cue in cue_indexes:
+                for utterance in utterances:
+                    heard = sample(cues, 1 + draw(min(3, len(cues))))
+                    if chance(15):
+                        heard.append(stok(40))
+                    for cue in heard:
                         parts.append(
-                            f"{utterances[j]}の手がかりは"
-                            f"{cues[cue]}である。")
-                for cue, intent in mapping:
-                    parts.append(
-                        f"{cues[cue]}の意図は{intents[intent]}である。")
+                            f"{utterance}の手がかりは{cue}である。")
+                single_intent = chance(20)
+                for cue in cues:
+                    if chance(82):
+                        intent = intents[0] if single_intent else \
+                            intents[draw(len(intents))]
+                        parts.append(f"{cue}の意図は{intent}である。")
                 return ["".join(parts)]
             if family == "procedure_record":
-                steps = [stok(j) for j in range(3)]
-                shapes = (
-                    {0: 10, 1: 20, 2: 30},
-                    {0: 10, 2: 30},
-                    {0: 30, 1: 20, 2: 40},
-                    {},
-                )
+                if chance(10):
+                    return [f"{stok(70)}は沈黙である。"]
+                steps = [stok(j) for j in range(2 + draw(4))]
+                if chance(20):
+                    stamps = [10] * len(steps)
+                elif chance(45):
+                    stamps = shuffled([10 * (j + 1)
+                                       for j in range(len(steps))])
+                else:
+                    stamps = [10 * (j + 1) for j in range(len(steps))]
+                # All-completed / none-completed shapes: a following
+                # compare/table stage agrees or drops the 時刻 label
+                # only in those shapes.
+                completion = draw(10)
                 parts = [f"手順は{'、'.join(steps)}である。"]
-                for j, stamp in sorted(shapes[i % 4].items()):
-                    parts.append(f"{steps[j]}の記録は完了である。")
-                    parts.append(f"{steps[j]}の時刻は{stamp}である。")
+                for j, step in enumerate(steps):
+                    if completion < 2 or (completion >= 4
+                                          and chance(62)):
+                        parts.append(f"{step}の記録は完了である。")
+                        parts.append(
+                            f"{step}の時刻は{stamps[j]}である。")
                 return ["".join(parts)]
             if family == "record":
-                entities = [stok(j) for j in range(2)]
-                values = [stok(10 + j) for j in range(5)]
-                shapes = (
-                    ((2, ((0, 0, 1),)), (1, ((0, 0, 0), (0, 1, 2))),
-                     (3, ((1, 0, 3),))),
-                    ((1, ((0, 0, 0), (1, 0, 0))),
-                     (2, ((0, 0, 0), (1, 1, 1)))),
-                    ((1, ((0, 0, 0),)), (2, ((0, 1, 1),)),
-                     (3, ((0, 0, 2), (1, 0, 3)))),
-                    ((1, ((0, 0, 0), (0, 1, 1))),
-                     (1, ((0, 0, 2),))),
-                )
+                if chance(10):
+                    return [f"{stok(70)}は沈黙である。"]
+                entities = [stok(j) for j in range(2 + draw(2))]
+                used = attrs[:2 + draw(2)]
+                pool = [stok(10 + j) for j in range(5)]
+                if chance(25):
+                    # Complete matrix: every attribute carries the
+                    # same count, so a following table+compare can
+                    # agree instead of always diverging.
+                    parts = ["記録順は1である。"]
+                    for entity in entities:
+                        for attr in used:
+                            parts.append(
+                                f"{entity}の{attr}は{stok(20)}である。")
+                    return ["".join(parts)]
                 docs = []
-                for seq, facts in shapes[i % 4]:
-                    parts = [f"記録順は{seq}である。"]
-                    for entity, attr, tag in facts:
+                for _d in range(2 + draw(3)):
+                    parts = [f"記録順は{1 + draw(4)}である。"]
+                    for _f in range(1 + draw(3)):
+                        entity = entities[draw(len(entities))]
+                        attr = used[draw(len(used))]
+                        value = pool[draw(len(pool))] \
+                            if chance(55) else stok(20)
                         parts.append(
-                            f"{entities[entity]}の{attrs[attr]}は"
-                            f"{values[tag]}である。")
+                            f"{entity}の{attr}は{value}である。")
                     docs.append("".join(parts))
                 return docs
             raise ValueError("unsupported_generated_input")
@@ -917,133 +1054,161 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             """Input world for a multi-step document task.
 
             The first act's answer lines are the second act's only
-            input, so the world plants what both stages need: for a
-            fact-family first stage, entities with missing items and
-            two conflicting attributes plus the required-items and
-            condition sentences (which the first stage drops, leaving
-            the second stage to judge from the intermediate table);
-            for a research first stage, labelled documents whose
-            field sets and values differ with one agreeing field
-            rotating.  Other first stages use their native world.
+            input, so the world plants what both stages need, with
+            the structural shape drawn from the bank stream (entity
+            and attribute counts, presence/conflict/agreement
+            patterns, document count): later stages crush planted
+            tokens into verdicts and counts, and only shape
+            variation keeps three distinct final answers reachable
+            for every accepted chain.  Other first stages use their
+            native (likewise shape-drawn) world.
             """
             def stok(n):
                 return ("Z" if n % 2 else "z") + format(
                     next(numbers), "x")[:6]
             labels = ["温度", "圧力", "所属", "状態", "種類", "期間",
                       "所在地", "評価尺度"]
-            start = next(numbers) % len(labels)
+            start = draw(len(labels))
             attrs = [labels[(start + j) % len(labels)]
-                     for j in range(4)]
+                     for j in range(len(labels))]
             if acts[0] in ("compare", "extract"):
-                label_sets = (
-                    ((0, 1, 2), (0, 1), (0, 2)),
-                    ((0, 1, 2, 3), (1, 3), (1, 2, 3)),
-                    ((0, 2), (1, 2, 3), (2, 3)),
-                    ((0, 3), (1, 3), (2, 3)),
-                )
-                variant = i % 4
-                agreeing = attrs[variant]
-                agreed = stok(50)
+                fields = attrs[:3 + draw(3)]
+                mode = draw(10)
+                shared = {label: mode == 0
+                          or (mode != 1 and chance(40))
+                          for label in fields}
+                base = {label: stok(50 + j)
+                        for j, label in enumerate(fields)}
                 docs = []
-                for d, fields in enumerate(label_sets[variant]):
+                for _d in range(1 if chance(10) else 2 + draw(3)):
+                    present = [label for label in fields
+                               if chance(75)]
+                    if not present:
+                        present = [fields[draw(len(fields))]]
                     parts = []
-                    for field in fields:
-                        label = attrs[field]
-                        value = agreed if label == agreeing \
-                            else stok(10 + d * 4 + field)
+                    for label in shuffled(present):
+                        if shared[label]:
+                            value = base[label]
+                        elif chance(20):
+                            value = str(10 + draw(80))
+                        else:
+                            value = stok(10)
                         parts.append(f"{label}={value}")
                     docs.append(" ".join(parts))
                 return docs
             if acts[0] in ("claims", "summarize", "contradict",
                            "missing", "select"):
-                # Presence / conflict pattern rotates like the probe
-                # worlds: each entity misses a different item and
-                # two entities carry a conflicting second value, so
-                # the intermediate table differs per row and the
-                # final answer is not constant.
-                matrices = (
-                    (("a", "30", None), ("a", None, "b"),
-                     (None, None, "c")),
-                    (("a", "40", "b"), (None, "50", None),
-                     ("c", None, "d")),
-                    ((None, None, "a"), ("b", "20", None),
-                     ("c", "20", "d")),
-                    (("a", None, "b"), (None, None, "b"),
-                     (None, "60", "c")),
-                )
-                conflicts = (
-                    ((0, 0, "a9"), (2, 2, "c9")),
-                    ((0, 2, "b9"), (1, 1, "55")),
-                    ((1, 0, "b9"), (2, 2, "d9")),
-                    ((0, 2, "b9"), (2, 1, "65")),
-                )
-                conditions = ((0, "a"), (2, "b"), (1, "20"),
-                              (2, "b"))
-                variant = i % 4
-                entities = [stok(j) for j in range(3)]
-                required = attrs[:3]
+                if chance(5):
+                    return [f"{stok(70)}は沈黙である。"]
+                entity_count = 2 + draw(3)
+                attr_count = 2 + draw(3)
+                while entity_count * attr_count > 12:
+                    attr_count -= 1
+                entities = [stok(j) for j in range(entity_count)]
+                used = attrs[:attr_count]
+                shared_val = {attr: stok(30 + j)
+                              for j, attr in enumerate(used)}
+                numeric_attr = used[draw(len(used))] \
+                    if chance(60) else None
+                present_pct = 45 + draw(40)
                 values = {}
-                for e_index, row in enumerate(matrices[variant]):
-                    for a_index, cell in enumerate(row):
-                        if cell is not None:
-                            values[(e_index, a_index)] = \
-                                cell if cell.isdigit() else stok(
-                                    10 + e_index * 4 + a_index)
+                for entity in entities:
+                    for attr in used:
+                        if not chance(present_pct):
+                            continue
+                        if attr == numeric_attr and chance(75):
+                            value = str(sample(
+                                (20, 30, 40, 50, 60), 1)[0])
+                        elif chance(35):
+                            value = shared_val[attr]
+                        else:
+                            value = stok(10)
+                        values[(entity, attr)] = value
+                for entity in entities:
+                    if not any(e == entity for e, _a in values):
+                        values[(entity, used[draw(len(used))])] = \
+                            stok(11)
 
-                def sentence(entity, attr, value, seed):
-                    if seed % 3 == 0:
+                def sentence(entity, attr, value):
+                    variant = draw(3)
+                    if variant == 0:
                         return f"{entity}の{attr}は{value}である。"
-                    if seed % 3 == 1:
+                    if variant == 1:
                         return (f"{attr}について、{entity}では{value}"
                                 "と報告されている。")
                     return (f"記録では{entity}の{attr}が{value}"
                             "となっている。")
 
-                cond_attr, cond_cell = conditions[variant]
-                cond_value = next(
-                    values[key] for key in sorted(values)
-                    if key[1] == cond_attr
-                    and matrices[variant][key[0]][key[1]] == cond_cell)
-                head = (f"必要な項目は{'、'.join(required)}である。"
-                        f"条件は{attrs[cond_attr]}が{cond_value}"
+                cond_attr = used[draw(len(used))]
+                present_values = [v for (_e, a), v in values.items()
+                                  if a == cond_attr]
+                cond_value = sample(present_values, 1)[0] \
+                    if present_values and chance(82) else stok(60)
+                order_attr = used[draw(len(used))]
+                head = (f"必要な項目は{'、'.join(used)}である。"
+                        f"条件は{cond_attr}が{cond_value}"
                         "であること。並び順は"
-                        f"{attrs[1]}の小さい順。")
-                parts = []
-                for (e_index, a_index), value in sorted(
-                        values.items()):
-                    parts.append(sentence(
-                        entities[e_index], attrs[a_index], value,
-                        i + e_index + a_index))
-                first = head + "".join(parts)
-                second_parts = []
-                for e_index, a_index, cell in conflicts[variant]:
-                    value = cell if cell.isdigit() else stok(
-                        40 + e_index * 4 + a_index)
-                    second_parts.append(sentence(
-                        entities[e_index], attrs[a_index], value,
-                        i + 1 + e_index))
-                second_parts.append(
-                    f"{entities[0]}については別の記録もある。")
-                return [first, "".join(second_parts)]
-            if acts[0] in ("table", "state_action", "dialogue",
-                           "procedure_record", "record"):
-                # Open-learning first stage: its native world already
-                # plants the structure the second stage judges (group
-                # counts/sums, candidate verdicts, intent votes, step
-                # statuses, consolidated records), with the shape
-                # rotating per row, so the chain world is the native
-                # world rather than the fact-matrix world above.
-                return make_general(i, acts[0])
+                        f"{order_attr}の小さい順。")
+                docs = [head + "".join(
+                    sentence(e, a, values[(e, a)])
+                    for e in entities for a in used
+                    if (e, a) in values)]
+                cells = sorted(values)
+                conflicts = sample(cells, min(draw(4), len(cells)))
+                for d in range(1, 2 + draw(2)):
+                    parts = []
+                    for e, a in cells:
+                        if (e, a) in conflicts and d == 1:
+                            old = values[(e, a)]
+                            rival = str(int(old) + 5) \
+                                if old.isdigit() else stok(40)
+                            parts.append(sentence(e, a, rival))
+                        elif chance(35):
+                            parts.append(sentence(e, a, values[(e, a)]))
+                    if chance(30):
+                        e = entities[draw(len(entities))]
+                        a = used[draw(len(used))]
+                        if (e, a) not in values:
+                            parts.append(sentence(e, a, stok(41)))
+                    if not parts:
+                        e, a = cells[draw(len(cells))]
+                        parts.append(sentence(e, a, values[(e, a)]))
+                    if chance(50):
+                        parts.append(
+                            f"{entities[0]}については別の記録もある。")
+                    docs.append("".join(parts))
+                return docs
             return make_general(i, acts[0])
         def make(i):
             from eva.cognition.criterion_general import chain_acts
             acts = chain_acts(ref) if isinstance(ref, str) else None
-            if acts:
-                return make_chain(i, acts)
-            if isinstance(ref, str) and ref.startswith("general/1:"):
-                return make_general(i)
-            if isinstance(ref, str) and ref.startswith("research/1:"):
-                return make_research(i)
+            if acts or (isinstance(ref, str) and ref.startswith(
+                    ("general/1:", "research/1:"))):
+                # Shape draws vary in size; a labelled entry --
+                # input and expected answer together -- is bounded
+                # to 1024 canonical bytes by the manifest parser,
+                # so redraw the shape (stream advances, still
+                # deterministic) until the whole entry fits instead
+                # of drafting material that dies as schema-invalid.
+                # Bounding the input alone is not enough: claims
+                # and summarize answer with most of the world, so
+                # a 1000-byte input drafts a ~2000-byte entry.
+                from daily_material_author import reference as _ref
+                for _ in range(256):
+                    if acts:
+                        value = make_chain(i, acts)
+                    elif ref.startswith("general/1:"):
+                        value = make_general(i)
+                    else:
+                        value = make_research(i)
+                    try:
+                        entry = [value, _ref(value, ref)]
+                    except (ValueError, TypeError, KeyError,
+                            ArithmeticError):
+                        continue
+                    if len(canonical(entry).encode()) <= 1024:
+                        return value
+                raise ValueError("input_generation_exhausted")
             n=2+i%6
             if source=="num":return number(i)
             if source=="nums":return [number(i+j) for j in range(n)]
@@ -1109,7 +1274,12 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 # Same predicate auto-review acceptance applies,
                 # including the intrinsically small answer spaces
                 # (bool, sign selection) where both values appearing
-                # is the whole standard.
+                # is the whole standard, and document chains the
+                # rich shape probe measures as two-valued, where
+                # both values with the minority in at least two of
+                # eight rows is the whole standard.  The repair loop
+                # below already moves a 7/1 or 8/0 split toward that
+                # minority by replacing majority rows.
                 return answers_diverse(ref,current)
             attempts=0
             while not diverse_now() and attempts<512:
@@ -1120,12 +1290,27 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                     answer=repr(_reference(candidate,ref))
                 except (ValueError,TypeError,KeyError,ArithmeticError):
                     continue
-                if answer in current:
+                # A candidate whose answer is already present still
+                # helps when one answer holds more than six rows:
+                # replacing a majority row with a minority answer
+                # moves toward the same diversity standard (three
+                # distinct, at most six of eight) instead of being
+                # discarded.  Candidates are fresh shape draws from
+                # the bank stream, so resampling explores new shapes
+                # rather than re-rolling tokens on one fixed shape.
+                majority=max(current,key=current.count)
+                if answer in current and not (
+                        current.count(majority)>6
+                        and answer!=majority):
                     continue
-                # Replace a row whose answer is duplicated, freeing its
+                # Replace a majority row when one answer dominates,
+                # else a row whose answer is duplicated, freeing its
                 # atoms only when no kept row shares them.
                 slot=next((i for i,out in enumerate(current)
-                           if current.count(out)>1),None)
+                           if out==majority),None) \
+                    if current.count(majority)>6 else \
+                    next((i for i,out in enumerate(current)
+                          if current.count(out)>1),None)
                 if slot is None:
                     break
                 kept_atoms=set()

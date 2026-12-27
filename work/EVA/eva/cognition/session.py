@@ -5092,6 +5092,22 @@ def _paired_research_allowed(app,row):
     return (_autonomous(app) and app.settings.get(calculation_forecast.SETTING) is not True
             and not evaluation_session(app.store,row) and not session_document_fence(app.store,row))
 
+
+def _learning_details(learned):
+    """Learning-result fields EVA must see in the session journal.
+
+    Holdout score, part binding (including named parts that were
+    dropped and why), evaluation worker errors, system-side blocks
+    and post-adoption errors were recorded upstream but dropped at
+    this return, so EVA could not tell a system-side stop from a
+    candidate failure or see how its named parts actually bound.
+    """
+    return {key: learned.get(key) for key in (
+        "holdout_score", "part_binding", "part_claim",
+        "evaluation_errors", "system_blocked", "regression_repair",
+        "regression_gate", "post_adoption_errors")}
+
+
 async def _execute_plan(app,row):
     store=app.store
     pending=row["pending"]
@@ -5579,9 +5595,20 @@ async def _execute_plan(app,row):
                                if (row["seed"]["table"]==LEARNING_CONTINUATION
                                    or _preview_budget_route(store) and row["seed"]["table"]=="cognition_branch") else ()))
         current=store.get("operational",row["id"],row)
-        proof=parent_result.capture(store,row["id"],learned)
-        binding={"parent_result_binding":proof} if proof else {}
-        provenance=evaluation_observation.project(store,row["id"],learned,proof)
+        try:
+            proof=parent_result.capture(store,row["id"],learned)
+            binding={"parent_result_binding":proof} if proof else {}
+            provenance=evaluation_observation.project(store,row["id"],learned,proof)
+        except (ValueError,LookupError,RuntimeError,TimeoutError,TypeError,ArithmeticError) as exc:
+            # Projection is bookkeeping after the learning verdict
+            # (possibly an adoption commit): its failure must not
+            # replace that verdict with an execution failure.
+            proof=None
+            binding={"learning_projection_error":
+                     {"error_type":type(exc).__name__,
+                      "message":str(exc)[:200]}}
+            provenance={"status":"unmeasured",
+                        "error_type":type(exc).__name__}
         binding["evaluation_provenance"]=provenance
         if learned.get("paired_attribution") in {"unmeasured_outside_scope","unmeasured_distinct_plan","unmeasured_capture_spent"}:
             binding["paired_attribution"]=learned["paired_attribution"]
@@ -5592,6 +5619,7 @@ async def _execute_plan(app,row):
             return outcome(app,current,"technical_failure",learned["reason"],learning_id=ident)
         if learned["state"] not in {"applied","adopted"}:
             return outcome(app,current,"evaluation_failure" if provenance["status"]=="fresh_independent_holdout" else "execution_failure",learned["reason"],learning_id=ident,
+                           **_learning_details(learned),
                            evaluation=learned.get("evaluation"),component_revision=learned.get("component_revision"),
                            model_baseline=learned.get("model_baseline"),
                            capability_claim=learned.get("capability_claim"),
@@ -5600,6 +5628,7 @@ async def _execute_plan(app,row):
                            covered_skill_names=learned.get("covered_skill_names"),
                            composite_candidate=learned.get("composite_candidate"),**binding)
         return outcome(app,current,"skill_result",learned["state"],learning_id=ident,
+                       **_learning_details(learned),
                        skill_ids=[learned.get("skill_id")],application=learned.get("result"),
                        evaluation=learned.get("evaluation"),method_trial=learned.get("acquisition_method_trial"),
                        model_baseline=learned.get("model_baseline"),

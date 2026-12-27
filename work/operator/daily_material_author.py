@@ -325,6 +325,21 @@ def parse_triple(criterion, source, target):
 # is not an unseen atom).  There both values must appear; requiring a
 # third distinct answer would make such a task unsupplyable however
 # it was accepted, which is a form refusal, not a diversity check.
+#
+# Document chains can be intrinsically two-valued the same way --
+# infer+compare can only answer [根拠=分岐, 帰結=分岐] or 判定なし
+# under the current act output forms -- but that is measured, not
+# listed: chain_two_valued() exhausts a rich shape probe (every
+# structural dimension the first act reads, plus token identity,
+# token order and label rotation passes) and recognises a chain
+# only when the whole probe reaches exactly two answers.  A chain
+# whose third answer merely needs a shape the supply generator
+# draws poorly is found by the probe and keeps the three-answer
+# standard.  For a measured two-valued chain the diversity purpose
+# -- a constant guess cannot pass the unseen split -- is met by
+# both values appearing with the minority in at least two of eight
+# rows (at least a quarter of the split), the same majority bound
+# the three-answer standard imposes; a 7/1 split still fails.
 _SIGN_PRESERVING = {"reverse/1", "ascending/1", "descending/1",
                     "first/1", "last/1"}
 
@@ -360,7 +375,16 @@ def answers_diverse(reference_id, answers):
     space = answer_space_size(reference_id)
     if space is not None and space < 3:
         return len(counts) >= space
-    return len(counts) >= 3 and max(counts.values()) <= 6
+    if len(counts) >= 3:
+        return max(counts.values()) <= 6
+    if len(counts) == 2:
+        minority = min(counts.values())
+        if minority >= 2 and minority * 4 >= sum(counts.values()):
+            from eva.cognition.criterion_general import (
+                chain_acts, chain_two_valued)
+            acts = chain_acts(reference_id)
+            return bool(acts) and chain_two_valued(acts)
+    return False
 
 
 def _param_answer(step, value):

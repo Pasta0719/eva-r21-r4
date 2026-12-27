@@ -74,7 +74,7 @@ def test_tampered_draft_refused_others_signed(tmp_path):
     harness = Harness(tmp_path, rows)
     grant(harness)
     harness.emit()
-    envelope = json.loads(harness.draft_path(rows[0]).read_text())
+    envelope = json.loads(harness.draft_path(rows[0]).read_text(encoding="utf8"))
     envelope["draft"]["material"]["holdout"]["rows"][0][1] = ["tampered"]
     harness.draft_path(rows[0]).write_text(
         canonical(envelope), encoding="utf8")
@@ -89,7 +89,7 @@ def test_constant_answers_refused(tmp_path):
     harness = Harness(tmp_path, [row])
     grant(harness)
     harness.emit()
-    envelope = json.loads(harness.draft_path(row).read_text())
+    envelope = json.loads(harness.draft_path(row).read_text(encoding="utf8"))
     for split in ("training", "holdout"):
         for entry in envelope["draft"]["material"][split]["rows"]:
             entry[1] = ["same"]
@@ -104,7 +104,7 @@ def test_exposed_protected_input_refused(tmp_path):
     harness = Harness(tmp_path, [row])
     grant(harness)
     harness.emit()
-    envelope = json.loads(harness.draft_path(row).read_text())
+    envelope = json.loads(harness.draft_path(row).read_text(encoding="utf8"))
     protected = envelope["draft"]["material"]["holdout"]["rows"][0][0]
     harness.write_exposure(
         [row], seen=[digest(input_signature(protected))])
@@ -123,7 +123,7 @@ def test_expired_bundle_auto_resigns_fresh_draft(tmp_path):
         "auto_review_signed"] == 1
     assert harness.emit()["new_issuance"] == 1
     evidence_path = harness.root / "inbox" / (row["id"] + ".evidence.json")
-    expired = json.loads(evidence_path.read_text())
+    expired = json.loads(evidence_path.read_text(encoding="utf8"))
     expired["manifest"]["expires"] = (
         datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     harness.ledger.execute(
@@ -232,7 +232,7 @@ def test_refused_draft_quarantined_and_regenerated(tmp_path):
     harness = Harness(tmp_path, [row])
     grant(harness)
     harness.emit()
-    envelope = json.loads(harness.draft_path(row).read_text())
+    envelope = json.loads(harness.draft_path(row).read_text(encoding="utf8"))
     refused_candidate = envelope["candidate_sha256"]
     envelope["draft"]["material"]["holdout"]["rows"][0][1] = ["tampered"]
     harness.draft_path(row).write_text(
@@ -242,7 +242,7 @@ def test_refused_draft_quarantined_and_regenerated(tmp_path):
     assert result["auto_review_refused"][row["id"]]
     assert not harness.draft_path(row).exists()
     refused_dir = harness.root / "reviewer/refused"
-    ledger = json.loads((refused_dir / (row["id"] + ".json")).read_text())
+    ledger = json.loads((refused_dir / (row["id"] + ".json")).read_text(encoding="utf8"))
     assert ledger["count"] == 1
     assert ledger["last_candidate"] == refused_candidate
     assert ledger["last_problems"]
@@ -250,7 +250,7 @@ def test_refused_draft_quarantined_and_regenerated(tmp_path):
     # Supply regenerates a different candidate; it signs and issues.
     harness.emit()
     assert harness.draft_path(row).exists()
-    fresh = json.loads(harness.draft_path(row).read_text())
+    fresh = json.loads(harness.draft_path(row).read_text(encoding="utf8"))
     assert fresh["candidate_sha256"] != refused_candidate
     result = auto_review_once(harness.root, harness.profile)
     assert result["auto_review_signed"] == 1, result

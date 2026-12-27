@@ -415,8 +415,20 @@ class ExperienceLearning:
         try:
             async with self.lock:
                 source_check()
+                post_adoption_errors = []
                 existing = self.store.get("operational", "learned:" + key,{})
-                if existing.get("status") == "rejected" and (
+                if existing.get("system_blocked") or str(
+                        existing.get("reason", "")).split(":", 1)[0] in {
+                        "regression_cases_missing",
+                        "protected_regression_unresolved",
+                        "regression_worker_error",
+                        "evaluation_worker_error"}:
+                    # The last run stopped on the system side (missing
+                    # regression cases, evaluation worker failure), not
+                    # on a candidate verdict: it consumed no attempt
+                    # and must not seal the task behind a cached result.
+                    existing = {}
+                elif existing.get("status") == "rejected" and (
                         existing.get("attempts", 0) < 3
                         or _reopen_after_change(self.store, existing)):
                     # A rejection is not a seal: with new skills, a new
@@ -498,7 +510,17 @@ class ExperienceLearning:
                         row={**row,"evaluation_origin":"cached","evaluation_attempt":None}
                         self.store.put("experience_learning",row["id"],row)
                     result = existing
-                source_check()
+                try:
+                    source_check()
+                except ReadDenied as exc:
+                    if result.get("status") != "adopted":
+                        raise
+                    # Adoption already committed; a source authority
+                    # change afterwards is post-adoption bookkeeping.
+                    post_adoption_errors.append(
+                        {"stage": "post_adoption_source_check",
+                         "error_type": type(exc).__name__,
+                         "message": str(exc)[:200]})
                 # Keep prior results for non-session legacy summaries. A new
                 # session attempt never presents old task-key matches as its
                 # own experiments, even if search produced no new candidate.
@@ -543,21 +565,65 @@ class ExperienceLearning:
                                       **({"component_revision":result["component_revision"]} if "component_revision" in result else {}),
                                       **({k:result[k] for k in ("summary","skill_precheck","used_skills",
                                           "covered_skill_names","composite_candidate",
+                                          "part_binding","part_claim",
+                                          "evaluation_errors","system_blocked",
+                                          "regression_repair","regression_gate",
                                           "worker_diagnostics") if result.get(k)}))
+                # Adoption is already committed at this point.
+                # Contribution measurement and replay are post-adoption
+                # bookkeeping: their failure is recorded separately and
+                # must never turn an adopted skill into a failed run.
+                # (post_adoption_errors may already hold a
+                # post-commit source-check failure.)
+                detail_row = {
+                    **baseline_row,
+                    "holdout_score": current_score,
+                    "evaluation": observed,
+                    "acquisition_method_trial":
+                        result.get("acquisition_method_trial"),
+                    **({"part_binding": result["part_binding"]}
+                       if result.get("part_binding") else {}),
+                    **({"part_claim": result["part_claim"]}
+                       if result.get("part_claim") else {}),
+                    **({"component_revision": result["component_revision"]}
+                       if "component_revision" in result else {}),
+                    **({"worker_diagnostics": result["worker_diagnostics"]}
+                       if result.get("worker_diagnostics") else {}),
+                }
                 if ticket and not existing:
                     from .independent_material import reserved
                     from ..learning.daily_growth import assess
-                    row = self._save(row, "replaying", skill_id=skill["id"], reason="independent_adoption_committed")
-                    proof = await assess(self, task, reserved(self.store, ticket), inherited_before, skill, source_check)
-                    row = {**row, "daily_growth_attribution": proof}
-                row = self._save(row,"replaying", skill_id=skill["id"], reason="holdout_and_regression_passed",
-                                 **baseline_row,
-                                 holdout_score=current_score, evaluation=observed,
-                                      acquisition_method_trial=result.get("acquisition_method_trial"),
-                                 **({"component_revision":result["component_revision"]} if "component_revision" in result else {}),
-                                 **({"worker_diagnostics":result["worker_diagnostics"]}
-                                    if result.get("worker_diagnostics") else {}))
-                applied = [self.evolution.apply(skill["id"], pair[0]) for pair in entries["replay"]]
+                    try:
+                        row = self._save(row, "replaying", skill_id=skill["id"], reason="independent_adoption_committed")
+                        proof = await assess(self, task, reserved(self.store, ticket), inherited_before, skill, source_check)
+                        row = {**row, "daily_growth_attribution": proof}
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        post_adoption_errors.append(
+                            {"stage": "contribution_assessment",
+                             "error_type": type(exc).__name__,
+                             "message": str(exc)[:200]})
+                try:
+                    row = self._save(
+                        row, "replaying", skill_id=skill["id"],
+                        reason="holdout_and_regression_passed", **detail_row,
+                        **({"post_adoption_errors": post_adoption_errors}
+                           if post_adoption_errors else {}))
+                    applied = [self.evolution.apply(skill["id"], pair[0])
+                               for pair in entries["replay"]]
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    post_adoption_errors.append(
+                        {"stage": "replay",
+                         "error_type": type(exc).__name__,
+                         "message": str(exc)[:200]})
+                    return self._save(
+                        row, "adopted", skill_id=skill["id"],
+                        reason="adopted_post_processing_failed",
+                        **detail_row,
+                        post_adoption_errors=post_adoption_errors)
         except asyncio.CancelledError:
             self._save(row,"interrupted",reason="experiment_cancelled")
             raise
@@ -572,7 +638,10 @@ class ExperienceLearning:
                                                   or getattr(exc,"diagnostics",None) or []})
         origin_row = self.store.get(row["origin_table"],row["origin_id"],{})
         if not origin_row:
-            return self._save(row,"adopted",reason="origin_not_available_for_replay")
+            return self._save(row,"adopted",reason="origin_not_available_for_replay",
+                              **detail_row,
+                              **({"post_adoption_errors": post_adoption_errors}
+                                 if post_adoption_errors else {}))
         result={"skill_id":skill["id"],"outputs":[r["output"] for r in applied],"steps":sum(r["steps"] for r in applied),
                 "status":"provisional","scope":"local_replay_unlabelled","experience_id":row["id"],
                 "criterion": group["spec"]["criterion"], "sources":sources["replay"]}
@@ -580,9 +649,24 @@ class ExperienceLearning:
             with self.store.local_experience(), self.store.transaction():
                 source_check()
                 self.store.put(row["origin_table"],row["origin_id"],{**origin_row,"skill_application":result})
-                return self._save(row,"applied",reason="replayed_origin_operation_unverified", result=result)
-        except ReadDenied:
-            return self._save(row,"access_unavailable",reason="selected_dataset_access_changed")
+                return self._save(row,"applied",reason="replayed_origin_operation_unverified", result=result,
+                                  **detail_row,
+                                  **({"post_adoption_errors": post_adoption_errors}
+                                     if post_adoption_errors else {}))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # The skill is adopted and replayed; failing to write the
+            # application back to the origin is post-adoption
+            # bookkeeping, not a learning failure.
+            post_adoption_errors.append(
+                {"stage": "origin_writeback",
+                 "error_type": type(exc).__name__,
+                 "message": str(exc)[:200]})
+            return self._save(row,"adopted",skill_id=skill["id"],
+                              reason="adopted_post_processing_failed",
+                              result=result, **detail_row,
+                              post_adoption_errors=post_adoption_errors)
 
     def _evaluation(self,key, *, attempt=None):
         found = []
