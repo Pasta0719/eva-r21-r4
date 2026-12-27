@@ -334,7 +334,12 @@ class ExperienceLearning:
                          "untrodden_map": untrodden_map}
                         if guidance else {})},
                     contract, tokens=640 if guidance else 390, timeout=120, report_failure=True, request_id=request, lean_contract=True,
-                    packet_budget=Packet(("related_experience","datasets"),frozenset(list(choices)[:1])),
+                    # Guidance sections are droppable: the map grows
+                    # with tried/failed shapes and must never make
+                    # the whole proposal request unrefusable-by-size.
+                    packet_budget=Packet(("untrodden_map","composite_candidates",
+                                          "related_experience","datasets"),
+                                         frozenset(list(choices)[:1])),
                     budget_feedback=supplied)
         except InferenceUnavailable as exc:
             tries=row.get("model_attempts",0)+int(not getattr(exc,"no_viable_route",False))
