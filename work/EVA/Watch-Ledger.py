@@ -43,6 +43,8 @@ def main() -> int:
                       f"期限{item['deadline_at']} 超過{item['overdue_hours']}時間")
             print(f"直近60分失敗: {result['recent_failures_60m']}")
             print(f"複合候補提示: {result.get('candidate_presentation')}")
+            print(f"待ちプール: {result.get('pools')}")
+            print(f"学習候補プール: {result.get('signal_pool')}")
             print(f"未知の状態値: {result['unknown_states']}")
             print(f"状態ファイル: {result.get('status_file')}")
     return 0 if result["conclusion"] in ("動いている", "仕事がない") else 2

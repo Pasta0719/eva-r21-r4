@@ -1306,6 +1306,26 @@ def candidate_rows(store, states=None, limit: int = 1000) -> list[dict]:
     however much finished/superseded history accumulates. Rows are
     deduplicated by id so store doubles that ignore filters still
     return each candidate once."""
+    # Real store: direct query, every candidate, no page window.
+    db = getattr(store, "db", None)
+    if db is not None:
+        try:
+            wanted = set(states or CANDIDATE_STATES)
+            out = []
+            for _key, body_text in db.execute(
+                    "SELECT id,body FROM operational "
+                    "WHERE json_extract(body,'$.kind')=?",
+                    (CANDIDATE_KIND,)).fetchall():
+                try:
+                    row = json.loads(body_text)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(row, dict) and row.get("id") \
+                        and (row.get("state") or "pending") in wanted:
+                    out.append(row)
+            return out
+        except Exception:
+            pass
     seen, out = set(), []
     for state in (states or CANDIDATE_STATES):
         try:
@@ -1709,6 +1729,7 @@ def learning_backlog(store, exclude_id: str = None, moment=None) -> dict:
     moment = moment or datetime.now(timezone.utc)
     try:
         reconcile_stale_candidates(store, moment=moment)
+        expire_pending_candidates(store, moment=moment)
     except Exception:
         pass  # bookkeeping must never break the packet
     pending = _pending_learning_rows(store, exclude_id, moment)
@@ -1880,6 +1901,10 @@ def learning_task_candidates(store, limit: int = 3,
     so neither side can bury the other.  That is the same weight in
     the packet, not just in the score."""
     moment = moment or datetime.now(timezone.utc)
+    try:
+        expire_pending_candidates(store, moment=moment)
+    except Exception:
+        pass  # expiry must not break the packet
     pending = _pending_learning_rows(store, exclude_id, moment)
     if session_id:
         already = [row for row in pending
@@ -2161,7 +2186,9 @@ def reconcile_stale_candidates(store, moment=None, stale_days: float = 7):
         journal = [e for e in session.get("journal") or []
                    if isinstance(e, dict)]
         if row.get("state") == "admitted":
-            if state in ("finished", "paused", "switched"):
+            # Paused/waiting sessions are resumed by the session
+            # sweep; only terminal sessions close the candidate.
+            if state in ("finished", "switched", "expired", "superseded"):
                 outcome = classify_outcome(session)
                 stamp = moment.isoformat()
                 outcomes = [o for o in row.get("outcomes") or []
@@ -2204,12 +2231,49 @@ def reconcile_stale_candidates(store, moment=None, stale_days: float = 7):
                         store, [row["id"]], "admitted_session_stalled",
                         session_id=session_id, source="reconcile",
                         moment=moment)
-        elif row.get("state") == "learning" and state == "finished" \
+        elif row.get("state") == "learning" and state in (
+                "finished", "expired", "superseded") \
                 and not any(e.get("kind") == "skill_result" for e in journal):
             updated += append_candidate_result(
                 store, [row["id"]], "session_ended_without_result",
                 session_id=session_id, source="reconcile", moment=moment)
     return updated
+
+
+
+PENDING_LIFETIME_DAYS = 30
+
+
+def expire_pending_candidates(store, moment=None,
+                              lifetime_days: float = PENDING_LIFETIME_DAYS):
+    """Close pending candidates past their designed lifetime.
+
+    The pending pool is judged by presentation flow, but an
+    individual candidate must not wait forever: past the lifetime
+    it expires with the reason recorded (a fresh scan can mint a
+    new candidate for the same cluster).  Returns expired ids.
+    """
+    moment = moment or datetime.now(timezone.utc)
+    expired = []
+    for row in candidate_rows(store, states=("pending",)):
+        created = _parse_time(row.get("created_at"))
+        if created is None or moment - created <= timedelta(days=lifetime_days):
+            continue
+        if not callable(getattr(store, "put", None)):
+            continue
+        stamp = moment.isoformat()
+        with _store_context(store, "local_experience"), \
+                _store_context(store, "transaction"):
+            current = store.get("operational", row["id"], {})
+            if current.get("state") != "pending":
+                continue
+            store.put("operational", row["id"], {
+                **current, "mode": MODE, "state": "expired",
+                "expired_at": stamp, "closed_at": stamp,
+                "closure_kind": "expired",
+                "closed_reason": "pending_lifetime_exceeded"})
+        expired.append(row["id"])
+    return expired
 
 
 # --- Live admission / outcome wiring (store-protocol helpers) ------------
@@ -2266,6 +2330,7 @@ def admit_next(store, create_session, *, moment=None,
     # vanished without the outcome being recorded.
     try:
         reconcile_stale_candidates(store, moment=moment)
+        expire_pending_candidates(store, moment=moment)
     except Exception:
         pass
     # Close stale buckets first, even when nothing may fire now

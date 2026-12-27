@@ -32,7 +32,7 @@ from .continuity import japanese_prose, key as normalized_text
 from .inquiry_threads import related
 from . import evaluation_observation, session_continuation, session_prompt
 from . import local_public_evidence, parent_result, review_handoff, learning_revision, observation_experience, session_materials, session_batch
-from . import graph_runtime, session_calculation, research_trial
+from . import graph_runtime, session_calculation, research_trial, session_sweep
 from .resolution_phases import STR
 from .semantic import object_schema, array_schema
 from . import session_policy as policy, session_search as search_contract, grounded_state, research_origin, specialists, learning_origin, stall_evidence, calculation_forecast, prediction_origin
@@ -609,6 +609,18 @@ def rows(store, limit=25):
     return store.rows("operational", limit, kind=KIND)
 
 
+def _all_sessions(store, state=None, reason=None):
+    """Every matching session, oldest activity first, as (id, row).
+
+    Resume/recovery scans used newest-first store.rows(..., 40/200)
+    windows: older sessions fell out of every resume path and sat
+    paused/waiting for days (real machine, 2026-12-27).  A scan that
+    cannot reach the oldest work is not a resume path.
+    """
+    return [(row["id"], row) for row in
+            session_sweep.all_sessions(store, state=state, reason=reason)]
+
+
 def record(store, row, kind, **content):
     entry={"kind":kind, "at":now(), **content}
     return save(store,row,journal=[*row["journal"],entry])
@@ -651,7 +663,7 @@ def _scope_revision(app,choices):
 def _resume_deferred_on_registered_scope(app):
     store=app.store
     candidates=[item for reason in ("research_unresolved","legacy_human_dependency_removed")
-                for item in store.rows("operational",24,kind=KIND,state="waiting",reason=reason)]
+                for item in _all_sessions(store,state="waiting",reason=reason)]
     for _,row in candidates:
         if (not row.get("deferred_scope_revision") or not row.get("learning_preparation")
                 or len(row.get("registered_scope_resumptions",[]))>=2
@@ -979,9 +991,16 @@ def pc_pending_approvals(app):
     legacy=app.store.get("operational","pc_operation_pending_approval",{})
     if isinstance(legacy,dict) and legacy.get("status")=="pending" and legacy.get("id"):
         found[legacy["id"]]=legacy
-    for key,row in app.store.rows("operational",200):
-        if key.startswith("pc_operation_pending_approval:") \
-                and isinstance(row,dict) and row.get("status")=="pending" and row.get("id"):
+    # Direct prefix scan, not a newest-200 window: an old pending
+    # record outside the window would never be superseded.
+    for key,body_text in app.store.db.execute(
+            "SELECT id,body FROM operational WHERE id LIKE ?",
+            ("pc_operation_pending_approval:%",)).fetchall():
+        try:
+            row=json.loads(body_text)
+        except (TypeError,ValueError):
+            continue
+        if isinstance(row,dict) and row.get("status")=="pending" and row.get("id"):
             found[row["id"]]=row
     for pending in found.values():
         _pc_store_pending(app,{**pending,"status":"superseded_no_approval_required"})
@@ -1048,7 +1067,7 @@ def _active_exchange(row):
 def dialogue_threads(store, *, active_only=False):
     # Old questions remain visible and explicitly answerable. They no longer
     # reserve the slot for a new request or explain inactivity elsewhere.
-    return [(key,row) for key,row in store.rows("operational",12,kind=KIND,state="waiting_for_human")
+    return [(key,row) for key,row in _all_sessions(store,state="waiting_for_human")
             if not evaluation_session(store,row) and
             (not active_only or _active_exchange(row))]
 
@@ -1369,7 +1388,7 @@ def learning_options(app,row=None,*,include_incomplete=False,base=None):
 def _recheck_legacy_continuation(app):
     """One reason-only revisit of an R5 first passive wait without identity checking."""
     store=app.store
-    for _,row in store.rows("operational",40,kind=KIND,state="waiting"):
+    for _,row in _all_sessions(store,state="waiting"):
         with store.transaction():
             if (row["seed"]["table"]!=LEARNING_CONTINUATION or row.get("stage")!="reason"
                     or row["reason_calls"]!=1 or row["action_calls"] or row.get("pending")
@@ -1396,7 +1415,7 @@ def _reconcile_scoped_approvals(app):
     """
     store=app.store
     with store.transaction():
-        for _,row in store.rows("operational",24,kind=KIND,state="waiting",reason="scoped_approval_pending"):
+        for _,row in _all_sessions(store,state="waiting",reason="scoped_approval_pending"):
             last=next((e for e in reversed(row["journal"]) if e["kind"]=="approval_request"),{})
             receipt=store.get("operational",last.get("request_id"),{})
             if (not isinstance(receipt,dict)
@@ -1430,6 +1449,11 @@ def next_session(app):
         _reclassify_legacy_questions(app)
         _reconcile_scoped_approvals(app)
         _resume_deferred_on_registered_scope(app)
+        # Session sweep: every paused/waiting session is classified
+        # structurally and resumed (oldest first, capped), superseded
+        # or expired with the reason recorded.  Without this, sessions
+        # whose resume condition never matched sat open for days.
+        session_sweep.run_sweep_if_due(app)
     if _preview_budget_route(store):
         _recheck_legacy_continuation(app)
         for _,old in ([] if autonomous else dialogue_threads(store)):
@@ -1444,7 +1468,7 @@ def next_session(app):
                     save(store,old,state="ready",reason=None,evaluation_request_rechecked=True)
                     break
         for state in ("waiting","waiting_for_human","paused"):
-            for _,old in store.rows("operational",24,kind=KIND,state=state):
+            for _,old in _all_sessions(store,state=state):
                 if (old["seed"]["table"]!=LEARNING_CONTINUATION or old["stage"]!="reason"
                         or old["reason_calls"]>=LIMITS["reason"] or old["action_calls"]>=LIMITS["actions"]
                         or old.get("pending") or old.get("inference_inflight") or session_document_fence(store,old)):
@@ -1460,7 +1484,7 @@ def next_session(app):
                     save(store,old,state="ready",reason=None,evaluation_request_rechecked=True,
                          evaluation_source_revisions_seen=[*old.get("evaluation_source_revisions_seen",[]),revision])
                     break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused",reason="prompt_budget_exceeded"):
+        for _,old in _all_sessions(store,state="paused",reason="prompt_budget_exceeded"):
             if (session_prompt.restartable_v4_split(old,PREVIEW_MODEL,LIMITS)
                     and not evaluation_session(store,old) and not session_document_fence(store,old)):
                 # Resume the same row, preserving old counts, hypotheses and
@@ -1470,7 +1494,7 @@ def next_session(app):
                     save(store,old,state="ready",reason=None,preview_tokenizer_v5_resumed=True,
                          preview_split_v4_pending=True)
                 break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused",reason="prompt_budget_exceeded"):
+        for _,old in _all_sessions(store,state="paused",reason="prompt_budget_exceeded"):
             if (session_prompt.restartable_v3_split(old, PREVIEW_MODEL, LIMITS)
                     and not evaluation_session(store,old) and not session_document_fence(store,old)):
                 with store.transaction():
@@ -1478,28 +1502,28 @@ def next_session(app):
                     save(store,old,state="ready",reason=None,preview_split_v4_resumed=True,
                          preview_split_v4_pending=True)
                 break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused",reason="prompt_budget_exceeded"):
+        for _,old in _all_sessions(store,state="paused",reason="prompt_budget_exceeded"):
             if (_preview_unsent_material_review(old) and not evaluation_session(store,old)
                     and not session_document_fence(store,old)):
                 with store.transaction():
                     old=record(store,old,"resumed",status="preview_material_fit_split")
                     save(store,old,state="ready",reason=None,failures=0,preview_material_fit_rechecked=True)
                 break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused",reason="prompt_budget_exceeded"):
+        for _,old in _all_sessions(store,state="paused",reason="prompt_budget_exceeded"):
             if (_r13_unsent_branch(old) and not evaluation_session(store,old)
                     and not session_document_fence(store,old)):
                 with store.transaction():
                     old=record(store,old,"resumed",status="preview_initial_fit_split")
                     save(store,old,state="ready",reason=None,failures=0,preview_initial_fit_rechecked=True)
                 break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused",reason="prompt_budget_exceeded"):
+        for _,old in _all_sessions(store,state="paused",reason="prompt_budget_exceeded"):
             if (not evaluation_session(store,old) and _preview_retry_context_blocked(old)
                     and not session_document_fence(store,old)):
                 with store.transaction():
                     old=record(store,old,"resumed",status="preview_retry_budget_revision")
                     save(store,old,state="ready",reason=None,preview_retry_context_rechecked=True)
                 break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused"):
+        for _,old in _all_sessions(store,state="paused"):
             if (not evaluation_session(store,old) and _old_preview_context_fit(old)
                     and not session_document_fence(store,old)):
                 with store.transaction():
@@ -1507,7 +1531,7 @@ def next_session(app):
                     save(store,old,state="ready",stage="reason",reason=None,reason_calls=0,
                          failures=0,preview_context_rechecked=True)
                 break
-        for _,old in store.rows("operational",40,kind=KIND,state="paused",reason="session_budget_used"):
+        for _,old in _all_sessions(store,state="paused",reason="session_budget_used"):
             if (not evaluation_session(store,old) and _legacy_learn_selection(old)
                     and not session_document_fence(store,old) and learning_choices(app,old)):
                 old=record(store,old,"resumed",status="preview_dataset_selection_contract_changed")
@@ -1522,8 +1546,12 @@ def next_session(app):
     for state in ("waiting","paused","switched"):
         if _resumed>=MAX_RESUMES_PER_SCAN:
             break
-        for _,old in store.rows("operational",200,kind=KIND,state=state):
-            if autonomous and old.get("reason") in {"research_unresolved","scoped_approval_pending","scoped_approval_denied","scoped_owner_grant_observed","legacy_human_dependency_removed"}:
+        for _,old in _all_sessions(store,state=state):
+            # Material arrival resumes any session bound to it,
+            # including research_unresolved: excluding that reason
+            # trapped sessions whose material had arrived.  Scoped
+            # approval waits are reconciled separately above.
+            if autonomous and old.get("reason") in {"scoped_approval_pending","scoped_approval_denied","scoped_owner_grant_observed"}:
                 continue
             if evaluation_session(store,old):
                 continue
@@ -1565,7 +1593,7 @@ def next_session(app):
     if autonomous and callable(getattr(app,"_protected_matched_learning_summary",None)):
         _admit_outcome_research(app,matched_only=True)
     ready=[]
-    for key,original in store.rows("operational",200,kind=KIND,state="ready"):
+    for key,original in _all_sessions(store,state="ready"):
         row=_normalized(original)
         if row is not original:
             # Migrate only touched legacy rows. Keep activity age and histories.
@@ -1716,7 +1744,7 @@ def _dispatch(app,ready):
 
 def _recover_observation_grounding(app):
     store=app.store
-    for _,row in store.rows("operational",8,kind=KIND,state="waiting"):
+    for _,row in _all_sessions(store,state="waiting"):
         if (row["seed"]["table"]!=observation_experience.KIND or row.get("pending")
                 or row.get("inference_inflight") or row.get("grounding_recovery_v1")
                 or row.get("stage")!="reason" or row["reason_calls"]>=LIMITS["reason"]
@@ -1763,7 +1791,7 @@ def _admit(app):
     # Old builds could wait after an attachment reply without examining
     # its saved text. Reopen that *specific* session once, never every idle.
     for state in ("waiting","paused"):
-        for key,old in store.rows("operational",40,kind=KIND,state=state):
+        for key,old in _all_sessions(store,state=state):
             if old.get("attachment_upgrade_checked") or any(
                     entry["kind"]=="attachment_review" for entry in old.get("journal",[])):
                 continue
@@ -1773,7 +1801,7 @@ def _admit(app):
                             action_calls=0,failures=0,attachment_upgrade_checked=True)
     # One bounded recovery after upgrading from the old estimator. This is
     # not a recurring retry and does not reopen intentional/evidence waits.
-    for _,old in store.rows("operational",40,kind=KIND,state="paused"):
+    for _,old in _all_sessions(store,state="paused"):
         if _preview_budget_route(store) and _old_preview_length(old):
             old=record(store,old,"resumed",status="preview_generation_budget_corrected",
                        previous_reason=old["reason"])
@@ -1833,7 +1861,7 @@ def _admit(app):
 
 def _reconsider_legacy_calculation_closure(app):
     store=app.store
-    for _,old in store.rows("operational",40,kind=KIND,state="finished"):
+    for _,old in _all_sessions(store,state="finished"):
         with store.transaction():
             if (store.get("operational",old["id"])!=old or old.get("calculation_closure_rechecked")
                     or old.get("pending") or old.get("inference_inflight")
@@ -1883,7 +1911,7 @@ def _admit_batch_reconsideration(app):
 def _admit_r15_method_review(app):
     """One opt-in model decision on an owned legacy failure; no old replay."""
     store=app.store
-    historical=(store.rows("operational",40,kind=KIND,state="waiting",reason="legacy_human_dependency_removed")
+    historical=(_all_sessions(store,state="waiting",reason="legacy_human_dependency_removed")
                 if _autonomous(app) else dialogue_threads(store))
     for _,old in historical:
         exchange=old.get("human_exchange") or {}
@@ -1951,7 +1979,7 @@ def _recover_legacy_material_switch(app):
     """Offer the new read contract once without guessing an old prose target."""
     store=app.store
     with store.transaction():
-        for key,row in store.rows("operational",12,kind=KIND,state="switched"):
+        for key,row in _all_sessions(store,state="switched"):
             if (row["seed"]["table"]!=MATERIAL_REVIEW or session_document_fence(store,row)
                     or not any(e.get("status")=="no_local_match" for e in row["journal"])
                     or any(e["kind"]=="handoff" for e in row["journal"])):
@@ -2190,7 +2218,7 @@ def next_learning_followup(app):
     # This read-only candidate is subordinate to ordinary session dispatch and
     # already registered local method experiments.
     store=app.store
-    for _,row in store.rows("operational",40,kind=KIND,state="ready"):
+    for _,row in _all_sessions(store,state="ready"):
         if row["seed"]["table"]==learning_origin.TABLE and not recovery_delay(row):
             return _dispatch(app,[row])
     for event_id,event in reversed(learning_origin.waiting(store)):
@@ -2219,7 +2247,7 @@ def next_prediction_followup(app):
     if not prediction_origin.enabled(app):
         return None
     store=app.store
-    for _,row in store.rows("operational",40,kind=KIND,state="ready"):
+    for _,row in _all_sessions(store,state="ready"):
         if row["seed"]["table"]==prediction_origin.TABLE and not recovery_delay(row):
             summary,reason=_prediction_checked(app,row)
             if summary:
@@ -3132,7 +3160,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
 
 def budget_blockers(store):
     reasons={}
-    for _,row in store.rows("operational",40,kind=KIND,state="paused"):
+    for _,row in _all_sessions(store,state="paused"):
         reason=row.get("reason")
         if (row["stage"]!="reason" or evaluation_session(store,row)
                 or reason not in {"prompt_budget_exceeded","split_input_changed","split_inference_deadline"}):
@@ -3152,7 +3180,7 @@ def recovery_delay(row):
 
 
 def waiting_for_recovery(store):
-    return any(recovery_delay(r) for _,r in store.rows("operational",40,kind=KIND,state="ready"))
+    return any(recovery_delay(r) for _,r in _all_sessions(store,state="ready"))
 
 
 def recover_runtime_fault(store,row,exc):

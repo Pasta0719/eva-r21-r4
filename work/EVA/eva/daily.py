@@ -783,9 +783,17 @@ class Daily:
     def status(self, app, stage):
         store = app.store
         latest = read(self.public / "state.json")
-        # One scan of the operational rows serves both pending counts;
-        # status is read by every GUI refresh and every daily cycle.
-        operational = store.rows("operational", 200)
+        # Pending counts by direct query: a newest-200 window hid
+        # older pending rows from the status numbers.
+        def _pending_count(prefix, statuses):
+            marks = ",".join("?" for _ in statuses)
+            try:
+                return store.db.execute(
+                    "SELECT count(*) FROM operational WHERE id LIKE ? "
+                    f"AND json_extract(body,'$.status') IN ({marks})",
+                    (prefix + "%", *statuses)).fetchone()[0]
+            except Exception:
+                return None
         return {"format": "eva-daily/1", "instance": self.instance, "pid": os.getpid(), "at": now(),
                 "stage": stage, "identity": store.identity()["id"], "generation": store.genome()["generation"],
                 "skills": len(store.genome()["inherited_skill_ids"]),
@@ -807,16 +815,18 @@ class Daily:
                     "ingress": store.get("operational", "daily-evaluation-ingress", {}),
                     "exposure": store.get("operational",
                                           "daily-evaluation-exposure", {})},
-                "self_rewrite_pending": sum(
-                    1 for key, row in operational
-                    if key.startswith("self_rewrite_proposal:")
-                    and isinstance(row, dict)
-                    and row.get("status") in {"proposed",
-                        "pending_external_review", "ready_to_adopt"}),
-                "pc_approvals_pending": sum(
-                    1 for key, row in operational
-                    if key.startswith("pc_operation_pending_approval:")
-                    and isinstance(row, dict) and row.get("status") == "pending"),
+                "self_rewrite_pending": _pending_count(
+                    "self_rewrite_proposal:",
+                    ("proposed", "pending_external_review",
+                     "ready_to_adopt")),
+                "pc_approvals_pending": _pending_count(
+                    "pc_operation_pending_approval:", ("pending",)),
+                "session_sweep": getattr(
+                    app, "_session_sweep_counts", None),
+                "fault_sweep": getattr(app, "_fault_sweep_counts", None),
+                "goal_sweep": getattr(
+                    getattr(app, "workspace", None),
+                    "_goal_sweep_counts", None),
                 "backends": (app.registry.connection_status()
                              if getattr(app, "registry", None) is not None else
                              [{"kind": row["kind"], "status": row.get("status")}

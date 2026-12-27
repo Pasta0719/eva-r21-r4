@@ -112,4 +112,4 @@ def queue(store,event_id,event):
 
 
 def waiting(store):
-    return store.rows("events",8,status=QUEUED,event_type="learning_result")
+    return store.rows("events",8,oldest=True,status=QUEUED,event_type="learning_result")

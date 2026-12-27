@@ -59,8 +59,11 @@ def duplicate_proposal(store, row, task, kind):
     # by dataset name alone let identical forms run in parallel.
     form = tuple(proposal_form_acts(task))
     found = []
+    from . import session_sweep
     for state in _ACTIVE_STATES:
-        for _key, other in store.rows("operational", 200, kind=kind, state=state):
+        # Every active session, not a newest-200 window: an older
+        # in-flight proposal outside the window was duplicated.
+        for other in session_sweep.all_sessions(store, state=state):
             if other.get("id") == row.get("id"):
                 continue
             prep = other.get("learning_preparation")

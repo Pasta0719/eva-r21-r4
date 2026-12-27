@@ -52,7 +52,18 @@ LEDGER_TABLE = "work_ledger"
 # (or repeated zero presentations with none presented in the last
 # hour) means the composite entrance is closed and the conclusion
 # is 止まっている, instead of the closure continuing silently.
-RULES_VERSION = 3
+# v4 (2026-12-27): deadlines follow each circuit's design instead of
+# creation+fixed hours.  cognition_session is judged from its last
+# journal progress with a per-state horizon (ready 2h, paused/waiting
+# 24h sweep horizon, material-held 7d lifetime); signal_candidate
+# pending is a presentation pool (count, unpresented count, oldest
+# wait and last presentation always reported; stagnation is no
+# presentation for 48h while old candidates wait, or a candidate
+# past its 30d lifetime); material tickets, method candidates, held
+# goals and repair proposals are pools/parked with the same numeric
+# visibility and a lifetime deadline, so waiting is never hidden.
+# certification_history rows are history records, not open work.
+RULES_VERSION = 4
 
 # Generic (id, body, updated) tables. Mirrors memory.TABLES; kept here so
 # the audit can run standalone (watch side) without importing the app.
@@ -79,6 +90,7 @@ OPEN_STATES = frozenset("""
     in_progress blocked retry_scheduled retry_after_restart
     plan_retry_scheduled parked overflow testing testing_preservation
     provisional undetermined open new scheduled leased
+    learning admitted staging waiting_for_human pending_independent_material
 """.split())
 CLOSED_STATES = frozenset("""
     finished superseded invalidated judged filled dropped_over_cap switched
@@ -88,35 +100,80 @@ CLOSED_STATES = frozenset("""
     known online offline disabled available ok decoded resumed reproduced
     no_new_sources independent_material_registered positive negative
     unmeasured invalid_proposal ae_arm_constructed
+    abandoned achieved missed interrupted expired_unrepaired retired
+    superseded_by_canonical_triple superseded_session_closed
+    superseded_no_approval_required registered_without_owner_decision
 """.split())
-# Intentionally parked pools: counted and reported, but age alone is not
-# stagnation (hold/review goals, method candidates awaiting evidence).
-PARKED_STATES = frozenset({"hold", "review"})
+# Intentionally parked pools: counted and reported with their oldest
+# age, and judged against a lifetime deadline (see deadline_hours_for)
+# so a parked pool cannot grow forever invisibly.
+PARKED_STATES = frozenset({"hold", "review", "deferred"})
 
 STATE_FIELDS = ("state", "status", "repair_status")
 
 # Hours an open item may sit before it is stagnation, by circuit (kind
 # or table). Fixed in advance; change = bump RULES_VERSION and replay.
 DEADLINE_HOURS = {
-    "signal_candidate": 24.0,        # learning candidate -> presented/learned
-    "cognition_session": 2.0,        # session -> next progress
     "public_intent": 24.0 * 7,       # designed lifetime (TTL_SECONDS);
                                      # explicit expires_at wins when set
     "reranker_review": 24.0,         # boundary review TTL is 24h
-    "daily-evaluation-request": 24.0,
-    "daily-evaluation-ticket": 24.0,  # expiry field wins when present
     "self_rewrite_proposal": 24.0,
     "evolution_candidates": 24.0,
     "goals": 24.0 * 7,               # active goal -> progress change
-    "runtime_fault": 24.0,           # repair pending -> analysed
+    "runtime_fault": 24.0,           # repair pending/unavailable -> swept
+    "certification": 24.0 * 14,      # provisional -> re-judged on evidence
 }
 DEFAULT_DEADLINE_HOURS = 24.0
+
+# Per-state horizons for circuits whose designed wait differs by state.
+SESSION_READY_HOURS = 2.0            # ready -> dispatched
+SESSION_SWEEP_HOURS = 24.0           # paused/waiting -> sweep resumes it
+SESSION_MATERIAL_HOURS = 24.0 * 7    # material-held -> arrival or expiry
+SIGNAL_POOL_LIFETIME_HOURS = 24.0 * 30   # pending candidate lifetime
+SIGNAL_LEARNING_HOURS = 48.0         # learning -> result or return to pool
+SIGNAL_PRESENTATION_STALL_HOURS = 48.0   # pool with no presentation at all
+REQUEST_LIFETIME_HOURS = 24.0 * 14   # material request -> supplied/closed
+METHOD_POOL_LIFETIME_HOURS = 24.0 * 30   # method candidate -> adopted/retired
+GOAL_PARKED_LIFETIME_HOURS = 24.0 * 37   # hold/review -> revived or abandoned
+FAULT_PROPOSED_LIFETIME_HOURS = 24.0 * 30  # repair proposal -> reviewed/expired
+MATERIAL_WAIT_REASONS = frozenset({
+    "independent_material_held", "pending_independent_material",
+})
+
+
+def deadline_hours_for(circuit: str, body) -> float:
+    """Designed horizon for this row, by circuit and state."""
+    state = body.get("state") if isinstance(body, dict) else None
+    status = body.get("status") if isinstance(body, dict) else None
+    repair = body.get("repair_status") if isinstance(body, dict) else None
+    if circuit == "cognition_session":
+        if state == "ready":
+            return SESSION_READY_HOURS
+        if state == "waiting" and body.get("reason") in MATERIAL_WAIT_REASONS:
+            return SESSION_MATERIAL_HOURS
+        return SESSION_SWEEP_HOURS
+    if circuit == "signal_candidate":
+        if state == "pending":
+            return SIGNAL_POOL_LIFETIME_HOURS
+        return SIGNAL_LEARNING_HOURS
+    if circuit == "daily-evaluation-ticket":
+        return 24.0  # staging -> promoted/expired; ready uses expiry field
+    if circuit == "daily-evaluation-request":
+        return REQUEST_LIFETIME_HOURS
+    if circuit == "proposed_learning_method":
+        return METHOD_POOL_LIFETIME_HOURS
+    if circuit == "goals" and status in PARKED_STATES:
+        return GOAL_PARKED_LIFETIME_HOURS
+    if circuit == "runtime_fault" and repair == "proposed":
+        return FAULT_PROPOSED_LIFETIME_HOURS
+    return DEADLINE_HOURS.get(circuit, DEFAULT_DEADLINE_HOURS)
 
 # Kinds whose rows are receipts/records even though a state-like field
 # holds a non-terminal word. The work they describe lives elsewhere
 # (the session row); the receipt itself is finished when written.
-RECEIPT_KINDS = frozenset({"cognition_stall_receipt"})
-# Pools judged at circuit level, not per row (see audit()).
+RECEIPT_KINDS = frozenset({"cognition_stall_receipt", "certification_history"})
+# Pools judged at circuit level plus a per-row lifetime (see audit()):
+# counted with oldest wait always reported, never silently exempt.
 POOL_KINDS = frozenset({"proposed_learning_method"})
 
 
@@ -160,11 +217,27 @@ def classify(table: str, body) -> tuple[str, str, float]:
     if not isinstance(body, dict):
         return table, "defect", DEFAULT_DEADLINE_HOURS
     circuit = circuit_of(table, body)
-    deadline = DEADLINE_HOURS.get(circuit, DEADLINE_HOURS.get(table, DEFAULT_DEADLINE_HOURS))
+    deadline = deadline_hours_for(circuit, body)
     if circuit in RECEIPT_KINDS:
         return circuit, "record", deadline
     if circuit in POOL_KINDS:
+        # Adopted/retired methods are finished; candidates are the pool.
+        if body.get("status") in ("adopted", "retired"):
+            return circuit, "record", deadline
         return circuit, "pool", deadline
+    # Presentation pool: pending candidates wait to be shown/chosen.
+    # Learning/admitted candidates are open work with a result horizon.
+    if circuit == "signal_candidate" and body.get("state") == "pending":
+        return circuit, "pool", deadline
+    # Material stock: a ready ticket is usable supply, not stuck work;
+    # staging tickets are open (promote or expire within a day).
+    if circuit == "daily-evaluation-ticket" and body.get("state") == "ready":
+        return circuit, "pool", deadline
+    # Repair proposal awaiting external review: parked pool, reported.
+    if circuit == "runtime_fault" and body.get("repair_status") == "proposed":
+        return circuit, "parked", deadline
+    if circuit == "runtime_fault" and body.get("repair_status") == "unavailable":
+        return circuit, "open", deadline
     values = []
     for field in STATE_FIELDS:
         if field not in body:
@@ -192,12 +265,30 @@ def classify(table: str, body) -> tuple[str, str, float]:
 
 
 def age_basis(table: str, body: dict, updated: str):
-    """When the cumulative age of this item started.
+    """When the current wait of this item started.
 
-    Creation fields win; row `updated` is the fallback (last transition).
-    Active goals are judged by last progress change, i.e. `updated`.
+    The basis follows the design of each circuit, not row creation:
+    a session's wait starts at its last journal progress (dispatch
+    bookkeeping rewrites ``at`` without progress), a goal's at its
+    last progress change, a held material request at its hold time.
     """
+    circuit = circuit_of(table, body) if isinstance(body, dict) else table
     if table == "goals":
+        return parse_time(body.get("updated_at")) or parse_time(updated)
+    if circuit == "cognition_session" and isinstance(body, dict):
+        times = [t for t in (parse_time(e.get("at"))
+                             for e in body.get("journal") or []
+                             if isinstance(e, dict)) if t is not None]
+        if times:
+            return max(times)
+        return parse_time(body.get("at")) or parse_time(updated)
+    if circuit == "daily-evaluation-request" and isinstance(body, dict):
+        return (parse_time(body.get("held_at")) or parse_time(body.get("at"))
+                or parse_time(updated))
+    if circuit == "signal_candidate" and isinstance(body, dict) \
+            and body.get("state") in ("learning", "admitted"):
+        return parse_time(updated)
+    if circuit == "proposed_learning_method":
         return parse_time(updated)
     for field in ("created_at", "first_seen", "at", "timestamp"):
         parsed = parse_time(body.get(field)) if isinstance(body, dict) else None
@@ -206,9 +297,16 @@ def age_basis(table: str, body: dict, updated: str):
     return parse_time(updated)
 
 
+# Circuits whose explicit expiry field is the designed lifetime.
+EXPLICIT_EXPIRY_CIRCUITS = frozenset({
+    "public_intent", "daily-evaluation-ticket", "reranker_review",
+})
+
+
 def deadline_at(table: str, body: dict, updated: str, deadline_hours: float):
-    """Explicit expiry in the record wins over the circuit deadline."""
-    if isinstance(body, dict):
+    """Explicit designed expiry wins; otherwise basis + horizon."""
+    circuit = circuit_of(table, body) if isinstance(body, dict) else table
+    if isinstance(body, dict) and circuit in EXPLICIT_EXPIRY_CIRCUITS:
         for field in ("expiry", "expires_at", "deadline_at", "deadline"):
             parsed = parse_time(body.get(field))
             if parsed is not None:
@@ -341,6 +439,10 @@ def _audit_db(db, now: datetime) -> dict:
     failure_window_start = now - timedelta(minutes=60)
     last_progress = None
     presentations = []
+    pools = {}
+    signal_pool = {"count": 0, "unpresented": 0, "oldest_hours": None,
+                   "oldest_unpresented_hours": None,
+                   "last_presented_at": None}
 
     for table in sorted(GENERIC_TABLES & tables):
         for row_id, body_text, updated in db.execute(
@@ -368,7 +470,9 @@ def _audit_db(db, now: datetime) -> dict:
                     if isinstance(value, str) and value not in OPEN_STATES \
                             and value not in CLOSED_STATES and value not in PARKED_STATES:
                         unknown_states[value] += 1
-            if disposition in ("open", "unknown"):
+            # Open work is judged by its horizon; pool/parked work by
+            # its lifetime.  Waiting is reported in numbers either way.
+            if disposition in ("open", "unknown", "pool", "parked"):
                 due = deadline_at(table, body if isinstance(body, dict) else {},
                                   updated, hours)
                 if due is None:
@@ -381,6 +485,40 @@ def _audit_db(db, now: datetime) -> dict:
                         "overdue_hours": round((now - due).total_seconds() / 3600, 1),
                     })
                     slot["overdue"] += 1
+            if disposition in ("pool", "parked"):
+                basis = age_basis(table, body if isinstance(body, dict) else {},
+                                  updated)
+                pool = pools.setdefault(circuit, {
+                    "disposition": disposition, "count": 0,
+                    "oldest_wait_hours": None, "last_activity_at": None})
+                pool["count"] += 1
+                if basis is not None:
+                    wait = round((now - basis).total_seconds() / 3600, 1)
+                    if pool["oldest_wait_hours"] is None \
+                            or wait > pool["oldest_wait_hours"]:
+                        pool["oldest_wait_hours"] = wait
+                    if pool["last_activity_at"] is None \
+                            or basis.isoformat() > pool["last_activity_at"]:
+                        pool["last_activity_at"] = basis.isoformat()
+            if circuit == "signal_candidate" and disposition == "pool" \
+                    and isinstance(body, dict):
+                basis = age_basis(table, body, updated)
+                wait = ((now - basis).total_seconds() / 3600
+                        if basis is not None else None)
+                signal_pool["count"] += 1
+                if wait is not None and (signal_pool["oldest_hours"] is None
+                                         or wait > signal_pool["oldest_hours"]):
+                    signal_pool["oldest_hours"] = round(wait, 1)
+                presented = parse_time(body.get("last_presented_at"))
+                if presented is None:
+                    signal_pool["unpresented"] += 1
+                    if wait is not None and (
+                            signal_pool["oldest_unpresented_hours"] is None
+                            or wait > signal_pool["oldest_unpresented_hours"]):
+                        signal_pool["oldest_unpresented_hours"] = round(wait, 1)
+                elif signal_pool["last_presented_at"] is None \
+                        or presented.isoformat() > signal_pool["last_presented_at"]:
+                    signal_pool["last_presented_at"] = presented.isoformat()
             if circuit == "cognition_stall_receipt" and isinstance(body, dict):
                 at = parse_time(body.get("at")) or parse_time(updated)
                 kind = body.get("failure_kind")
@@ -416,6 +554,28 @@ def _audit_db(db, now: datetime) -> dict:
     phantom = [f"{t}:{r}" for (t, r), (action, _) in latest.items()
                if action != "delete" and (t, r) not in live]
 
+    # Signal presentation entrance: candidates waiting in the pool
+    # while nothing has been presented for 48h means the entrance is
+    # closed, however young each individual candidate is.
+    signal_stalled = False
+    if signal_pool["count"] and signal_pool["oldest_hours"] is not None \
+            and signal_pool["oldest_hours"] > SIGNAL_PRESENTATION_STALL_HOURS:
+        last_presented = parse_time(signal_pool["last_presented_at"])
+        if last_presented is None or (now - last_presented).total_seconds() \
+                > SIGNAL_PRESENTATION_STALL_HOURS * 3600:
+            signal_stalled = True
+            overdue.append({
+                "circuit": "signal_candidate", "table": "operational",
+                "row_id": "pool:presentation_stalled",
+                "disposition": "pool",
+                "deadline_at": (now - timedelta(
+                    hours=SIGNAL_PRESENTATION_STALL_HOURS)).isoformat(),
+                "overdue_hours": round(
+                    signal_pool["oldest_hours"]
+                    - SIGNAL_PRESENTATION_STALL_HOURS, 1),
+            })
+            circuits.setdefault("signal_candidate", Counter())["overdue"] += 1
+    signal_pool["presentation_stalled"] = signal_stalled
     overdue.sort(key=lambda item: -item["overdue_hours"])
     repeated_failures = {k: v for k, v in recent_failures.items() if v >= 3}
     # Candidate-presentation entrance: the latest presentation is
@@ -476,8 +636,12 @@ def _audit_db(db, now: datetime) -> dict:
         recent_failures_60m=dict(recent_failures),
         repeated_failures_60m=repeated_failures,
         candidate_presentation=candidate_presentation,
+        pools={name: pools[name] for name in sorted(pools)},
+        signal_pool=signal_pool,
         last_progress_at=last_progress.isoformat() if last_progress else None,
         open_count=dispositions.get("open", 0) + dispositions.get("unknown", 0),
+        pool_count=dispositions.get("pool", 0),
+        parked_count=dispositions.get("parked", 0),
     )
     # Conservation: every row counted exactly once.
     result["conservation_ok"] = sum(dispositions.values()) == total_rows
@@ -504,12 +668,16 @@ def _audit_db(db, now: datetime) -> dict:
                 f"{candidate_presentation['latest_generated_count']}件、"
                 f"理由{candidate_presentation['latest_zero_reason']}、"
                 f"直近60分の0件提示{zero_last_60m}回）")
-    elif result["open_count"] == 0:
+    elif result["open_count"] == 0 and result["pool_count"] == 0:
         result["conclusion"] = "仕事がない"
-        result["reason"] = "未終了の仕事がない"
+        result["reason"] = (
+            f"未終了の仕事がない（保留プール{result['parked_count']}件）")
     else:
         result["conclusion"] = "動いている"
-        result["reason"] = f"未終了{result['open_count']}件、期限超過なし"
+        result["reason"] = (
+            f"未終了{result['open_count']}件、"
+            f"提示待ち等のプール{result['pool_count']}件、"
+            f"保留{result['parked_count']}件、期限超過なし")
     return result
 
 
@@ -550,10 +718,24 @@ def _status_freshness(path: Path, now: datetime) -> dict:
     if at is None:
         return {"fresh": False, "reason": "daily-status.json に時刻がない"}
     age_minutes = (now - at).total_seconds() / 60
+    # Selfcheck and sweep visibility: a stale selfcheck or a sweep
+    # that never ran must be visible in numbers, not silent.
+    selfcheck = data.get("selfcheck") or {}
+    selfcheck_at = parse_time(selfcheck.get("at")) \
+        if isinstance(selfcheck, dict) else None
     return {"fresh": age_minutes <= 10, "at": data.get("at"),
             "age_minutes": round(age_minutes, 1),
             "stage": data.get("stage"), "generation": data.get("generation"),
             "skills": data.get("skills"),
+            "selfcheck_at": selfcheck.get("at")
+            if isinstance(selfcheck, dict) else None,
+            "selfcheck_age_hours": (
+                round((now - selfcheck_at).total_seconds() / 3600, 1)
+                if selfcheck_at is not None else None),
+            "session_sweep": data.get("session_sweep"),
+            "intent_registry": (data.get("public") or {}).get(
+                "intent_registry") if isinstance(
+                    data.get("public"), dict) else None,
             "reason": f"最終更新から{age_minutes:.1f}分"}
 
 
@@ -670,6 +852,66 @@ def self_test() -> dict:
             "zero_reason":
                 "candidates_omitted_before_presentation",
             "candidates": []}, fresh)], {}, "仕事がない"),
+        # Session judged from last journal progress, per state.
+        ("session paused past sweep horizon",
+         [("operational", "s1",
+           {"kind": "cognition_session", "state": "paused",
+            "reason": "session_budget_used",
+            "journal": [{"kind": "x", "at": old}], "at": fresh}, fresh)],
+         {}, "止まっている"),
+        ("session paused within sweep horizon",
+         [("operational", "s1",
+           {"kind": "cognition_session", "state": "paused",
+            "reason": "session_budget_used",
+            "journal": [{"kind": "x", "at": fresh}], "at": fresh}, fresh)],
+         {}, "動いている"),
+        ("session ready past dispatch horizon",
+         [("operational", "s1",
+           {"kind": "cognition_session", "state": "ready",
+            "journal": [{"kind": "x",
+                         "at": "2026-12-27T08:00:00+00:00"}],
+            "at": fresh}, fresh)], {}, "止まっている"),
+        ("session material-held within lifetime",
+         [("operational", "s1",
+           {"kind": "cognition_session", "state": "waiting",
+            "reason": "independent_material_held",
+            "journal": [{"kind": "x", "at": old}], "at": fresh}, fresh)],
+         {}, "動いている"),
+        # Signal pool: presented recently is normal waiting even for
+        # an old candidate; no presentation at all is a closed entrance.
+        ("signal pool presented recently",
+         [("operational", "a",
+           {"kind": "signal_candidate", "state": "pending",
+            "created_at": old, "last_presented_at": fresh}, fresh)],
+         {}, "動いている"),
+        ("signal pool never presented",
+         [("operational", "a",
+           {"kind": "signal_candidate", "state": "pending",
+            "created_at": old}, old)], {}, "止まっている"),
+        ("signal candidate past lifetime",
+         [("operational", "a",
+           {"kind": "signal_candidate", "state": "pending",
+            "created_at": "2026-11-20T00:00:00+00:00",
+            "last_presented_at": fresh}, fresh)], {}, "止まっている"),
+        # History snapshots are records, not open work.
+        ("certification history is a record",
+         [("operational", "h1",
+           {"kind": "certification_history", "status": "provisional",
+            "at": old}, old)], {}, "仕事がない"),
+        # Material stock ticket with future expiry is a visible pool.
+        ("material ticket stock",
+         [("operational", "t1",
+           {"kind": "daily-evaluation-ticket", "state": "ready",
+            "expiry": 1798649929.0, "at": old}, old)], {}, "動いている"),
+        # Held goal within its lifetime is parked, reported not stuck.
+        ("held goal within lifetime",
+         [("goals", "g1", {"status": "hold",
+                           "updated_at": old}, old)], {}, "仕事がない"),
+        # Unavailable fault past the sweep horizon is stagnation.
+        ("runtime fault unavailable old",
+         [("operational", "f1",
+           {"kind": "runtime_fault", "repair_status": "unavailable",
+            "state": {}, "at": old}, old)], {}, "止まっている"),
     ]
     failures = []
     with tempfile.TemporaryDirectory() as tmp:

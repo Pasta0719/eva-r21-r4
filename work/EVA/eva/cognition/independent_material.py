@@ -987,9 +987,49 @@ async def accept(app, raw, signer, staging):
     app.activity_sleep.set()
 
 
+def sweep_orphan_requests(app, *, at=None):
+    """Close pending material requests whose session has ended.
+
+    A request stays pending for late supply while its session waits;
+    once the session finished/expired/was superseded (or vanished)
+    and a week has passed, nobody can receive the material, so the
+    request closes with the reason instead of pending forever.
+    """
+    store = app.store
+    moment = time.time() if at is None else at
+    closed = 0
+    rows = store.db.execute(
+        "SELECT id,body FROM operational WHERE json_extract(body,'$.kind')=? "
+        "AND json_extract(body,'$.status')='pending_independent_material'",
+        (REQUEST,)).fetchall()
+    for key, body in rows:
+        wants = json.loads(body)
+        try:
+            started = datetime.fromisoformat(wants["at"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if started + 7 * 24 * 3600 > moment:
+            continue
+        current = store.get("operational", wants.get("session") or "", {})
+        if current.get("state") in ("ready", "paused", "waiting",
+                                     "waiting_for_human"):
+            continue
+        with store.transaction():
+            latest = store.get("operational", key, {})
+            if latest.get("status") != "pending_independent_material":
+                continue
+            store.put("operational", key, {
+                **latest, "status": "superseded_session_closed",
+                "superseded_at": now(),
+                "superseded_reason": "session_ended_without_supply"})
+        closed += 1
+    return closed
+
+
 def refresh(app):
     from . import session
     hold_expired(app)
+    sweep_orphan_requests(app)
     store = app.store
     # A ready ticket that expires before study starts must not leave the
     # session ready forever, failing source checks with no way back.

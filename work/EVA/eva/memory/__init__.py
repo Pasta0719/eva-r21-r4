@@ -781,14 +781,19 @@ class Store:
                 self.db.execute("INSERT INTO sync_events(event_id,table_name,row_id,body,created) VALUES (?,?,?,?,?)",
                                 (uid(), table, key, None, now()))
 
-    def rows(self, table: str, limit: int = 100, **filters) -> list[tuple[str, dict]]:
+    def rows(self, table: str, limit: int = 100, *, oldest: bool = False,
+             **filters) -> list[tuple[str, dict]]:
+        # Default newest-first for display/history reads.  Work-queue
+        # entrances must pass oldest=True: a newest-first page lets
+        # old pending work fall out of the scan forever.
         self._table(table)
         where = " AND ".join("json_extract(body, ?) = ?" for _ in filters)
         params = [elem for name, value in filters.items() for elem in (f"$.{name}", value)]
         query = f"SELECT id, body FROM {table}"
         if where:
             query += f" WHERE {where}"
-        rows = self.db.execute(query + " ORDER BY updated DESC, id LIMIT ?", (*params, limit))
+        order = "updated ASC, id" if oldest else "updated DESC, id"
+        rows = self.db.execute(query + f" ORDER BY {order} LIMIT ?", (*params, limit))
         if table == "interests":
             return [(row["id"], normalize_interest(row["id"], json.loads(row["body"]))) for row in rows]
         return [(row["id"], json.loads(row["body"])) for row in rows]

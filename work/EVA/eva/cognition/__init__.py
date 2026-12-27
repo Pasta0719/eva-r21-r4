@@ -417,18 +417,87 @@ class Workspace:
         return goal
 
     def reconcile_goals(self):
-        records=[(k,g) for k,g in self.store.rows("goals",100) if not g.get("merged_into") and g.get("status")!="abandoned"]
+        # Every goal, not a newest-100 window: older duplicates and
+        # stale held goals fell out of the window and accumulated
+        # (1059 hold/review goals, 2026-12-27).  Pairwise comparison
+        # is bucketed by focus/signature so the full scan stays cheap.
+        import json as _json
+        records=[]
+        for key,body_text in self.store.db.execute(
+                "SELECT id,body FROM goals").fetchall():
+            try:
+                goal=_json.loads(body_text)
+            except (TypeError,ValueError):
+                continue
+            if isinstance(goal,dict) and not goal.get("merged_into") \
+                    and goal.get("status")!="abandoned":
+                records.append((key,goal))
         records.sort(key=lambda pair:(pair[1].get("created_at",""),pair[0]))
+        from .advancement import signature
+        buckets={}
+        for key,goal in records:
+            private=bool(goal.get("private",True))
+            buckets.setdefault((private,"focus",goal.get("focus")),[]).append((key,goal))
+            buckets.setdefault((private,"sig",signature(goal.get("description",""))),[]).append((key,goal))
         gone=set()
         with self.store.transaction():
-            for i,(a,first) in enumerate(records):
-                if a in gone:continue
-                for b,other in records[i+1:]:
-                    if b in gone or not equivalent(first,other):continue
-                    try:self._merge_goal(a,b)
-                    except ValueError:continue
-                    gone.add(b)
+            for bucket in buckets.values():
+                for i,(a,first) in enumerate(bucket):
+                    if a in gone:continue
+                    for b,other in bucket[i+1:]:
+                        if b in gone or not equivalent(first,other):continue
+                        try:self._merge_goal(a,b)
+                        except ValueError:continue
+                        gone.add(b)
+        self._sweep_stale_goals(records,gone)
         return len(gone)
+
+    def _sweep_stale_goals(self,records,gone=()):
+        """Held goals untouched for 30 days with no open session end.
+
+        hold/review is a parked pool, not a terminal state: without
+        an exit it only grows.  Abandoning keeps the record and the
+        reason; a later event on the same focus mints a fresh goal.
+        """
+        from datetime import datetime,timezone
+        moment=datetime.now(timezone.utc)
+        open_goal_ids=set()
+        try:
+            for (goal_id,) in self.store.db.execute(
+                    "SELECT json_extract(body,'$.goal_id') FROM operational "
+                    "WHERE json_extract(body,'$.kind')='cognition_session' "
+                    "AND json_extract(body,'$.state') IN "
+                    "('ready','paused','waiting','waiting_for_human')"):
+                if goal_id:open_goal_ids.add(goal_id)
+        except Exception:
+            pass
+        counts={"hold":0,"review":0,"candidate":0,"abandoned":0,
+                "oldest_held_days":None}
+        with self.store.transaction():
+            for key,goal in records:
+                if key in gone:continue
+                status=goal.get("status")
+                if status not in ("hold","review","candidate"):continue
+                counts[status]+=1
+                stamp=goal.get("updated_at") or goal.get("created_at")
+                try:
+                    at=datetime.fromisoformat(str(stamp).replace("Z","+00:00"))
+                    if at.tzinfo is None:at=at.replace(tzinfo=timezone.utc)
+                except (TypeError,ValueError):
+                    continue
+                age_days=(moment-at).total_seconds()/86400
+                if counts["oldest_held_days"] is None or \
+                        age_days>counts["oldest_held_days"]:
+                    counts["oldest_held_days"]=round(age_days,1)
+                if age_days>30 and key not in open_goal_ids:
+                    current=self.store.get("goals",key,{})
+                    if current.get("status")!=status:continue
+                    self.store.put("goals",key,{**current,
+                        "status":"abandoned","reason":"stale_goal_sweep",
+                        "updated_at":now()})
+                    counts["abandoned"]+=1
+        self._goal_sweep_counts=counts
+        return counts
 
     def _goal_feedback(self, item, gain, quality, details):
         for key in dict.fromkeys(self._canonical_goal(k) for k in item.get("goal_ids", [])):

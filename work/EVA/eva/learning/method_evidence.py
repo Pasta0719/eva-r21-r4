@@ -35,7 +35,7 @@ import json
 import math
 import re
 
-from ..kernel import digest
+from ..kernel import digest, now
 
 BUILTIN_METHODS = {
     "reuse": {"stages": ["reuse", "compose"], "recipes": True, "budget": 40},
@@ -430,6 +430,57 @@ def parse_method_spec(text):
             "builtin": False}
 
 
+METHOD_CANDIDATE_LIFETIME_DAYS = 30
+
+
+def retire_stale_candidates(store, moment=None):
+    """Retire method candidates untouched past their lifetime.
+
+    A candidate earns adoption from evidence; one that sat 30 days
+    without a status/evidence change (never selected, or measured
+    and not adopted with no new evidence since) leaves the pool
+    with the reason recorded instead of accumulating forever.
+    Re-proposing the same plan revives it as a candidate.
+    Returns retired ids.
+    """
+    from datetime import datetime, timedelta, timezone
+    moment = moment or datetime.now(timezone.utc)
+    db = getattr(store, "db", None)
+    if db is None:
+        return []
+    retired = []
+    try:
+        rows = db.execute(
+            "SELECT id,body,updated FROM operational "
+            "WHERE json_extract(body,'$.kind')=?", (KIND,)).fetchall()
+    except Exception:
+        return []
+    for key, body_text, updated in rows:
+        try:
+            row = json.loads(body_text)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(row, dict) or row.get("status") != "candidate":
+            continue
+        try:
+            at = datetime.fromisoformat(str(updated).replace("Z", "+00:00"))
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if moment - at <= timedelta(days=METHOD_CANDIDATE_LIFETIME_DAYS):
+            continue
+        with store.transaction():
+            current = store.get("operational", key, {})
+            if current.get("status") != "candidate":
+                continue
+            store.put("operational", key, {
+                **current, "status": "retired", "retired_at": now(),
+                "closed_reason": "candidate_lifetime_exceeded"})
+        retired.append(row.get("id") or key)
+    return retired
+
+
 def register_proposed_method(store, text, features=None):
     """Record an EVA-proposed method as a candidate. Returns its id or None.
 
@@ -455,7 +506,14 @@ def register_proposed_method(store, text, features=None):
                     **row, "declarations": declarations + [spec["declaration"]]})
             return existing_id
     key = KIND + ":" + spec["id"]
-    if not store.get("operational", key, {}):
+    existing = store.get("operational", key, {})
+    if existing.get("status") == "retired":
+        # Re-proposing a retired plan revives it as a candidate.
+        store.put("operational", key, {
+            **existing, "status": "candidate",
+            "revived_at": now(), "closed_reason": None})
+        return spec["id"]
+    if not existing:
         store.put("operational", key, {
             "kind": KIND, "id": spec["id"], "stages": spec["stages"],
             "stage_labels": spec["stage_labels"], "recipes": spec["recipes"],
@@ -477,7 +535,8 @@ def proposed_methods(store):
     except Exception:
         return out
     for _, row in rows:
-        if isinstance(row, dict) and row.get("id"):
+        if isinstance(row, dict) and row.get("id") \
+                and row.get("status") != "retired":
             # Rows written before free-form declarations have no
             # declaration/directives; rebuild them from what is stored
             # instead of dropping the method.
@@ -736,6 +795,10 @@ def select_method(store, task, has_skills, stagnant=False):
     Adoption conditions are unchanged; this only decides who gets
     measured.
     """
+    try:
+        retire_stale_candidates(store)
+    except Exception:
+        pass  # retirement must not break selection
     methods = {name: {**spec, "status": "builtin"}
                for name, spec in BUILTIN_METHODS.items()}
     methods.update(proposed_methods(store))

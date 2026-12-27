@@ -264,11 +264,11 @@ class EVA:
         if self.daily is not None:
             self.daily.configure(self)
         with self.store.transaction():
-            for key, item in self.store.rows("thoughts", 300, status="running"):
+            for key, item in self.store.rows("thoughts", 100000, oldest=True, status="running"):
                 self.store.put("thoughts", key, {**item, "status": "candidate"})
             self._retire_telemetry()
             recover_jobs(self.store)
-            for key, candidate in self.store.rows("evolution_candidates", 100, status="evaluated"):
+            for key, candidate in self.store.rows("evolution_candidates", 100000, oldest=True, status="evaluated"):
                 self.store.put("evolution_candidates", key, {**candidate, "status": "interrupted"})
             previous = self.store.get("operational", "workspace")
             if previous.get("current"):
@@ -816,15 +816,15 @@ class EVA:
         self._session_idle_after_dispatch = None
         if "cognition_session" not in self.workers and not self.chat_pending:
             # Indexing is mechanical. It may run even when semantic reasoning is off.
-            for key,event in self.store.rows("events",16,status="pending",event_type="source_observation"):
+            for key,event in self.store.rows("events",16,oldest=True,status="pending",event_type="source_observation"):
                 doc=self.store.get("observed_documents",key,{})
                 if doc.get("status")=="processing":
                     continue
                 await self._understand_document(key,event,legacy=False)
-            for key,event in self.store.rows("events",16,status="pending",event_type="source_inquiry"):
+            for key,event in self.store.rows("events",16,oldest=True,status="pending",event_type="source_inquiry"):
                 # Explicit owner requests retain the observational evidence route.
                 self.runtime_evidence.invoke_review(self.source_inquiry.run,event)
-            for key,event in self.store.rows("events",30,status="pending"):
+            for key,event in self.store.rows("events",30,oldest=True,status="pending"):
                 if event["event_type"]=="learning_result":
                     learning_origin.queue(self.store,key,event)
                 elif event["event_type"]=="prediction_error" and event.get("source")==prediction_origin.SOURCE:
@@ -2026,9 +2026,15 @@ class EVA:
         prior = self.store.get("operational", key, {})
         needs_review = not isinstance(exc, (PermissionError, InferenceUnavailable)) and (
             runtime_only or not isinstance(exc, ValueError))
+        # A recurrence reopens an expired/known fault for repair
+        # analysis instead of inheriting its closed status.
+        reopened = prior.get("repair_status") in (
+            "expired_unrepaired", "known") and needs_review
         record = {"kind": "runtime_fault", "at": now(), "component": component, "error_type": error_type,
-                  "frames": frames, "state": state or {}, "attempts": prior.get("attempts", 0),
-                  "repair_status": prior.get("repair_status", "pending" if needs_review else "known")}
+                  "frames": frames, "state": state or {},
+                  "attempts": 0 if reopened else prior.get("attempts", 0),
+                  "repair_status": "pending" if reopened else
+                  prior.get("repair_status", "pending" if needs_review else "known")}
         with self.store.local_experience(), self.store.transaction():
             self.store.put("operational", key, record)
             if not prior or elapsed(prior["at"]) >= 70:
@@ -2044,7 +2050,62 @@ class EVA:
         return (not self.closed and self.settings["background_enabled"] and self.settings["background_reasoning"]
                 and not (stop_ready is not None and stop_ready()))
 
+    def _sweep_runtime_faults(self):
+        """Close fault records whose repair path has ended.
+
+        pending -> repair analysis (below); unavailable after the
+        attempt limit, or proposed awaiting external review for
+        30 days, expires with the reason recorded instead of sitting
+        open forever (one unavailable fault sat from 2026-12-23).
+        A recurrence of the same fault reopens the record through
+        _fault, so expiry never hides a live fault.
+        """
+        import json as _json
+        from datetime import datetime, timedelta, timezone
+        moment = datetime.now(timezone.utc)
+        counts = {"pending": 0, "unavailable": 0, "proposed": 0,
+                  "expired": 0}
+        try:
+            rows = self.store.db.execute(
+                "SELECT id,body FROM operational "
+                "WHERE json_extract(body,'$.kind')='runtime_fault'"
+            ).fetchall()
+        except Exception:
+            return counts
+        for key, body_text in rows:
+            try:
+                record = _json.loads(body_text)
+            except (TypeError, ValueError):
+                continue
+            status = record.get("repair_status")
+            if status in counts:
+                counts[status] += 1
+            try:
+                at = datetime.fromisoformat(
+                    str(record.get("at")).replace("Z", "+00:00"))
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            limit = (timedelta(hours=24) if status == "unavailable"
+                     else timedelta(days=30) if status == "proposed"
+                     else None)
+            if limit is not None and moment - at > limit:
+                with self.store.local_experience(), \
+                        self.store.transaction():
+                    current = self.store.get("operational", key, {})
+                    if current.get("repair_status") != status:
+                        continue
+                    self.store.put("operational", key, {
+                        **current, "repair_status": "expired_unrepaired",
+                        "expired_at": now(),
+                        "closed_reason": f"{status}_lifetime_exceeded"})
+                counts["expired"] += 1
+        self._fault_sweep_counts = counts
+        return counts
+
     def _start_repair(self):
+        self._sweep_runtime_faults()
         if self.last_repair is not None and not self.last_repair.done():
             return
         pending = self.store.rows("operational", 1, kind="runtime_fault", repair_status="pending")
