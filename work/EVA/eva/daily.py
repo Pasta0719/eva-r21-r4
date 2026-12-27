@@ -1171,6 +1171,26 @@ class Daily:
         while not app.closed:
             try:
                 checked = verify_unverified(app.store)
+                # Re-measure skills left undetermined only because
+                # their contribution record predates the
+                # reproducibility ruler, replaying the recorded
+                # acquisition.  Under the learning lock so the
+                # replay never contends with a live acquisition;
+                # if learning holds it, this cycle is skipped.
+                owner = getattr(app, "experience_learning", None)
+                if owner is not None:
+                    try:
+                        await asyncio.wait_for(
+                            owner.lock.acquire(), timeout=5)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        pass
+                    else:
+                        try:
+                            from .learning.daily_growth import (
+                                remeasure_undetermined)
+                            await remeasure_undetermined(owner)
+                        finally:
+                            owner.lock.release()
                 # Certification re-audit: provisional skills are
                 # judged on the six gates; only a certified
                 # capability raises the generation and counts as

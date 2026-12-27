@@ -7,9 +7,10 @@ from ..evolution import dependencies
 from ..kernel import digest, now
 from ..laboratory import evaluate_worker
 from ..perception import file_access
-from ..perception.example_manifest import parse_table
-from . import synthesize
-from .certification import is_certified
+from ..perception.documents import chunks
+from ..perception.example_manifest import parse_selected_table, parse_table
+from . import Task, synthesize, task_description
+from .certification import certification_status, is_certified
 
 STRATEGIES = ("reuse", "compose", "novelty")
 
@@ -255,7 +256,8 @@ def schedule_for(trace):
     return recorded
 
 
-async def assess(owner, task, receipt, inherited, skill, check):
+async def assess(owner, task, receipt, inherited, skill, check,
+                 *, certified_parts=None):
     store = owner.store
     witness = receipt.get("comparison")
     program = skill["executable_representation"]
@@ -297,9 +299,18 @@ async def assess(owner, task, receipt, inherited, skill, check):
         return save(reason="dependency_not_in_recorded_inventory",
                     dependencies=calls, missing_dependencies=unrecorded)
     # Certified parts are judged from the skill rows, never from the
-    # executable form alone; a missing row is not certified.
-    certified = [ident for ident in ordered if ident in parts
-                 and is_certified(store.get("skills", ident, {}))]
+    # executable form alone; a missing row is not certified.  A
+    # re-measurement of an older acquisition passes the parts that
+    # were certified when it was acquired (recorded on the original
+    # attribution), because the question is whether that acquisition
+    # is reproducible with its named parts under the new ruler.
+    if certified_parts is None:
+        certified = [ident for ident in ordered if ident in parts
+                     and is_certified(store.get("skills", ident, {}))]
+    else:
+        recorded = set(certified_parts)
+        certified = [ident for ident in ordered if ident in parts
+                     and ident in recorded]
     conditions = ablation_conditions(with_a, parts, certified)
     schedule = schedule_for(trace)
     if not 1 <= len(schedule) <= 4 or any(stage not in STRATEGIES for stage in schedule):
@@ -728,3 +739,209 @@ async def ablation(task, trace, program, conditions, schedule, blind,
         cases_using_by_skill=cases_using,
         comparison_sha=comparison_sha, schedule=schedule,
         measurement_cost=cost)
+
+
+def _attribution_row(store, skill_id):
+    try:
+        rows = store.rows("operational", 64,
+                          kind="daily-growth-attribution",
+                          new_skill=skill_id)
+    except Exception:
+        rows = []
+    for _key, row in rows or []:
+        if isinstance(row, dict):
+            return row
+    return None
+
+
+def _recorded_task(store, skill, receipt):
+    """Rebuild the acquisition task from the ticket's documents.
+
+    The ticket binds one document per split; each document body is
+    the selected table whose schema carries the spec.  Anything
+    that does not match the binding exactly is a reason, never a
+    silently different task.
+    """
+    documents = (receipt or {}).get("documents") or {}
+    entries = {}
+    spec = None
+    for split in ("training", "holdout"):
+        reference = documents.get(split)
+        if not isinstance(reference, dict):
+            return None, "ticket_document_binding_missing"
+        document = store.get("observed_documents",
+                             reference.get("id", ""), {}) or {}
+        if (document.get("id") != reference.get("id")
+                or document.get("status") != "complete"
+                or document.get("sha256") != reference.get("sha")):
+            return None, "ticket_document_changed"
+        try:
+            parts = list(chunks(store, document))
+        except Exception:
+            return None, "ticket_document_unreadable"
+        if not parts or any(not part for part in parts):
+            return None, "ticket_document_unreadable"
+        body = "".join(part["text"] for part in parts)
+        if len(body) != document.get("characters"):
+            return None, "ticket_document_changed"
+        try:
+            parsed = parse_selected_table(body, document.get("ext"))
+        except (ValueError, TypeError, UnicodeError, OverflowError):
+            parsed = None
+        if not parsed or parsed[1] != split:
+            return None, "ticket_document_unparseable"
+        if spec is None:
+            spec = parsed[0]
+        elif spec != parsed[0]:
+            return None, "ticket_document_spec_mismatch"
+        entries[split] = parsed[2]
+    task = Task(skill.get("task"), task_description(spec),
+                spec.get("input_type"), spec.get("output_type"),
+                entries["training"], entries["holdout"])
+    try:
+        task.validate()
+    except (ValueError, TypeError):
+        return None, "recorded_task_invalid"
+    return task, None
+
+
+async def remeasure_undetermined(owner, check=lambda: None, *,
+                                 limit=2):
+    """Re-measure undetermined skills under the reproducibility ruler.
+
+    Skills judged undetermined only because their contribution
+    record predates the reproducibility measurement (or was never
+    measured) are replayed from their recorded acquisition: same
+    ticket documents, same candidate trace, same comparison
+    material, same parts that were certified at acquisition.  The
+    new attribution replaces the old one only after every recorded
+    binding has been verified, so a changed record leaves the old
+    measurement untouched and records why instead.  A skill whose
+    reproducibility verdict already exists (pass, blocked, or
+    borderline over enough trials) is not replayed again: the
+    trials are deterministic, so replaying would only repeat the
+    same numbers.  Returns {skill_id: attempt record}.
+    """
+    store = owner.store
+    results = {}
+    genome = store.genome()
+    for skill_id in genome.get("inherited_skill_ids") or []:
+        if len(results) >= limit:
+            break
+        skill = store.get("skills", skill_id)
+        if not isinstance(skill, dict):
+            continue
+        if certification_status(skill) != "undetermined":
+            continue
+        record = skill.get("certification") or {}
+        gate = (record.get("gates") or {}).get("part_contribution") \
+            or {}
+        if gate.get("status") != "undetermined":
+            continue
+        attribution = _attribution_row(store, skill_id)
+        attempt_key = "reproducibility-remeasure:" + skill_id
+
+        def save_attempt(status, reason, **fields):
+            value = {"kind": "reproducibility_remeasure",
+                     "skill_id": skill_id,
+                     "skill_task": skill.get("task"),
+                     "status": status, "reason": reason,
+                     "previous_attribution_at":
+                         (attribution or {}).get("at"),
+                     "at": now(), **fields}
+            store.put("operational", attempt_key, value)
+            results[skill_id] = value
+            return value
+
+        if attribution is None:
+            save_attempt("unmeasured", "attribution_record_missing")
+            continue
+        collective = (attribution.get("collective_contributions")
+                      or {}).get("all_certified_parts") or {}
+        reproducibility = collective.get("reproducibility") or {}
+        if reproducibility.get("verdict") in (
+                "pass", "blocked", "undetermined") and (
+                reproducibility.get("trials") or 0) \
+                >= MIN_REPRODUCIBILITY_TRIALS:
+            continue
+        previous_attempt = store.get("operational", attempt_key, {}) \
+            or {}
+        if (previous_attempt.get("status") == "unmeasured"
+                and previous_attempt.get(
+                    "previous_attribution_at")
+                == attribution.get("at")):
+            continue
+        receipt = store.get(
+            "operational",
+            "daily-evaluation-ticket:"
+            + str(attribution.get("request") or ""), {}) or {}
+        if not receipt.get("comparison"):
+            save_attempt("unmeasured",
+                         "independent_comparison_missing")
+            continue
+        task, reason = _recorded_task(store, skill, receipt)
+        if task is None:
+            save_attempt("unmeasured", reason)
+            continue
+        # Verify every recorded binding before assess() can replace
+        # the attribution row: a changed inventory, material, or
+        # comparison file must not erase the old measurement.
+        candidate = store.get(
+            "evolution_candidates",
+            skill.get("source_candidate", ""), {}) or {}
+        if not candidate:
+            candidate = next(
+                (row for _key, row in store.rows(
+                    "evolution_candidates", 16,
+                    target_capability=task.key)
+                 if row.get("status") == "adopted"
+                 and row.get("proposed_structure")
+                 == skill.get("executable_representation")), {})
+        trace = candidate.get("ordinary_search") or {}
+        ordered = trace.get("available_in_order") or []
+        inherited = {}
+        for ident in ordered:
+            row = store.get("skills", ident, {}) or {}
+            if row.get("executable_representation") is not None:
+                inherited[ident] = row["executable_representation"]
+        witness = receipt["comparison"]
+        staging = (store.path.parent / "evaluation-material"
+                   / (str(witness.get("id")) + ".json"))
+        try:
+            comparison_ok = staging.is_file() and hashlib.sha256(
+                staging.read_bytes()).hexdigest() == witness.get(
+                    "sha")
+        except OSError:
+            comparison_ok = False
+        if (not ordered or len(inherited) != len(ordered)
+                or digest({ident: inherited[ident]
+                           for ident in ordered})
+                != trace.get("available_sha256")
+                or trace.get("training") != digest(task.training)
+                or trace.get("holdout") != digest(task.holdout)):
+            save_attempt("unmeasured",
+                         "recorded_acquisition_changed")
+            continue
+        if not comparison_ok:
+            save_attempt("unmeasured",
+                         "comparison_material_unavailable")
+            continue
+        certified_parts = attribution.get("certified_dependencies")
+        if not certified_parts:
+            certified_parts = [
+                ident for ident in skill.get("dependencies") or []
+                if is_certified(store.get("skills", ident, {}))]
+        proof = await assess(owner, task, receipt, inherited, skill,
+                             check,
+                             certified_parts=certified_parts)
+        collective = (proof.get("collective_contributions")
+                      or {}).get("all_certified_parts") or {}
+        reproducibility = collective.get("reproducibility") or {}
+        save_attempt(
+            "measured" if reproducibility.get("verdict")
+            else "unmeasured",
+            proof.get("reason"),
+            attribution_status=proof.get("status"),
+            reproducibility=reproducibility or None,
+            certified_parts=list(certified_parts))
+    return results
