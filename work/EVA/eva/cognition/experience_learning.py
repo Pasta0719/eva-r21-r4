@@ -350,15 +350,24 @@ class ExperienceLearning:
             choices={k:v for k,v in choices.items() if k in sent.get("datasets",choices)}
             # Record the candidates this call actually carried
             # (budget packing may have dropped some), so the
-            # presentation funnel counts this path too.
+            # presentation funnel counts this path too.  Zero
+            # presented is recorded as well when this path
+            # attempted presentation (guidance set): a closed
+            # candidate entrance must not continue silently.
             _sent_candidate_ids=sent.get("composite_candidates") or set()
             _presented=[c for c in composite_candidates
                         if c.get("id") in _sent_candidate_ids]
-            if _presented:
+            if guidance:
                 from .learning_flow import record_presentation
                 record_presentation(
                     self.store,_presented,session_id=row["id"],
                     stage="experience_diagnosis",
+                    generated_count=len(composite_candidates),
+                    zero_reason=(
+                        None if _presented else
+                        "no_candidates_generated"
+                        if not composite_candidates else
+                        "candidates_omitted_before_presentation"),
                     key="composite-presentation:experience:"+request)
         shared.receipt(self.store,"diagnosis:"+request,"activity",experience,
                        supplied=sent.get("related_experience",set()) if not diagnosis else set(),

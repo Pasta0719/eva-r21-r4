@@ -61,7 +61,8 @@ _SENTINEL_LINES = frozenset((
     "支持される", "反する", "根拠が無い", "根拠なし",
     "現在か目標が無い", "既に目標", "到達できない", "手順が無い",
     "順序を決められない", "履歴が無い", "規則が無い", "制約が無い",
-    "条件を満たす案が無い", "文が無い", "事実なし"))
+    "条件を満たす案が無い", "文が無い", "事実なし",
+    "判定なし", "抽出なし"))
 
 
 def _line_facts(index, line, whole_line=False):
@@ -126,7 +127,18 @@ def _line_facts(index, line, whole_line=False):
                      groups[order[2]])]
         if "が無い" in line:
             return [(index, match.group(1), "不足", match.group(2))]
-        return [(index, match.group(1), "根拠", match.group(2))]
+        # Derived fact line: conclusion and premise are both
+        # entities in the intermediate table.  Reading only
+        # (conclusion, 根拠, premise) made every following
+        # missing/compare/contradict stage constant -- all
+        # conclusions carry 根拠, no entity carries anything
+        # else -- so infer could never head a chain into those
+        # acts however the derivation graph varied.  The
+        # premise's 帰結 is the same line read from the other
+        # end: roots lack 根拠, leaves lack 帰結, branching
+        # premises carry several 帰結 values.
+        return [(index, match.group(1), "根拠", match.group(2)),
+                (index, match.group(2), "帰結", match.group(1))]
     if whole_line and re.fullmatch(r"[^\s、。：:=|]+", line):
         # Bare-token answer line: a plan/procedure step, a selected
         # entity, or the chosen案 (``案<name>``).  Its position in

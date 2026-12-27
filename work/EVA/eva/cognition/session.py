@@ -2564,9 +2564,14 @@ def packet_for(app,row,refs,*,include_memories=True):
          **({"learning_task_candidates":_learning_candidates}
             if (_learning_candidates:=_pending_learning_candidates(app,seed,row["id"]))
             else {}),
-         **({"composite_candidates":_composite}
-            if (_composite:=_composite_candidates(app))
-            else {}),
+         # Always carry the key, even when generation produced
+         # zero candidates: omission made a closed candidate
+         # entrance indistinguishable from a packet that never
+         # attempted presentation, so zero presentations left
+         # no record.  Stage packets for non-learning actions
+         # still drop the key, and only a carried key is
+         # recorded as a presentation opportunity.
+         "composite_candidates":_composite_candidates(app),
          **({"untrodden_map":_map}
             if (_map:=_untrodden_map(app)) else {}),
          **({"learning_drive":_backlog}
@@ -2723,8 +2728,12 @@ def log_session_input(app,row,stage,packet,sent,diag,audit=None,*,current_attemp
                                        and not (last.get("omitted_units") or {}).get("packet.specialists")),
             "supplied":{k:sorted(v) for k,v in offered.items()} if sent_to_provider else {},
             "offered_dataset_ids":[d["id"] for d in packet.get("datasets",[])],
-            **({"composite_candidates":presented_records}
-               if presented_candidates else {}),
+            **({"composite_candidates":presented_records,
+                "composite_candidates_generated":len(_candidates)
+                if isinstance(_candidates,list) else 0,
+                "composite_candidates_presented":
+                len(presented_candidates)}
+               if "composite_candidates" in packet else {}),
             **({"continuation":{"selected":packet["continuation_context"],
               "sent":bool(sent_to_provider and
               "packet.continuation_context" in (last.get("input_parts") or {}))}}
@@ -2757,11 +2766,25 @@ def log_session_input(app,row,stage,packet,sent,diag,audit=None,*,current_attemp
                 for d in diag[-6:]]}
         key="session_input:"+row["id"]
         app.store.put("operational",key,receipt)
-        if presented_candidates:
+        # Record every presentation opportunity this packet
+        # carried, including zero presented: generation
+        # producing nothing, or packing dropping everything
+        # generated, must not continue silently.  A packet
+        # whose stage dropped the key (non-learning complete)
+        # was not a presentation opportunity and records
+        # nothing; an unsent call presented nothing to anyone.
+        if sent_to_provider and "composite_candidates" in packet:
             from .learning_flow import record_presentation
+            _generated=(len(_candidates)
+                        if isinstance(_candidates,list) else 0)
             record_presentation(
                 app.store,presented_candidates,
                 session_id=row["id"],stage=stage,
+                generated_count=_generated,
+                zero_reason=(
+                    None if presented_candidates else
+                    "no_candidates_generated" if not _generated
+                    else "candidates_omitted_before_presentation"),
                 key=("composite-presentation:"+row["id"]+":"+stage
                      +":"+str(row["reason_calls"])
                      +":"+str(row["action_calls"])

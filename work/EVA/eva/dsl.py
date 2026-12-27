@@ -189,32 +189,35 @@ def _research_docs(value):
     intermediate = False
     for doc in docs:
         text = str(doc).strip()
+        entries = []
         match = _re.fullmatch(r"(\d+):([^\s=|]+)=([^\s=|]+)", text)
         if match:
             intermediate = True
-            key = ("doc", match.group(1))
-            field = (match.group(2), match.group(3))
+            entries = [(("doc", match.group(1)),
+                        (match.group(2), match.group(3)))]
         elif (match := _re.fullmatch(
                 r"([^\s、。]+)に([^\s、。]+)が無い", text)):
             intermediate = True
-            key = ("entity", match.group(1))
-            field = (match.group(2), "無い")
+            entries = [(("entity", match.group(1)),
+                        (match.group(2), "無い"))]
         elif (match := _re.fullmatch(
                 r"([^\s、。：:]+)の([^\s、。：:]+): (.+)", text)):
             intermediate = True
-            key = ("entity", match.group(1))
-            field = (match.group(2), match.group(3))
+            entries = [(("entity", match.group(1)),
+                        (match.group(2), match.group(3)))]
         elif (match := _re.fullmatch(
                 r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
                 r"(?:（資料\d+）)?", text)):
             intermediate = True
-            key = ("entity", match.group(1))
-            field = (match.group(2), match.group(3))
+            entries = [(("entity", match.group(1)),
+                        (match.group(2), match.group(3)))]
         elif (match := _re.fullmatch(
                 r"([^\s、。]+)（([^\s、。]+)から）", text)):
             intermediate = True
-            key = ("entity", match.group(1))
-            field = ("根拠", match.group(2))
+            entries = [(("entity", match.group(1)),
+                        ("根拠", match.group(2))),
+                       (("entity", match.group(2)),
+                        ("帰結", match.group(1)))]
         else:
             fields = []
             for token in text.split():
@@ -223,10 +226,11 @@ def _research_docs(value):
                     fields.append((label, val))
             parsed.append(fields)
             continue
-        if key not in grouped:
-            grouped[key] = []
-            order.append(key)
-        grouped[key].append(field)
+        for key, field in entries:
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            grouped[key].append(field)
     if intermediate:
         return [grouped[key] for key in order]
     return parsed
@@ -245,13 +249,18 @@ def _research_compare(value):
         agree = len(docs) >= 2 and all(v is not None for v in values) \
             and len(set(values)) == 1
         out.append(f"{label}={'一致' if agree else '分岐'}")
-    return out
+    # Like every other act, an empty table answers with a
+    # sentinel line, not an empty list: a chain whose previous
+    # act reported nothing (no derivation, no missing item)
+    # still has a checkable final answer.
+    return out or ["判定なし"]
 
 
 def _research_extract(value):
     docs = _research_docs(value)
     return [f"{index + 1}:{label}={val}"
-            for index, fields in enumerate(docs) for label, val in fields]
+            for index, fields in enumerate(docs)
+            for label, val in fields] or ["抽出なし"]
 
 
 OPERATIONS = {

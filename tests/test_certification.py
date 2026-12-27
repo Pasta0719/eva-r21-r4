@@ -299,3 +299,29 @@ def test_reaudit_demotes_and_reconciles_generation(tmp_path):
     rows = store.rows("operational", 10,
                       kind="certification_history")
     assert {row["skill_id"] for _k, row in rows} == {"first", "second"}
+
+
+def test_recertification_after_demotion_raises_generation(tmp_path):
+    # Certified, demoted to undetermined by a ruler change, then
+    # recertified when the missing measurement arrives: the
+    # generation must end at 1 + certified count, not stay where
+    # the demotion left it.
+    skill = _skill()
+    skill["certification"] = {
+        "status": "undetermined", "version": 3,
+        "generation_counted": True,
+        "gates": {"part_contribution": {
+            "status": "undetermined",
+            "reason": "reproducibility_unmeasured"}}}
+    store = _store_with(skill, tmp_path)
+    genome = store.genome()
+    child = {**genome, "generation": 2}
+    child.pop("genome_id", None)
+    from eva.kernel import digest
+    target = digest(child)
+    store.put("genomes", target, {"genome_id": target, **child})
+    assert store.move_genome(genome["genome_id"], target)
+    judged = certify_sweep(store)
+    assert judged["s1"]["status"] == "certified"
+    assert certification_counts(store)["certified"] == 1
+    assert store.genome()["generation"] == 2

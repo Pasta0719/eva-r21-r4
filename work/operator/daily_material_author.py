@@ -523,34 +523,37 @@ def _research_expected(value, kind, target):
     intermediate = False
     for doc in docs:
         text = str(doc).strip()
-        key = field = None
+        entries = []
         match = re.fullmatch(r"(\d+):([^\s=|]+)=([^\s=|]+)", text)
         if match:
-            key, field = ("doc", match.group(1)), \
-                (match.group(2), match.group(3))
+            entries = [(("doc", match.group(1)),
+                        (match.group(2), match.group(3)))]
         elif (match := re.fullmatch(
                 r"([^\s、。]+)に([^\s、。]+)が無い", text)):
-            key, field = ("entity", match.group(1)), \
-                (match.group(2), "無い")
+            entries = [(("entity", match.group(1)),
+                        (match.group(2), "無い"))]
         elif (match := re.fullmatch(
                 r"([^\s、。：:]+)の([^\s、。：:]+): (.+)", text)):
-            key, field = ("entity", match.group(1)), \
-                (match.group(2), match.group(3))
+            entries = [(("entity", match.group(1)),
+                        (match.group(2), match.group(3)))]
         elif (match := re.fullmatch(
                 r"([^\s、。：:]+)の([^\s、。：:]+)は([^\s、。：（]+)"
                 r"(?:（資料\d+）)?", text)):
-            key, field = ("entity", match.group(1)), \
-                (match.group(2), match.group(3))
+            entries = [(("entity", match.group(1)),
+                        (match.group(2), match.group(3)))]
         elif (match := re.fullmatch(
                 r"([^\s、。]+)（([^\s、。]+)から）", text)):
-            key, field = ("entity", match.group(1)), \
-                ("根拠", match.group(2))
-        if key is not None:
+            entries = [(("entity", match.group(1)),
+                        ("根拠", match.group(2))),
+                       (("entity", match.group(2)),
+                        ("帰結", match.group(1)))]
+        if entries:
             intermediate = True
-            if key not in grouped:
-                grouped[key] = []
-                order_of_keys.append(key)
-            grouped[key].append(field)
+            for key, field in entries:
+                if key not in grouped:
+                    grouped[key] = []
+                    order_of_keys.append(key)
+                grouped[key].append(field)
             continue
         parsed.append([(label, val) for label, val in
                        re.findall(r"([^\s=|]{1,30})="
@@ -560,7 +563,7 @@ def _research_expected(value, kind, target):
     if kind == "extract":
         rows = [f"{index + 1}:{label}={value}"
                 for index, fields in enumerate(parsed)
-                for label, value in fields]
+                for label, value in fields] or ["抽出なし"]
     else:
         labels = []
         for fields in parsed:
@@ -573,6 +576,7 @@ def _research_expected(value, kind, target):
             agree = len(parsed) >= 2 and all(v is not None for v in values) \
                 and len(set(values)) == 1
             rows.append(f"{label}={'一致' if agree else '分岐'}")
+        rows = rows or ["判定なし"]
     return " ".join(rows) if target == "text" else rows
 
 
@@ -614,7 +618,8 @@ def _general_facts(value):
                 "根拠なし", "現在か目標が無い", "既に目標",
                 "到達できない", "手順が無い", "順序を決められない",
                 "履歴が無い", "規則が無い", "制約が無い",
-                "条件を満たす案が無い", "文が無い", "事実なし"):
+                "条件を満たす案が無い", "文が無い", "事実なし",
+                "判定なし", "抽出なし"):
             continue
         # Answer lines of the text-input acts and of select, read
         # back as facts exactly as the learner side reads them
@@ -672,8 +677,12 @@ def _general_facts(value):
             continue
         match = re.fullmatch(r"([^\s、。]+)（([^\s、。]+)から）", line)
         if match:
+            # Derived line read from both ends, as the learner
+            # side reads it: conclusion's 根拠 and premise's 帰結.
             rows.append((index, match.group(1), "根拠",
                          match.group(2)))
+            rows.append((index, match.group(2), "帰結",
+                         match.group(1)))
             continue
         if re.fullmatch(r"[^\s、。：:=|]+", line):
             # Bare-token answer line (plan/procedure step, selected

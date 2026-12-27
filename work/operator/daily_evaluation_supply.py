@@ -687,10 +687,27 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 return ["".join(parts)]
             if family == "infer":
                 nodes = [stok(j) for j in range(5)]
-                parts = [f"{nodes[0]}である。", f"{nodes[3]}である。"]
-                parts += [f"{nodes[j]}ならば{nodes[j + 1]}である。"
-                          for j in range(3)]
-                parts.append(f"{nodes[3]}ならば{nodes[4]}である。")
+                # Rotate the derivation shape, not only the
+                # tokens (same reason as explain below): a fixed
+                # shape makes a following missing/compare stage
+                # answer constantly, so a chain through infer
+                # into those acts could never reach three
+                # distinct answers however nondegenerate it is
+                # on probe worlds.
+                shapes = (
+                    # chain + branch
+                    ((0, 3), ((0, 1), (1, 2), (3, 4))),
+                    # converging, then onward
+                    ((0,), ((0, 2), (1, 2), (2, 3))),
+                    # branching from one premise
+                    ((0,), ((0, 1), (0, 2), (3, 4))),
+                    # no derivation: sentinel answer
+                    ((0,), ((1, 2), (3, 4))),
+                )
+                known, rules = shapes[i % 4]
+                parts = [f"{nodes[j]}である。" for j in known]
+                parts += [f"{nodes[a]}ならば{nodes[b]}である。"
+                          for a, b in rules]
                 return ["".join(parts)]
             if family == "explain":
                 nodes = [stok(j) for j in range(5)]

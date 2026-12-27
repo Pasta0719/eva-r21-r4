@@ -306,12 +306,23 @@ def _probe_worlds(first_act):
             worlds.append([head + facts, other])
         return worlds
     templates = {
+        # Four derivation shapes, not two token variants of one
+        # shape: chain+branch, converging, branching from one
+        # premise, and no derivation.  With one shape repeated,
+        # a following missing/compare stage answered constantly
+        # (same roots/leaves pattern) and infer looked
+        # degenerate into those acts; the shape is what those
+        # stages judge.
         "infer": [
             "Zvala{v}である。Zvala{v}ならばZvalb{v}である。"
             "Zvalb{v}ならばZvalc{v}である。Zvald{v}である。"
             "Zvald{v}ならばZvale{v}である。",
             "Zvala{v}である。Zvala{v}ならばZvalc{v}である。"
             "Zvalb{v}ならばZvalc{v}である。Zvalc{v}ならばZvald{v}である。",
+            "Zvala{v}である。Zvala{v}ならばZvalb{v}である。"
+            "Zvala{v}ならばZvalc{v}である。Zvald{v}ならばZvale{v}である。",
+            "Zvala{v}である。Zvalb{v}ならばZvalc{v}である。"
+            "Zvald{v}ならばZvale{v}である。",
         ],
         "explain": [
             "Zvala{v}が起きるとZvalb{v}が起きる。Zvalb{v}が起きるとZvalc{v}が起きる。"
@@ -359,7 +370,8 @@ def _probe_worlds(first_act):
     }
     worlds = []
     for variant in range(4):
-        template = templates[first_act][variant % 2]
+        template = templates[first_act][
+            variant % len(templates[first_act])]
         worlds.append([template.format(v=variant)]
                       if DOCUMENT_ACTS[first_act][1] == "texts"
                       else template.format(v=variant))

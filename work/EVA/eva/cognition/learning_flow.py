@@ -572,6 +572,48 @@ def composite_candidates(store, limit=3):
                 [skill["skill_id"]], skills_by_id, new_act=new_act,
                 part_skill=skill))
 
+    # Multi-stage certified part + known act: the known x known
+    # form of the route above.  Without it, a certified stock of
+    # one multi-stage skill whose type-compatible new acts are
+    # all degenerate (real machine 2026-12-27: one certified
+    # missing->compare skill, infer degenerate in both
+    # directions) presented no candidate at all, although
+    # supplyable certified-part + known-act forms existed --
+    # the entrance was structurally closed, not merely
+    # unchosen.  Every certified multi-stage skill may be the
+    # part here (not only generation 7 onward): this is the
+    # known x known slot, it claims no cumulative proof by
+    # itself, and certification still requires the part to
+    # bite under the reproducibility ruler.  An old part keeps
+    # the old-known reason burden (below).  The known act must
+    # change the probe answers over the part alone, or it is
+    # decoration on a form the part already performs.
+    for skill in certified:
+        form = list(skill["form_acts"])
+        if len(form) < 2:
+            continue
+        part_answers = _probe_answers(form)
+        for known_act in DOCUMENT_ACTS:
+            if known_act not in owned:
+                continue
+            label = DOCUMENT_ACTS[known_act][0] + "（既知の行為）"
+            for acts, labels in (
+                    (form + [known_act],
+                     [skill["description"], label]),
+                    ([known_act] + form,
+                     [label, skill["description"]])):
+                if tuple(acts) in owned_forms:
+                    continue
+                if part_answers is not None \
+                        and _probe_answers(acts) == part_answers:
+                    continue
+                candidate = _candidate(
+                    acts, labels, [skill["skill_id"]], skills_by_id,
+                    part_skill=skill)
+                if candidate is not None:
+                    candidate["known_act"] = known_act
+                    add(candidate)
+
     # Two certified skills used whole, plain and with one
     # not-yet-owned act before, between or after them.  Until now
     # presentation only ever built one-part forms (single x
@@ -716,7 +758,7 @@ def composite_candidates(store, limit=3):
             "old_known_combination"
             if not candidate["includes_unacquired_act"]
             and not candidate.get("new_act")
-            and len(part_generations) >= 2
+            and part_generations
             and all(type(gen) is int
                     and gen <= OLD_PART_GENERATION_MAX
                     for gen in part_generations)
@@ -900,11 +942,13 @@ def candidate_record(candidate):
             candidate.get("includes_unacquired_act")
             or candidate.get("new_act")),
         "new_act": candidate.get("new_act"),
+        "known_act": candidate.get("known_act"),
     }
 
 
 def record_presentation(store, candidates, *, session_id=None,
-                        stage=None, key=None):
+                        stage=None, key=None, generated_count=None,
+                        zero_reason=None):
     """Record the candidate list actually presented, or None.
 
     Presentation used to leave no record at all: the packet was
@@ -915,13 +959,25 @@ def record_presentation(store, candidates, *, session_id=None,
     One operational row per presentation (keyed by the caller so
     a repeated receipt for the same model call overwrites rather
     than double-counts), carrying candidate_record summaries.
-    Recording never blocks presentation: failures return None.
+
+    A presentation opportunity that presented zero candidates is
+    recorded too, with count 0: candidate generation returning
+    nothing (or budget packing dropping everything generated)
+    used to leave no trace, so a structurally closed entrance
+    continued silently and the watch had nothing to conclude
+    from.  ``generated_count`` separates the two: 0 means
+    generation itself produced nothing; a positive count with
+    presented count 0 means generated candidates never reached
+    the model call.  Recording never blocks presentation:
+    failures return None.
     """
     records = [candidate_record(candidate)
                for candidate in candidates or []
                if isinstance(candidate, dict)]
-    if not records or store is None:
+    if store is None:
         return None
+    if generated_count is None:
+        generated_count = len(records)
     from ..kernel import now, uid
     row = {
         "kind": "composite_candidate_presentation",
@@ -929,6 +985,9 @@ def record_presentation(store, candidates, *, session_id=None,
         "stage": stage,
         "at": now(),
         "count": len(records),
+        "generated_count": generated_count,
+        "zero": not records,
+        "zero_reason": (zero_reason if not records else None),
         "candidates": records,
     }
     row_key = key or ("composite-presentation:" + uid())
@@ -955,6 +1014,9 @@ def candidate_funnel_counts(store):
     """
     presented = {}
     presentations = 0
+    zero_presentations = 0
+    generated_candidates = 0
+    latest = None
     try:
         rows = store.rows(
             "operational", 1000,
@@ -965,6 +1027,18 @@ def candidate_funnel_counts(store):
         if not isinstance(row, dict):
             continue
         presentations += 1
+        count = row.get("count")
+        if not isinstance(count, int):
+            count = len(row.get("candidates") or [])
+        if count == 0:
+            zero_presentations += 1
+        generated = row.get("generated_count")
+        generated_candidates += generated if isinstance(
+            generated, int) else count
+        at = str(row.get("at") or "")
+        if latest is None or at >= latest[0]:
+            latest = (at, count, generated if isinstance(
+                generated, int) else count, row.get("zero_reason"))
         for record in row.get("candidates") or []:
             form = tuple(record.get("form_acts") or [])
             if form:
@@ -997,6 +1071,12 @@ def candidate_funnel_counts(store):
     presented_forms = set(presented)
     return {
         "presentations": presentations,
+        "zero_presentations": zero_presentations,
+        "generated_candidates": generated_candidates,
+        "latest_presentation": (
+            {"at": latest[0], "count": latest[1],
+             "generated_count": latest[2],
+             "zero_reason": latest[3]} if latest else None),
         "presented_candidates": total(presented),
         "presented_forms": len(presented_forms),
         "proposed": total(proposed),
@@ -1270,18 +1350,23 @@ def composite_draft(packet_value, intent=""):
                if candidate.get("new_act") else
                "（認定済みスキル2件をそのまま部品として使う）"))
     elif candidate.get("part_form"):
-        # Three-stage draft: the adopted two-stage skill whole as
-        # the part (named by its id in part_skill_ids), plus the
-        # not-yet-owned act.  The part's own form stays unchanged
-        # inside the chain.
-        part_label = first if acts and acts[-1] == candidate.get(
-            "new_act") else second
-        new_label = second if part_label == first else first
+        # Multi-stage draft: the adopted skill whole as the part
+        # (named by its id in part_skill_ids), plus one act before
+        # or after it -- a not-yet-owned act, or a known act in
+        # the known x known slot.  The part's own form stays
+        # unchanged inside the chain.
+        extra_act = candidate.get("new_act") or candidate.get(
+            "known_act")
+        part_label = first if acts and acts[-1] == extra_act \
+            else second
+        extra_label = second if part_label == first else first
         order = ("の後に" if part_label == first else "の前に")
+        extra_kind = ("まだ持っていない行為"
+                      if candidate.get("new_act") else "既知の行為")
         operation = (
             f"既存スキル「{part_label}」"
             f"（形「{candidate['part_form']}」をそのまま部品として使う）"
-            f"{order}まだ持っていない行為「{new_label}」を組み合わせ、"
+            f"{order}{extra_kind}「{extra_label}」を組み合わせ、"
             "前段の出力を後段の入力にして"
             f"{candidate.get('stages') or 3}段の課題を解く")
     elif candidate.get("new_act") and acts \
@@ -1404,8 +1489,11 @@ def composite_writing_guide(packet_value):
             f"この候補は{candidate.get('stages') or 3}段である:"
             "既存スキル（形「"
             + str(candidate["part_form"])
-            + "」）をそのまま部品として使い、新しい行為を1つ足す。"
-            "learning_task.part_skill_idsに部品スキルのID「"
+            + "」）をそのまま部品として使い、"
+            + ("新しい行為を1つ足す。"
+               if candidate.get("new_act")
+               else "既知の行為を1つ組み合わせる。")
+            + "learning_task.part_skill_idsに部品スキルのID「"
             + str(candidate.get("part_skill_id") or "")
             + "」を挙げること。部品として数えられるのは、その形が"
             "criterionの鎖の中にそのまま連続して入っている場合だけ"

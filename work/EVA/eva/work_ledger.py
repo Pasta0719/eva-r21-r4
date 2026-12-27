@@ -47,7 +47,12 @@ LEDGER_TABLE = "work_ledger"
 # 7-day lifetime (was 2h, so normally-waiting intents counted as
 # stagnation), boundary-parked intents are parked not open, and
 # exhausted/orphaned are closed states.
-RULES_VERSION = 2
+# v3 (2026-12-27): composite candidate presentations are conclusion
+# material.  A latest presentation that generated zero candidates
+# (or repeated zero presentations with none presented in the last
+# hour) means the composite entrance is closed and the conclusion
+# is 止まっている, instead of the closure continuing silently.
+RULES_VERSION = 3
 
 # Generic (id, body, updated) tables. Mirrors memory.TABLES; kept here so
 # the audit can run standalone (watch side) without importing the app.
@@ -335,6 +340,7 @@ def _audit_db(db, now: datetime) -> dict:
     recent_failures = Counter()
     failure_window_start = now - timedelta(minutes=60)
     last_progress = None
+    presentations = []
 
     for table in sorted(GENERIC_TABLES & tables):
         for row_id, body_text, updated in db.execute(
@@ -380,6 +386,24 @@ def _audit_db(db, now: datetime) -> dict:
                 kind = body.get("failure_kind")
                 if at is not None and at >= failure_window_start and isinstance(kind, str):
                     recent_failures[kind] += 1
+            if circuit == "composite_candidate_presentation" \
+                    and isinstance(body, dict):
+                at = parse_time(body.get("at")) or parse_time(updated)
+                count = body.get("count")
+                if not isinstance(count, int) \
+                        or isinstance(count, bool):
+                    count = len(body.get("candidates") or [])
+                generated = body.get("generated_count")
+                if not isinstance(generated, int) \
+                        or isinstance(generated, bool):
+                    generated = count
+                presentations.append({
+                    "at": at, "count": count,
+                    "generated_count": generated,
+                    "zero_reason": body.get("zero_reason"),
+                    "stage": body.get("stage"),
+                    "row_id": row_id,
+                })
             updated_at = parse_time(updated)
             if updated_at is not None and disposition in ("closed", "record"):
                 if last_progress is None or updated_at > last_progress:
@@ -394,6 +418,49 @@ def _audit_db(db, now: datetime) -> dict:
 
     overdue.sort(key=lambda item: -item["overdue_hours"])
     repeated_failures = {k: v for k, v in recent_failures.items() if v >= 3}
+    # Candidate-presentation entrance: the latest presentation is
+    # the last known state of the composite entrance.  Generated
+    # zero means generation itself produced nothing (structural
+    # closure); generated positive but presented zero repeatedly
+    # with nothing presented in the last hour means generated
+    # candidates are not reaching the model call.  Either is
+    # conclusion material, not a silent record.
+    presentations.sort(key=lambda item: (
+        item["at"] or datetime.min.replace(tzinfo=timezone.utc),
+        item["row_id"]))
+    latest_presentation = presentations[-1] if presentations else None
+    zero_last_60m = sum(
+        1 for item in presentations
+        if item["count"] == 0 and item["at"] is not None
+        and item["at"] >= failure_window_start)
+    nonzero_last_60m = sum(
+        1 for item in presentations
+        if item["count"] > 0 and item["at"] is not None
+        and item["at"] >= failure_window_start)
+    entrance_closed = bool(
+        latest_presentation
+        and latest_presentation["count"] == 0
+        and (latest_presentation["generated_count"] == 0
+             or (zero_last_60m >= 3 and nonzero_last_60m == 0)))
+    candidate_presentation = {
+        "presentations": len(presentations),
+        "zero_presentations": sum(
+            1 for item in presentations if item["count"] == 0),
+        "zero_last_60m": zero_last_60m,
+        "nonzero_last_60m": nonzero_last_60m,
+        "latest_at": (latest_presentation["at"].isoformat()
+                      if latest_presentation
+                      and latest_presentation["at"] else None),
+        "latest_count": (latest_presentation["count"]
+                         if latest_presentation else None),
+        "latest_generated_count": (
+            latest_presentation["generated_count"]
+            if latest_presentation else None),
+        "latest_zero_reason": (
+            latest_presentation["zero_reason"]
+            if latest_presentation else None),
+        "entrance_closed": entrance_closed,
+    }
     result.update(
         total_rows=total_rows,
         dispositions=dict(dispositions),
@@ -408,6 +475,7 @@ def _audit_db(db, now: datetime) -> dict:
         overdue_oldest=overdue[:10],
         recent_failures_60m=dict(recent_failures),
         repeated_failures_60m=repeated_failures,
+        candidate_presentation=candidate_presentation,
         last_progress_at=last_progress.isoformat() if last_progress else None,
         open_count=dispositions.get("open", 0) + dispositions.get("unknown", 0),
     )
@@ -421,12 +489,21 @@ def _audit_db(db, now: datetime) -> dict:
             f"未知テーブル{len(unknown_tables)} 連番欠番{sequence_gaps} "
             f"ハッシュ不一致{len(hash_mismatches)} 台帳なし{len(missing_ledger)} "
             f"台帳だけ残存{len(phantom)} 形式欠陥{len(defects)}")
-    elif overdue or repeated_failures:
+    elif overdue or repeated_failures or entrance_closed:
         result["conclusion"] = "止まっている"
         result["reason"] = (
             f"期限超過の未終了{len(overdue)}件"
             f"（{result['overdue_by_circuit']}）、"
             f"直近60分の繰り返し失敗{repeated_failures}")
+        if entrance_closed:
+            result["reason"] += (
+                "、複合候補の入口が閉じている"
+                f"（最新提示{candidate_presentation['latest_at']}、"
+                f"提示{candidate_presentation['latest_count']}件、"
+                "生成"
+                f"{candidate_presentation['latest_generated_count']}件、"
+                f"理由{candidate_presentation['latest_zero_reason']}、"
+                f"直近60分の0件提示{zero_last_60m}回）")
     elif result["open_count"] == 0:
         result["conclusion"] = "仕事がない"
         result["reason"] = "未終了の仕事がない"
@@ -561,6 +638,38 @@ def self_test() -> dict:
          [("operational", "public-intent:a",
            {"kind": "public_intent", "state": "orphaned", "at": old},
            old)], {}, "仕事がない"),
+        # Candidate entrance: latest presentation generated zero
+        # is a closed entrance, even with no overdue work.
+        ("candidate presentation generated zero",
+         [("operational", "composite-presentation:a",
+           {"kind": "composite_candidate_presentation",
+            "at": fresh, "count": 0, "generated_count": 0,
+            "zero": True, "zero_reason": "no_candidates_generated",
+            "candidates": []}, fresh)], {}, "止まっている"),
+        # A later nonzero presentation reopens the entrance.
+        ("candidate presentation reopened",
+         [("operational", "composite-presentation:a",
+           {"kind": "composite_candidate_presentation",
+            "at": old, "count": 0, "generated_count": 0,
+            "zero": True, "zero_reason": "no_candidates_generated",
+            "candidates": []}, old),
+          ("operational", "composite-presentation:b",
+           {"kind": "composite_candidate_presentation",
+            "at": fresh, "count": 2, "generated_count": 2,
+            "zero": False, "zero_reason": None,
+            "candidates": [{"form_acts": ["missing", "compare"]},
+                           {"form_acts": ["claims", "missing"]}]},
+           fresh)], {}, "仕事がない"),
+        # One budget omission is recorded but is not by itself a
+        # structural closure.
+        ("candidate presentation one budget omission",
+         [("operational", "composite-presentation:a",
+           {"kind": "composite_candidate_presentation",
+            "at": fresh, "count": 0, "generated_count": 3,
+            "zero": True,
+            "zero_reason":
+                "candidates_omitted_before_presentation",
+            "candidates": []}, fresh)], {}, "仕事がない"),
     ]
     failures = []
     with tempfile.TemporaryDirectory() as tmp:

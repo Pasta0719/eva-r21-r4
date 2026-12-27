@@ -78,11 +78,14 @@ STATUS_UNMEASURED = "unmeasured"
 # 1: operations collected as a set, one kind chosen by priority --
 #    stage order and nesting were lost (no version was recorded).
 # 2: ordered stage pipeline, cases and oracle follow the sequence.
+# 3: derived lines read from both ends (conclusion's 根拠 and
+#    premise's 帰結, matching the mechanism), and compare/extract
+#    of an empty table answer a sentinel line instead of [].
 # Bump whenever case construction or the oracle changes meaningfully;
 # records judged under an older version are rechecked, and learning
 # candidates created by a judgement that no longer stands are marked
 # invalidated instead of deleted.
-JUDGE_VERSION = 2
+JUDGE_VERSION = 3
 
 # Public real-data tables.  Values are stable public facts; each
 # dataset names its source so a source EVA already saw in dialogue can
@@ -665,7 +668,8 @@ _SENTINELS = ("矛盾なし", "不足なし", "該当なし", "条件が無い",
               "質問が無い", "原因が無い", "主張が無い", "根拠が無い",
               "根拠なし", "現在か目標が無い", "到達できない",
               "規則が無い", "制約が無い", "条件を満たす案が無い",
-              "文が無い", "既に目標", "支持される", "反する")
+              "文が無い", "既に目標", "支持される", "反する",
+              "事実なし", "判定なし", "抽出なし")
 
 
 def _lines(pairs):
@@ -713,7 +717,10 @@ def _state_facts(state):
         elif kind == "verdict":
             facts.append((index, tag[1], "判定", tag[2]))
         elif kind == "derived":
+            # Derived line from both ends, as the mechanism
+            # reads it: conclusion's 根拠, premise's 帰結.
             facts.append((index, tag[1], "根拠", tag[2]))
+            facts.append((index, tag[2], "帰結", tag[1]))
     return facts, None
 
 
@@ -754,7 +761,15 @@ def _state_labelled(state):
         elif kind in ("claim", "fact"):
             key, field = ("entity", tag[1]), (tag[2], tag[3])
         elif kind == "derived":
-            key, field = ("entity", tag[1]), ("根拠", tag[2])
+            entries = [(("entity", tag[1]), ("根拠", tag[2])),
+                       (("entity", tag[2]), ("帰結", tag[1]))]
+            intermediate = True
+            for key, field in entries:
+                if key not in grouped:
+                    grouped[key] = []
+                    order.append(key)
+                grouped[key].append(field)
+            continue
         else:
             fields = []
             for token in text.split():
@@ -900,6 +915,9 @@ def _research_act(act, variant, state):
                   ("extract", index + 1, label, value))
                  for index, fields in enumerate(docs)
                  for label, value in fields]
+    if not pairs:
+        pairs = [(("判定なし" if act == "compare" else "抽出なし"),
+                  ("plain",))]
     if variant in ("join", "text_join"):
         return {"form": "text",
                 "text": " ".join(text for text, _tag in pairs)}

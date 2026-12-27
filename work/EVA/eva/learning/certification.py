@@ -61,7 +61,7 @@ from __future__ import annotations
 
 from ..kernel import digest, now
 
-CERTIFICATION_VERSION = 3
+CERTIFICATION_VERSION = 4
 
 STATUS_PROVISIONAL = "provisional"
 STATUS_CERTIFIED = "certified"
@@ -550,6 +550,8 @@ def certify_sweep(store, *, limit=None):
             previous = record or {}
             verdict = {**verdict,
                        "generation_counted":
+                           False if previous.get("status")
+                           == STATUS_CERTIFIED else
                            previous.get("generation_counted", True)}
             with store.transaction():
                 current = store.get("skills", skill_id) or skill
@@ -564,6 +566,13 @@ def certify_sweep(store, *, limit=None):
         if limit is not None and len(judged) >= limit:
             break
     if reaudit or demoted:
+        # Generation is 1 + certified count after a re-audit, so a
+        # skill recertified after demotion (its generation was
+        # already counted once under an older ruler) still lands
+        # on the right number instead of sharing the previous
+        # generation.  Version 4 is the re-measurement ruler: the
+        # gates are unchanged, but undetermined skills can now be
+        # judged after replaying their recorded acquisition.
         _reconcile_generation(
             store, previous_generation=previous_generation,
             demoted=demoted)

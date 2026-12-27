@@ -115,7 +115,11 @@ def test_old_or_unrecorded_generation_not_three_stage_part():
         "s1": _skill("不足情報の特定", 2),
         "s2": _skill("資料間の条件一致・分岐の列挙", 5),
         # Two-stage form, but generation 5 / unrecorded: not
-        # presented as a cumulative three-stage part.
+        # presented as a cumulative three-stage part with a new
+        # act.  Since the candidate-entrance repair they may be
+        # presented in the known x known slot (certified part +
+        # known act), which claims no cumulative proof; the old
+        # part keeps the old-known reason burden.
         "old": _skill(
             "不足情報の特定→資料間の条件一致・分岐の列挙 [docs]", 5),
         "unknown": _skill(
@@ -123,7 +127,16 @@ def test_old_or_unrecorded_generation_not_three_stage_part():
     }
     candidates = lf.composite_candidates(
         FakeStore(skills=skills), limit=80)
-    assert not [c for c in candidates if c["stages"] == 3]
+    three_stage_new = [
+        c for c in candidates if c["stages"] == 3
+        and c["includes_unacquired_act"]
+        and set(c["skill_ids"]) & {"old", "unknown"}]
+    assert not three_stage_new
+    known = [c for c in candidates if c.get("known_act")
+             and set(c["skill_ids"]) & {"old", "unknown"}]
+    assert known
+    assert all(c["reason_burden"] == "old_known_combination"
+               for c in known if c["skill_ids"] == ["old"])
 
 
 def test_part_id_must_match_whole_form_in_chain():
