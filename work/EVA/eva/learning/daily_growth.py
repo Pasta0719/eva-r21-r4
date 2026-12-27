@@ -30,8 +30,14 @@ MAX_MEASUREMENT_ATTEMPT_BUDGET = 12800
 # trial 0 is the exact recorded replay).  The parts earn their
 # statement only when acquisition succeeds stably with them and
 # unstably or rarely without them.  One trial never decides.
+# One number everywhere: the measurement runs this many paired
+# trials, the verdict requires this many, certification re-derives
+# the pass against this many, and a record with fewer is
+# re-measured.  (These used to disagree -- five in principle,
+# three accepted -- so a three-trial pass certified on evidence
+# the measurement itself called insufficient in principle.)
 REPRODUCIBILITY_TRIALS = 5
-MIN_REPRODUCIBILITY_TRIALS = 3
+MIN_REPRODUCIBILITY_TRIALS = REPRODUCIBILITY_TRIALS
 REPRODUCIBLE_RATE = 0.75
 UNSTABLE_RATE = 0.5
 MIN_RATE_GAP = 0.4
@@ -48,19 +54,28 @@ def reproducibility_verdict(with_results, without_results):
     Anything between is undetermined: more trials could decide it,
     so it must not certify and must not reject.
     """
+    # Paired trials only: rates and successes are counted over
+    # the same first ``trials`` results in each arm, so the
+    # recorded numbers always re-derive from each other.  An arm
+    # with extra results does not dilute or inflate its rate.
+    trials = min(len(with_results), len(without_results))
+    with_paired = list(with_results)[:trials]
+    without_paired = list(without_results)[:trials]
+
     def rate(results):
         if not results:
             return None
         return sum(1 for result in results
                    if result[3] is True) / len(results)
-    with_rate = rate(with_results)
-    without_rate = rate(without_results)
-    trials = min(len(with_results), len(without_results))
+    with_rate = rate(with_paired)
+    without_rate = rate(without_paired)
     record = {
         "trials": trials,
-        "with_successes": sum(1 for result in with_results
+        "with_trials": len(with_results),
+        "without_trials": len(without_results),
+        "with_successes": sum(1 for result in with_paired
                               if result[3] is True),
-        "without_successes": sum(1 for result in without_results
+        "without_successes": sum(1 for result in without_paired
                                  if result[3] is True),
         "with_success_rate": (round(with_rate, 4)
                               if with_rate is not None else None),
@@ -562,15 +577,12 @@ async def ablation(task, trace, program, conditions, schedule, blind,
                     transitive_dependencies=list(transitive),
                     certified_dependencies=list(certified),
                     conditions=public)
-    # Reproducibility trials multiply the cost; shrink the trial
-    # count toward the minimum before giving up, and record the
-    # count actually run.  Below the minimum the measurement is
-    # unmeasured, never a one-trial verdict.
+    # Reproducibility trials multiply the cost, but the trial
+    # count is the ruler, not a budget knob: it is never shrunk
+    # to fit the cost cap.  Past the cap the measurement is
+    # recorded unmeasured with the cost reason, never a verdict
+    # on fewer trials than certification requires.
     trials = REPRODUCIBILITY_TRIALS
-    while trials > MIN_REPRODUCIBILITY_TRIALS and \
-            per_arm_budget * len(arms) * trials \
-            > MAX_MEASUREMENT_ATTEMPT_BUDGET:
-        trials -= 1
     estimated = per_arm_budget * len(arms) * trials
     cost = {"arms_run": len(arms), "arms_cap": MAX_MEASUREMENT_ARMS,
             "conditions_requested": len(conditions),

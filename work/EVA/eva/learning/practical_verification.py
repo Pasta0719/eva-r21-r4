@@ -58,10 +58,19 @@ which counts what the first stage left -- does not answer the
 same count on every case merely because the world was always
 built the same size (compare/explain/plan/procedure followed by
 table were constant for exactly that reason, although other
-counts are reachable).  If every expected answer is nevertheless
-identical, the cases cannot distinguish a working skill from a
-constant answer, so the skill is ``unmeasured``
-(``non_discriminating_cases``), never verified.
+counts are reachable).  Distinct-answer count alone is not the
+ruler (judge version 7): eight cases are built, and the case set
+must pass a discrimination audit -- at least two distinct
+expected answers, no single answer covering more than three
+quarters of the cases, and no trivial strategy (constant answer,
+sentinel-only answer, copying the input or its first/last line,
+answering empty) passing every case.  The audit numbers
+(distinct count, majority share, best trivial score) are recorded
+on the judgement, so how much the cases could distinguish is
+visible instead of a bare pass.  A case set that fails the audit
+cannot distinguish a working skill from a trivial one, so the
+skill is ``unmeasured`` (``non_discriminating_cases``), never
+verified.
 
 Judgement versioning: every record carries ``JUDGE_VERSION``.  When
 the version changes, skills judged under an older version -- missed
@@ -119,11 +128,16 @@ STATUS_UNMEASURED = "unmeasured"
 #    plan / procedure followed by table answered one constant
 #    count and stayed unmeasured although other answers are
 #    reachable.  The constant-answer gate itself is unchanged.
+# 7: eight cases instead of four, and discriminative power is
+#    audited beyond distinct-answer count: majority share at
+#    most 3/4, and no trivial strategy (constant / sentinel /
+#    copy-input / empty) passes every case.  The audit numbers
+#    are recorded on the judgement.
 # Bump whenever case construction or the oracle changes meaningfully;
 # records judged under an older version are rechecked, and learning
 # candidates created by a judgement that no longer stands are marked
 # invalidated instead of deleted.
-JUDGE_VERSION = 6
+JUDGE_VERSION = 7
 
 # Public real-data tables.  Values are stable public facts; each
 # dataset names its source so a source EVA already saw in dialogue can
@@ -1880,7 +1894,70 @@ def _expected_key(expected):
                       default=str)
 
 
-def _build_cases(skill, seen_urls=(), count=4, programs=None):
+def _trivial_candidates(case):
+    """Answers a program that does no work could give, by name.
+
+    Defined from the case input and the sentinel vocabulary only,
+    never from the expected answer (the constant-majority score is
+    the one exception, and it is the definition of majority
+    share).  If any of these passes every case, the cases cannot
+    tell a working skill from a trivial one.
+    """
+    value = case["input"]
+    candidates = {"identity": value, "empty_list": [],
+                  "empty_text": ""}
+    if isinstance(value, list) and value:
+        candidates["first_line"] = value[0]
+        candidates["first_line_list"] = [value[0]]
+        candidates["last_line"] = value[-1]
+        candidates["last_line_list"] = [value[-1]]
+    if isinstance(value, str) and value:
+        candidates["first_line"] = value.splitlines()[0]
+        candidates["first_line_list"] = [value.splitlines()[0]]
+    for sentinel in _SENTINELS:
+        candidates[f"sentinel:{sentinel}"] = [sentinel]
+        candidates[f"sentinel_text:{sentinel}"] = sentinel
+    return candidates
+
+
+def _discrimination(cases):
+    """How much these cases can distinguish work from triviality.
+
+    Distinct expected count alone says a constant program cannot
+    pass; it does not say how close a constant or copy-the-input
+    program comes, or whether one answer dominates the set.  The
+    audit records all three, and ``discriminating`` requires
+    distinct >= 2, majority share <= 3/4, and the best trivial
+    strategy passing strictly fewer than every case.
+    """
+    if not cases:
+        return {"distinct_expected": 0, "majority_share": None,
+                "trivial_best_passed": 0,
+                "trivial_best_strategy": None,
+                "discriminating": False}
+    keys = [_expected_key(case["expected"]) for case in cases]
+    counts = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
+    majority = max(counts.values())
+    scores = {"constant_majority": majority}
+    for case in cases:
+        for name, answer in _trivial_candidates(case).items():
+            if answer == case["expected"]:
+                scores[name] = scores.get(name, 0) + 1
+    best_name = max(scores, key=lambda name: scores[name])
+    return {
+        "distinct_expected": len(counts),
+        "majority_share": round(majority / len(cases), 4),
+        "trivial_best_passed": scores[best_name],
+        "trivial_best_strategy": best_name,
+        "discriminating": len(counts) >= 2
+        and majority * 4 <= len(cases) * 3
+        and scores[best_name] < len(cases),
+    }
+
+
+def _build_cases(skill, seen_urls=(), count=8, programs=None):
     """(plan, cases, reason): real-data cases for the exact stages."""
     plan = _skill_plan(skill, programs)
     if plan["kind"] is None:
@@ -1891,9 +1968,12 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
                     if dataset["source_url"] not in seen]
         if not datasets:
             return plan, [], "all_sources_seen"
-        return plan, [_lengths_case(datasets[offset % len(datasets)],
-                                    offset * 2 + 1)
-                      for offset in range(count)], None
+        cases = [_lengths_case(datasets[offset % len(datasets)],
+                               offset * 2 + 1)
+                 for offset in range(count)]
+        if not _discrimination(cases)["discriminating"]:
+            return plan, [], "non_discriminating_cases"
+        return plan, cases, None
     first = next(item for item in plan["items"] if item[0] == "stage")
     _tag, act, variant = first
     if act in ("procedure", "procedure_record"):
@@ -1959,8 +2039,7 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
 
     try:
         cases = build(False)
-        if len({_expected_key(case["expected"])
-                for case in cases}) < 2 and act in (
+        if not _discrimination(cases)["discriminating"] and act in (
                 "claims", "summarize", "contradict", "missing",
                 "select"):
             # A chain like missing->contradict answers the same
@@ -1971,15 +2050,15 @@ def _build_cases(skill, seen_urls=(), count=4, programs=None):
             cases = build(True)
     except _Unsupported:
         return plan, [], "unsupported_shape"
-    if len({_expected_key(case["expected"]) for case in cases}) < 2:
-        # Every expected answer is the same: a constant program
-        # would pass without doing the work, so these cases
-        # cannot verify anything.
+    if not _discrimination(cases)["discriminating"]:
+        # A constant, sentinel-only or copy-the-input program
+        # would pass (or one answer dominates the set), so these
+        # cases cannot verify anything.
         return plan, [], "non_discriminating_cases"
     return plan, cases, None
 
 
-def build_cases(skill, *, seen_urls=(), count=4, programs=None):
+def build_cases(skill, *, seen_urls=(), count=8, programs=None):
     """Real-data cases for one skill; [] when no builder fits.
 
     Returns (kind, cases) where kind is the ordered stage sequence
@@ -2076,8 +2155,7 @@ def verify_skill(skill, skills_by_id, *, seen_urls=()):
             else STATUS_MISSED,
             "cases": len(cases), "passed": passed, "errors": errors,
             "score": round(passed / len(cases), 4),
-            "distinct_expected": len(
-                {_expected_key(case["expected"]) for case in cases}),
+            **_discrimination(cases),
             "sides": sorted({case.get("side") for case in cases
                              if case.get("side")}),
             "forms": sorted({case.get("form") for case in cases
@@ -2246,9 +2324,12 @@ def _needs_recheck(previous, skill=None, programs=None,
             pool = list(DATASETS)
         return any(dataset["source_url"] not in seen_urls
                    for dataset in pool)
-    if reason == "unsupported_shape":
+    if reason in ("unsupported_shape",
+                  "non_discriminating_cases"):
         # Program and judge changes are handled above; with no
-        # skill to compare, recheck rather than park it.
+        # skill to compare, recheck rather than park it.  A
+        # non-discriminating case set for the same program under
+        # the same judge would only rebuild the same cases.
         return skill is None
     return True
 
@@ -2304,7 +2385,9 @@ def _verify_one(store, skill_id, skill, programs, seen):
         "judge_version": record.get("judge_version"),
         "program_digest": record.get("program_digest"),
         **{field: record[field] for field in (
-            "distinct_expected", "sides", "forms")
+            "distinct_expected", "majority_share",
+            "trivial_best_passed", "trivial_best_strategy",
+            "discriminating", "sides", "forms")
            if record.get(field) is not None},
         **({"reason": record["reason"]}
            if record.get("reason") else {}),

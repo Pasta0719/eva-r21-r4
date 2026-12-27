@@ -29,11 +29,14 @@ def token_estimate(text):
     split or paused on an 8192 context even though it fits.  Weight
     each character by a deliberately ungenerous tokens-per-character
     bound instead: non-ASCII at one token per character (Japanese
-    BPE merges usually do better), ASCII word characters at one per
-    two, other ASCII (JSON punctuation, spaces) at one per two as
-    well, and astral/combining characters above one.  This stays
-    well above observed counts for Japanese/JSON payloads while no
-    longer treating three bytes of one kanji as three tokens.  It is
+    BPE merges usually do better), ASCII letters and punctuation at
+    one per two (JSON punctuation merges with its neighbours), and
+    ASCII digits at one per character -- digit runs, ids and hashes
+    do not merge the way words do, and weighting them at one per
+    two understated digit-heavy protected input below its measured
+    count, so the fit judgement said "fits" for input that then
+    overflowed the context.  Astral/combining characters stay above
+    one.  It is
     still only an estimate: the template guard rides on top, a real
     tokenizer count or calibrated usage replaces it when available,
     and a context rejection disables calibration as before.
@@ -42,7 +45,7 @@ def token_estimate(text):
     for char in text:
         code = ord(char)
         if code < 128:
-            total += 0.5
+            total += 1.0 if char.isdigit() else 0.5
         elif code < 0x300 or 0x2000 <= code < 0x3000:
             # Combining marks and general punctuation can tokenize
             # separately from their neighbours.
@@ -54,58 +57,125 @@ def token_estimate(text):
     return ceil(total)
 
 
+def token_lower_bound(text):
+    """A floor no plausible tokenizer goes below, per character.
+
+    Used only to decide that protected input *structurally* cannot
+    fit: an estimate above the context is not proof (Japanese prose
+    measures at roughly half the cold estimate), but a lower bound
+    above the context is.  Letters and non-ASCII merge at best about
+    three characters per token in these payloads; digits and
+    punctuation at best about two.
+    """
+    total = 0.0
+    for char in text:
+        if ord(char) < 128 and not (char.isalpha() or char == " "):
+            total += 0.5
+        else:
+            total += 1.0 / 3.0
+    return ceil(total)
+
+
 class LocalUsage:
     """Bounded observations of one local backend/model/template, not a tokenizer.
 
-    Require two observations and one comparable payload. Never use an optimistic
-    fixed ratio on cold start. A context rejection disables calibration for
-    that route until the backend is re-opened.
+    Each sample is (wire bytes, measured prompt tokens, cold
+    estimate of the same payload).  Calibration is a multiplier on
+    the cold estimate, not tokens-per-byte: the old tokens-per-byte
+    factor had a floor (.48) that made it useless for Japanese
+    payloads (bytes are ~3x characters, so the calibrated plan never
+    beat the cold estimate and fitting input kept being refused)
+    and a cap (.85) that disengaged it exactly when measured counts
+    ran above the estimate, leaving the understating cold estimate
+    in charge forever.  A multiplier on the composition-aware cold
+    estimate can move in both directions, and comparability checks
+    both size and composition (bytes per cold-estimate token), so a
+    factor learned on Japanese prose is not spent on a digit/id
+    heavy payload of the same size.
+
+    Require two comparable observations.  Never use an optimistic
+    fixed ratio on cold start.  A context rejection disables
+    calibration for that route until the backend is re-opened.
     """
     def __init__(self):
         self.samples = []
         self.disabled = False
 
-    def observe(self, raw, tokens, limit):
+    def observe(self, raw, tokens, limit, cold=None):
         if (self.disabled or type(raw) is not int or type(tokens) is not int
-                or not 384 <= raw or not 0 < tokens <= limit):
+                or type(cold) is not int
+                or not 384 <= raw or not 384 <= cold
+                or not 0 < tokens <= limit):
             return False
-        self.samples = [*self.samples[-11:], (raw, tokens)]
+        self.samples = [*self.samples[-11:], (raw, tokens, cold)]
         return True
 
     def restore(self, samples, disabled, limit):
         """Restore persisted samples, re-validating each one as observe() does.
 
-        Persisted values are never trusted as-is: malformed or out-of-range
-        entries are dropped, and factor() conditions are unchanged, so a
-        restored profile still needs two comparable samples to engage.
+        Persisted values are never trusted as-is: malformed or
+        out-of-range entries are dropped, and multiplier() conditions
+        are unchanged, so a restored profile still needs two
+        comparable samples to engage.  Pre-multiplier samples carry
+        no cold estimate; they are kept for the record but cannot
+        engage calibration (their composition is unknown), which is
+        a cold start, not an optimistic guess.
         """
         restored = []
         if isinstance(samples, list):
             for entry in samples[-12:]:
-                if (isinstance(entry, (list, tuple)) and len(entry) == 2
+                if not (isinstance(entry, (list, tuple))
+                        and len(entry) in (2, 3)
                         and type(entry[0]) is int and type(entry[1]) is int
                         and 384 <= entry[0] and 0 < entry[1] <= limit):
-                    restored.append((entry[0], entry[1]))
+                    continue
+                cold = entry[2] if len(entry) == 3 else None
+                if cold is not None and not (
+                        type(cold) is int and 384 <= cold):
+                    continue
+                restored.append((entry[0], entry[1], cold))
         self.samples = restored
         self.disabled = bool(disabled)
         return self
 
     def snapshot(self):
-        return {"samples": [list(pair) for pair in self.samples],
+        return {"samples": [list(sample) for sample in self.samples],
                 "disabled": bool(self.disabled)}
 
-    def factor(self, raw):
-        if (self.disabled or len(self.samples) < 2
-                or not any(.55 * size <= raw <= 1.62 * size for size, _ in self.samples)):
+    def multiplier(self, cold, raw):
+        """Calibrated multiplier on the cold estimate, or None.
+
+        25% headroom over the worst comparable observed
+        measured/cold ratio.  No floor that blocks downward
+        correction and no cap that disengages when the estimate
+        understates: both directions are the same divergence, and
+        refusing to learn one of them is what made the fit judgement
+        keep missing.  The only bound is a sanity floor so a freak
+        sample cannot plan at a fraction no tokenizer reaches.
+        """
+        if (self.disabled or type(cold) is not int or cold < 384
+                or type(raw) is not int or raw < 384):
             return None
-        # 30% headroom over the worst observed ratio, plus the template
-        # guard added by the caller. The previous 55% margin made the
-        # factor exceed the acceptance cap for ordinary Japanese/JSON
-        # payloads (ratio ~0.55), so calibration never engaged and the
-        # raw UTF-8 byte count -- roughly triple the token count for
-        # Japanese -- refused requests that fit the real context.
-        factor = max(.48, 1.30 * max(tokens / size for size, tokens in self.samples))
-        return factor if factor < .85 else None
+        comparable = [
+            tokens / sample_cold
+            for size, tokens, sample_cold in self.samples
+            if sample_cold
+            and .55 * sample_cold <= cold <= 1.62 * sample_cold
+            and .7 * (size / sample_cold) <= raw / cold
+            <= 1.43 * (size / sample_cold)]
+        if len(comparable) < 2:
+            return None
+        return max(.30, 1.25 * max(comparable))
+
+
+def payload_lower_bound(payload, reserve_schema=False):
+    total = sum(14 + token_lower_bound(m["role"])
+                + token_lower_bound(m["content"])
+                for m in payload["messages"]
+                if isinstance(m.get("content"), str))
+    if reserve_schema and payload.get("response_format"):
+        total += token_lower_bound(compact(payload["response_format"]))
+    return total
 
 
 def wire_estimate(messages):
@@ -178,15 +248,28 @@ def pack(req, render, factor=None, *, retain_optional=False):
             messages[-1] = {**messages[-1], "content": compact(data)}
         return render(messages, context)
 
+    used_factor = [None]
+
     def planned(payload):
         # The script-aware estimate is the cold-start plan.  Calibrated
-        # usage (a tokens-per-wire-byte factor from real observations)
-        # may only lower it, never raise it past the cold estimate.
-        total = payload_estimate(payload, reserve_schema)
-        if factor is not None:
-            total = min(total, ceil(payload_bytes(payload, reserve_schema) * factor)
-                        + TEMPLATE_GUARD)
-        return total
+        # usage is a multiplier on that estimate learned from measured
+        # prompt tokens, and it moves in both directions: capping it
+        # at the cold estimate kept the plan understated for payloads
+        # whose measured count runs above the estimate, so "fits"
+        # judgements overflowed the context.  ``factor`` is either a
+        # fixed multiplier (replaying an exact prior packing) or a
+        # callable(cold, wire_bytes) -> multiplier | None, resolved
+        # per payload so pruning that changes the composition is
+        # re-judged for comparability.
+        cold = payload_estimate(payload, reserve_schema)
+        multiplier = factor
+        if callable(factor):
+            multiplier = factor(cold, payload_bytes(payload,
+                                                     reserve_schema))
+        used_factor[0] = multiplier
+        if multiplier is None:
+            return cold
+        return ceil(cold * multiplier) + TEMPLATE_GUARD
 
     reserve_schema=bool(req.packet and req.packet.reserve_native_schema)
 
@@ -283,8 +366,10 @@ def pack(req, render, factor=None, *, retain_optional=False):
                        if isinstance(r.get("text"),str) else None}
                   for r in data.get("sources",[]) if isinstance(r,dict) and "id" in r]
     metrics = {"wire_sources":wire_sources,
-               "wire_record_ids":{k:sorted(v) for k,v in packet_ids(data).items() if k in {"memories","evidence","sources","document_catalogue","training_catalogue","datasets","scoped_results"}}, "max_tokens":req.token_budget, "token_estimator":"local_usage_guarded_estimate" if factor is not None else "script_aware_token_estimate_with_template_guard",
-               "input_wire_utf8":payload_bytes(payload,reserve_schema), "calibration_factor":factor,
+               "wire_record_ids":{k:sorted(v) for k,v in packet_ids(data).items() if k in {"memories","evidence","sources","document_catalogue","training_catalogue","datasets","scoped_results"}}, "max_tokens":req.token_budget, "token_estimator":"local_usage_guarded_estimate" if used_factor[0] is not None else "script_aware_token_estimate_with_template_guard",
+               "input_wire_utf8":payload_bytes(payload,reserve_schema), "calibration_factor":used_factor[0],
+               "input_estimate_cold":payload_estimate(payload,reserve_schema),
+               "input_lower_bound":payload_lower_bound(payload,reserve_schema),
                "schema_transport":"native" if native_schema_bytes(payload) else "embedded" if req.response_schema else "none",
                "schema_wire_bytes":native_schema_bytes(payload) or sum(estimate(m["content"]) for m in payload["messages"]
                    if isinstance(m.get("content"),str) and m["content"].startswith("JSONだけを返します。JSON Schema: ")),

@@ -262,19 +262,25 @@ STALE_REGION = {"place": "練馬区", "need_place": False,
                 "prefecture": "東京都"}
 
 
-def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
+def test_routes_with_a_stale_region_and_fx_current_unconfirmed(
+        tmp_path, monkeypatch):
     record, searched, _app = _run(
         tmp_path, monkeypatch, weather=dict(STALE_REGION))
-    assert record["overall"] == "pass", record["checks"]
     by_id = {c["id"]: c for c in record["checks"]}
     # FX: the reference rate is stated with its publication date
-    # and source.  The self-check does not search for the current
-    # value; the record splits 基準レート合格 / 現在値未確認.
+    # and source, and the current-value look is attempted; the
+    # dedicated-browser gate refuses it (pacing), so the current
+    # value is unconfirmed and the FX check does not pass.  Passing
+    # on the reference rate alone was the hole.
     assert "1ドルは161.76円" in by_id["fx"]["answer"]
     assert "Frankfurter" in by_id["fx"]["answer"]
-    assert "基準レート合格" in by_id["fx"]["reason"]
+    assert not by_id["fx"]["ok"]
+    assert by_id["fx"]["failure_class"] == "acquisition_failure"
+    assert by_id["fx"]["fx_split"]["reference"] == "ok"
     assert "現在値未確認" in by_id["fx"]["reason"]
-    assert not any("ドル円" in query for query in searched)
+    assert any("ドル円" in query for query in searched)
+    assert by_id["weather"]["ok"] and by_id["news"]["ok"]
+    assert record["overall"] == "fail", record["checks"]
     assert by_id["fx"]["sources"][0]["source_name"].startswith(
         "Frankfurter")
     # Weather: tomorrow's JMA forecast for the known region, with
@@ -302,11 +308,11 @@ def test_three_routes_pass_with_a_stale_region(tmp_path, monkeypatch):
     assert [c["id"] for c in record["checks"]] == ["fx", "weather", "news"]
     assert not any("図書館" in query for query in searched)
     saved = json.loads((tmp_path / "selfcheck.json").read_text("utf-8"))
-    assert saved["overall"] == "pass" and saved["region"] == "練馬区"
+    assert saved["overall"] == "fail" and saved["region"] == "練馬区"
     assert all(c["trace"] for c in saved["checks"])
 
 
-def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
+def test_routes_when_the_model_is_down(tmp_path, monkeypatch):
     # Deterministic fallbacks carry every route: the JMA forecast
     # text and the headlines themselves.  The 阪神 headline shares
     # no piece with the seed headline and names no topic in its
@@ -315,8 +321,11 @@ def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
     record, _searched, _app = _run(
         tmp_path, monkeypatch, weather=dict(STALE_REGION),
         model_down=True)
-    assert record["overall"] == "pass", record["checks"]
     by_id = {c["id"]: c for c in record["checks"]}
+    # Weather/news pass on deterministic fallbacks; FX still does
+    # not pass while its current value is unconfirmed.
+    assert not by_id["fx"]["ok"]
+    assert record["overall"] == "fail", record["checks"]
     assert by_id["weather"]["route"] == "public_lookup_jma"
     assert by_id["news"]["route"] == "public_lookup_news_feed"
     # Headline presentation passes with the model down: no model
@@ -329,12 +338,11 @@ def test_three_routes_pass_when_the_model_is_down(tmp_path, monkeypatch):
 
 def test_no_known_region_records_the_clarifications(tmp_path, monkeypatch):
     # With no region ever settled, weather correctly asks which
-    # region; that is recorded as the failure, with the reason,
-    # while the direct-data checks still pass.
+    # region; that is recorded as the failure, with the reason.
     record, _searched, _app = _run(tmp_path, monkeypatch, weather=None)
     assert record["overall"] == "fail"
     by_id = {c["id"]: c for c in record["checks"]}
-    assert by_id["fx"]["ok"] and by_id["news"]["ok"]
+    assert by_id["news"]["ok"]
     assert not by_id["weather"]["ok"]
     assert "どこの天気" in by_id["weather"]["reason"]
     assert "library" not in by_id

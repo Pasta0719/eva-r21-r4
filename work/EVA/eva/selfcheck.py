@@ -39,8 +39,11 @@ reads the structured result the lookup recorded -- result kind,
 synthesis outcome, per-source kind and publication time -- behind
 a deterministic hard gate, with a model veto only for synthesis
 answers that pass it.  Material obtained but not answered from is
-a partial record, never an overall pass; that asymmetry with the
-FX split （基準レート合格／現在値未確認） is deliberate.
+a partial record, never an overall pass.  The FX check is the same:
+a fresh reference rate with the current value unconfirmed is a
+partial record （基準レート取得／現在値未確認）, never an overall
+pass -- passing on the reference rate alone read as "the FX route
+answers the current value" when nothing had proved that.
 
 Freshness is proved once, by the hard gate (publication time,
 judging time, elapsed time, the 48-hour window and the future
@@ -75,16 +78,15 @@ from .kernel import now
 from .research.public_lane import publish
 
 # The direct-data routes (FX, weather, headline feeds) are the
-# whole check.  The FX question asks for the published reference
-# rate, not the current value: a self-check that searches for the
-# current value every startup spends the search engines' pacing
-# budget (and worsens their restrictions) to re-prove a route the
-# reference rate already proves.  The record splits the two --
-# 基準レート合格 / 現在値未確認 -- so "obtained" is never read as
-# "answered the current-value question".
+# whole check.  The FX question asks for both the published
+# reference rate and the current value, and the check passes only
+# when both are proved: reference-rate freshness from its
+# publication date, and a current value with a fresh stated time
+# that an obtained source actually carries.  Reference rate alone
+# is recorded as a partial acquisition failure, not a pass.
 CHECKS = (
-    {"id": "fx", "label": "為替の基準レート",
-     "question": "ドル円相場の基準レートを調べて教えて"},
+    {"id": "fx", "label": "為替（基準レートと現在値）",
+     "question": "ドル円相場の基準レートと現在値を調べて教えて"},
     {"id": "weather", "label": "天気",
      "question": "明日の天気はどう？"},
     {"id": "news", "label": "話題ありニュース",
@@ -871,10 +873,8 @@ def assess(check_id, answer, route, sources=(), detail=None, *,
 
     Overall passes only when the answer passes.  For news, a
     retrieval-only success is recorded as partial and the overall
-    check fails -- deliberately unlike FX, where the reference
-    rate passing with the current value unconfirmed is an overall
-    pass with the split stated.  FX and weather judging itself is
-    unchanged from before this split existed.
+    check fails.  FX is the same shape: a fresh reference rate with
+    the current value unconfirmed is partial, never an overall pass.
     """
     text = (answer or "").strip()
     moment = now or datetime.now(JST)
@@ -940,6 +940,82 @@ def assess(check_id, answer, route, sources=(), detail=None, *,
     }
 
 
+# A current FX value stated over a weekend is the Friday close, so
+# the stated time may legitimately be ~60 hours old on Monday
+# morning; four days covers that plus a holiday without letting a
+# stale page from last week confirm the current value.
+FX_CURRENT_MAX_AGE = timedelta(days=4)
+
+
+def _fx_current(text, sources, moment):
+    """(status, fields, why) for the current-value half of FX.
+
+    Confirmed requires all of: the confirmation sentence, a value
+    and a stated time after it, that time fresh, and an obtained
+    non-reference source that actually carries the value.  The
+    answer's own claim is not evidence -- a value/time pair with no
+    source behind it is exactly the self-claim shape this split
+    exists to refuse.
+    """
+    fields = {"current_value": None, "current_at": None,
+              "current_age_hours": None}
+    if "公開ページでも現在値を確認しました" not in text:
+        if "現在値も確認に行きましたが" in text:
+            return "failed", fields, "公開ページでの現在値確認はできませんでした"
+        return "unconfirmed", fields, "現在値確認の記録がありません"
+    tail = text.split("公開ページでも現在値を確認しました", 1)[1]
+    value_match = re.search(r"(\d+(?:[.,]\d+)?)\s*円", tail)
+    if not value_match:
+        return "unconfirmed", fields, "確認文の後に値がありません"
+    value = float(value_match[1].replace(",", "."))
+    fields["current_value"] = value
+    stated = None
+    dated = re.search(
+        r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日"
+        r"(?:\s*(\d{1,2})[:時](\d{1,2})分?)?", tail)
+    timed = re.search(r"(\d{1,2}):(\d{2})|(\d{1,2})時(\d{1,2})分", tail)
+    local = moment.astimezone(JST)
+    try:
+        if dated:
+            year = int(dated[1]) if dated[1] else local.year
+            stated = datetime(
+                year, int(dated[2]), int(dated[3]),
+                int(dated[4]) if dated[4] else 0,
+                int(dated[5]) if dated[5] else 0, tzinfo=JST)
+            if not dated[1] and stated > local + timedelta(days=1):
+                stated = stated.replace(year=year - 1)
+        elif timed:
+            hour = int(timed[1] or timed[3])
+            minute = int(timed[2] or timed[4])
+            stated = local.replace(hour=hour, minute=minute,
+                                   second=0, microsecond=0)
+            if stated > local + timedelta(hours=1):
+                stated -= timedelta(days=1)
+    except ValueError:
+        stated = None
+    if stated is None:
+        return "unconfirmed", fields, "確認文の後に時刻がありません"
+    age = local - stated
+    fields["current_at"] = stated.isoformat()
+    fields["current_age_hours"] = round(age.total_seconds() / 3600, 1)
+    if age < -timedelta(hours=1) or age > FX_CURRENT_MAX_AGE:
+        return "stale", fields, f"現在値の時刻が古いです（{stated.isoformat()}）"
+    for row in sources or ():
+        if not isinstance(row, dict) or row.get("kind") == "direct_data":
+            continue
+        haystacks = [row.get(key) for key in (
+            "title", "excerpt", "context_excerpt", "body_excerpt")]
+        haystacks += list(row.get("verified_quotes") or [])
+        for haystack in haystacks:
+            if not isinstance(haystack, str):
+                continue
+            for number in re.findall(r"\d+(?:\.\d+)?", haystack):
+                if abs(float(number) - value) < 0.005:
+                    return "confirmed", fields, ""
+    return ("unconfirmed", fields,
+            "現在値を持つ取得済み出典がありません（答えの自己申告だけです）")
+
+
 def _judge_direct(check_id, text, route_kind, sources=(), moment=None):
     """FX / weather judging: (ok, reason, failure_class, fx_split).
 
@@ -949,8 +1025,9 @@ def _judge_direct(check_id, text, route_kind, sources=(), moment=None):
     reference-rate freshness is proved from the publication date in
     the answer (the same 5-day cycle the acquisition side enforces;
     a stale date passing was how a 2026-12-24 rate read as current
-    days later), and 現在値確認済み requires a value and a stated
-    time after the confirmation sentence, not the sentence alone.
+    days later), and 現在値確認済み requires a value, a fresh stated
+    time, and an obtained source carrying that value.  Either half
+    unproved is an acquisition failure, never a pass.
     """
     moment = moment or datetime.now(JST)
     if not text:
@@ -992,31 +1069,16 @@ def _judge_direct(check_id, text, route_kind, sources=(), moment=None):
                         f"取得失敗: 基準レートが古いです"
                         f"（{published[0]}、{age}日前）／現在値未確認",
                         "acquisition_failure", split)
-            if "公開ページでも現在値を確認しました" in text:
-                tail = text.split("公開ページでも現在値を確認しました", 1)[1]
-                has_value = re.search(r"\d+(?:[.,]\d+)?\s*円", tail)
-                has_time = re.search(
-                    r"\d{1,2}:\d{2}|\d{1,2}時\d{1,2}分|"
-                    r"\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}月\d{1,2}日",
-                    tail)
-                if has_value and has_time:
-                    split["current"] = "confirmed"
-                    return (True, "基準レート合格／現在値確認済み",
-                            "none", split)
-                return (True,
-                        "基準レート合格／現在値未確認"
-                        "（確認文の後に値と時刻がありません）",
+            status, fields, why = _fx_current(text, sources, moment)
+            split.update(fields)
+            split["current"] = status
+            if status == "confirmed":
+                return (True, "基準レート合格／現在値確認済み",
                         "none", split)
-            if failed or "現在値も確認に行きましたが" in text:
-                split["current"] = "failed"
-                return (True,
-                        "基準レート合格／現在値未確認"
-                        "（公開ページでの現在値確認はできませんでした）",
-                        "none", split)
-            return (True,
-                    "基準レート合格／現在値未確認"
-                    "（自己点検では現在値検索をしません）",
-                    "none", split)
+            return (False,
+                    "取得失敗: 基準レートは取得できましたが現在値未確認"
+                    f"（{why}）",
+                    "acquisition_failure", split)
         # No rate in the answer: direct material obtained but not
         # answered from is a wrong answer; nothing obtained is an
         # acquisition failure.

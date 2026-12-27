@@ -38,7 +38,9 @@ def test_run_checks_never_asks_about_a_library(tmp_path):
     day = datetime.now(timezone(timedelta(hours=9))).date()
     answers = {
         "fx": (f"1ドルは161.76円です（{day.year}年{day.month}月"
-               f"{day.day}日公表の基準レート）。",
+               f"{day.day}日公表の基準レート）。"
+               "公開ページでも現在値を確認しました。"
+               f"{day.month}月{day.day}日0時0分時点で161.90円です。",
                "public_lookup_fx_rate"),
         "weather": ("明日の練馬区は晴れです。", "public_lookup_jma"),
         "news": ("野球の見出しです。「巨人が勝ちました」（NHK）",
@@ -58,7 +60,15 @@ def test_run_checks_never_asks_about_a_library(tmp_path):
             "retrieved_at": published.isoformat(),
             "verified_quotes": ["巨人が勝ちました"],
             "context_excerpt": "プロ野球の巨人が勝ちました",
-            "excerpt": "プロ野球の巨人が勝ちました"}]
+            "excerpt": "プロ野球の巨人が勝ちました"},
+            {"title": "ドル円 現在値",
+             "url": "https://example.invalid/fx",
+             "kind": "web_page", "publisher": "example.invalid",
+             "source_name": "example.invalid",
+             "published_at": published.isoformat(),
+             "retrieved_at": published.isoformat(),
+             "verified_quotes": ["161.90円"],
+             "context_excerpt": "161.90円", "excerpt": "161.90円"}]
         bundle.provenance["dialogue_web_result"] = {
             "result_kind": "headline",
             "route_kind": "public_lookup_news_feed",

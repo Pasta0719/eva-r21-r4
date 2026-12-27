@@ -38,8 +38,65 @@ WORKER_TIMEOUT_ESCALATION = (30, 60, 120, 240)
 # stop with diagnostics, never a candidate verdict -- instead of
 # occupying the learning lane indefinitely.
 INDEPENDENT_EVALUATION_LIMIT_SECONDS = 240.0
+# The same 240 seconds is also the whole-learning evaluation cap:
+# one Evolution.improve() run contains many evaluation arms
+# (skill precheck, existing-skill equivalence, cold comparison,
+# method trial, per-candidate independent evaluation, regression
+# gate), and capping each arm at 240 left the learning run as a
+# whole unbounded -- six candidates a stage, several stages, and a
+# regression check per inherited skill could each spend a fresh
+# 240.  learning_evaluation_deadline() installs one shared deadline
+# for the run; every evaluate_worker / Laboratory.evaluate inside
+# it clamps to that deadline, so the total worker-evaluation wall
+# time of a learning run is bounded by the same number, and past
+# it the run stops system-side (recorded, no task attempt consumed,
+# retryable) instead of occupying the lane.  Measurement arms that
+# must not eat the whole cap (precheck, equivalence, cold/method
+# comparisons) get a quarter of it as their sub-budget, reserving
+# the rest for the candidate evaluation and regression gate that
+# actually decide adoption.
+LEARNING_EVALUATION_LIMIT_SECONDS = INDEPENDENT_EVALUATION_LIMIT_SECONDS
+LEARNING_MEASUREMENT_LIMIT_SECONDS = LEARNING_EVALUATION_LIMIT_SECONDS / 4
 
 _worker_diagnostics: ContextVar = ContextVar("eva_worker_diagnostics", default=None)
+_learning_deadline: ContextVar = ContextVar(
+    "eva_learning_evaluation_deadline", default=None)
+
+
+@contextmanager
+def learning_evaluation_deadline(seconds=LEARNING_EVALUATION_LIMIT_SECONDS):
+    """One shared evaluation deadline for a whole learning run.
+
+    Nested scopes keep the earlier deadline: an inner arm cannot
+    extend the run's cap by opening its own scope.
+    """
+    deadline = time.perf_counter() + seconds
+    current = _learning_deadline.get()
+    if current is not None:
+        deadline = min(deadline, current)
+    token = _learning_deadline.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _learning_deadline.reset(token)
+
+
+def learning_deadline_remaining():
+    """Seconds left in the whole-learning evaluation cap, or None."""
+    deadline = _learning_deadline.get()
+    if deadline is None:
+        return None
+    return deadline - time.perf_counter()
+
+
+def _clamp_deadline(deadline):
+    """Earliest of an explicit deadline and the learning cap."""
+    ambient = _learning_deadline.get()
+    if ambient is None:
+        return deadline
+    if deadline is None:
+        return ambient
+    return min(deadline, ambient)
 
 
 @contextmanager
@@ -233,6 +290,9 @@ async def evaluate_worker(programs, inputs, skills, scratch: Path, *, source_che
         # included -- also ends within the cap.  Recursive splits pass
         # the same deadline down, so it is never refreshed per batch.
         deadline = time.perf_counter() + INDEPENDENT_EVALUATION_LIMIT_SECONDS
+    # Inside a learning run the shared whole-learning deadline is
+    # the binding cap, however many arms the run contains.
+    deadline = _clamp_deadline(deadline)
 
     def record(action, allowance, elapsed):
         if diagnostics is not None:
@@ -323,7 +383,7 @@ class Laboratory:
 
     async def evaluate(self, program, holdout, skills, baseline=None, *, policy=False, local_examples=False,
                        independent_replay=False, archive_task=None, acquisition_trial=None, parent_attempt=None,
-                       source_check=None, admitted=None, record_local=False):
+                       source_check=None, admitted=None, record_local=False, deadline=None):
         inherited_gate=worker_authority(source_check,admitted,transaction=self.store.transaction)
         if source_check is not None:
             if local_examples is not True:
@@ -357,7 +417,12 @@ class Laboratory:
         if baseline:
             batch.append(baseline)
         started = time.perf_counter()
-        deadline = started + INDEPENDENT_EVALUATION_LIMIT_SECONDS
+        # All arms of this evaluation share one deadline, clamped
+        # by any caller sub-budget (measurement arms) and by the
+        # whole-learning cap when inside a learning run.
+        deadline = _clamp_deadline(min(
+            started + INDEPENDENT_EVALUATION_LIMIT_SECONDS,
+            deadline if deadline is not None else float("inf")))
         workers = self.resources.budget().experiment_workers if self.resources else 1
 
         worker_diagnostics = []

@@ -109,13 +109,20 @@ def test_measure_missing_answers_are_format_mismatch():
     # Three of four answers missing in every round: the zero is
     # mostly unreadable form, not evidence about the task, so the
     # measurement is unmeasured instead of beyond_model.
-    fake = FakeDeliberation([[4], [4], [4]])
+    # The format failure is retried once with the form stated
+    # explicitly; still unreadable, so still unmeasured -- with
+    # the retry and the recheck condition on the record.
+    fake = FakeDeliberation([[4], [4], [4], [4], [4], [4]])
     record = asyncio.run(measure(fake, _task()))
     assert record["status"] == "unmeasured"
     assert record["reason"] == "format_mismatch"
     assert record["classification"] == "unmeasured"
     assert record["format_mismatch"] == 9
     assert record["content_rate"] == 1.0
+    assert record["measurement_attempts"] == 2
+    assert record["remeasured_after"] == "format_mismatch"
+    assert record["retryable"] is True
+    assert record["recheck_condition"]
 
 
 def test_measure_normalises_representation_only_differences():
@@ -136,11 +143,12 @@ def test_measure_mixed_models_is_unmeasured():
             model = "model-a" if len(self.rounds) % 2 else "model-b"
             return {"answers": answers}, model
 
-    fake = Swapping([[4, 3, 4, 5]] * 3)
+    fake = Swapping([[4, 3, 4, 5]] * 6)
     record = asyncio.run(measure(fake, _task()))
     assert record["status"] == "unmeasured"
     assert record["reason"] == "mixed_models"
     assert record["models"] == ["model-a", "model-b"]
+    assert record["measurement_attempts"] == 2
 
 
 def test_cached_baseline_without_model_name_is_remeasured():
@@ -187,7 +195,7 @@ class FakeStore:
         return nullcontext()
 
 
-def test_cached_measure_reuses_and_does_not_cache_unmeasured():
+def test_cached_measure_reuses_and_keeps_unmeasured_pending():
     store = FakeStore()
     fake = FakeDeliberation([[0, 0, 0, 0]] * 3)
     first = asyncio.run(cached_measure(store, fake, _task()))
@@ -201,7 +209,17 @@ def test_cached_measure_reuses_and_does_not_cache_unmeasured():
     down = FakeDeliberation([RuntimeError("down")] * 3)
     assert asyncio.run(cached_measure(store2, down, _task()))["status"] \
         == "unmeasured"
-    assert not store2.data
+    # Kept as a pending re-measurement, not as a result: visible
+    # with its attempt count, and the next call measures again
+    # instead of reusing it.
+    pending = list(store2.data.values())[0]
+    assert pending["status"] == "unmeasured"
+    assert pending["pending_attempts"] == 1
+    assert pending["recheck_condition"]
+    back = FakeDeliberation([[4, 3, 4, 5]] * 3)
+    record = asyncio.run(cached_measure(store2, back, _task()))
+    assert record["status"] == "measured"
+    assert record["exact_rate"] == 1.0
 
 
 def test_evolution_records_baseline_and_claim_on_adoption(tmp_path):

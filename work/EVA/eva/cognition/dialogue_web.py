@@ -3669,31 +3669,26 @@ async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
     """Check a public finance page for the current rate, EVA-side.
 
     The reference rate is daily; when the owner asks for the value
-    now （現時点 / 現在値 / リアルタイム) and the published rate is
-    from an earlier day, EVA goes and looks at a public page itself
+    now （現時点 / 現在値 / リアルタイム), EVA goes and looks at a
+    public page itself
     instead of telling the owner to check a finance site.  The page
     body is read and grounded like any other lookup (never a search
     snippet alone, never a login page), and its source and stated
     time travel with the answer through provenance.  A failed check
     is reported with its reason, not handed back to the owner.
     """
-    if str(turn).startswith("selfcheck:"):
-        # The startup self-check proves the reference-rate route;
-        # searching for the current value there only spends the
-        # engines' pacing budget and worsens their restrictions.
-        return fx_answer
+    # No self-check exception: the startup check asks for the
+    # current value too and passes only when it is confirmed, so
+    # skipping the look there would make its pass unreachable (or,
+    # as before, reachable without proving the current value).
     if not re.search(
             r"現時点|現在値|リアルタイム|今この瞬間|いまこの瞬間|"
             r"最新のレート|今のレート|現在のレート|今いくら",
             query):
         return fx_answer
-    published = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日公表", fx_answer)
-    if published:
-        from datetime import date as _date
-        day = _date(int(published[1]), int(published[2]),
-                    int(published[3]))
-        if day >= datetime.now(JST).date():
-            return fx_answer
+    # A reference rate published today is still a daily rate, not
+    # the current value; when the current value was asked for, the
+    # page check runs regardless of the publication date.
     pair = fx_rate.currency_pair(query)
     label = pair[2] if pair else "ドル円相場"
     name = label.removesuffix("相場")
@@ -3712,8 +3707,11 @@ async def _fx_current_value(app, query, fx_answer, turn, trace, allowed,
         if sources:
             provenance["dialogue_web_sources"] = [
                 *(provenance.get("dialogue_web_sources") or []), *sources]
-        return (fx_answer + "公開ページでも現在値を確認しました。"
-                + checked[0])
+            return (fx_answer + "公開ページでも現在値を確認しました。"
+                    + checked[0])
+        # A grounded-sounding answer with no obtained source behind
+        # it is not a confirmation; fall through to the failure
+        # report instead of claiming 確認しました.
     reason = checked[0] if checked else "確認できませんでした。"
     return (fx_answer + "公開ページの現在値も確認に行きましたが、"
             "今回は根拠のある値を取れませんでした。" + reason)

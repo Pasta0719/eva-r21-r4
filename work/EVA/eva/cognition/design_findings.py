@@ -1,4 +1,19 @@
-"""Archive typed self-design hypotheses without changing evaluator or runtime."""
+"""Archive typed self-design hypotheses and route them to verification.
+
+A recorded hypothesis used to end in the archive: nothing tried
+it, applied it, or judged it, so EVA could neither learn whether
+its growth idea worked nor use it if it did.  Every finding now
+registers as a learning-method candidate (the existing trial
+route): method selection gives candidates trial slots under
+independent evaluation, adoption keeps its existing evidence
+thresholds (trials across shapes, measured quality, recorded
+no-degradation), and only an adopted method is applied, by being
+eligible for selection.  ``verify_pending`` reads the trial
+outcome back onto the finding, and ``recent`` returns it, so the
+result reaches EVA's next input instead of ending in a record
+nobody reads.  Registration is not adoption and no threshold is
+relaxed here.
+"""
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -41,6 +56,144 @@ def schema():
         "required":["target","contrast","prediction"],
         "additionalProperties":False,
     }
+
+
+_VERIFICATION_FIELDS = ("verification", "scope", "apply_allowed")
+
+
+def _same_finding(before, finding):
+    """Same archived hypothesis, ignoring verification bookkeeping."""
+    if not isinstance(before, dict):
+        return False
+    strip = lambda row: {k: v for k, v in row.items()
+                         if k not in _VERIFICATION_FIELDS}
+    return strip(before) == strip(finding)
+
+
+def _method_declaration(finding):
+    parts = [finding.get("hypothesis"), finding.get("next_action"),
+             finding.get("counterfactual"), finding.get("target")]
+    body = "。".join(str(part).strip() for part in parts
+                     if str(part or "").strip())
+    # Never a bare built-in method name: the hypothesis itself is
+    # the candidate being trialled.
+    return "成長仮説の検証: " + body if body else ""
+
+
+def register_verification(store, key):
+    """Register one finding as a method candidate to be trialled.
+
+    Returns the method id, or None when registration is not
+    possible; the finding then stays explicitly unverified rather
+    than silently applied.  Idempotent per finding.
+    """
+    finding = store.get("operational", key)
+    if not isinstance(finding, dict) or finding.get("kind") != KIND:
+        return None
+    verification = finding.get("verification") or {}
+    if verification.get("method_id"):
+        return verification["method_id"]
+    declaration = _method_declaration(finding)
+    if not declaration:
+        return None
+    try:
+        from ..learning.method_evidence import register_proposed_method
+        method_id = register_proposed_method(
+            store, declaration, features="design_finding")
+    except Exception:
+        return None
+    if not method_id:
+        return None
+    try:
+        with store.local_experience():
+            store.put("operational", key, {
+                **finding,
+                "scope": "verification_trial_registered_not_applied",
+                "apply_allowed": False,
+                "verification": {
+                    "route": "learning_method_trial",
+                    "method_id": method_id,
+                    "status": "candidate_trialling",
+                    "prediction": finding.get("prediction"),
+                    "observable": finding.get("observable"),
+                    "adoption_rule":
+                        "existing_method_evidence_thresholds",
+                }})
+    except Exception:
+        return None
+    return method_id
+
+
+def verify_pending(store, limit=1000):
+    """Register and refresh every finding's verification outcome.
+
+    Backfills findings archived before this route existed, then
+    reads each method candidate's recorded trial evidence back:
+    adopted (applied through method selection), retired without
+    adoption, or still trialling with its evidence so far.  The
+    prediction is judged against that outcome, never assumed.
+    Returns one summary dict per finding.
+    """
+    summaries = []
+    try:
+        rows = store.rows("operational", limit, kind=KIND)
+    except Exception:
+        return summaries
+    for key, finding in rows or []:
+        if not isinstance(finding, dict):
+            continue
+        method_id = register_verification(store, key)
+        if not method_id:
+            summaries.append({"finding": key,
+                              "status": "unregistered"})
+            continue
+        status = None
+        try:
+            from ..learning.method_evidence import (
+                refresh_method_status)
+            status = refresh_method_status(store, method_id)
+        except Exception:
+            status = None
+        method_row = store.get(
+            "operational", "proposed_learning_method:" + method_id,
+            {}) or {}
+        method_status = method_row.get("status") or status
+        if method_status == "adopted":
+            outcome = "adopted_applied"
+        elif method_status == "retired":
+            outcome = "retired_not_adopted"
+        else:
+            outcome = "candidate_trialling"
+        current = store.get("operational", key, {}) or {}
+        verification = {
+            **(current.get("verification") or {}),
+            "route": "learning_method_trial",
+            "method_id": method_id,
+            "status": outcome,
+            "evidence_trials": method_row.get("evidence_trials"),
+            "evidence_shapes": method_row.get("evidence_shapes"),
+            "evidence_quality": method_row.get("evidence_quality"),
+            "evidence_preserved_successes": method_row.get(
+                "evidence_preserved_successes"),
+            "evidence_degraded_successes": method_row.get(
+                "evidence_degraded_successes"),
+        }
+        if outcome != "candidate_trialling":
+            verification["prediction_supported"] = (
+                (current.get("prediction") == "improves")
+                == (outcome == "adopted_applied"))
+        updated = {
+            **current, "verification": verification,
+            "scope": ("adopted_method_applied_by_selection"
+                      if outcome == "adopted_applied"
+                      else "verification_trial_registered_not_applied"),
+            "apply_allowed": outcome == "adopted_applied"}
+        if updated != current:
+            with store.local_experience():
+                store.put("operational", key, updated)
+        summaries.append({"finding": key, "method_id": method_id,
+                          "status": outcome})
+    return summaries
 
 
 def archive(store, row, proposed, *, verified_outcome, structure_sha256, hypothesis_digest):
@@ -97,20 +250,38 @@ def archive(store, row, proposed, *, verified_outcome, structure_sha256, hypothe
     if before is None:
         with store.local_experience():
             store.put("operational",key,finding)
-    elif before!=finding:
+    elif not _same_finding(before,finding):
         return None
+    register_verification(store,key)
     return key
 
 
 def recent(store, limit=5):
-    """Latest growth hypotheses, so they return to EVA's next input."""
+    """Latest growth hypotheses with verification state.
+
+    Returns to EVA's next input with the trial outcome so far
+    (candidate_trialling / adopted_applied / retired_not_adopted
+    plus evidence), so a hypothesis is a live experiment EVA can
+    reason about, not an archive entry.
+    """
     out=[]
     try:
         for _,row in store.rows("operational",400,kind=KIND):
             if isinstance(row,dict):
-                out.append({k:row.get(k) for k in
-                            ("target","counterfactual","prediction",
-                             "hypothesis","next_action")})
+                entry={k:row.get(k) for k in
+                       ("target","counterfactual","prediction",
+                        "hypothesis","next_action")}
+                verification=row.get("verification") or {}
+                entry["verification_status"]=verification.get(
+                    "status","unregistered")
+                entry["verification_method_id"]=verification.get(
+                    "method_id")
+                for field in ("evidence_trials","evidence_shapes",
+                              "evidence_quality",
+                              "prediction_supported"):
+                    if verification.get(field) is not None:
+                        entry[field]=verification[field]
+                out.append(entry)
             if len(out)>=limit:
                 break
     except Exception:
@@ -124,10 +295,13 @@ def archive_declared(store, row, proposed):
     The verified-outcome route above only opens in outcome-research
     sessions, which normal operation may never create, so a declared
     hypothesis had no entrance at all.  This route archives the
-    declaration as a hypothesis only: evidence stays ``declared``,
-    nothing is applied or evaluated, and the finding returns in the
-    next input (``recent``) so EVA can revisit it.  A bare target
-    with no hypothesis or next action is not a hypothesis.
+    declaration as a hypothesis and registers it for verification
+    as a learning-method candidate: evidence stays ``declared``
+    until trials under independent evaluation earn adoption by
+    the existing thresholds, nothing is applied before that, and
+    the finding with its verification state returns in the next
+    input (``recent``).  A bare target with no hypothesis or next
+    action is not a hypothesis.
     """
     if type(row) is not dict or type(proposed) is not dict:
         return None
@@ -166,6 +340,7 @@ def archive_declared(store, row, proposed):
     if before is None:
         with store.local_experience():
             store.put("operational", key, finding)
-    elif before != finding:
+    elif not _same_finding(before, finding):
         return None
+    register_verification(store, key)
     return key

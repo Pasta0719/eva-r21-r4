@@ -217,7 +217,8 @@ def test_design_hypothesis_is_archived_in_ordinary_continuation(tmp_path,monkeyp
                 assert archive_checks==["optional_storage_failure_test"]
             else:
                 [(key,finding)]=reopened.store.rows("operational",2,kind=KIND)
-                assert finding["scope"]=="archived_not_applied_or_evaluated"
+                assert finding["scope"]=="verification_trial_registered_not_applied"
+                assert finding["verification"]["status"]=="candidate_trialling"
                 assert finding["evidence"]=="proposed" and finding["apply_allowed"] is False
                 assert finding["target"]=="research" and finding["failure_impact"]=="missed_relevant_source"
                 assert finding["session"]==child["id"]

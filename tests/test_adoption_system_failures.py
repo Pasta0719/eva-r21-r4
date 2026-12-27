@@ -62,12 +62,32 @@ class EvolutionCase(unittest.TestCase):
 
 
 class RegressionSystemBlockTest(EvolutionCase):
-    def test_missing_cases_do_not_count_attempts_and_record_repair(self):
+    def test_missing_cases_are_repaired_from_recorded_experiment(self):
+        # The repair record used to have no reader: missing cases
+        # blocked every later adoption forever.  Now the reader
+        # restores the exact recorded experiment cases (verified
+        # against the skill) and the gate runs again -- criteria
+        # are not relaxed, the cases are the original ones.
         skill_id = self.adopt_sort()
         skill = self.store.get("skills", skill_id)
         saved = (skill["regression_inputs"], skill["regression_outputs"])
         skill["regression_inputs"] = None
         skill["regression_outputs"] = None
+        self.store.put("skills", skill_id, skill)
+        result = self.improve(sort_task("sort-test-2", ROWS2, HOLD2))
+        self.assertEqual(result["status"], "adopted", result)
+        skill = self.store.get("skills", skill_id)
+        self.assertEqual(
+            (skill["regression_inputs"], skill["regression_outputs"]),
+            saved)
+
+    def test_missing_cases_without_recorded_evidence_block_system_side(self):
+        skill_id = self.adopt_sort()
+        skill = self.store.get("skills", skill_id)
+        skill["regression_inputs"] = None
+        skill["regression_outputs"] = None
+        skill["evaluation_results"] = []
+        skill["training_examples"] = []
         self.store.put("skills", skill_id, skill)
         for _ in range(3):
             result = self.improve(sort_task("sort-test-2", ROWS2, HOLD2))
@@ -75,25 +95,19 @@ class RegressionSystemBlockTest(EvolutionCase):
             self.assertTrue(
                 result["reason"].startswith("regression_cases_missing:"),
                 result)
-            self.assertEqual(result["holdout_score"], 1.0)
             self.assertTrue(result["system_blocked"])
+            self.assertEqual(result["failure_side"], "system")
             self.assertEqual(
                 result["regression_repair"][0]["skill_id"], skill_id)
-            self.assertEqual(
-                result["regression_repair"][0]["status"], "repair_needed")
             # Three system-side stops must not seal the task.
             self.assertEqual(self.learned("sort-test-2")["attempts"], 0)
         repair = self.store.get(
             "operational", "regression-repair:" + skill_id, {})
         self.assertEqual(repair["kind"], "regression_repair")
-        self.assertEqual(repair["status"], "repair_needed")
-        # Once repaired, the same task can be adopted: criteria were
-        # never relaxed, the gate simply runs again.
-        skill = self.store.get("skills", skill_id)
-        skill["regression_inputs"], skill["regression_outputs"] = saved
-        self.store.put("skills", skill_id, skill)
-        result = self.improve(sort_task("sort-test-2", ROWS2, HOLD2))
-        self.assertEqual(result["status"], "adopted", result)
+        # The reader ran and marked the terminal state visibly
+        # instead of leaving a pending record nobody acts on.
+        self.assertEqual(repair["status"],
+                         "unrepairable_no_recorded_cases")
 
     def test_protected_unresolved_does_not_count_attempts(self):
         skill_id = self.adopt_sort()

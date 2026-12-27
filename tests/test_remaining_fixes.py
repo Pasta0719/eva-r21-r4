@@ -32,26 +32,30 @@ def test_calibration_samples_survive_backend_recreation():
                                                 "json_schema"])
     req = _req()
     backend._observe_usage("qwen", req, {"structured": True},
-                           {"input_wire_utf8": 6000, "prompt_tokens": 3300})
+                           {"input_wire_utf8": 9000, "prompt_tokens": 3300,
+                            "input_estimate_cold": 6000})
     backend._observe_usage("qwen", req, {"structured": True},
-                           {"input_wire_utf8": 6500, "prompt_tokens": 3575})
+                           {"input_wire_utf8": 9750, "prompt_tokens": 3575,
+                            "input_estimate_cold": 6500})
     # A fresh backend (restart / rotated token) restores the samples.
     fresh = InferenceBackend("compatible", "http://127.0.0.1:8000")
     fresh.attach_calibration(store, "local", ["compatible",
                                               "http://127.0.0.1:8000",
                                               "json_schema"])
     profile = fresh._profile("qwen", req, True)
-    assert profile.factor(6200) is not None
+    assert profile.multiplier(6200, 9300) is not None
     # A different model does not inherit them.
     other = fresh._profile("other-model", req, True)
-    assert other.factor(6200) is None
+    assert other.multiplier(6200, 9300) is None
 
 
 def test_calibration_restore_revalidates_and_keeps_disabled():
     usage = LocalUsage().restore([[6000, 3300], ["bad", 1], [6500, 99999]],
                                  True, 8192)
-    assert usage.samples == [(6000, 3300)]
-    assert usage.disabled and usage.factor(6200) is None
+    # Pre-multiplier samples carry no cold estimate and cannot
+    # engage calibration; the disabled flag survives regardless.
+    assert usage.samples == [(6000, 3300, None)]
+    assert usage.disabled and usage.multiplier(6200, 6200) is None
 
 
 def test_signal_presentation_offers_prepare_learning():

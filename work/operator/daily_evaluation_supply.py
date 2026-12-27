@@ -561,6 +561,111 @@ def _composition_authorized(policy, ref):
     return True
 
 
+# --- Witness construction for document chains -------------------------
+# Random shape draws plus the diversity repair loop generate material
+# for almost every accepted chain, but "almost" is the defect: a
+# chain accepted at proposal time could still die here as
+# input_generation_exhausted when the draws never reached a diverse
+# split, and for 5-7 stage chains that was only sample-verified
+# (12 chains per length), never guaranteed.  The constructive route
+# below closes it by structure instead of by enumeration: acceptance
+# (chain_nondegenerate) and the two-valued measurement both run over
+# the rich shape space, so witness worlds for at least two answers
+# -- three unless the chain is measured two-valued -- exist in that
+# space by construction (chain_witness_worlds).  Renaming a
+# witness's planted tokens (and five-digit numeric atoms) from this
+# split's bank stream, preserving token equality and order, gives a
+# fresh row of the same shape; every constructed row is verified
+# exactly like a drawn row (dual-implementation reference answer,
+# 1024-byte labelled-entry bound, exposure atoms disjoint from every
+# other row and split) and the split must still meet the same
+# answers_diverse standard.  No witness token, answer or row reaches
+# the learner, and no criterion is relaxed: this only removes the
+# form failure where an accepted chain was unsupplyable because the
+# generator's draws missed shapes the acceptance probe already knew.
+_WITNESS_TOKEN = re.compile(r"Z[a-z]+[0-9]*")
+_WITNESS_NUMBER = re.compile(r"(?<!\d)\d{5}(?!\d)")
+_WITNESS_PART = re.compile(r"Z[a-z]+[0-9]*|(?<!\d)\d{5}(?!\d)")
+
+
+def _renamed_witness(world, fresh_token, fresh_number):
+    """One witness world with bank-fresh planted tokens/numbers."""
+    docs = world if isinstance(world, list) else [world]
+    joined = " ".join(docs)
+    tokens = sorted(set(_WITNESS_TOKEN.findall(joined)))
+    numbers = sorted(set(_WITNESS_NUMBER.findall(joined)))
+    fresh_tokens = []
+    while len(fresh_tokens) < len(tokens):
+        token = fresh_token()
+        # A fresh token carrying a five-digit run would itself be
+        # read as a numeric exposure atom; redraw from the stream.
+        if token not in fresh_tokens and not _WITNESS_NUMBER.search(token):
+            fresh_tokens.append(token)
+    fresh_numbers = []
+    while len(fresh_numbers) < len(numbers):
+        number = str(fresh_number())
+        if number not in fresh_numbers:
+            fresh_numbers.append(number)
+    # Order-preserving assignment: sorted answer lines and
+    # tie-breaking read token/number order, so the renamed row
+    # keeps the witness's shape instead of a shuffled one.
+    mapping = dict(zip(tokens, sorted(fresh_tokens)))
+    mapping.update(zip(numbers, sorted(fresh_numbers)))
+    renamed = [_WITNESS_PART.sub(
+        lambda match: mapping[match.group(0)], doc) for doc in docs]
+    return renamed if isinstance(world, list) else renamed[0]
+
+
+def witness_rows(ref, acts, atoms_before, fresh_token, fresh_number,
+                 rows=8):
+    """Construct a diverse split from witness worlds, or None.
+
+    ``atoms_before`` are the exposure atoms already used by earlier
+    splits; constructed rows stay disjoint from them and each other.
+    Returns (values, answers, atoms) meeting answers_diverse, with
+    every row verified against the reference oracle and the
+    labelled-entry bound.
+    """
+    from daily_material_author import answers_diverse, reference
+    from eva.cognition.criterion_general import (
+        chain_two_valued, chain_witness_worlds)
+    classes = chain_witness_worlds(acts)
+    if len(classes) < 2:
+        return None
+    two_valued = len(classes) == 2 and chain_two_valued(acts)
+    if len(classes) == 2 and not two_valued:
+        return None
+    cap = 4 if two_valued else 3
+    values, answers, counts = [], [], {}
+    atoms = set(atoms_before)
+    used = [0] * len(classes)
+    attempts = 0
+    while len(values) < rows and attempts < 1024:
+        index = attempts % len(classes)
+        attempts += 1
+        worlds = classes[index][1]
+        world = worlds[used[index] % len(worlds)]
+        used[index] += 1
+        candidate = _renamed_witness(world, fresh_token, fresh_number)
+        try:
+            seen = typed_atoms(candidate)
+            expected = reference(candidate, ref)
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            continue
+        answer = repr(expected)
+        if atoms & seen or counts.get(answer, 0) >= cap:
+            continue
+        if len(canonical([candidate, expected]).encode()) > 1024:
+            continue
+        values.append(candidate)
+        answers.append(answer)
+        counts[answer] = counts.get(answer, 0) + 1
+        atoms |= seen
+    if len(values) == rows and answers_diverse(ref, answers):
+        return values, answers, atoms
+    return None
+
+
 def generate_domain(policy,row,root,tmp,epoch=None):
     """A standing domain is a signed scope for semantics, never an individual dataset."""
     from daily_material_author import HEX,exact,reference_triple
@@ -581,6 +686,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
     atoms=set()
     splits=(*SPLITS,"comparison") if "comparison" in policy["banks"] else SPLITS
     for split in splits:
+        atoms_before_split=set(atoms)
         bank,_=exact(root,policy["banks"][split])
         key=bytes.fromhex(bank["seed"])
         origin=bank["origin"].strip().casefold()
@@ -1298,15 +1404,32 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 return v
             raise ValueError("unsupported_generated_input")
         values=[]
-        for i in range(8):
-            for _ in range(128):
-                v=make(i)
-                seen=typed_atoms(v)
-                if not atoms&seen:
-                    atoms.update(seen)
-                    values.append(v)
-                    break
-            else:raise ValueError("input_generation_exhausted")
+        try:
+            for i in range(8):
+                for _ in range(128):
+                    v=make(i)
+                    seen=typed_atoms(v)
+                    if not atoms&seen:
+                        atoms.update(seen)
+                        values.append(v)
+                        break
+                else:raise ValueError("input_generation_exhausted")
+        except ValueError:
+            # Same constructive route as the diversity failure
+            # below: an accepted document chain whose drawn shapes
+            # never fit the entry bound / atom disjointness is
+            # built from renamed witness worlds instead of dying
+            # here.  Other kinds keep the original failure.
+            from eva.cognition.criterion_general import chain_acts
+            chain = chain_acts(ref) if isinstance(ref,str) else None
+            constructed = witness_rows(
+                ref, chain, atoms_before_split,
+                lambda: "Z" + format(next(numbers), "x")[:6],
+                lambda: 10000 + next(numbers) % 90000) \
+                if chain else None
+            if constructed is None:
+                raise
+            values, _answers, atoms = constructed
         if True:
             # Every kind: each split must actually exercise the task
             # (both outcomes for a boolean, at least three distinct
@@ -1388,7 +1511,11 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                           if current.count(out)>1),None)
                 if slot is None:
                     break
-                kept_atoms=set()
+                # Earlier splits' atoms stay reserved: recomputing
+                # from this split's rows alone let a repair
+                # candidate reuse a previous split's planted token,
+                # breaking cross-split disjointness.
+                kept_atoms=set(atoms_before_split)
                 for i,v in enumerate(values):
                     if i!=slot:kept_atoms.update(typed_atoms(v))
                 if kept_atoms&seen:
@@ -1397,7 +1524,23 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 current[slot]=answer
                 atoms=kept_atoms|seen
             if not diverse_now():
-                if target=="bool" or (isinstance(ref,str) and ref.startswith(
+                # Constructive route for document chains: witness
+                # worlds for the reachable answers exist in the
+                # acceptance shape space by construction, so a
+                # diverse split is built from renamed witnesses
+                # (verified row by row, same diversity standard)
+                # instead of dying as input_generation_exhausted
+                # because the shape draws missed.  See witness_rows.
+                from eva.cognition.criterion_general import chain_acts
+                chain = chain_acts(ref) if isinstance(ref,str) else None
+                constructed = witness_rows(
+                    ref, chain, atoms_before_split,
+                    lambda: "Z" + format(next(numbers), "x")[:6],
+                    lambda: 10000 + next(numbers) % 90000) \
+                    if chain else None
+                if constructed is not None:
+                    values, current, atoms = constructed
+                elif target=="bool" or (isinstance(ref,str) and ref.startswith(
                         ("spec/1:", "general/1:"))):
                     raise ValueError("input_generation_exhausted")
                 # A kind that still cannot reach the shared diversity

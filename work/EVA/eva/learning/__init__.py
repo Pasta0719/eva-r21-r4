@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import perf_counter
 from decimal import Decimal
 from statistics import fmean
 
@@ -243,7 +244,7 @@ def _native_features(task, skills, strategy, recipes=()):
                 yield node(op, output_type, arg)
 
     def mechanism_pairs():
-        # Document chains: the stated chain (2-7 acts) first, then
+        # Document chains: the stated chain (within the chain cap) first, then
         # two-step pairs -- a mechanism op over a mechanism
         # op.  Without its own slot the pair stream (legacy features,
         # signature order) never reaches e.g. missing->contradict
@@ -265,7 +266,7 @@ def _native_features(task, skills, strategy, recipes=()):
             acts = None
         if acts and len(acts) >= 2:
             # The stated chain itself, any length the supply side
-            # accepts (2-7 acts), is the first candidate: pairs alone
+            # accepts (within the chain cap), is the first candidate: pairs alone
             # could never express a 4+-stage chain, so supplied
             # material for one was unlearnable however well it was
             # generated.  Intermediate types come from the shared
@@ -743,7 +744,7 @@ def _composed_possible(task, skills):
 
 
 def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=(),
-               method_spec=None, part_skill_ids=(), diagnostics=None):
+               method_spec=None, part_skill_ids=(), diagnostics=None, deadline=None):
     """Candidate frontier + attempts; diagnostics names why it stopped.
 
     When ``diagnostics`` is a dict it is filled with the exploration
@@ -752,7 +753,10 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
     about whether a fitting candidate exists beyond it), or
     search_space_exhausted_no_fit (the whole candidate stream was
     examined and none fit).  Conflating the last two reads a budget
-    shortage as a capability shortage.
+    shortage as a capability shortage.  ``deadline`` (perf_counter)
+    is the whole-learning evaluation cap: passing it stops the
+    search as budget exhaustion with ``time_exhausted`` recorded,
+    never as proof that no fitting candidate exists.
     """
     inputs, targets = map(list, zip(*task.training))
     ranking = []
@@ -850,7 +854,12 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
     if method_spec is not None:
         stream = _method_ordered(stream, method_spec, budget)
     stop_reason = "search_space_exhausted_no_fit"
+    time_exhausted = False
     for feature in stream:
+        if deadline is not None and perf_counter() >= deadline:
+            stop_reason = "exploration_budget_exhausted"
+            time_exhausted = True
+            break
         if attempts >= main_cap or examined >= budget * 4:
             stop_reason = "exploration_budget_exhausted"
             break
@@ -898,6 +907,9 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
         # composite proposal was accepted, before method choice.
         part_examined = 0
         for feature in part_features:
+            if deadline is not None and perf_counter() >= deadline:
+                time_exhausted = True
+                break
             if attempts >= budget or part_examined >= budget * 4:
                 break
             part_examined += 1
@@ -918,7 +930,7 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
         # A part-bound slice that ran out of budget without a fit is
         # also budget exhaustion, not proof the parts cannot compose.
         if (kind == "search_space_exhausted_no_fit" and part_bound
-                and attempts >= budget
+                and (attempts >= budget or time_exhausted)
                 and (named_best is None or named_best < .999999)):
             kind = "exploration_budget_exhausted"
         diagnostics.update({
@@ -927,6 +939,7 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
             "best_train_score": best,
             "named_best_train_score": named_best,
             "budget_exhausted": kind == "exploration_budget_exhausted",
+            "time_exhausted": time_exhausted,
             "capability_proven_absent":
                 kind == "search_space_exhausted_no_fit"})
     return _finalists(ranking, named_parts), attempts

@@ -167,7 +167,7 @@ def test_open_learning_acts_verified_on_real_data():
         skill = _chain_skill(f"s-{op}", [(op, "texts", "texts")])
         record = verify_skill(skill, {})
         assert record["status"] == "verified", (op, record)
-        assert record["passed"] == record["cases"] == 4
+        assert record["passed"] == record["cases"] == 8
 
 
 def test_open_learning_acts_compose_both_ways():
@@ -337,7 +337,11 @@ def _cert_skill(skill_id, practical_status="verified", **extra):
         "practical_verification": {
             "status": practical_status,
             "judge_version": JUDGE_VERSION,
-            "passed": 4, "cases": 4, "distinct_expected": 4,
+            "passed": 8, "cases": 8, "distinct_expected": 4,
+            "majority_share": 0.25, "trivial_best_passed": 2,
+            "trivial_best_strategy": "constant_majority",
+            "discriminating": True,
+            "sides": ["agree", "differ"],
             "stages": ["missing", "compare"]},
         "certification": {"status": "provisional",
                           "version": certification.CERTIFICATION_VERSION,
@@ -345,6 +349,7 @@ def _cert_skill(skill_id, practical_status="verified", **extra):
         "certification_evidence": {
             "capability_claim": {"claim": "new_capability"},
             "model_baseline": {
+                "status": "measured", "exact_rate": 0.0,
                 "classification": "beyond_model",
                 "model_id": "fake-model", "models": ["fake-model"],
                 "format_mismatch_rate": 0.0},
@@ -356,8 +361,11 @@ def _cert_skill(skill_id, practical_status="verified", **extra):
                            "missing_part_skill_ids": []},
             "contribution": {
                 "status": "positive",
-                "reproducibility": {"verdict": "pass",
-                                    "trials": 5}}},
+                "reproducibility": {
+                    "verdict": "pass", "trials": 5,
+                    "with_successes": 5, "without_successes": 1,
+                    "with_success_rate": 1.0,
+                    "without_success_rate": 0.2}}},
         "evaluation_results": [],
     }
     skill.update(extra)
@@ -401,20 +409,25 @@ def test_rejected_rejudged_when_practical_evidence_changes(tmp_path):
     store = _cert_store(tmp_path, [_cert_skill("s1", "missed")])
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "rejected"
-    assert store.genome()["generation"] == 5
+    # The fixture genome (5) disagrees with 1 + certified count
+    # (only p1 certified); the mark repair rewrites it to 2.
+    assert store.genome()["generation"] == 2
     # Unchanged evidence: the rejection stands, no re-judgement.
     assert certify_sweep(store) == {}
     skill = store.get("skills", "s1")
     skill["practical_verification"] = {
         "status": "verified", "judge_version": JUDGE_VERSION,
-        "passed": 4, "cases": 4, "distinct_expected": 4,
+        "passed": 8, "cases": 8, "distinct_expected": 4,
+        "majority_share": 0.25, "trivial_best_passed": 2,
+        "trivial_best_strategy": "constant_majority",
+        "discriminating": True, "sides": ["agree", "differ"],
         "program_digest": _program_digest(skill, {}),
         "stages": ["missing", "compare"]}
     store.put("skills", "s1", skill)
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
     assert is_certified(store.get("skills", "s1"))
-    assert store.genome()["generation"] == 6
+    assert store.genome()["generation"] == 3
     # And now unchanged again.
     assert certify_sweep(store) == {}
     store.close()
@@ -424,12 +437,13 @@ def test_certified_demoted_when_practical_evidence_changes(tmp_path):
     store = _cert_store(tmp_path, [_cert_skill("s1")])
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
-    assert store.genome()["generation"] == 6
+    # 1 + certified count (p1 and s1), repaired from the fixture 5.
+    assert store.genome()["generation"] == 3
     assert certify_sweep(store) == {}
     skill = store.get("skills", "s1")
     skill["practical_verification"] = {
         "status": "missed", "judge_version": JUDGE_VERSION,
-        "passed": 0, "cases": 4, "distinct_expected": 4,
+        "passed": 0, "cases": 8, "distinct_expected": 4,
         "program_digest": _program_digest(skill, {}),
         "stages": ["missing", "compare"]}
     store.put("skills", "s1", skill)

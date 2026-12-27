@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 _DAY = datetime.now(timezone(timedelta(hours=9))).date()
 GOOD = {
     "fx": (f"1ドルは161.76円です（{_DAY.year}年{_DAY.month}月"
-           f"{_DAY.day}日公表の基準レート）",
+           f"{_DAY.day}日公表の基準レート）。"
+           "公開ページでも現在値を確認しました。"
+           f"{_DAY.month}月{_DAY.day}日0時0分時点で161.90円です。",
            "public_lookup_fx_rate"),
     "weather": ("明日の練馬区は晴れで、最高気温は12度です。",
                 "public_lookup_jma"),
@@ -45,7 +47,17 @@ def news_source(title="巨人が勝ちました", *, hours_ago=1, **extra):
 
 
 def stamp_news(bundle):
-    bundle.provenance["dialogue_web_sources"] = [news_source()]
+    bundle.provenance["dialogue_web_sources"] = [
+        news_source(),
+        {"title": "ドル円 現在値", "url": "https://example.invalid/fx",
+         "kind": "web_page", "source_name": "example.invalid",
+         "publisher": "example.invalid",
+         "published_at": datetime.now(
+             timezone(timedelta(hours=9))).isoformat(),
+         "retrieved_at": datetime.now(
+             timezone(timedelta(hours=9))).isoformat(),
+         "verified_quotes": ["161.90円"],
+         "context_excerpt": "161.90円", "excerpt": "161.90円"}]
     bundle.provenance["dialogue_web_result"] = {
         "format": "eva-dialogue-web-result/1",
         "result_kind": "headline",
@@ -177,12 +189,11 @@ def test_disabled_configuration_records_skipped(tmp_path, monkeypatch):
     assert saved["overall"] == "skipped" and saved["reason"]
 
 
-def test_partial_success_is_a_pass_with_the_failure_noted():
-    # The reference rate was read and stated; only the optional
-    # current-value page check after it failed.  Counting that as
-    # the FX check failing made the check fail on the normal shape
-    # (a reference rate published the previous working day) whenever
-    # the search gate refused the extra look.
+def test_partial_success_is_not_a_pass():
+    # The reference rate was read and stated, but the current-value
+    # page check after it failed.  That is a partial acquisition
+    # failure, never a pass: passing here read as "the FX route
+    # answers the current value" when nothing had proved it.
     ok, reason = selfcheck.judge(
         "fx",
         f"1ドルは161.76円です（{_DAY.year}年{_DAY.month}月"
@@ -192,7 +203,7 @@ def test_partial_success_is_a_pass_with_the_failure_noted():
         "（検索先へ間隔を空けています）。",
         "public_lookup_fx_rate",
         [{"title": "ドル円相場 161.76", "url": "https://example.invalid/"}])
-    assert ok and "現在値確認" in reason
+    assert not ok and "現在値未確認" in reason
     # No rate stated is still a failure, failure phrase or not.
     assert not selfcheck.judge(
         "fx", "ドル円相場のこととして調べました。"

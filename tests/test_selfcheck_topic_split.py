@@ -24,13 +24,25 @@ def test_fx_reason_splits_reference_and_current():
         f"{day.day}日公表の基準レート）。",
         "public_lookup_fx_rate",
         [{"title": "ドル円相場 161.95", "url": "https://example.invalid/"}])
-    assert ok
-    assert "基準レート合格" in reason and "現在値未確認" in reason
-    # The self-check question itself must not trigger a current-value
-    # search in the dialogue route.
+    # Reference rate alone, current value unconfirmed: not a pass.
+    assert not ok
+    assert "現在値未確認" in reason
+    # The self-check question asks for the current value too, so the
+    # route attempts the look the pass requires.
     fx_question = selfcheck.CHECKS[0]["question"]
-    assert "現時点" not in fx_question and "現在値" not in fx_question
+    assert "現在値" in fx_question
     assert "基準レート" in fx_question
+    # Both halves proved (fresh stated time, source carrying the
+    # value) passes.
+    ok, reason = selfcheck.judge(
+        "fx", f"1ドルは161.95円です（{day.year}年{day.month}月"
+        f"{day.day}日公表の基準レート）。"
+        "公開ページでも現在値を確認しました。"
+        f"{day.month}月{day.day}日0時0分時点で162.10円です。",
+        "public_lookup_fx_rate",
+        [{"title": "ドル円 現在値", "url": "https://example.invalid/fx",
+          "kind": "web_page", "excerpt": "162.10円"}])
+    assert ok and "現在値確認済み" in reason
 
 
 def test_news_wrestling_headlines_do_not_pass_baseball_check():

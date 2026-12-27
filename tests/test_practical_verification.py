@@ -69,7 +69,7 @@ class FakeStore:
 def test_compare_skill_verified_on_real_tables():
     record = verify_skill(COMPARE, {})
     assert record["status"] == "verified"
-    assert record["passed"] == record["cases"] == 4
+    assert record["passed"] == record["cases"] == 8
     assert record["datasets"]
 
 
@@ -221,7 +221,7 @@ def test_compare_then_extract_judged_in_stage_order():
     assert record["kind"] == "compare+extract"
     assert record["judge_version"] == JUDGE_VERSION
     assert record["status"] == "verified", record
-    assert record["passed"] == record["cases"] == 4
+    assert record["passed"] == record["cases"] == 8
     # Expected answers derived here from the case structure alone:
     # verdict per label over the labelled documents, then each
     # verdict line extracted with its document number.
@@ -570,15 +570,15 @@ def test_table_after_formerly_fixed_size_worlds_discriminates():
         skill = _stage_chain(f"s-{kind}", [first, table])
         built_kind, cases = build_cases(skill)
         assert built_kind == kind
-        assert len(cases) == 4, kind
+        assert len(cases) == 8, kind
         # compare+table counts the labels the real tables carry
         # (one or two); the text worlds rotate through four
-        # sizes, so all four expected answers differ.
+        # sizes, so four expected answers differ over eight cases.
         assert len({tuple(case["expected"])
                     for case in cases}) == distinct, (kind, cases)
         record = verify_skill(skill, {})
         assert record["status"] == "verified", (kind, record)
-        assert record["passed"] == record["cases"] == 4
+        assert record["passed"] == record["cases"] == 8
         assert record["distinct_expected"] == distinct
 
 
@@ -608,4 +608,4 @@ def test_constant_cases_stay_unmeasured_and_constant_misses():
                                       "県庁所在地=仙台市 地方=東北"])))})
     record = verify_skill(constant, {})
     assert record["status"] == "missed"
-    assert record["passed"] < record["cases"] == 4
+    assert record["passed"] < record["cases"] == 8

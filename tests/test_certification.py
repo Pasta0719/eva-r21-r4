@@ -29,17 +29,25 @@ def _skill(**extra):
         "output_type": "texts",
         "executable_representation": {
             "input_type": "texts", "output_type": "texts",
-            "ast": {"op": "general_compare"}},
+            "ast": {"op": "general_compare", "type": "texts",
+                    "args": [{"op": "general_missing",
+                              "type": "texts",
+                              "args": [{"op": "input",
+                                        "type": "texts"}]}]}},
         "practical_verification": {
             "status": "verified", "judge_version": JUDGE_VERSION,
-            "passed": 4, "cases": 4, "distinct_expected": 4,
+            "passed": 8, "cases": 8, "distinct_expected": 4,
+            "majority_share": 0.25, "trivial_best_passed": 2,
+            "trivial_best_strategy": "constant_majority",
+            "discriminating": True,
+            "sides": ["agree", "differ"],
             "stages": ["missing", "compare"]},
         "certification": {"status": "provisional",
                           "generation_counted": False},
         "certification_evidence": {
             "capability_claim": {"claim": "new_capability"},
             "model_baseline": {
-                "status": "measured",
+                "status": "measured", "exact_rate": 0.0,
                 "classification": "beyond_model",
                 "model_id": "fake-model", "models": ["fake-model"],
                 "format_mismatch_rate": 0.0},
@@ -54,10 +62,13 @@ def _skill(**extra):
                 "necessary_for_acquisition": True,
                 "reproducibility": {
                     "verdict": "pass", "trials": 5,
+                    "with_successes": 5, "without_successes": 1,
                     "with_success_rate": 1.0,
                     "without_success_rate": 0.2,
                     "reason":
-                        "reproducibility_gained_with_parts"}}},
+                        "reproducibility_gained_with_parts"}},
+            "part_certification": {"p1": "certified",
+                                   "p2": "certified"}},
         "evaluation_results": [],
     }
     skill.update(extra)
@@ -119,6 +130,11 @@ def test_missing_baseline_is_undetermined_not_rejected():
 def test_already_within_model_is_rejected():
     skill = _skill(certification_evidence={
         "capability_claim": {"claim": "already_within_model"},
+        "model_baseline": {
+            "status": "measured", "exact_rate": 0.95,
+            "classification": "already_capable",
+            "model_id": "fake-model", "models": ["fake-model"],
+            "format_mismatch_rate": 0.0},
         "holdout_score": 1.0})
     assert assess(skill,
                   skill["certification_evidence"])["status"] == \
@@ -165,13 +181,16 @@ def test_certification_raises_generation_once(tmp_path):
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
     assert is_certified(store.get("skills", "s1"))
-    # Exactly one rise for s1; a second sweep does not count it
-    # again.  (The fixture genome starts below 1 + certified
-    # because p1/p2 were counted in an earlier era; that mark
-    # discrepancy is enumerated, not silently renumbered.)
-    assert store.genome()["generation"] == before + 1
+    # The fixture genome starts below 1 + certified because
+    # p1/p2 were counted in an earlier era; the sweep's
+    # generation-mark repair rewrites the mark to the definition
+    # (1 + certified count) and records it, instead of leaving
+    # the discrepancy enumerated forever.  A second sweep does
+    # not count s1 again.
+    assert before == 1
+    assert store.genome()["generation"] == 4
     certify_sweep(store)
-    assert store.genome()["generation"] == before + 1
+    assert store.genome()["generation"] == 4
     # p1 and p2 were already certified parts; s1 is the third.
     assert certification_counts(store)["certified"] == 3
 
@@ -183,8 +202,10 @@ def test_legacy_skill_certification_does_not_double_count(tmp_path):
     before = store.genome()["generation"]
     judged = certify_sweep(store)
     assert judged["s1"]["status"] == "certified"
-    # No double count for the legacy skill itself.
-    assert store.genome()["generation"] == before
+    # No double count for the legacy skill itself: the mark
+    # repair lands on 1 + certified count (p1, p2, s1), not one
+    # past it.
+    assert store.genome()["generation"] == 4
 
 
 def test_uncertified_part_does_not_bind_as_composite(tmp_path):
@@ -272,6 +293,7 @@ def test_acquired_without_parts_stops_at_provisional():
         "status": "tie", "necessary_for_acquisition": False,
         "reproducibility": {
             "verdict": "blocked", "trials": 5,
+            "with_successes": 5, "without_successes": 4,
             "with_success_rate": 1.0, "without_success_rate": 0.8,
             "reason": "reproducible_without_parts"}}
     verdict = assess(_skill(), evidence)
@@ -298,6 +320,7 @@ def test_borderline_reproducibility_is_undetermined():
         "status": "positive", "necessary_for_acquisition": True,
         "reproducibility": {
             "verdict": "undetermined", "trials": 5,
+            "with_successes": 4, "without_successes": 3,
             "with_success_rate": 0.8, "without_success_rate": 0.6,
             "reason": "reproducibility_borderline"}}
     verdict = assess(_skill(), evidence)
@@ -391,7 +414,7 @@ def test_baseline_without_model_name_is_undetermined():
     verdict = assess(_skill(), evidence)
     assert verdict["status"] == "undetermined"
     assert verdict["gates"]["beyond_prior"]["reason"] == \
-        "baseline_model_or_format_unresolved"
+        "baseline_evidence_incomplete_or_inconsistent"
 
 
 def test_demoted_part_demotes_composite_to_provisional(tmp_path):

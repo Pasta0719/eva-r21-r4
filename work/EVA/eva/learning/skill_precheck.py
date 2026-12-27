@@ -218,6 +218,26 @@ def probe_pairs(task):
     return pairs[:MAX_PROBE_CASES], "training_material_probe"
 
 
+def chain_pairs(skills, input_type, output_type, generation_of=None):
+    """Every ordered skill pair that could chain into this shape.
+
+    All of them, not a top-N window: a pair outside the window
+    was never measured, so presentation treated it as unmeasured
+    forever.  ``skills`` maps id -> program (input/output types);
+    generation only orders measurement, never truncates it.
+    """
+    generation_of = generation_of or (lambda _ident: -1)
+    return sorted(
+        ((first, second) for first, first_item in skills.items()
+         for second, second_item in skills.items()
+         if first != second
+         and first_item["input_type"] == input_type
+         and first_item["output_type"] == second_item["input_type"]
+         and second_item["output_type"] == output_type),
+        key=lambda pair: (-max(generation_of(pair[0]),
+                               generation_of(pair[1])), pair))
+
+
 def covered_by(outputs_by_skill, expected):
     """Skill ids whose outputs match every expected answer exactly."""
     return [skill_id for skill_id, outputs in outputs_by_skill

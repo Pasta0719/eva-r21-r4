@@ -568,7 +568,8 @@ class ExperienceLearning:
                                           "covered_skill_names","composite_candidate",
                                           "part_binding","part_claim",
                                           "evaluation_errors","system_blocked",
-                                          "regression_repair","regression_gate",
+                                          "regression_repair","regression_gate","exploration",
+                                          "failure_side","deadline_blocked",
                                           "worker_diagnostics") if result.get(k)}))
                 # Adoption is already committed at this point.
                 # Contribution measurement and replay are post-adoption

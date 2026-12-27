@@ -18,21 +18,37 @@ not a gate: failure to measure never blocks learning, and the
 independent evaluation criteria are untouched.
 
 Format wall: a zero score is only evidence the model cannot do the
-task when the answers were readable in the requested form.  Answers
-that differ only in representation (a number written as a string,
-"true"/"false" for a boolean, surrounding whitespace, a lone value
-where a one-element list was asked) are normalised before scoring
-and counted as ``format_normalised``.  Answers whose shape cannot be
-read as the requested type at all (missing answer, wrong container,
-non-numeric text for a number) are counted as ``format_mismatch``;
-when more than half the trials are unreadable the instrument, not
-the model, failed, so the record is ``unmeasured`` instead of a
-beyond-model zero.  The answering model is recorded by its real
-model id / display name (the router returns a registry key, which
-is a digest, not a name), and rounds answered by different models
-are never averaged into one classification.
+task when the answers were readable in the requested form.  Reading
+an answer is type-directed canonicalisation, not a list of allowed
+spellings: the expected value's type says how to parse the observed
+value (NFKC width folding, JSON text for a container, a separated
+string for a list, ``key=value`` lines for a mapping, a fraction /
+percent / kanji numeral for a number, 0/1 or a truth word for a
+boolean, a scalar rendered as text), and only value-preserving
+readings fold.  A readable answer with the wrong content -- a list
+of the wrong length, a mapping with missing or extra keys -- is a
+wrong answer, not a format mismatch: shape that can be read is
+evidence about the task.  Only what cannot be read as the requested
+type at all (missing answer, non-numeric text for a number) counts
+as ``format_mismatch``; when more than half the trials are
+unreadable the instrument, not the model, failed, so the record is
+``unmeasured`` instead of a beyond-model zero -- and that is not a
+dead end: a format-mismatch or mixed-model measurement is retried
+once inside ``measure`` (the retry states the answer form
+explicitly, derived from the output type alone, never from the
+expected answers), and a still-unmeasured record is kept as a
+pending re-measurement with its attempt count and recheck
+condition, so the next learning attempt measures again instead of
+the skill staying undetermined forever.  The answering model is
+recorded by its real model id / display name (the router returns a
+registry key, which is a digest, not a name), and rounds answered
+by different models are never averaged into one classification.
 """
 from __future__ import annotations
+
+import json
+import re
+import unicodedata
 
 from ..kernel import digest, now
 
@@ -69,66 +85,255 @@ def exact_match(observed, expected):
 
 
 _BOOL_WORDS = {"true": True, "false": False, "yes": True, "no": False,
-               "はい": True, "いいえ": False, "真": True, "偽": False}
+               "y": True, "n": False, "on": True, "off": False,
+               "はい": True, "いいえ": False, "真": True, "偽": False,
+               "○": True, "◯": True, "×": False, "✕": False,
+               "正": True, "誤": False}
+
+_KANJI_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "三": 3,
+                 "四": 4, "五": 5, "六": 6, "七": 7, "八": 8,
+                 "九": 9}
+_KANJI_UNITS = {"十": 10, "百": 100, "千": 1000}
+_KANJI_BIG = {"万": 10000, "億": 100000000}
+
+
+def _fold_text(value):
+    """NFKC-fold and strip: width and spacing are not content."""
+    return unicodedata.normalize("NFKC", str(value)).strip()
+
+
+def _parse_kanji_number(text):
+    """Kanji numeral (三百五, 二万) as a number, or None.
+
+    Algorithmic place-value reading, not a spelling list: digits,
+    small units and big units compose the same way for any value.
+    """
+    if not text or any(ch not in _KANJI_DIGITS
+                       and ch not in _KANJI_UNITS
+                       and ch not in _KANJI_BIG for ch in text):
+        return None
+    total = section = digit = 0
+    seen = False
+    for ch in text:
+        if ch in _KANJI_DIGITS:
+            digit = _KANJI_DIGITS[ch]
+            seen = True
+        elif ch in _KANJI_UNITS:
+            section += (digit or 1) * _KANJI_UNITS[ch]
+            digit = 0
+            seen = True
+        else:
+            section = (section + digit) or 1
+            total += section * _KANJI_BIG[ch]
+            section = digit = 0
+            seen = True
+    return float(total + section + digit) if seen else None
+
+
+def _parse_number(value):
+    """A number read from any value-preserving representation."""
+    if isinstance(value, bool):
+        return None
+    if type(value) in (int, float):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    text = _fold_text(value).strip("。．.、,，;；:：")
+    text = text.replace(",", "").replace("_", "").replace(" ", "")
+    if not text:
+        return None
+    percent = text.endswith("%")
+    if percent:
+        text = text[:-1]
+    number = None
+    if "/" in text:
+        head, _sep, tail = text.partition("/")
+        try:
+            denominator = float(tail)
+            number = float(head) / denominator if denominator else None
+        except ValueError:
+            number = None
+    if number is None:
+        try:
+            number = float(text)
+        except ValueError:
+            number = _parse_kanji_number(text)
+    if number is None:
+        return None
+    return number / 100.0 if percent else number
+
+
+def _parse_bool(value):
+    if isinstance(value, bool):
+        return value
+    if type(value) in (int, float) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = _fold_text(value).strip("。．.、,，!！?？").lower()
+        if text in _BOOL_WORDS:
+            return _BOOL_WORDS[text]
+        number = _parse_number(text)
+        if number in (0.0, 1.0):
+            return bool(number)
+    return None
+
+
+def _scalar_text(value):
+    """A scalar rendered as the text it denotes (3 -> "3")."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if type(value) in (int, float):
+        return str(int(value)) if float(value).is_integer() \
+            else repr(float(value))
+    return None
+
+
+def _parse_container_text(text, expected):
+    """JSON / separated / key=value text read as a container.
+
+    Returns the parsed container or None.  Which reading applies is
+    decided by the expected container type, so the same string is
+    not guessed at in the abstract.
+    """
+    folded = _fold_text(text)
+    try:
+        parsed = json.loads(folded)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(expected, list) and isinstance(parsed, list):
+        return parsed
+    if isinstance(expected, dict) and isinstance(parsed, dict):
+        return parsed
+    if isinstance(expected, list):
+        # "a、b" / "a,b" / one item per line, when the expected
+        # elements are scalars a separator cannot be content of
+        # the reading itself.  The item count is not forced to the
+        # expected count: a wrong count is a readable wrong answer.
+        if expected and all(not isinstance(item, (list, dict))
+                            for item in expected):
+            parts = [part.strip() for part in
+                     re.split(r"[、,\n;；]", folded)]
+            parts = [part for part in parts if part != ""]
+            if len(parts) > 1:
+                return parts
+        return None
+    if isinstance(expected, dict):
+        pairs = {}
+        for line in re.split(r"[\n;；]", folded):
+            match = re.fullmatch(r"\s*([^=:：]+)\s*[=:：]\s*(.*)\s*",
+                                 line)
+            if not match:
+                return None
+            pairs[match.group(1).strip()] = match.group(2).strip()
+        return pairs or None
+    return None
 
 
 def _normalise(observed, expected):
     """(value, readable, normalised) for one answer.
 
-    Representation-only differences are folded to the expected
-    type; anything that cannot be read as that type is unreadable
-    (a format mismatch), which is not the same evidence as a
-    readable wrong answer.
+    Type-directed canonicalisation: representation-only
+    differences fold to the expected type, readable-but-wrong
+    content (wrong list length, missing/extra mapping keys) stays
+    readable and simply scores wrong, and only what cannot be
+    read as the expected type at all is unreadable (a format
+    mismatch), which is not the same evidence as a readable wrong
+    answer.
     """
+    if expected is None:
+        if observed is None:
+            return None, True, False
+        if isinstance(observed, str) and _fold_text(observed) \
+                .lower() in ("null", "none", "なし", "無し"):
+            return None, True, True
+        return observed, True, False
     if isinstance(expected, bool):
-        if isinstance(observed, bool):
-            return observed, True, False
-        if isinstance(observed, str) and \
-                observed.strip().lower() in _BOOL_WORDS:
-            return _BOOL_WORDS[observed.strip().lower()], True, True
-        return None, False, False
+        value = _parse_bool(observed)
+        if value is None:
+            return None, False, False
+        return value, True, not isinstance(observed, bool)
     if type(expected) in (int, float):
-        if type(observed) in (int, float) and \
-                not isinstance(observed, bool):
-            return observed, True, False
-        if isinstance(observed, str):
-            try:
-                return float(observed.strip().replace(",", "")), \
-                    True, True
-            except ValueError:
-                return None, False, False
-        return None, False, False
+        value = _parse_number(observed)
+        if value is None:
+            return None, False, False
+        return value, True, type(observed) not in (int, float)
     if isinstance(expected, str):
         if isinstance(observed, str):
-            return observed.strip(), True, observed != observed.strip()
+            if observed == expected:
+                return observed, True, False
+            folded = _fold_text(observed)
+            # Fold only when folding reaches the expected text;
+            # otherwise the observed text is the answer as given.
+            if folded == _fold_text(expected):
+                return expected, True, True
+            return observed.strip(), True, \
+                observed != observed.strip()
+        text = _scalar_text(observed)
+        if text is not None:
+            return text, True, True
         return None, False, False
     if isinstance(expected, list):
+        was_text = isinstance(observed, str)
+        if isinstance(observed, str):
+            parsed = _parse_container_text(observed, expected)
+            if parsed is not None:
+                observed = parsed
+            elif len(expected) == 1:
+                value, readable, _n = _normalise(observed,
+                                                 expected[0])
+                return ([value] if readable else None), readable, True
+            else:
+                return None, False, False
+        if isinstance(observed, tuple):
+            observed = list(observed)
         if not isinstance(observed, list):
             if len(expected) == 1:
-                value, readable, _n = _normalise(observed, expected[0])
+                value, readable, _n = _normalise(observed,
+                                                 expected[0])
                 return ([value] if readable else None), readable, True
             return None, False, False
-        if len(observed) != len(expected):
-            return None, False, False
-        values, normalised = [], False
-        for got, want in zip(observed, expected):
-            value, readable, folded = _normalise(got, want)
-            if not readable:
-                return None, False, False
-            values.append(value)
-            normalised = normalised or folded
+        # Element types are read from the expected element at the
+        # same position; extra elements have no expected type and
+        # are kept as they are.  A length difference is content,
+        # not form, so the answer stays readable either way.
+        values, normalised = [], was_text
+        for index, got in enumerate(observed):
+            if index < len(expected):
+                value, readable, folded = _normalise(
+                    got, expected[index])
+                if not readable:
+                    return None, False, False
+                values.append(value)
+                normalised = normalised or folded
+            else:
+                values.append(got)
         return values, True, normalised
     if isinstance(expected, dict):
-        if not isinstance(observed, dict) or \
-                set(observed) != set(expected):
-            return None, False, False
-        values, normalised = {}, False
-        for key, want in expected.items():
-            value, readable, folded = _normalise(observed[key], want)
-            if not readable:
+        was_text = isinstance(observed, (str, list))
+        if isinstance(observed, str):
+            parsed = _parse_container_text(observed, expected)
+            if parsed is None:
                 return None, False, False
-            values[key] = value
-            normalised = normalised or folded
+            observed = parsed
+        if isinstance(observed, list) and all(
+                isinstance(pair, (list, tuple)) and len(pair) == 2
+                for pair in observed):
+            observed = {str(pair[0]): pair[1] for pair in observed}
+        if not isinstance(observed, dict):
+            return None, False, False
+        # Missing/extra keys are readable wrong content; the keys
+        # that are present are read against their expected types.
+        values, normalised = {}, was_text
+        for key, got in observed.items():
+            if key in expected:
+                value, readable, folded = _normalise(got,
+                                                     expected[key])
+                if not readable:
+                    return None, False, False
+                values[key] = value
+                normalised = normalised or folded
+            else:
+                values[key] = got
         return values, True, normalised
     if observed is None:
         return None, False, False
@@ -174,12 +379,19 @@ def capability_claim(baseline, post_score, adopted):
     post-learning score is not high), or ``not_adopted``.
     """
     baseline = baseline if isinstance(baseline, dict) else {}
-    classification = baseline.get("classification") or classify(
-        baseline.get("exact_rate"))
-    # A baseline whose answers were mostly unreadable in the
-    # requested form measured the format, not the model; it must
-    # not support a new-capability claim even if an older record
-    # labelled the zero beyond_model.
+    # The classification is re-derived from the recorded rate,
+    # never trusted as a label: a record whose label contradicts
+    # its own exact_rate, whose status is not measured, or whose
+    # answers were mostly unreadable in the requested form
+    # measured something other than the model, and supports no
+    # claim in either direction.
+    rate = baseline.get("exact_rate")
+    derived = classify(rate) if type(rate) in (int, float) \
+        and 0.0 <= rate <= 1.0 else "unmeasured"
+    classification = derived
+    if baseline.get("classification") not in (None, derived) or \
+            baseline.get("status") not in (None, "measured"):
+        classification = "unmeasured"
     mismatch = baseline.get("format_mismatch_rate")
     if type(mismatch) in (int, float) and mismatch > 0.5:
         classification = "unmeasured"
@@ -224,15 +436,20 @@ def _answer_schema(output_type, count):
             "required": ["answers"], "additionalProperties": False}
 
 
-async def measure(deliberation, task, *, rounds=ROUNDS,
-                  max_examples=MAX_EXAMPLES):
-    """Measure the bare model on unseen inputs of ``task``.
+_FORMAT_HINTS = {
+    "num": "answersの各要素は数値そのもの（文字列にしない）",
+    "bool": "answersの各要素はtrueまたはfalseそのもの",
+    "text": "answersの各要素は文字列そのもの",
+    "nums": "answersの各要素は数値の配列そのもの",
+    "texts": "answersの各要素は文字列の配列そのもの",
+    "graph": "answersの各要素は、文字列をキーとし文字列の配列を値とするオブジェクトそのもの",
+}
 
-    ``deliberation`` is the cognition Deliberation (model inference
-    only; the packet carries the task statement and inputs, nothing
-    else).  Returns an aggregate record; never raises for ordinary
-    inference failure -- that is ``unmeasured``, not a zero.
-    """
+
+async def _measure_once(deliberation, task, *, rounds=ROUNDS,
+                        max_examples=MAX_EXAMPLES,
+                        explicit_format=False):
+    """One measurement attempt; see ``measure`` for the contract."""
     pairs = list(task.holdout)[:max_examples]
     if not pairs:
         return {"status": "unmeasured", "reason": "no_unseen_examples",
@@ -252,11 +469,22 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
     failures = []
     for _ in range(rounds):
         try:
-            response, returned_model = await deliberation.infer(
-                "学習前ベースライン測定",
+            instruction = (
                 "次の課題を、既存スキルや教材なしで、素の推論だけで解いてください。"
                 "inputsの各入力に対する答えを、同じ順序でanswersに入れてください。"
-                "答えの型はoutput_typeに従ってください。分からなくても最善の答えを入れてください。",
+                "答えの型はoutput_typeに従ってください。分からなくても最善の答えを入れてください。")
+            if explicit_format:
+                # The first attempt measured the form, not the
+                # model.  State the form exactly -- derived from
+                # the output type alone, carrying no answer.
+                instruction += (
+                    "形式の指定: answersは入力と同数の要素を持つ配列で、"
+                    + _FORMAT_HINTS.get(
+                        task.output_type,
+                        "answersの各要素はoutput_typeの型そのもの")
+                    + "にしてください。説明文や単位を付けないでください。")
+            response, returned_model = await deliberation.infer(
+                "学習前ベースライン測定", instruction,
                 # Preset current_eva so the lean contract does not
                 # attach inherited-skill names: model alone means no
                 # skills, not even their descriptions.
@@ -332,6 +560,49 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
             "at": now(), **aggregate}
 
 
+async def measure(deliberation, task, *, rounds=ROUNDS,
+                  max_examples=MAX_EXAMPLES):
+    """Measure the bare model on unseen inputs of ``task``.
+
+    ``deliberation`` is the cognition Deliberation (model inference
+    only; the packet carries the task statement and inputs, nothing
+    else).  Returns an aggregate record; never raises for ordinary
+    inference failure -- that is ``unmeasured``, not a zero.
+
+    An unmeasured result is not a dead end.  When the instrument
+    failed (answers mostly unreadable in form, or rounds split
+    across models), the measurement is retried once here -- with
+    the answer form stated explicitly after a format failure --
+    because the model was never actually measured.  When the
+    model itself was unavailable, immediate retries would only
+    spend the learning session waiting, so the record carries a
+    recheck condition and ``cached_measure`` keeps it pending for
+    the next attempt instead of caching it as a result.
+    """
+    record = await _measure_once(
+        deliberation, task, rounds=rounds,
+        max_examples=max_examples)
+    if record.get("status") == "measured":
+        return {**record, "measurement_attempts": 1}
+    reason = record.get("reason") or ""
+    if reason == "format_mismatch" or reason in (
+            "mixed_models", "model_unknown"):
+        retry = await _measure_once(
+            deliberation, task, rounds=rounds,
+            max_examples=max_examples,
+            explicit_format=reason == "format_mismatch")
+        retry = {**retry, "measurement_attempts": 2,
+                 "remeasured_after": reason}
+        if retry.get("status") == "measured":
+            return retry
+        record = retry
+    else:
+        record = {**record, "measurement_attempts": 1}
+    return {**record, "retryable": True,
+            "recheck_condition":
+                "next_learning_attempt_or_model_return"}
+
+
 def cache_key(task):
     return "model-baseline:" + digest(
         [task.key, task.input_type, task.output_type,
@@ -371,8 +642,11 @@ async def cached_measure(store, deliberation, task):
 
     A cached record was still measured before this task was learned,
     so reuse keeps the definition while sparing repeated inference
-    on every retry.  Unmeasured results are not cached, so a later
-    attempt can measure when the model is back.
+    on every retry.  An unmeasured result is kept as a pending
+    re-measurement (status ``unmeasured``, attempt count, recheck
+    condition) -- never reused as a result, and visible instead of
+    silently absent -- so the next attempt measures again when the
+    model is back, and a later measured record replaces it.
     """
     key = cache_key(task)
     cached = store.get("operational", key, {})
@@ -380,8 +654,12 @@ async def cached_measure(store, deliberation, task):
             store, cached):
         return {**cached, "reused": True}
     record = await measure(deliberation, task)
-    if record.get("status") == "measured":
-        with store.local_experience():
-            store.put("operational", key,
-                      {**record, "kind": "model_baseline", "task": task.key})
+    attempts = (cached.get("pending_attempts") or 0) + 1 \
+        if cached.get("status") == "unmeasured" else 1
+    stored = {**record, "kind": "model_baseline",
+              "task": task.key,
+              **({"pending_attempts": attempts}
+                 if record.get("status") != "measured" else {})}
+    with store.local_experience():
+        store.put("operational", key, stored)
     return record

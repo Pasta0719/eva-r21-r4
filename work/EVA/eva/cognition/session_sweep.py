@@ -491,6 +491,24 @@ def sweep_sessions(app, *, moment=None, resume_cap=RESUME_CAP_PER_SWEEP,
         except Exception as exc:  # one bad row must not stop the sweep
             counts.setdefault("errors", []).append(
                 {"session": row["id"], "error_type": type(exc).__name__})
+    # Regression-repair records are read and acted on here too, so
+    # a missing-cases target is repaired (or marked awaiting the
+    # evaluator / unrepairable) even when no learning run reaches
+    # the regression gate; the counts keep the backlog visible.
+    evolution = getattr(app, "evolution", None)
+    repair = getattr(evolution, "repair_regression_cases", None)
+    if callable(repair):
+        try:
+            repairs = repair()
+            counts["regression_repairs"] = {
+                status: sum(1 for entry in repairs
+                            if entry.get("status") == status)
+                for status in sorted(
+                    {entry.get("status") for entry in repairs})}
+        except Exception as exc:
+            counts.setdefault("errors", []).append(
+                {"session": "regression_repair",
+                 "error_type": type(exc).__name__})
     counts["at"] = kernel_now()
     counts["revision"] = SWEEP_REVISION
     app._session_sweep_counts = counts

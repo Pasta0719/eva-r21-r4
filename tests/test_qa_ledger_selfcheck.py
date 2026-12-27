@@ -249,13 +249,17 @@ def test_fx_current_confirmed_needs_value_and_time():
     bare = selfcheck.assess(
         "fx", base + "公開ページでも現在値を確認しました。",
         "public_lookup_fx_rate", now=NOW)
-    assert bare["ok"]
+    # Confirmation sentence alone, current value unproved: not a pass.
+    assert not bare["ok"]
     assert bare["fx_split"]["current"] == "unconfirmed"
     assert "現在値未確認" in bare["reason"]
     proved = selfcheck.assess(
         "fx", base + "公開ページでも現在値を確認しました。"
         "12月28日4時30分時点で162.10円です。",
-        "public_lookup_fx_rate", now=NOW)
+        "public_lookup_fx_rate",
+        [{"title": "ドル円 現在値", "url": "https://example.invalid/fx",
+          "kind": "web_page",
+          "excerpt": "12月28日4時30分時点で162.10円"}], now=NOW)
     assert proved["ok"]
     assert proved["fx_split"]["current"] == "confirmed"
     assert "現在値確認済み" in proved["reason"]

@@ -212,7 +212,7 @@ class InferenceBackend:
             try:
                 row = self._calibration_store.get(
                     "operational", self._calibration_key(key), {})
-                if isinstance(row, dict) and row.get("version") == 1:
+                if isinstance(row, dict) and row.get("version") in (1, 2):
                     profile.restore(row.get("samples"), row.get("disabled"),
                                     key[1])
             except Exception:
@@ -226,14 +226,15 @@ class InferenceBackend:
             store_key = self._calibration_key(key)
             existing = self._calibration_store.get("operational", store_key, {})
             samples = []
-            if isinstance(existing, dict) and existing.get("version") == 1:
+            if isinstance(existing, dict) and existing.get("version") in (1, 2):
                 samples = [list(pair) for pair in existing.get("samples", [])
-                           if isinstance(pair, (list, tuple)) and len(pair) == 2]
+                           if isinstance(pair, (list, tuple))
+                           and len(pair) in (2, 3)]
             for pair in profile.snapshot()["samples"]:
                 if pair not in samples:
                     samples.append(pair)
             self._calibration_store.put("operational", store_key, {
-                "version": 1, "samples": samples[-12:],
+                "version": 2, "samples": samples[-12:],
                 "disabled": bool(profile.disabled), "updated_at": now()})
         except Exception:
             pass
@@ -337,7 +338,8 @@ class InferenceBackend:
                 if record.get("calibration_factor") is not None and not profile.disabled:
                     profile.disabled=True
                     changed=True
-            if profile.observe(record.get("input_wire_utf8"),record.get("prompt_tokens"),req.context_length):
+            if profile.observe(record.get("input_wire_utf8"),record.get("prompt_tokens"),req.context_length,
+                               cold=record.get("input_estimate_cold")):
                 changed=True
             if changed:
                 self._save_profile((model, req.context_length, bool(req.response_schema),
@@ -519,15 +521,21 @@ class InferenceBackend:
         if req.adaptive_budget and req.context_length:
             _, initial = self._render_payload(model,req,stream,structured_capable,thinking)
             reserve=bool(req.packet and req.packet.reserve_native_schema)
-            # Calibration samples are tokens per wire byte; the cold
-            # plan is the script-aware token estimate.  Calibrated
-            # usage may only lower the plan, as in pack().
+            # Calibration is a multiplier on the cold script-aware
+            # estimate, learned from measured prompt tokens of
+            # comparable payloads; it moves in both directions, as
+            # in pack().  Resolved per payload inside pack() so
+            # pruning that changes composition re-judges it.
             raw=payload_bytes(initial,reserve)
             profile=self._profile(model,req,structured_capable)
-            factor=profile.factor(raw) if profile and not req.extra_prompt_guard and not force_conservative else None
+            factor=(profile.multiplier
+                    if profile and not req.extra_prompt_guard
+                    and not force_conservative else None)
             estimated=payload_estimate(initial,reserve)
             if factor is not None:
-                estimated=min(estimated, int(raw*factor+.999999)+TEMPLATE_GUARD)
+                multiplier=factor(estimated,raw)
+                if multiplier is not None:
+                    estimated=int(estimated*multiplier+.999999)+TEMPLATE_GUARD
             headroom = req.context_length - estimated - req.extra_prompt_guard
             # Prefer retaining whole evidence units to reserving unneeded
             # completion space. Otherwise pack optional evidence as before.
@@ -609,10 +617,27 @@ class InferenceBackend:
                            (["optional_evidence_omitted_before_send"] if metrics["omitted_units"] else [])+
                            (["protected_input_and_generation_floor_exceed_context"]
                             + (["protected_input_alone_exceeds_context"]
+                               # "Alone exceeds" is the structural
+                               # verdict the sweep expires on, so an
+                               # uncalibrated estimate crossing the
+                               # context is not enough proof: the
+                               # estimate diverges from measured
+                               # counts in both directions (Japanese
+                               # prose measures near half of it).
+                               # Require either a calibrated plan
+                               # over the context or a lower bound
+                               # no tokenizer goes below over it.
                                if req.context_length
-                               and metrics["input_estimate"]
-                               + MIN_COMPLETION_TOKENS
-                               + req.extra_prompt_guard > req.context_length
+                               and ((metrics.get("calibration_factor")
+                                     is not None
+                                     and metrics["input_estimate"]
+                                     + MIN_COMPLETION_TOKENS
+                                     + req.extra_prompt_guard
+                                     > req.context_length)
+                                    or metrics.get("input_lower_bound", 0)
+                                    + MIN_COMPLETION_TOKENS
+                                    + req.extra_prompt_guard
+                                    > req.context_length)
                                else [])
                             if not fits else []))
         duplicate = bool(fits and req._prior_wire_completion and

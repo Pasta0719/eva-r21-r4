@@ -186,7 +186,72 @@ def _form_acts_from_text(text):
     return []
 
 
-def skill_form_acts(skill):
+def _valid_form_acts(acts, skill):
+    """Act list that is a real document-act form for this skill."""
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        return []
+    acts = [str(act) for act in acts or []]
+    if not acts or any(act not in DOCUMENT_ACTS for act in acts):
+        return []
+    if any(DOCUMENT_ACTS[a][2] != DOCUMENT_ACTS[b][1]
+           for a, b in zip(acts, acts[1:])):
+        return []
+    if skill.get("input_type") and \
+            DOCUMENT_ACTS[acts[0]][1] != skill["input_type"]:
+        return []
+    if skill.get("output_type") and \
+            DOCUMENT_ACTS[acts[-1]][2] != skill["output_type"]:
+        return []
+    return acts
+
+
+def skill_form(skill, programs=None):
+    """(acts, source) -- the form a skill performs, and how known.
+
+    Judging sameness by the description string let a renamed or
+    paraphrased skill hide its form: its acts were presented as
+    not-yet-owned and the same form passed the proposal gate.
+    The form is therefore read first from what the skill actually
+    executes -- the ordered pipeline of document-act operations
+    in its executable representation, expanding calls to part
+    skills -- then from the canonical form recorded at adoption,
+    and only for legacy rows carrying neither from the canonical
+    act names in its wording.  ``source`` says which, so a
+    name-only form is never presented as measured fact.
+    """
+    skill = skill or {}
+    if skill.get("executable_representation"):
+        try:
+            from ..learning.practical_verification import skill_stages
+            acts = _valid_form_acts(
+                skill_stages(skill, programs), skill)
+        except Exception:
+            acts = []
+        if acts:
+            return acts, "executable_pipeline"
+    acts = _valid_form_acts(skill.get("form_acts"), skill)
+    if acts:
+        return acts, "recorded_form"
+    for field in ("description", "task"):
+        acts = _form_acts_from_text(skill.get(field))
+        if acts:
+            return acts, "description_name"
+    # Fall back to a single act named inside the wording.
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        return [], "unknown"
+    text = " ".join(str(skill.get(field) or "")
+                    for field in ("description", "task"))
+    for act, (name, _src, _dst) in DOCUMENT_ACTS.items():
+        if name in text:
+            return [act], "description_name"
+    return [], "unknown"
+
+
+def skill_form_acts(skill, programs=None):
     """Acts an inherited skill's own form performs, in order.
 
     A composite skill adopted as ``A→B`` has form ``[A, B]``; a
@@ -197,22 +262,7 @@ def skill_form_acts(skill):
     nine results after generation 7 were "already able", five of
     them reproduced by the generation-7 skill itself).
     """
-    skill = skill or {}
-    for field in ("description", "task"):
-        acts = _form_acts_from_text(skill.get(field))
-        if acts:
-            return acts
-    # Fall back to a single act named inside the wording.
-    try:
-        from .criterion_general import DOCUMENT_ACTS
-    except Exception:
-        return []
-    text = " ".join(str(skill.get(field) or "")
-                    for field in ("description", "task"))
-    for act, (name, _src, _dst) in DOCUMENT_ACTS.items():
-        if name in text:
-            return [act]
-    return []
+    return skill_form(skill, programs)[0]
 
 
 def form_name(acts):
@@ -230,9 +280,17 @@ def inherited_skills(store):
         skill_ids = store.genome().get("inherited_skill_ids") or []
     except Exception:
         return []
+    rows = {skill_id: store.get("skills", skill_id, {}) or {}
+            for skill_id in skill_ids}
+    # Executable programs of every inherited skill, so a composite
+    # skill's form expands through its call nodes to the acts it
+    # actually performs instead of trusting its description.
+    programs = {skill_id: row["executable_representation"]
+                for skill_id, row in rows.items()
+                if row.get("executable_representation")}
     skills = []
     for skill_id in skill_ids:
-        skill = store.get("skills", skill_id, {}) or {}
+        skill = rows[skill_id]
         if skill.get("input_type") and skill.get("output_type"):
             generation = skill.get("generation_acquired")
             entry = {"skill_id": skill_id,
@@ -255,7 +313,8 @@ def inherited_skills(store):
                 certification_status, is_certified)
             entry["certification_status"] = certification_status(skill)
             entry["certified"] = is_certified(skill)
-            entry["form_acts"] = skill_form_acts(entry)
+            entry["form_acts"], entry["form_source"] = skill_form(
+                {**skill, **entry}, programs)
             entry["act"] = _skill_act(entry)
             skills.append(entry)
     return skills
@@ -492,9 +551,10 @@ def composite_candidates(store, limit=3):
     skills = inherited_skills(store)
     skills_by_id = {skill["skill_id"]: skill for skill in skills}
     try:
-        from .criterion_general import DOCUMENT_ACTS
+        from .criterion_general import DOCUMENT_ACTS, MAX_CHAIN_ACTS
     except Exception:
         DOCUMENT_ACTS = {}
+        MAX_CHAIN_ACTS = 16
     owned = owned_acts(skills)
     unacquired = [act for act in DOCUMENT_ACTS if act not in owned]
     owned_forms = {tuple(skill["form_acts"]) for skill in skills
@@ -670,7 +730,7 @@ def composite_candidates(store, limit=3):
                      [first["description"],
                       second["description"], label])))
             for acts, new_act, labels in variants:
-                if len(acts) > 7 or tuple(acts) in owned_forms:
+                if len(acts) > MAX_CHAIN_ACTS or tuple(acts) in owned_forms:
                     continue
                 # Cheap rejections before the degeneracy probe:
                 # adjacent identical acts and type mismatches are
@@ -1935,7 +1995,10 @@ def pair_knownness_rates(store):
     if store is None:
         return rates
     try:
-        rows = store.rows("learning_results", 200)
+        # Every recorded measurement, not a newest-200 window: a
+        # pair measured earlier must not fall out of presentation
+        # ordering merely because newer results arrived.
+        rows = store.rows("learning_results", 1000000)
     except Exception:
         return rates
     for _key, row in rows or []:

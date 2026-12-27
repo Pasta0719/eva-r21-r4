@@ -933,21 +933,57 @@ _CORRECTION_DECLARED = re.compile(
     r"^\s*(?:訂正|修正|覚えて|メモ|記録して|確定)"
     r"\s*(?:して|お願い)?\s*[:：、,]?\s*(.+)$", re.S)
 _CORRECTION_ACT = re.compile(
-    r"(?:正しくは|本当は|実は|違う[、。]|違います|間違って|間違いで|"
+    r"(?:正しくは|違います|間違って|間違いで|"
     r"ではなく|じゃなくて|じゃなく|ではなくて|"
     r"に(?:変えて|変更して|直して|訂正して)|"
     r"(?:訂正|修正)(?:します|する|だ|です|ね|よ|。)|"
     r"覚えて(?:おいて|いて|ください)|忘れないで)")
 
+# Adverbial openers that look like a subject before は but name no
+# topic a later correction could supersede.
+_TOPIC_STOP = frozenset(("正しく", "本当", "実", "違", "それ", "これ",
+                         "あれ", "ここ", "そこ"))
+
+
+def correction_topic(text):
+    """Topic a correction is about, from its subject structure.
+
+    ``好きなのは赤7`` and ``好きなのは青7`` are two values for one
+    topic (``好きなの``); the later owner statement supersedes the
+    earlier one.  This reads the subject/predicate structure, not a
+    list of correction phrasings: any wording of the form
+    ``<topic>は<value>`` / ``<topic>が<value>`` carries its topic.
+    A correction with no such structure has topic None and can only
+    be superseded by an explicit ``replaces`` declaration.
+    """
+    body = " ".join(str(text or "").split()).strip("。．.!！")
+    match = re.match(r"^([^、。！？!?]{1,40}?)(?:は|が)(.+)$", body)
+    if not match:
+        return None
+    topic, value = match.group(1).strip(), match.group(2).strip()
+    if (not topic or not value or topic in _TOPIC_STOP
+            or topic.endswith(("く", "に", "で", "を", "のではなく"))
+            or "ではなく" in topic or "じゃなく" in topic):
+        return None
+    return topic
+
 
 def correction_from_dialogue(text):
     """Owner correction stated in dialogue, or None.
 
-    Two entrances: an explicit declaration form (``訂正：…`` /
-    ``覚えて：…``), which always records, and a natural correction
-    speech act (``AではなくB`` / ``正しくは…`` / ``〜に変えて``).
-    Questions about corrections are not corrections.  The returned
-    text is the owner's own wording, never a paraphrase.
+    Fast entrances only: an explicit declaration form (``訂正：…`` /
+    ``覚えて：…``), which always records, and a strong natural
+    correction speech act (``AではなくB`` / ``正しくは…`` /
+    ``〜に変えて``).  These are not the only entrance and must not
+    be: a correction phrased in a way this list does not contain
+    still confirms through EVA's own judgement declaring it with a
+    verbatim quote of the owner's turn (confirm_correction_quote),
+    which reads meaning rather than wording.  Weak openers that
+    state no correction by themselves (``実は…`` / ``本当は…``)
+    do not confirm here; the model-declared route judges them in
+    context.  Questions about corrections are not corrections.
+    The returned text is the owner's own wording, never a
+    paraphrase.
     """
     body = str(text or "").strip()
     if not body or _CORRECTION_QUESTION.search(body):
@@ -960,17 +996,70 @@ def correction_from_dialogue(text):
     return None
 
 
+def confirm_correction_quote(store, quote, topic=None, replaces=None):
+    """Confirm a correction EVA judged from the owner's own words.
+
+    EVA declares ``owner_correction`` with a verbatim quote of an
+    owner dialogue turn; the system confirms it only when that
+    quote actually occurs in a recorded owner turn, so EVA cannot
+    invent a correction the owner never stated, and no list of
+    correction phrasings decides what may enter -- EVA's reading
+    of the meaning does, grounded in the owner's exact words.
+    ``topic``/``replaces`` name what the new statement supersedes
+    when the structure alone does not say.  Returns the correction
+    key, or None when the quote is not the owner's recorded words.
+    """
+    body = " ".join(str(quote or "").split())
+    if len(body) < 2:
+        return None
+    try:
+        rows = store.rows("episodes", 1000, kind="dialogue")
+    except Exception:
+        return None
+    for episode_id, row in rows:
+        if not isinstance(row, dict):
+            continue
+        provenance = row.get("provenance") or {}
+        if provenance.get("local_document") or \
+                provenance.get("evaluation"):
+            continue
+        text = " ".join(str(row.get("text") or "").split())
+        if body in text:
+            return Knowledge(store).record_owner_correction(
+                body, provenance={
+                    "source": "model_declared_correction",
+                    "episode_id": episode_id},
+                topic=topic, replaces=replaces)
+    return None
+
+
 def recent_owner_corrections(store, limit=5):
-    """Latest confirmed owner corrections, newest first."""
+    """Latest confirmed owner corrections, newest first.
+
+    Superseded corrections are not returned: when the owner
+    restates a topic, the newest statement is the confirmed one
+    and the older wording stays in the record as history only, so
+    two contradictory values never both present as current.
+    """
+    return [row["text"] for row in
+            owner_correction_records(store, limit)]
+
+
+def owner_correction_records(store, limit=5):
+    """Active owner corrections with topic, newest first."""
     out = []
     try:
         rows = store.rows("operational", 400, kind="owner_correction")
     except Exception:
         return out
-    for _key, row in rows:
+    for key, row in rows:
         if isinstance(row, dict) and row.get("status") in (
                 "active", "confirmed") and row.get("text"):
-            out.append(str(row["text"])[:300])
+            out.append({
+                "id": key.split(":", 1)[-1],
+                "text": str(row["text"])[:300],
+                "topic": row.get("topic"),
+                "at": row.get("confirmed_at") or row.get("at")})
         if len(out) >= limit:
             break
     return out
@@ -1076,36 +1165,76 @@ class Knowledge:
                     uncertainty=.85, related_concept_ids=[subject_id], provenance=provenance))
         return key
 
-    def record_owner_correction(self, text, provenance=None):
+    def record_owner_correction(self, text, provenance=None,
+                                topic=None, replaces=None):
         """Receiver for owner corrections/memos from dialogue.
 
         The correction is stored as a first-class confirmed record
         that returns to EVA's input (growth_state and the dialogue
         context), instead of living only in the recent conversation
         window.  Recording is idempotent per dialogue turn (and per
-        identical text), so a retried turn cannot duplicate it.
-        Superseding a specific claim is done by subject/predicate
-        when EVA or the owner names it.
+        identical active text), so a retried turn cannot duplicate
+        it.
+
+        Contradictory corrections resolve by recency on one topic:
+        the owner is the authority on what they just restated, so a
+        new correction on a topic an active correction already
+        covers supersedes that older record (status ``superseded``,
+        kept as history, no longer returned as current), and the
+        newest value is the only confirmed one for that topic.
+        ``replaces`` (a correction id or its exact text) supersedes
+        that record even when the topic structure does not match.
+        Corrections on different topics, or with no topic and no
+        ``replaces``, coexist newest-first; nothing is deleted and
+        no value is chosen by wording similarity.
         """
         body = " ".join(str(text or "").split())[:4000]
         if not body:
             return None
         provenance = dict(provenance or {})
         turn = provenance.get("turn_id")
+        topic = " ".join(str(topic or "").split())[:120] \
+            or correction_topic(body)
         key = digest(["owner_correction", turn or body])
         existing = self.store.get("operational", "owner_correction:" + key)
-        if existing:
+        if existing and (turn or existing.get("status") in (
+                "active", "confirmed")):
             return key
-        for _key, row in self.store.rows(
-                "operational", 50, kind="owner_correction"):
+        if existing:
+            # The same wording was superseded and the owner states
+            # it again: that is a new, newest statement, not the
+            # old record reviving under its old timestamp.
+            key = digest(["owner_correction", body, uid()])
+        rows = self.store.rows(
+            "operational", 400, kind="owner_correction")
+        for _key, row in rows:
             if isinstance(row, dict) and row.get("text") == body \
                     and row.get("status") in ("active", "confirmed"):
                 return _key.split(":", 1)[-1]
-        self.store.put("operational", "owner_correction:" + key, {
-            "kind": "owner_correction", "text": body,
-            "status": "confirmed", "confirmed": True,
-            "provenance": provenance, "at": now(),
-            "confirmed_at": now()})
+        stamp = now()
+        with self.store.transaction():
+            self.store.put("operational", "owner_correction:" + key, {
+                "kind": "owner_correction", "text": body,
+                "topic": topic,
+                "status": "confirmed", "confirmed": True,
+                "provenance": provenance, "at": stamp,
+                "confirmed_at": stamp})
+            for old_key, row in rows:
+                if not isinstance(row, dict) or row.get("status") not in (
+                        "active", "confirmed"):
+                    continue
+                same_topic = bool(topic) and (
+                    row.get("topic") == topic
+                    or correction_topic(row.get("text")) == topic)
+                named = bool(replaces) and replaces in (
+                    old_key, old_key.split(":", 1)[-1],
+                    row.get("text"))
+                if same_topic or named:
+                    self.store.put("operational", old_key, {
+                        **row, "status": "superseded",
+                        "confirmed": False,
+                        "superseded_by": key,
+                        "superseded_at": stamp})
         return key
 
 

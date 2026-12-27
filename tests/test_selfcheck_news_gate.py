@@ -340,7 +340,7 @@ def test_source_instruction_cannot_overturn_hard_gate():
     assert not result["ok"] and router.requests == []
 
 
-def test_retrieval_only_success_is_partial_but_fx_split_passes():
+def test_retrieval_only_success_is_partial_and_fx_split_too():
     # News: fresh on-topic material obtained, synthesis failed,
     # headlines not presented -> partial retrieval, overall fail.
     result = assess(
@@ -351,12 +351,13 @@ def test_retrieval_only_success_is_partial_but_fx_split_passes():
         synthesis_ok=False)
     assert result["retrieval"]["status"] == "ok"
     assert not result["ok"] and not result["overall_ok"]
-    # FX keeps its deliberate asymmetry: reference rate pass with
-    # the current value unconfirmed is an overall pass.
+    # FX is the same shape: a fresh reference rate with the current
+    # value unconfirmed is partial, never an overall pass.
     fx = selfcheck.assess(
         "fx", "1ドルは161.76円です（2026年12月26日公表の基準レート）。",
         "public_lookup_fx_rate", [], now=NOW)
-    assert fx["ok"] and "現在値未確認" in fx["reason"]
+    assert not fx["ok"] and "現在値未確認" in fx["reason"]
+    assert fx["fx_split"]["reference"] == "ok"
     weather = selfcheck.assess(
         "weather", "明日の練馬区は晴れで、最高気温は12度です。",
         "public_lookup_jma", [], now=NOW)

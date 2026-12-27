@@ -823,6 +823,8 @@ class Daily:
                     "pc_operation_pending_approval:", ("pending",)),
                 "session_sweep": getattr(
                     app, "_session_sweep_counts", None),
+                "backlog_backpressure": getattr(
+                    app, "_backlog_backpressure", None),
                 "fault_sweep": getattr(app, "_fault_sweep_counts", None),
                 "goal_sweep": getattr(
                     getattr(app, "workspace", None),
@@ -1250,6 +1252,13 @@ class Daily:
             try:
                 from .self_rewrite import evaluate_pending
                 evaluate_pending(app.store)
+            except Exception:
+                pass
+            # Growth hypotheses must actually be trialled and their
+            # outcome read back, not stay archived forever.
+            try:
+                from .cognition.design_findings import verify_pending
+                verify_pending(app.store)
             except Exception:
                 pass
             certified = [skill_id for skill_id, record

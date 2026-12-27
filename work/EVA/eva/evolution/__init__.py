@@ -12,8 +12,11 @@ from time import perf_counter
 
 from ..dsl import execute, validate
 from ..kernel import PRINCIPLE, CognitiveEvent, canonical, digest, now, uid
-from ..laboratory import (EvaluationAdmissionChanged, Laboratory, collect_worker_diagnostics,
-                          evaluate_worker, score, worker_authority)
+from ..laboratory import (EvaluationAdmissionChanged, EvaluationTimeout, Laboratory,
+                          LEARNING_MEASUREMENT_LIMIT_SECONDS, collect_worker_diagnostics,
+                          LEARNING_EVALUATION_LIMIT_SECONDS, evaluate_worker,
+                          learning_deadline_remaining,
+                          learning_evaluation_deadline, score, worker_authority)
 from ..laboratory.guarded_input import bound_source
 from ..perception.file_access import ReadDenied
 from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, calls_all_named_parts, commit_method_recipe, named_part_claim, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
@@ -25,8 +28,15 @@ from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, calls_all_named_par
 # "system" failures say nothing about the candidate, never count, and
 # leave the task retryable once repaired; "authority" failures abort
 # the run outright (ReadDenied / admission change) because continuing
-# would act without authority.  A failure kind not in this table is a
-# bug in this classification, not a new verdict.
+# would act without authority; "exploration" failures mean the search
+# budget ran out before a verdict existed and never count.  Every
+# rejection reason improve() can return is in this table -- including
+# the teacher, recipe-eligibility, protected-assessment and
+# whole-learning-deadline exits, which used to fall through to a
+# silent ("system", False) default.  A reason not in this table is a
+# classification bug: adoption_failure_kind reports it as "unknown"
+# and the run records the missing classification explicitly instead
+# of silently treating it as a system stop.
 ADOPTION_FAILURE_KINDS = {
     # Candidate verdicts.
     "holdout_failed": ("candidate", True),
@@ -48,10 +58,24 @@ ADOPTION_FAILURE_KINDS = {
     "regression_admission_changed": ("system", False),
     "regression_failed": ("system", False),
     "adoption_commit_error": ("system", False),
+    "learning_evaluation_deadline_exceeded": ("system", False),
+    "independent_recipe_unverified": ("system", False),
+    "automatic_teacher_fit_replay_unavailable": ("system", False),
+    "automatic_teacher_fit_receipt_changed": ("system", False),
+    "automatic_teacher_foreign_replay_unavailable": ("system", False),
+    # Teacher candidate verdicts: the frozen candidate was judged.
+    "automatic_teacher_no_candidate_reproduces_fit_labels":
+        ("candidate", True),
+    "automatic_teacher_prior_capability_regression": ("candidate", True),
+    "automatic_teacher_frozen_candidate_failed_foreign_gate":
+        ("candidate", True),
     # Authority: abort, never convert into a verdict.
     "read_denied": ("authority", False),
     "evaluation_admission_changed": ("authority", False),
     "automatic_teacher_evidence_superseded": ("authority", False),
+    "automatic_teacher_authority_unavailable": ("authority", False),
+    "protected_assessment_required": ("authority", False),
+    "independent_recipe_overlap": ("authority", False),
 }
 
 # Regression-gate reasons that are system-side (candidate passed
@@ -62,9 +86,15 @@ SYSTEM_REGRESSION_REASONS = frozenset(
 
 
 def adoption_failure_kind(reason):
-    """(side, counts_attempt) for a rejection reason, by prefix."""
+    """(side, counts_attempt) for a rejection reason, by prefix.
+
+    An unlisted reason is ("unknown", False): it never counts as a
+    task attempt (no verdict was reached), and callers record the
+    missing classification so the gap is visible and fixable
+    instead of masquerading as a classified system stop.
+    """
     kind = str(reason or "").split(":", 1)[0]
-    return ADOPTION_FAILURE_KINDS.get(kind, ("system", False))
+    return ADOPTION_FAILURE_KINDS.get(kind, ("unknown", False))
 
 
 def initial_tasks():
@@ -113,6 +143,11 @@ class Evolution:
         # protected embeddings; absence records no baseline rather
         # than blocking learning.
         self.model_baseline_measure = None
+        # Whole-learning evaluation cap for one improve() run; see
+        # laboratory.learning_evaluation_deadline.  An attribute so
+        # tests and the operator can bound a run explicitly.
+        self.learning_evaluation_limit_seconds = \
+            LEARNING_EVALUATION_LIMIT_SECONDS
 
     def inherited(self) -> dict:
         return {key: self.store.get("skills", key)["executable_representation"]
@@ -296,7 +331,14 @@ class Evolution:
                             if callable(founder_capture) else None)
         genome = self.store.genome()
         standalone = local_only(genome)
-        with self.store.local_experience(standalone), collect_worker_diagnostics() as worker_diagnostics:
+        # One shared evaluation deadline for the whole learning run:
+        # every arm inside (precheck, equivalence, cold comparison,
+        # method trial, candidate evaluation, regression gate)
+        # clamps to it, so the run's total worker-evaluation time
+        # is bounded instead of each arm spending a fresh cap.
+        with self.store.local_experience(standalone), collect_worker_diagnostics() as worker_diagnostics, \
+                learning_evaluation_deadline(
+                    self.learning_evaluation_limit_seconds):
             try:
                 result = await self._improve(task,genome,standalone,explore=explore,cognition_origin=cognition_origin,
                                        automatic_teacher=automatic_teacher,experience_attempt=experience_attempt,
@@ -324,6 +366,35 @@ class Evolution:
 
         def guarded_commit():
             return self.store.transaction() if source_check is not None else nullcontext()
+
+        # Whole-learning evaluation deadline (installed by improve):
+        # measurement arms get a quarter of it so they cannot starve
+        # the candidate evaluation and regression gate; candidate
+        # search and evaluation stop system-side past it.
+        def deadline_abs():
+            remaining = learning_deadline_remaining()
+            return None if remaining is None else perf_counter() + remaining
+
+        def measurement_deadline():
+            # Measurement arms (precheck, equivalence, cold
+            # baseline, method trial, teacher fit) share the
+            # whole-learning cap but may not eat the candidate
+            # evaluation's reserve: each arm gets at most the
+            # measurement limit, and no arm may run into the last
+            # half of the cap.  Without the reserve, several
+            # 60-second measurement arms in a row could consume
+            # the whole 240 seconds before any candidate is judged.
+            remaining = learning_deadline_remaining()
+            if remaining is None:
+                return None
+            reserve = self.learning_evaluation_limit_seconds / 2
+            allowed = min(LEARNING_MEASUREMENT_LIMIT_SECONDS,
+                          remaining - reserve)
+            return perf_counter() + max(0.0, allowed)
+
+        def deadline_exceeded():
+            remaining = learning_deadline_remaining()
+            return remaining is not None and remaining <= 0
 
         guarded={"source_check":bound_source(source_check,self.store.transaction)} if source_check is not None else {}
         local_record={"record_local":True} if standalone else {}
@@ -379,6 +450,11 @@ class Evolution:
         baseline = skills.get(baseline_id)
         from ..learning import recipe_grounding
 
+        # Read and repair recorded regression-repair targets before
+        # the run reaches the regression gate: a missing-cases
+        # record nobody reads blocks every later adoption forever.
+        check_source()
+        initial_regression_repairs = self.repair_regression_cases()
         experiential = task.key.startswith("experience:")
         available = {key: skill for key, skill in skills.items()
                      if not self.store.get("skills", key)["task"].startswith("telemetry:")}
@@ -465,16 +541,20 @@ class Evolution:
                 value = (self.store.get("skills", ident, {}) or {}).get(
                     "generation_acquired")
                 return value if type(value) is int else -1
-            _chain_pairs = sorted(
-                ((first, second) for first, first_item in skills.items()
-                 for second, second_item in skills.items()
-                 if first != second
-                 and first_item["input_type"] == task.input_type
-                 and first_item["output_type"] == second_item["input_type"]
-                 and second_item["output_type"] == task.output_type),
-                key=lambda pair: (-max(_generation(pair[0]),
-                                       _generation(pair[1])),
-                                  pair))[:12]
+            # Every type-compatible ordered pair, not the top
+            # twelve by generation: a pair outside that window was
+            # never measured, so its knownness stayed absent and
+            # presentation treated it as unmeasured forever.  The
+            # measurement below batches second skills by their
+            # first skill, so measuring all pairs costs one worker
+            # batch per first skill, not one per pair.  Generation
+            # order only decides measurement order; the record
+            # states how many of the total were actually checked.
+
+            from ..learning.skill_precheck import chain_pairs
+            _chain_pairs = chain_pairs(
+                skills, task.input_type, task.output_type,
+                generation_of=_generation)
         if experiential and (compatible or _chain_pairs) \
                 and automatic_teacher is None:
             from ..learning.skill_precheck import (
@@ -494,7 +574,8 @@ class Evolution:
                     for _offset in range(0, len(programs), _width):
                         entries.extend(await evaluate_worker(
                             programs[_offset:_offset + _width], inputs,
-                            skills, self.lab.scratch, stage="skill_precheck", **guarded))
+                            skills, self.lab.scratch, stage="skill_precheck",
+                            deadline=measurement_deadline(), **guarded))
                     return entries
                 _entries = await _run(list(compatible.values()), _inputs)
                 check_source()
@@ -509,6 +590,8 @@ class Evolution:
                     "combination_best_rate": None,
                     "combination_exact_pairs": [],
                     "pair_rates": [], "pairs_checked": 0,
+                    "pairs_total": len(_chain_pairs),
+                    "pairs_unmeasured": len(_chain_pairs),
                     "scope": "measurement_only_never_returns_task"}
                 if not _covered and _chain_pairs:
                     # Actually chain: second skill on first outputs.
@@ -527,20 +610,50 @@ class Evolution:
                             for ident, entry in zip(
                                 _first_ids, _first_entries)}
                         _chain_outputs = []
+                        _unmeasured_pairs = []
+                        # Batch every second skill sharing one
+                        # first skill into one worker run on that
+                        # first skill's outputs: all pairs are
+                        # measured, at one batch per first skill.
+                        _seconds_by_first = {}
                         for _first, _second in _chain_pairs:
+                            _seconds_by_first.setdefault(
+                                _first, []).append(_second)
+                        for _first, _seconds in \
+                                _seconds_by_first.items():
                             _stage = _first_outputs.get(_first)
                             if not isinstance(_stage, list) or \
                                     len(_stage) != len(_inputs):
+                                _unmeasured_pairs.extend(
+                                    [_first, _second]
+                                    for _second in _seconds)
                                 continue
                             _second_entries = await _run(
-                                [skills[_second]], _stage)
+                                [skills[_second]
+                                 for _second in _seconds], _stage)
                             check_source()
-                            _chain_outputs.append(
-                                ((_first, _second),
-                                 _second_entries[0].get("outputs")
-                                 if _second_entries else None))
+                            for _second, _entry in zip(
+                                    _seconds, _second_entries):
+                                _outputs = _entry.get("outputs")
+                                if not isinstance(_outputs, list) \
+                                        or len(_outputs) != \
+                                        len(_expected):
+                                    _unmeasured_pairs.append(
+                                        [_first, _second])
+                                _chain_outputs.append(
+                                    ((_first, _second), _outputs))
+                            for _second in _seconds[
+                                    len(_second_entries):]:
+                                _unmeasured_pairs.append(
+                                    [_first, _second])
                         _knownness.update(_combination_knownness(
                             _chain_outputs, _expected))
+                        _knownness["pairs_total"] = len(_chain_pairs)
+                        _knownness["pairs_unmeasured"] = (
+                            len(_chain_pairs)
+                            - _knownness["pairs_checked"])
+                        _knownness["unmeasured_pairs"] = \
+                            _unmeasured_pairs
                     except ReadDenied:
                         raise
                     except Exception as exc:
@@ -635,20 +748,32 @@ class Evolution:
                 check_source()
                 refused={"task":task.key,"status":"interrupted" if interrupted else "abstained",
                          "reason":reason,"holdout_score":score,"teacher_fit":fit_record,
+                         "failure_side":adoption_failure_kind(reason)[0],
                          "recorded_at":now()}
                 if not interrupted and not teacher_ready():
-                    refused.update(status="interrupted",reason="automatic_teacher_evidence_superseded")
+                    refused.update(status="interrupted",reason="automatic_teacher_evidence_superseded",
+                                   failure_side=adoption_failure_kind(
+                                       "automatic_teacher_evidence_superseded")[0])
                 if refused["status"]=="abstained":
-                    self.store.put("operational",learned_key,{**refused,"attempts":attempts_so_far()+1})
+                    # Only a candidate verdict consumes the bounded
+                    # attempts; a system/authority teacher stop used
+                    # to count one anyway and could seal the task.
+                    counts = adoption_failure_kind(refused["reason"])[1]
+                    self.store.put("operational",learned_key,
+                                   {**refused,"attempts":attempts_so_far()
+                                    + (1 if counts else 0)})
                 self.store.put("learning_results",uid(),refused)
                 return refused
 
         if automatic_teacher is not None:
             async def fit_visible(view,inherited,method,cap):
-                return await asyncio.to_thread(synthesize,view,inherited,method,cap)
+                return await asyncio.to_thread(
+                    synthesize,view,inherited,method,cap,
+                    deadline=measurement_deadline())
             async def check_visible(programs,inputs,inherited):
                 return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,
                                              stage="teacher_fit_check",
+                                             deadline=measurement_deadline(),
                                              **worker_authority(source_check,teacher_lease_ready,transaction=self.store.transaction))
             fit_choice,fit_method,fit_record=await teacher_fit.select(training_only,available,stages,
                                                     fit_visible,check_visible,teacher_ready)
@@ -682,7 +807,8 @@ class Evolution:
 
             async def check(programs, inputs, inherited):
                 return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,
-                                             stage="recipe_contrast_check",**guarded)
+                                             stage="recipe_contrast_check",
+                                             deadline=measurement_deadline(),**guarded)
 
             recipe_trace = await recipe_grounding.contrast(training_only,available,chosen,recipe,recipe_trace,
                                                             fit=fit,check=check,ready=ready)
@@ -784,7 +910,8 @@ class Evolution:
                 if component_program:
                     xs,ys = map(list,zip(*training_only.training))
                     fit = await evaluate_worker([component_program],xs,available,self.lab.scratch,
-                                                stage="component_training_fit",**guarded)
+                                                stage="component_training_fit",
+                                                deadline=measurement_deadline(),**guarded)
                     check_attempt_source()
                     exact = len(fit)==1 and fit[0].get("outputs")==ys and not fit[0].get("error")
                     component_trace={**component_trace,"status":"training_fit_only" if exact else "not_exact_on_training"}
@@ -810,6 +937,7 @@ class Evolution:
         # against the candidate, so neither may consume the bounded
         # task attempts or seal the task.
         system_blocked = False
+        deadline_blocked = False
         regression_repairs = []
         evaluation_errors = []
         evaluated_candidates = 0
@@ -822,18 +950,37 @@ class Evolution:
             if kind not in ("regression_cases_missing",
                             "protected_regression_unresolved"):
                 skill_id = ""
+            repair_kinds = ("regression_cases_missing",
+                            "protected_regression_unresolved",
+                            "regression_worker_error",
+                            "principle_mismatch",
+                            "regression_admission_changed",
+                            "regression_failed")
             entry = {"kind": kind, "skill_id": skill_id or None,
                      "task": task.key, "reason": reason,
-                     "status": "repair_needed", "at": now()}
+                     "status": ("repair_needed" if kind in repair_kinds
+                                else "system_blocked"),
+                     "at": now()}
             if all(old["reason"] != reason for old in regression_repairs):
                 regression_repairs.append(entry)
-            with guarded_commit():
-                check_attempt_source()
-                self.store.put(
-                    "operational",
-                    "regression-repair:" + (skill_id or task.key),
-                    {**entry, "kind": "regression_repair",
-                     "blocker_kind": entry["kind"]})
+            if kind in repair_kinds:
+                with guarded_commit():
+                    check_attempt_source()
+                    self.store.put(
+                        "operational",
+                        "regression-repair:" + (skill_id or task.key),
+                        {**entry, "kind": "regression_repair",
+                         "blocker_kind": entry["kind"]})
+                # Read the record back through the repair reader so
+                # the result EVA sees carries the repair status
+                # (repaired / awaiting evaluator / unrepairable),
+                # not a bare repair_needed nobody acts on.
+                for repair in self.repair_regression_cases(
+                        skill_ids=[skill_id] if skill_id else None):
+                    if repair.get("skill_id") == (skill_id or None) \
+                            or repair.get("reason") == reason:
+                        entry["repair_status"] = repair.get("status")
+                        entry["repair_source"] = repair.get("source")
             return entry
 
         def setback_ready():
@@ -846,6 +993,7 @@ class Evolution:
                 check_attempt_source()
 
         total_attempts = 0
+        stage_budget = int(method_spec.get("budget", 40))
         # Best (holdout_score, used_skills) pair, kept together from
         # the same candidate across every stage of this one task.
         best_outcome = None
@@ -861,6 +1009,8 @@ class Evolution:
             def stop_unmeasured(reason, attempts):
                 trace["holdout_eligibility"] = reason
                 refused = {"task":task.key,"status":"rejected","reason":"independent_recipe_"+reason,
+                           "failure_side": adoption_failure_kind(
+                               "independent_recipe_"+reason)[0],
                            **({"part_binding": part_binding_base}
                               if part_binding_base else {}),
                            **baseline_fields(None, False),
@@ -886,13 +1036,49 @@ class Evolution:
                     return stop_teacher("automatic_teacher_fit_receipt_changed",interrupted=True)
                 candidates,attempts=[fit_choice],fit_record["feature_attempts"]
             else:
-                stage_exploration = {}
-                candidates, stage_attempts = await asyncio.to_thread(
-                    synthesize, training_only, available, strategy,
-                    int(method_spec.get("budget", 40)), recipes,
-                    method_spec if str(chosen_method).startswith("method:") else None,
-                    named_parts, stage_exploration)
-                exploration = {**stage_exploration, "strategy": strategy}
+                # Exploration budget exhaustion is not a verdict and
+                # used to have no retry route: the run ended, the
+                # attempt was not counted, and the next presentation
+                # re-ran the identical search at the identical budget
+                # to the identical stop.  Retry the same stage here
+                # with a doubled budget, up to the same cap a
+                # declared method may request (MAX_BUDGET), bounded
+                # by the whole-learning deadline.  The retry policy
+                # is the same for every method and is recorded in
+                # exploration, so method evidence stays comparable;
+                # adoption criteria do not move.  Re-running from
+                # the stream start at a larger budget re-examines
+                # the same candidates first, so the frontier is the
+                # one a single search at the final budget produces
+                # (which is what the recorded stage budget replays).
+                from ..learning.method_evidence import MAX_BUDGET
+                stage_budget = int(method_spec.get("budget", 40))
+                budget_retries = []
+                while True:
+                    stage_exploration = {}
+                    candidates, stage_attempts = await asyncio.to_thread(
+                        synthesize, training_only, available, strategy,
+                        stage_budget, recipes,
+                        method_spec if str(chosen_method).startswith("method:") else None,
+                        named_parts, stage_exploration,
+                        deadline=deadline_abs())
+                    if not stage_exploration.get("budget_exhausted") \
+                            or stage_exploration.get("time_exhausted") \
+                            or stage_budget >= MAX_BUDGET \
+                            or deadline_exceeded():
+                        break
+                    budget_retries.append(stage_budget)
+                    stage_budget = min(MAX_BUDGET, stage_budget * 2)
+                exploration = {**stage_exploration, "strategy": strategy,
+                               **({"budget_retries": budget_retries,
+                                   "initial_budget": budget_retries[0]}
+                                  if budget_retries else {})}
+                if stage_exploration.get("time_exhausted") \
+                        and deadline_exceeded():
+                    # Search stopped by the whole-learning deadline,
+                    # not by its own budget: name it as the deadline
+                    # so the final reason/failure_side say system.
+                    deadline_blocked = True
                 total_attempts += stage_attempts
                 attempts = total_attempts
             check_pending_nomination()
@@ -916,10 +1102,19 @@ class Evolution:
                     width = min(12, MAX_BATCH_EXECUTIONS // len(inputs))
                     programs = list(compatible.values())
                     equivalent = []
-                    for offset in range(0, len(programs), width):
-                        equivalent.extend(await evaluate_worker(programs[offset:offset + width], inputs, skills,
-                                                               self.lab.scratch, stage="existing_skill_equivalence",
-                                                               **pending_guarded))
+                    try:
+                        for offset in range(0, len(programs), width):
+                            equivalent.extend(await evaluate_worker(programs[offset:offset + width], inputs, skills,
+                                                                   self.lab.scratch, stage="existing_skill_equivalence",
+                                                                   deadline=measurement_deadline(),
+                                                                   **pending_guarded))
+                    except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
+                        # Equivalence is a measurement, not the gate:
+                        # its worker failure (including the
+                        # measurement sub-budget) leaves coverage
+                        # unproven and candidate evaluation proceeds;
+                        # it must not abort the run unclassified.
+                        equivalent = []
                     check_pending_nomination()
                     if any(score(entry.get("outputs",[]),expected) >= .999999999 for entry in equivalent):
                         covered_by = [ident for ident,entry in zip(compatible,equivalent)
@@ -946,11 +1141,15 @@ class Evolution:
                         if matched and source_check is not None and experience_attempt is not None:
                             programs = [compatible[k] for k in matched]
                             reproduced = []
-                            for offset in range(0, len(programs), width):
-                                reproduced.extend(await evaluate_worker(programs[offset:offset + width], inputs,
-                                                                        skills, self.lab.scratch,
-                                                                        stage="existing_skill_reproduction",
-                                                                        **pending_guarded))
+                            try:
+                                for offset in range(0, len(programs), width):
+                                    reproduced.extend(await evaluate_worker(programs[offset:offset + width], inputs,
+                                                                            skills, self.lab.scratch,
+                                                                            stage="existing_skill_reproduction",
+                                                                            deadline=measurement_deadline(),
+                                                                            **pending_guarded))
+                            except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
+                                reproduced = []
                             repeated={k:origin for (k,origin),entry in zip(matched.items(),reproduced)
                                       if entry.get("outputs")==expected}
                         verified=[]
@@ -1002,12 +1201,15 @@ class Evolution:
                                             "recorded_at":now()})
                         return result
                 if reusable and automatic_teacher is None:
-                    cold, cold_attempts = await asyncio.to_thread(synthesize,training_only,{},"compose")
+                    cold, cold_attempts = await asyncio.to_thread(
+                        synthesize,training_only,{},"compose",
+                        deadline=measurement_deadline())
                     check_pending_nomination()
                     if cold:
                         try:
                             _, cold_result = await self.lab.evaluate(cold[0]["program"],task.holdout,{},policy=task.key in POLICY_SLOTS,
                                                         local_examples=standalone or experiential or task.key in BOOLEAN_POLICIES,
+                                                        deadline=measurement_deadline(),
                                                         **pending_guarded,**local_record)
                         except EvaluationAdmissionChanged:
                             raise
@@ -1029,8 +1231,14 @@ class Evolution:
                     diagnostic_recipes = ()
                 if diagnostic_recipes:
                     try:
-                        method_trial=await self.compare_acquisition_methods(task, available, diagnostic_recipes,
-                                                                             **pending_guarded,**local_record)
+                        remaining = learning_deadline_remaining()
+                        with learning_evaluation_deadline(
+                                LEARNING_MEASUREMENT_LIMIT_SECONDS
+                                if remaining is None else
+                                min(remaining,
+                                    LEARNING_MEASUREMENT_LIMIT_SECONDS)):
+                            method_trial=await self.compare_acquisition_methods(task, available, diagnostic_recipes,
+                                                                                 **pending_guarded,**local_record)
                     except EvaluationAdmissionChanged:
                         raise
                     except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError):
@@ -1057,6 +1265,9 @@ class Evolution:
                        **({"evaluation_errors": list(evaluation_errors)}
                           if evaluation_errors else {}),
                        **({"exploration": exploration} if exploration else {}),
+                       **({"regression_repair_initial":
+                           initial_regression_repairs}
+                          if initial_regression_repairs else {}),
                        "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
                        **({"component_revision":component_trace} if component_trace else {}),
                        **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
@@ -1070,6 +1281,9 @@ class Evolution:
                 # reproduces this trace exactly instead of diverging
                 # on cumulative counts or unexamined finalists.
                 ordinary_search.append({"strategy": strategy, "attempts": stage_attempts,
+                                        **({"budget": stage_budget}
+                                           if exploration.get("budget_retries")
+                                           else {}),
                                         "frontier": [digest(item["program"]) for item, _ in work[:4]]})
             if component_program is not None:
                 # The offer is fixed before evaluating any held-out input.
@@ -1162,6 +1376,17 @@ class Evolution:
             if not work:
                 complete_setback_evidence = False
             for proposal, typed in work:
+                if deadline_exceeded():
+                    # Whole-learning evaluation cap reached before
+                    # this candidate could be judged: a system-side
+                    # stop with a recorded reason and no task
+                    # attempt consumed, not a candidate verdict and
+                    # not an unbounded continuation.
+                    deadline_blocked = True
+                    last_rejection_reason = \
+                        "learning_evaluation_deadline_exceeded"
+                    outcome = {**outcome, "deadline_blocked": True}
+                    break
                 performed = True
                 program = proposal["program"]
 
@@ -1191,6 +1416,18 @@ class Evolution:
                 except (ValueError,RuntimeError,TimeoutError,TypeError,ArithmeticError) as exc:
                     if automatic_teacher is not None:
                         return stop_teacher("automatic_teacher_foreign_replay_unavailable")
+                    if isinstance(exc, EvaluationTimeout) and deadline_exceeded():
+                        deadline_blocked = True
+                        last_rejection_reason = \
+                            "learning_evaluation_deadline_exceeded"
+                        evaluation_errors.append(
+                            {"error_type": type(exc).__name__,
+                             "message": str(exc)[:200],
+                             "program_digest": digest(program),
+                             "stage": strategy})
+                        outcome = {**outcome, "deadline_blocked": True,
+                                   "evaluation_errors": list(evaluation_errors)}
+                        break
                     # One candidate's evaluation worker failure is not
                     # a verdict on it or on the remaining candidates:
                     # record it and move to the next candidate.
@@ -1247,8 +1484,20 @@ class Evolution:
                 with guarded_commit():
                     check_candidate()
                     archive_diagnostic = {}
-                    archived = self._archive(key,task,program,result,attempts,experiment=experiment,
-                                             skills=skills,diagnostic=archive_diagnostic)
+                    try:
+                        archived = self._archive(key,task,program,result,attempts,experiment=experiment,
+                                                 skills=skills,diagnostic=archive_diagnostic)
+                    except Exception as exc:
+                        # The archive is bookkeeping beside the
+                        # measured result, never an adoption gate:
+                        # its failure is recorded as unscored
+                        # instead of aborting the adoption interval
+                        # with an unclassified crash.
+                        archived = None
+                        archive_diagnostic = {
+                            "status": "unscored",
+                            "reason": "archive_failed:"
+                                      + type(exc).__name__}
                     candidate = {
                         "id": key, "parent_genome_id": parent, "target_capability": task.key,
                         "identified_problem": task.description, "proposed_structure": program,
@@ -1265,7 +1514,7 @@ class Evolution:
                             "available_in_order": list(available),
                             "available_sha256": digest(available),
                             "schedule": list(stages),
-                            "budget": int(method_spec.get("budget", 40)),
+                            "budget": stage_budget,
                             "directives": (method_spec.get("directives")
                                            if str(chosen_method).startswith("method:") else None),
                             "part_skill_ids": list(named_parts),
@@ -1309,8 +1558,14 @@ class Evolution:
                     # the candidate: its worker failure is system-side
                     # and handled like a missing regression case below.
                     preserved = False
-                    self._regression_reason = (
-                        "regression_worker_error:" + type(exc).__name__)
+                    if isinstance(exc, EvaluationTimeout) \
+                            and deadline_exceeded():
+                        deadline_blocked = True
+                        self._regression_reason = \
+                            "learning_evaluation_deadline_exceeded"
+                    else:
+                        self._regression_reason = (
+                            "regression_worker_error:" + type(exc).__name__)
                 if automatic_teacher is not None and not teacher_ready():
                     self.store.put("evolution_candidates",key,{**candidate,"status":"interrupted"})
                     return stop_teacher("automatic_teacher_evidence_superseded",interrupted=True)
@@ -1352,7 +1607,9 @@ class Evolution:
                 last_rejection_reason = candidate["rejection_reason"]
                 system_reason = bool(result["passed"]) and (
                     candidate["rejection_reason"].split(":", 1)[0]
-                    in SYSTEM_REGRESSION_REASONS)
+                    in SYSTEM_REGRESSION_REASONS
+                    and candidate["rejection_reason"]
+                    != "learning_evaluation_deadline_exceeded")
                 if system_reason:
                     # The candidate passed holdout; adoption stopped
                     # because an existing skill's regression cases are
@@ -1373,6 +1630,14 @@ class Evolution:
                 with guarded_commit():
                     check_attempt_source()
                     self.store.put("evolution_candidates", key, candidate)
+                if deadline_blocked and candidate["rejection_reason"] \
+                        == "learning_evaluation_deadline_exceeded":
+                    outcome = {**outcome, "deadline_blocked": True}
+                    if automatic_teacher is not None:
+                        return stop_teacher(
+                            candidate["rejection_reason"],
+                            interrupted=True, score=result["score"])
+                    break
                 if automatic_teacher is not None:
                     if system_reason:
                         return stop_teacher(candidate["rejection_reason"],
@@ -1393,12 +1658,12 @@ class Evolution:
             method = None
             learning = None
             result_id = None
-            if accepted or system_blocked or stage_index == len(stages) - 1:
+            if accepted or system_blocked or deadline_blocked or stage_index == len(stages) - 1:
                 with guarded_commit():
                     check_attempt_source()
                     no_candidate_judged = bool(evaluation_errors) and not evaluated_candidates
                     method = (None if ((automatic_teacher is not None or source_check is not None) and accepted)
-                              or (not accepted and (system_blocked or no_candidate_judged)) else
+                              or (not accepted and (system_blocked or deadline_blocked or no_candidate_judged)) else
                               record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
                                             admit_recipe=False))
                     learning = {"task": task.key,
@@ -1476,6 +1741,7 @@ class Evolution:
                     reason = "adoption_commit_error:" + type(exc).__name__
                     refused = {"status": "rejected", "task": task.key,
                                "reason": reason, "system_blocked": True,
+                               "failure_side": adoption_failure_kind(reason)[0],
                                "holdout_score": outcome.get("holdout_score", 0.),
                                "adoption_error": {"error_type": type(exc).__name__,
                                                   "message": str(exc)[:200]},
@@ -1496,17 +1762,20 @@ class Evolution:
                                         "recorded_at": now()})
                     return refused
                 return self.store.get("learning_results", result_id)
-            if system_blocked:
+            if system_blocked or deadline_blocked:
                 break
         with guarded_commit():
             check_attempt_source()
             from ..learning.method_evidence import capability_fingerprint
             prior_learned=self.store.get("operational",learned_key,{})
-            rejection_reason=(last_rejection_reason
+            rejection_reason=("learning_evaluation_deadline_exceeded"
+                              if deadline_blocked else
+                              last_rejection_reason
                               or ("holdout_failed" if performed else
                                   "exploration_budget_exhausted"
                                   if exploration.get("budget_exhausted")
                                   else "no_candidate_evaluated"))
+            failure_side, _counts = adoption_failure_kind(rejection_reason)
             current_fingerprint=capability_fingerprint(self.store)
             # Count a reopening past three rejections here too, unless
             # the experience path already counted it (it records the
@@ -1517,7 +1786,7 @@ class Evolution:
             # A system-side block, or a run where every candidate's
             # evaluation worker failed before any verdict, consumed no
             # task attempt: the task stays retryable once repaired.
-            count_attempt = not system_blocked and not (
+            count_attempt = not system_blocked and not deadline_blocked and not (
                 evaluation_errors and not evaluated_candidates) and \
                 adoption_failure_kind(rejection_reason)[1]
             if (count_attempt
@@ -1532,6 +1801,14 @@ class Evolution:
                             "attempts": task_attempts,
                             "reopen_count": reopenings,
                             "reason": rejection_reason,
+                            "failure_side": failure_side,
+                            **({"adoption_failure_classification_missing":
+                                rejection_reason.split(":", 1)[0]}
+                               if failure_side == "unknown" else {}),
+                            **({"deadline_blocked": True}
+                               if deadline_blocked else {}),
+                            **({"exploration": exploration}
+                               if exploration else {}),
                             **({"system_blocked": True,
                                 "regression_repair": list(regression_repairs)}
                                if system_blocked else {}),
@@ -1556,6 +1833,11 @@ class Evolution:
                     "part_binding", "part_claim", "used_skills",
                     "prior_capabilities_preserved", "exploration")
                     if outcome.get(k) is not None}),
+                "failure_side": failure_side,
+                **({"adoption_failure_classification_missing":
+                    rejection_reason.split(":", 1)[0]}
+                   if failure_side == "unknown" else {}),
+                **({"deadline_blocked": True} if deadline_blocked else {}),
                 **({"system_blocked": True,
                     "regression_repair": list(regression_repairs),
                     "regression_gate": outcome.get("regression_gate")}
@@ -1573,13 +1855,133 @@ class Evolution:
                 # Budget exhaustion is named as itself: it is not
                 # evidence the capability cannot be acquired, and
                 # must not be read (or sealed) as an ability failure.
-                "reason": ("no_new_training_candidate"
+                "reason": ("learning_evaluation_deadline_exceeded"
+                           if deadline_blocked else
+                           "no_new_training_candidate"
                            if previously_rejected and not performed else
                            last_rejection_reason
                            or ("holdout_failed" if performed
                                else "exploration_budget_exhausted"
                                if exploration.get("budget_exhausted")
                                else "no_candidate_evaluated"))}
+
+    def repair_regression_cases(self, skill_ids=None):
+        """Read regression-repair records and act on them.
+
+        A missing/unresolved regression case used to be written as
+        a repair_needed record that nothing ever read, so every
+        later adoption stopped at the same gate forever.  This is
+        the reader: for each recorded target it restores the cases
+        from the skill's own recorded evidence -- the independent
+        experiment that adopted it (the exact inputs/outputs the
+        regression gate originally held), else its recorded
+        training examples -- verifying the skill still reproduces
+        the outputs before writing anything.  Protected cases are
+        never fabricated learner-side: they are marked
+        awaiting_evaluator, the only side that can resolve them.
+        A target with no recorded cases is marked
+        unrepairable_no_recorded_cases so the stall is a visible
+        terminal state, not a silent pending record.  Returns the
+        repair entries with their resulting status; records whose
+        status does not change are not rewritten.
+        """
+        wanted = set(skill_ids) if skill_ids is not None else None
+        entries = []
+        try:
+            rows = self.store.rows(
+                "operational", 500, kind="regression_repair",
+                oldest=True)
+        except Exception:
+            return entries
+        work = [(key, row) for key, row in rows
+                if isinstance(row, dict)
+                and (wanted is None or row.get("skill_id") in wanted)]
+        if wanted is not None:
+            # A skill whose cases are missing before any record was
+            # written (the gate's first encounter) is repaired from
+            # its recorded evidence directly; the record is only
+            # written by note_system_block if repair fails.
+            recorded = {row.get("skill_id") for _key, row in work}
+            work += [(None, {"skill_id": skill_id,
+                             "status": "repair_needed"})
+                     for skill_id in sorted(wanted - recorded)]
+        for key, row in work:
+            skill_id = row.get("skill_id")
+            entry = {"skill_id": skill_id, "task": row.get("task"),
+                     "reason": row.get("reason"),
+                     "blocker_kind": row.get("blocker_kind")
+                     or row.get("kind"),
+                     "status": row.get("status"), "source": None}
+            skill = self.store.get("skills", skill_id) \
+                if skill_id else None
+            if not skill_id or not isinstance(skill, dict):
+                entry["status"] = "unrepairable_skill_missing"
+            elif skill.get("protected_regression_ref") is not None:
+                entry["status"] = "awaiting_evaluator"
+            elif skill.get("regression_inputs") \
+                    and skill.get("regression_outputs") \
+                    and len(skill["regression_inputs"]) \
+                    == len(skill["regression_outputs"]):
+                entry["status"] = "repaired"
+                entry["source"] = "already_present"
+            else:
+                restored = self._restore_regression_cases(skill)
+                if restored is not None:
+                    inputs, outputs, source = restored
+                    self.store.put("skills", skill_id, {
+                        **skill, "regression_inputs": inputs,
+                        "regression_outputs": outputs})
+                    entry["status"] = "repaired"
+                    entry["source"] = source
+                else:
+                    entry["status"] = \
+                        "unrepairable_no_recorded_cases"
+            entries.append(entry)
+            if key is not None and (row.get("status") != entry["status"] \
+                    or row.get("repair_source") != entry["source"]):
+                self.store.put("operational", key, {
+                    **row, "status": entry["status"],
+                    "repair_source": entry["source"],
+                    "repair_checked_at": now()})
+        return entries
+
+    def _restore_regression_cases(self, skill):
+        """Recorded (inputs, outputs, source) the skill reproduces."""
+        candidates = []
+        for experiment_id in skill.get("evaluation_results") or []:
+            experiment = self.store.get(
+                "experiments", experiment_id, {}) or {}
+            inputs = experiment.get("inputs")
+            outputs = experiment.get("outputs")
+            if isinstance(inputs, list) and inputs \
+                    and isinstance(outputs, list) \
+                    and len(inputs) == len(outputs):
+                candidates.append(
+                    (inputs, outputs,
+                     "experiment:" + str(experiment_id)))
+        training = skill.get("training_examples") or []
+        pairs = [(pair[0], pair[1]) for pair in training
+                 if isinstance(pair, (list, tuple)) and len(pair) == 2]
+        if pairs:
+            candidates.append((
+                [pair[0] for pair in pairs],
+                [pair[1] for pair in pairs], "training_examples"))
+        program = skill.get("executable_representation")
+        if not isinstance(program, dict):
+            return None
+        try:
+            skills = self.inherited()
+        except Exception:
+            skills = {}
+        for inputs, outputs, source in candidates:
+            try:
+                observed = [execute(program, value, skills)[0]
+                            for value in inputs]
+            except Exception:
+                continue
+            if score(observed, outputs) >= .99999:
+                return inputs, outputs, source
+        return None
 
     async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None):
         self._regression_reason = None
@@ -1601,6 +2003,15 @@ class Evolution:
                 inputs, expected = cases
             else:
                 inputs, expected = saved.get("regression_inputs"), saved.get("regression_outputs")
+                if not inputs or not expected:
+                    # Read the repair record and restore from the
+                    # skill's recorded evidence before declaring
+                    # the gate blocked; only a target the reader
+                    # cannot repair stays missing.
+                    self.repair_regression_cases(skill_ids=[key])
+                    saved = self.store.get("skills", key) or {}
+                    inputs = saved.get("regression_inputs")
+                    expected = saved.get("regression_outputs")
             if not inputs or not expected:
                 self._regression_reason = "regression_cases_missing:" + key
                 return False
@@ -1675,10 +2086,25 @@ class Evolution:
             genome["_local_experience"] = True
         genome.pop("genome_id")
         target = digest(genome)
+        # Record the canonical act form at adoption, read from the
+        # executable pipeline (expanding part calls), so later
+        # presentation and same-form judgement never have to parse
+        # it back out of the description wording.
+        try:
+            from ..cognition.learning_flow import skill_form as _skill_form
+            _form_acts, _form_source = _skill_form(
+                {"description": task.description, "task": task.key,
+                 "input_type": task.input_type,
+                 "output_type": task.output_type,
+                 "executable_representation": executable},
+                self.inherited())
+        except Exception:
+            _form_acts, _form_source = [], "unknown"
         self.store.put("skills", skill_id, {
             "description": task.description,
             "id": skill_id, "task": task.key, "input_type": task.input_type, "output_type": task.output_type,
             "executable_representation": executable, "dependencies": dependencies(executable["ast"]),
+            "form_acts": _form_acts, "form_source": _form_source,
             "training_examples": task.training, "evaluation_results": candidate["experiment_ids"],
             **regression,
             "generation_acquired": generation, "local_examples":task.key in BOOLEAN_POLICIES or task.key.startswith("experience:"),

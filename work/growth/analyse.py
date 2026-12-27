@@ -239,15 +239,28 @@ async def matched(learned, a, inherited, blind, scratch):
     method_spec = {"directives": directives} if directives else None
     training = Task(task.key, task.description, task.input_type, task.output_type, task.training, [])
 
+    recorded_stages = trace.get("stages") or []
+
     async def arm(skills):
         attempts, observed = 0, []
-        for strategy in schedule:
-            choices, count = synthesize(training, skills, strategy, budget, recipes, method_spec)
-            require((choices, count) == synthesize(training, skills, strategy, budget, recipes, method_spec),
+        for index, strategy in enumerate(schedule):
+            # Per-stage budget: exploration retry may have raised
+            # one stage's budget, recorded on that stage; replay
+            # must use the same budget the acquisition used.
+            recorded = (recorded_stages[min(index, len(recorded_stages) - 1)]
+                        if recorded_stages else {})
+            stage_budget = recorded.get("budget", budget)
+            require(type(stage_budget) is int and 1 <= stage_budget <= 400,
+                    "recorded_search_budget_invalid")
+            choices, count = synthesize(training, skills, strategy, stage_budget, recipes, method_spec)
+            require((choices, count) == synthesize(training, skills, strategy, stage_budget, recipes, method_spec),
                     "native_search_not_repeatable")
             programs = [item["program"] for item in choices[:FINALISTS]]
             attempts += count
-            observed.append({"strategy": strategy, "attempts": count, "frontier": [digest(p) for p in programs]})
+            observed.append({"strategy": strategy, "attempts": count,
+                             **({"budget": stage_budget}
+                                if "budget" in recorded else {}),
+                             "frontier": [digest(p) for p in programs]})
             passed = await exact(programs, task.holdout, skills, scratch) if programs else []
             if any(passed):
                 first = programs[passed.index(True)]

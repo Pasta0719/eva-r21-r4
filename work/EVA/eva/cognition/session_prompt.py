@@ -10,7 +10,7 @@ from .criterion_spec import spec_from_wording
 from .criterion_research import GRAMMAR_ID as RESEARCH_GRAMMAR_ID
 from .criterion_research import research_from_wording
 from .criterion_general import GRAMMAR_ID as GENERAL_GRAMMAR_ID
-from .criterion_general import (chain_from_wording,
+from .criterion_general import (MAX_CHAIN_ACTS, chain_from_wording,
                                 chain_reference_id,
                                 general_from_wording)
 
@@ -592,20 +592,44 @@ def criterion_acceptance(task):
                     if wording == triple[0] else "operation",
                     "mapper": GENERAL_GRAMMAR_ID}
         if chain_error:
+            # The reason names the actual defect and its exit: a
+            # generic "degenerate" text for a too-long or
+            # type-mismatched chain sends the rewrite in a
+            # direction that cannot reopen the task.
+            guidance = {
+                "composite_too_many_steps": (
+                    f"この鎖は{MAX_CHAIN_ACTS}段を超えており、"
+                    "1つの候補プログラムとして表せないため供給できない"
+                    "（" + chain_error + "）。"
+                    f"{MAX_CHAIN_ACTS}段以内の部分鎖に分けて順に"
+                    "提案すれば再開できる。"),
+                "composite_adjacent_identical_step": (
+                    "同じ行為が隣り合っており、その段は前段の出力を"
+                    "変えないため供給できない（" + chain_error + "）。"
+                    "重なった段を除くか別の行為に変えれば再開できる。"),
+                "composite_type_mismatch": (
+                    "前段の出力の型と後段の入力の型が合わないため"
+                    "供給できない（" + chain_error + "）。"
+                    "型がつながる行為の並びに書き直せば再開できる。"),
+                "composite_unknown_step": (
+                    "鎖の中に資料系の行為として宣言されていない段が"
+                    "あるため供給できない（" + chain_error + "）。"
+                    "各段を行為の正式名で書き直せば再開できる。"),
+            }.get(chain_error, (
+                "この資料系の組み合わせは、単体で再現できるか"
+                "答えが定数になるため、材料を供給できない（"
+                + chain_error + "）。前段の出力だけが後段の入力になる"
+                "形で、単体では決まらない組み合わせに書き直せば"
+                "再開できる（例:不足情報の特定→資料間の"
+                "矛盾の特定、資料ごとの条件値の抽出→"
+                "不足情報の特定）。"))
             return {"status":
                     "criterion_triple_outside_approved_references",
                     "criterion": triple[0], "input_type": triple[1],
                     "output_type": triple[2],
                     "general_mapping": chain_error,
                     "composition_rejection": chain_error,
-                    "reason": ("この資料系の組み合わせは、前段か後段の"
-                               "単体で再現できるか答えが定数になるため、"
-                               "2段材料を供給できない（" + chain_error
-                               + "）。前段の出力だけが後段の入力になる形で、"
-                               "単体では決まらない組み合わせに書き直せば"
-                               "再開できる（例:不足情報の特定→資料間の"
-                               "矛盾の特定、資料ごとの条件値の抽出→"
-                               "不足情報の特定）。")}
+                    "reason": guidance}
     for wording in (triple[0], task.get("operation")):
         if isinstance(wording, str) and "→" in wording \
                 and _composition_steps(wording) is not None:
@@ -892,7 +916,10 @@ def completion_instructions(action, packet, comparing, attachment):
     selecting = packet.get("citation_mode") == citation_spans.MODE
     lines = ["目的・不足・理由を記す。", citation_spans.GUIDE if selecting else
              "sourceとquoteは提示IDと短い原文。引用不可なら両方空。目録IDは引用不可。", rules.get(action,""),
-             SELF_REWRITE_GUIDE]
+             SELF_REWRITE_GUIDE,
+             "recent_owner_turnsの発言が前の理解や確定済み訂正を直す内容なら、"
+             "言い回しによらずowner_correctionにその発言の原文quoteとtopicを書く。"
+             "quoteが所有者の記録済み発言に無いものは確定しない。"]
     if action == "ask" and packet.get("evaluation_access"):
         lines.append("human_needは要件確認、閲覧範囲の確認、または新規の隔離評価登録。")
     if packet.get("evaluation_access") or packet.get("parent_learning_result"):

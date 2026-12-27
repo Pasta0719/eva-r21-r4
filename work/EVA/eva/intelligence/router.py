@@ -524,10 +524,16 @@ class Router:
                         self._observe_phase(candidate,"retry_wait",model["model_id"])
                         await asyncio.sleep(min(1.0,remaining/8))
                         continue
-                    # A calibrated estimate is still not an exact tokenizer.
-                    # On a provider context rejection, retry once on the same
-                    # fixed route, with the conservative byte estimate.
-                    if (number==0 and endpoint is not None and (attempt.get("calibration_factor") is not None or attempt.get("lamq_count_state")=="used")
+                    # An estimate -- calibrated or cold -- is still not
+                    # an exact tokenizer, and the cold estimate is the
+                    # one most likely to diverge from the measured
+                    # count.  On a provider context rejection, retry
+                    # once on the same fixed route, guarded by the
+                    # measured divergence when the provider reported
+                    # prompt tokens, else by the conservative byte
+                    # size.  Gating this on calibration alone left a
+                    # cold-estimate false "fits" with no recovery.
+                    if (number==0 and endpoint is not None and (attempt.get("input_estimate") is not None or attempt.get("lamq_count_state")=="used")
                             and remaining-(monotonic()-lap)>4 and
                             (attempt.get("length_cause")=="context_window" or
                              isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code in (400,413,422)
@@ -536,7 +542,12 @@ class Router:
                         if attempt.get("lamq_count_state")=="used":
                             backend._lamq_count_disabled=True
                         backend.reset_context_estimate(model["model_id"],candidate,model["capabilities"])
-                        candidate=replace(candidate,extra_prompt_guard=max(384,candidate.extra_prompt_guard))
+                        measured=attempt.get("prompt_tokens")
+                        estimate=attempt.get("input_estimate") or 0
+                        divergence=(measured-estimate+256
+                                    if type(measured) is int and measured>0
+                                    else (attempt.get("input_wire_utf8") or 0)-estimate)
+                        candidate=replace(candidate,extra_prompt_guard=max(384,candidate.extra_prompt_guard,divergence))
                         attempt["adjustment"]="retry_context_with_conservative_estimate"
                         continue
                     # Reasoning-only truncation (empty content, finish

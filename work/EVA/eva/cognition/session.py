@@ -42,6 +42,9 @@ LEARNING_CONTINUATION = "learning_continuation"
 MATERIAL_REVIEW = "material_review"
 OUTCOME_RESEARCH = "outcome_research"
 DESIGN_HINT = "自己構造への仮説がある場合のみdesign_findingで比較案を残す。実行や承認ではない。"
+CORRECTION_HINT = ("recent_owner_turnsの発言が前の理解や確定済み訂正を直す内容なら、"
+                   "言い回しによらずowner_correctionにその発言の原文quoteとtopicを書く。"
+                   "quoteが所有者の記録済み発言に無いものは確定しない。")
 CONTINUATION_CLAIM = "learning-continuation-task:"
 RECOVERY_REVISION = "prompt-budget-route-context-1"
 RESOURCE_CEILING = (8192, 6144, 240)
@@ -503,6 +506,7 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
         "O=発生元、A=添付、S=資料、H=人の未検証報告、M=未検証記憶。",
         "wait=合理的待機、finish=達成、switch=別件。既出の失敗を繰り返さない。",
         DESIGN_HINT,
+        CORRECTION_HINT,
         session_prompt.SELF_REWRITE_GUIDE,
     ]
     rules={
@@ -1443,7 +1447,7 @@ def _reconcile_scoped_approvals(app):
             save(store,row,state="ready" if room else "waiting",
                  reason=None if room else "scoped_owner_grant_observed")
 
-def _backlog_deferred(app):
+def _backlog_deferred(app,moment=None):
     """Resumable paused/waiting work the sweep could not resume.
 
     While the sweep is deferring oldest-first resumes because the
@@ -1452,10 +1456,11 @@ def _backlog_deferred(app):
     backlog's digestion speed was zero not because inference was
     slow, but because inflow replaced every drained slot (real
     machine 2026-12-28: 260 deferred, 0 resumed, ready queue 20).
-    New admission therefore waits until a sweep reports no deferred
+    New admission therefore waits while a sweep reports deferred
     backlog; the boundary-review lane above is unaffected, and a
     stale sweep record (autonomous off, sweep not running) does not
-    block admission.
+    block admission.  The wait itself is bounded by
+    _admission_blocked_by_backlog below.
     """
     counts=getattr(app,"_session_sweep_counts",None)
     if not isinstance(counts,dict):
@@ -1466,9 +1471,101 @@ def _backlog_deferred(app):
     if at is None:
         return 0
     from datetime import datetime, timezone
-    if (datetime.now(timezone.utc)-at).total_seconds()>300:
+    moment=moment or datetime.now(timezone.utc)
+    if (moment-at).total_seconds()>300:
         return 0
     return counts["backlog_deferred"]
+
+
+# Backpressure bound: deferred backlog keeps priority, but ordinary
+# new work is never starved without limit.  After this long of
+# continuous deferral, one ordinary admission per trickle interval
+# is let through (a guaranteed minimum share, oldest backlog still
+# first for every other slot), so a ready queue that never drains
+# -- model down, every ready session stalled -- cannot stop normal
+# work forever, and the stall is visible in the recorded state
+# instead of only in the absence of new sessions.
+BACKLOG_BLOCK_MAX_SECONDS=1800
+BACKLOG_TRICKLE_INTERVAL_SECONDS=600
+_BACKLOG_STATE_KEY="backlog-backpressure:v1"
+
+
+def _backlog_state(app):
+    store=getattr(app,"store",None)
+    if store is not None:
+        try:
+            state=store.get("operational",_BACKLOG_STATE_KEY,{})
+        except Exception:
+            state={}
+        if isinstance(state,dict) and state:
+            return dict(state)
+    state=getattr(app,"_backlog_backpressure",None)
+    return dict(state) if isinstance(state,dict) else {}
+
+
+def _save_backlog_state(app,state):
+    previous=getattr(app,"_backlog_backpressure",None)
+    app._backlog_backpressure=state
+    # next_session runs constantly while blocked; persist only when
+    # something material changed (clock start/clear, a trickle, the
+    # deferred count, or a minute of blocked time), not every call.
+    if isinstance(previous,dict) and all(
+            previous.get(key)==state.get(key)
+            for key in ("since","last_trickle_at","trickle_admissions",
+                        "deferred")) and abs(
+            (previous.get("blocked_seconds") or 0)
+            -(state.get("blocked_seconds") or 0))<60:
+        return
+    store=getattr(app,"store",None)
+    if store is not None:
+        try:
+            with store.local_experience(),store.transaction():
+                store.put("operational",_BACKLOG_STATE_KEY,state)
+        except Exception:
+            pass  # in-memory state still bounds this process
+
+
+def _admission_blocked_by_backlog(app,moment=None):
+    """True while backpressure blocks this ordinary admission.
+
+    Call only when an admission is actually wanted: letting a
+    trickle admission through consumes that interval's share.
+    The continuous-deferral clock is persisted, so a restart does
+    not restart the bound; a clock from the future (skew) is reset
+    rather than extending the block.
+    """
+    from datetime import datetime, timezone
+    moment=moment or datetime.now(timezone.utc)
+    deferred=_backlog_deferred(app,moment)
+    state=_backlog_state(app)
+    if not deferred:
+        if state.get("since"):
+            _save_backlog_state(app,{
+                "since":None,"last_trickle_at":None,
+                "trickle_admissions":state.get("trickle_admissions",0),
+                "deferred":0,"cleared_at":moment.isoformat()})
+        return False
+    since=session_sweep._parse(state.get("since"))
+    if since is None or since>moment:
+        since=moment
+        state={"since":since.isoformat(),"last_trickle_at":None,
+               "trickle_admissions":state.get("trickle_admissions",0)}
+    state.update(deferred=deferred,
+                 blocked_seconds=int((moment-since).total_seconds()),
+                 updated_at=moment.isoformat())
+    if (moment-since).total_seconds()<BACKLOG_BLOCK_MAX_SECONDS:
+        _save_backlog_state(app,state)
+        return True
+    last=session_sweep._parse(state.get("last_trickle_at"))
+    if last is not None and last<=moment and (
+            (moment-last).total_seconds()
+            <BACKLOG_TRICKLE_INTERVAL_SECONDS):
+        _save_backlog_state(app,state)
+        return True
+    state["last_trickle_at"]=moment.isoformat()
+    state["trickle_admissions"]=state.get("trickle_admissions",0)+1
+    _save_backlog_state(app,state)
+    return False
 
 
 def next_session(app):
@@ -1650,7 +1747,7 @@ def next_session(app):
     # Another ready session need not wait for this one to hit its hard limits.
     if (not ready or (len(ready)<12 and any(
             policy.stalls(r) or (r["stage"]=="reason" and r["reason_calls"]>=2)
-            for r in ready))) and not _backlog_deferred(app):
+            for r in ready))) and not _admission_blocked_by_backlog(app):
         admitted=_admit(app)
         if admitted and admitted["state"]=="ready" and all(r["id"]!=admitted["id"] for r in ready):
             ready.append(admitted)
@@ -2524,6 +2621,35 @@ def _composite_candidates(app):
         return []
 
 
+def _recent_owner_turns(app):
+    """Latest owner dialogue turns, so EVA can judge corrections.
+
+    Correction confirmation must not depend on the owner's
+    phrasing matching a list: EVA reads these turns, and when one
+    restates or replaces an earlier understanding it declares
+    ``owner_correction`` quoting that turn verbatim.  Bounded and
+    newest first; evaluation/local-document provenance never
+    enters.  Fail open to an empty list.
+    """
+    try:
+        rows = app.store.rows("episodes", 24, kind="dialogue")
+    except Exception:
+        return []
+    turns = []
+    for _key, row in rows or []:
+        if not isinstance(row, dict) or not row.get("text"):
+            continue
+        provenance = row.get("provenance") or {}
+        if provenance.get("local_document") or \
+                provenance.get("evaluation"):
+            continue
+        turns.append({"text": str(row["text"])[:400],
+                      "at": row.get("timestamp")})
+        if len(turns) >= 6:
+            break
+    return turns
+
+
 def _untrodden_map(app):
     """Owned/unacquired/tried/returned acts, unranked. Fail open."""
     try:
@@ -2656,6 +2782,8 @@ def packet_for(app,row,refs,*,include_memories=True):
          # still drop the key, and only a carried key is
          # recorded as a presentation opportunity.
          "composite_candidates":_composite_candidates(app),
+         **({"recent_owner_turns":_turns}
+            if (_turns:=_recent_owner_turns(app)) else {}),
          **({"untrodden_map":_map}
             if (_map:=_untrodden_map(app)) else {}),
          **({"learning_drive":_backlog}
@@ -2702,7 +2830,7 @@ _DROPPABLE_PACKET_FIELDS=(
     # Composite candidates/draft and the return-reason outcomes are
     # what the writing stage decides with; they yield only after
     # evidence-adjacent sections, not before them.
-    "pc_exploration_candidates","untrodden_map",
+    "pc_exploration_candidates","untrodden_map","recent_owner_turns",
     "composite_candidates","composite_draft","learning_draft","recent_outcomes",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
@@ -3079,7 +3207,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
             "request_approval":{"approval_id"},"pc_operate":{"pc_request"}}
     keep=set(schema["required"])|fields.get(action,set())|{
         "comparison_sources","attachment_inspection","evaluation_plan","design_finding",
-        "signal_review","self_rewrite_proposal"}
+        "signal_review","self_rewrite_proposal","owner_correction"}
     narrow={**schema,"properties":{k:v for k,v in schema["properties"].items() if k in keep}}
     narrow["properties"]["action"]={"enum":[action]}
     if action=="prepare_learning" and "learning_task" in narrow["properties"]:
@@ -3128,7 +3256,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                   "human_reply","dataset_identity","scoped_results",
                   "self_rewrite_context","pc_last_result","pc_operation",
                   "continuation_context","parent_learning_result","self_structure",
-                  "held_reason"}
+                  "held_reason","recent_owner_turns"}
             if action in {"prepare_learning","learn"}:
                 # The writing stage decides with these: dropping the
                 # composite candidates, both drafts, and the return
@@ -3966,6 +4094,14 @@ async def _reason(app,row):
     # create) left the archive with no entrance.
     from .design_findings import schema as design_schema
     schema["properties"]["design_finding"]=design_schema()
+    # A correction the owner stated in any phrasing confirms through
+    # EVA's judgement plus a verbatim quote, not through a phrasing
+    # list at dialogue intake (see memory.confirm_correction_quote).
+    schema["properties"]["owner_correction"]={
+        "type":"object","additionalProperties":False,
+        "required":["quote"],
+        "properties":{"quote":STR(400),"topic":STR(120),
+                      "replaces":STR(400)}}
     # Self-rewrite is always a choosable option (proposal only; the gate in
     # eva.self_rewrite decides adoption after isolated tests + independent
     # evaluation).  Offering it does not oblige EVA to use it.
@@ -4140,7 +4276,7 @@ async def _reason(app,row):
             packet.get("composite_candidates"))
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
-    instructions+=session_prompt.SELF_REWRITE_GUIDE+DESIGN_HINT
+    instructions+=session_prompt.SELF_REWRITE_GUIDE+DESIGN_HINT+CORRECTION_HINT
     public_research=(packet.get("current_eva") or {}).get("public_research")
     if public_research and not preview_compact:
         instructions+=session_prompt.input_channels_guide(
@@ -4151,6 +4287,8 @@ async def _reason(app,row):
         useful={"evaluation_plan"} if not review or "learn" in menu else set()
         if "design_finding" in schema["properties"]:
             useful.add("design_finding")
+        if "owner_correction" in schema["properties"]:
+            useful.add("owner_correction")
         if "transfer_refs" in schema["properties"]:useful.add("transfer_refs")
         if "signal_review" in schema["properties"]:useful.add("signal_review")
         useful.add("self_rewrite_proposal")
@@ -4437,9 +4575,35 @@ async def _reason(app,row):
         row=record(store,row,"design_finding",
                    status="archived" if archived else "invalid_finding",
                    finding=archived,
-                   summary=("成長仮説を記録した。次回入力のgrowth_hypothesesに返る。"
+                   summary=("成長仮説を記録し、学習方法候補として検証試行に登録した。"
+                            "採用は既存の証拠基準を満たした時だけ。結果は次回入力の"
+                            "growth_hypothesesのverification_statusに返る。"
                             if archived else
                             "成長仮説として記録できなかった。target/contrast/predictionとhypothesisかnext_actionが要る。"))
+    if "owner_correction" in plan:
+        # EVA judged an owner turn to be a correction, in whatever
+        # phrasing; confirmation requires the quote to be the
+        # owner's recorded words verbatim, and the outcome returns
+        # in the journal either way.
+        declared=plan["owner_correction"] if isinstance(
+            plan["owner_correction"],dict) else {}
+        confirmed=None
+        try:
+            from ..memory import confirm_correction_quote
+            confirmed=confirm_correction_quote(
+                store,declared.get("quote"),
+                topic=declared.get("topic"),
+                replaces=declared.get("replaces"))
+        except Exception:
+            confirmed=None
+        row=record(store,row,"owner_correction",
+                   status="confirmed" if confirmed else "unconfirmed_quote",
+                   correction=confirmed,
+                   summary=("所有者の訂正を確定した。次回入力のowner_correctionsに返り、"
+                            "同じ話題の古い訂正は上書きされる。"
+                            if confirmed else
+                            "引用が所有者の記録済み発言に一致しないため確定しなかった。"
+                            "recent_owner_turnsの原文をそのまま引用すること。"))
     if "self_rewrite_proposal" in plan:
         # Proposal intake only: validate + record.  Isolated testing,
         # independent evaluation and adoption are protected-side steps
@@ -5184,7 +5348,8 @@ def _learning_details(learned):
     return {key: learned.get(key) for key in (
         "holdout_score", "part_binding", "part_claim",
         "evaluation_errors", "system_blocked", "regression_repair",
-        "regression_gate", "post_adoption_errors")}
+        "regression_gate", "post_adoption_errors", "exploration",
+        "failure_side", "deadline_blocked")}
 
 
 async def _execute_plan(app,row):

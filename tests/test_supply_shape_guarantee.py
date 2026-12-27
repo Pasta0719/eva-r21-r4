@@ -46,10 +46,11 @@ cannot pass the unseen split and a 7/1 split still fails.
 
 The full enumeration is opt-in (EVA_SUPPLY_ENUMERATION=1) because it
 generates material for every accepted two-, three- and four-step
-chain (157 / 1466 / 12087 accepted, recounted 2026-12-28 after
-fixing the repeated-act alignment in chain_nondegenerate; the
-two-step count is unchanged, as an accepted two-step chain
-cannot repeat an act);
+chain (168 / 1709 / 16081 accepted; the two- and three-step
+counts rose when acceptance stopped judging degeneracy on four
+probe worlds alone and started consulting the rich shape space --
+the criterion is unchanged, chains a single act only appeared to
+reproduce on four worlds are now recognised);
 the representative chains below run in the normal suite.
 """
 import itertools
@@ -262,7 +263,7 @@ def _accepted_chains(length):
 @pytest.mark.skipif(os.environ.get("EVA_SUPPLY_ENUMERATION") != "1",
                     reason="full chain enumeration is opt-in: "
                            "EVA_SUPPLY_ENUMERATION=1")
-@pytest.mark.parametrize("length,expected", [(2, 157), (3, 1466), (4, 12087)])
+@pytest.mark.parametrize("length,expected", [(2, 168), (3, 1709), (4, 16081)])
 def test_every_accepted_chain_generates(tmp_path, length, expected):
     chains = _accepted_chains(length)
     assert len(chains) == expected
@@ -313,23 +314,27 @@ def test_chain_with_reachable_third_answer_keeps_three_standard():
 def test_repeated_act_comparison_rows_stay_aligned():
     # A repeated act used to append its single-act answer once per
     # occurrence, so the composite answers were compared against
-    # world0, world0, world1, world1 and these ten three-step
-    # chains passed acceptance although one act reproduces each of
-    # them on the aligned worlds.  They are the whole difference
-    # between the old three-step count (1476) and the corrected
-    # one (1466); the four- and five-step counts drop by 66 and
-    # 412 the same way, and the two-step count does not move.
+    # world0, world0, world1, world1 and ten three-step chains
+    # passed acceptance although one act reproduces each of them
+    # on the aligned probe worlds.  Acceptance now also consults
+    # the rich shape space (the same worlds two-valuedness is
+    # measured on): the five select-first chains genuinely differ
+    # from every single act there, so they are nondegenerate --
+    # the criterion is unchanged, only the evidence is no longer
+    # limited to four probe worlds.  The other five stay
+    # degenerate on every rich world too.
     for acts in (["contradict", "claims", "contradict"],
                  ["contradict", "summarize", "contradict"],
                  ["record", "claims", "record"],
                  ["record", "summarize", "record"],
-                 ["select", "claims", "select"],
+                 ["summarize", "claims", "summarize"]):
+        assert not chain_nondegenerate(acts), acts
+    for acts in (["select", "claims", "select"],
                  ["select", "dialogue", "select"],
                  ["select", "procedure_record", "select"],
                  ["select", "record", "select"],
-                 ["select", "summarize", "select"],
-                 ["summarize", "claims", "summarize"]):
-        assert not chain_nondegenerate(acts), acts
+                 ["select", "summarize", "select"]):
+        assert chain_nondegenerate(acts), acts
     # A repeated act is not itself degenerate: this chain still
     # differs from every single act on the aligned worlds.
     assert chain_nondegenerate(

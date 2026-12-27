@@ -21,22 +21,28 @@ def test_daily_reason_turns_use_compact_projection_from_first_turn():
 
 def test_calibration_engages_for_japanese_json_ratio():
     usage = LocalUsage()
-    # Observed shape: ~0.55 tokens per UTF-8 byte on mixed payloads.
-    usage.observe(6000, 3300, 8192)
-    usage.observe(6500, 3575, 8192)
-    factor = usage.factor(6200)
+    # Observed shape: measured tokens ~0.55x the cold estimate on
+    # mixed payloads.  Calibration is a multiplier on the cold
+    # estimate and must engage in this direction too.
+    usage.observe(9000, 3300, 8192, cold=6000)
+    usage.observe(9750, 3575, 8192, cold=6500)
+    factor = usage.multiplier(6200, 9300)
     assert factor is not None
     # Still conservative: planned estimate stays above observed tokens.
     assert 6200 * factor > 6200 * 0.55
-    assert factor < 0.85
+    assert factor < 1
 
 
 def test_calibration_still_refuses_thin_evidence():
     usage = LocalUsage()
-    usage.observe(6000, 3300, 8192)
-    assert usage.factor(6200) is None  # one sample is not calibration
-    usage.observe(6500, 3575, 8192)
-    assert usage.factor(60000) is None  # not comparable to samples
+    usage.observe(9000, 3300, 8192, cold=6000)
+    # One sample is not calibration.
+    assert usage.multiplier(6200, 9300) is None
+    usage.observe(9750, 3575, 8192, cold=6500)
+    # Not comparable in size to the samples.
+    assert usage.multiplier(60000, 90000) is None
+    # Not comparable in composition (bytes per cold token).
+    assert usage.multiplier(6200, 6200) is None
 
 
 def test_completion_recall_rule_states_full_search_contract():

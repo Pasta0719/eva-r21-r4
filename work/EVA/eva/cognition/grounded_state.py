@@ -92,13 +92,10 @@ def _growth_state(store, skill_ids):
     except Exception:
         growth["growth_hypotheses"]=[]
     try:
-        corrections=[]
-        for _,row in store.rows("operational",400,kind="owner_correction"):
-            if isinstance(row,dict) and row.get("status") in ("active","confirmed"):
-                corrections.append(str(row.get("text") or "")[:300])
-            if len(corrections)>=5:
-                break
-        growth["owner_corrections"]=corrections
+        from ..memory import owner_correction_records
+        records=owner_correction_records(store)
+        growth["owner_corrections"]=[row["text"] for row in records]
+        growth["owner_correction_records"]=records
     except Exception:
         growth["owner_corrections"]=[]
     return growth

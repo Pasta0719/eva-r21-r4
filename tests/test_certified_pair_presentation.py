@@ -243,8 +243,13 @@ def test_supply_builds_material_for_presented_pair(tmp_path):
         answers = [reference(value, ref)
                    for value in data["inputs"]]
         # Not constant, and neither part alone is the answer:
-        # the new element and both parts all bite.
-        assert len({canonical(a) for a in answers}) >= 3
+        # the new element and both parts all bite.  The presented
+        # head pair is a measured two-valued chain, so the supply
+        # diversity standard is both values with minority >= 2,
+        # not three distinct answers it cannot reach.
+        from daily_material_author import answers_diverse
+        assert answers_diverse(
+            ref, [canonical(a) for a in answers]), answers
 
 
 def test_head_pair_candidate_is_learnable_using_both_parts(tmp_path):

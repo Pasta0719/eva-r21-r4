@@ -51,6 +51,8 @@ import hashlib
 import itertools
 import re
 
+from ..dsl import MAX_DEPTH as _DSL_MAX_DEPTH
+
 GRAMMAR_ID = "general/1"
 
 # family -> (canonical criterion, input_type, output_type)
@@ -142,8 +144,8 @@ def general_family(reference_id):
 # Every document act that can stand in a ``→`` chain: the general
 # families plus research extraction/comparison (canonical names and
 # types mirror criterion_research).  A chain reference id is
-# ``general/1:<act>+<act>`` (two to seven acts); its canonical
-# criterion is the act names joined by ``→``.
+# ``general/1:<act>+<act>`` (two to MAX_CHAIN_ACTS acts); its
+# canonical criterion is the act names joined by ``→``.
 DOCUMENT_ACTS = {
     **FAMILIES,
     "compare": ("資料間の条件一致・分岐の列挙", "texts", "texts"),
@@ -151,12 +153,18 @@ DOCUMENT_ACTS = {
 }
 _ACT_BY_NAME = {canonical: act
                 for act, (canonical, _src, _dst) in DOCUMENT_ACTS.items()}
-# Seven acts: two certified skills used whole (up to three stages
-# each) plus one not-yet-owned act between/around them.  A shorter
-# cap made a certified x certified candidate unwritable by
-# construction once the adopted skills themselves became two- and
-# three-stage forms, however the presentation layer combined them.
-MAX_CHAIN_ACTS = 7
+# The chain cap is the DSL depth bound, not a presentation choice:
+# the direct candidate for a chain is one mechanism op nested per
+# act over the input node, so an N-act chain is an AST of depth N
+# (input at depth N) and validate() refuses depth over MAX_DEPTH.
+# A chain longer than that cannot be expressed as one candidate
+# program at all (a skill call nests the part's AST depth too);
+# its exit is to split it into sub-chains within the bound and
+# learn/use those in sequence, which the held reason now states.
+# The previous cap of
+# seven had no such basis: 8-16 act chains are expressible,
+# supplyable and learnable, and were held with no exit.
+MAX_CHAIN_ACTS = _DSL_MAX_DEPTH
 
 
 def chain_acts(reference_id):
@@ -223,6 +231,17 @@ def chain_from_wording(text):
     if is_general(stripped) and "+" in stripped:
         acts = chain_acts(stripped)
         if acts is None:
+            # Name the actual defect, not a generic type mismatch:
+            # the held reason is EVA's only guidance for rewriting
+            # the proposal, and a wrong reason sends the rewrite
+            # in a direction that cannot reopen the task.
+            body = stripped[len(GRAMMAR_ID) + 1:].split("+")
+            if len(body) > MAX_CHAIN_ACTS:
+                return None, "composite_too_many_steps"
+            if any(act not in DOCUMENT_ACTS for act in body):
+                return None, "composite_unknown_step"
+            if any(a == b for a, b in zip(body, body[1:])):
+                return None, "composite_adjacent_identical_step"
             return None, "composite_type_mismatch"
         return (acts, None) if chain_nondegenerate(acts) else \
             (None, "composite_degenerate")
@@ -508,6 +527,11 @@ def _probe_worlds(first_act):
 
 
 _CHAIN_PROBE_CACHE = {}
+# Shared across chains: enumerating accepted chains re-applies the
+# same act to the same rich worlds and intermediate values, and a
+# per-call cache made that enumeration minutes-slow.  Bounded by
+# clearing when full (results are pure functions of act+value).
+_ACT_APPLY_CACHE = {}
 
 
 def _apply_act(act, value):
@@ -525,42 +549,74 @@ def chain_nondegenerate(acts):
 
     This is the supply-side degeneracy gate for document chains, the
     counterpart of the calculation composition probe: a chain whose
-    answer is constant, or equals the first act alone, or equals the
-    last act alone on the same inputs, would only report "already
-    able" for a skill of that single kind, so it is not supplied as a
-    composite.  The evaluation criteria themselves are unchanged.
+    answer is constant, or equals one of its acts alone on the same
+    inputs, would only report "already able" for a skill of that
+    single kind, so it is not supplied as a composite.  The
+    evaluation criteria themselves are unchanged.
+
+    The witnesses are searched over the four native probe worlds
+    first and then over the rich shape worlds (the same enumerated
+    shape space chain_two_valued measures over), stopping as soon
+    as the evidence is complete: at least two distinct composite
+    answers, and at least two worlds where the composite differs
+    from each distinct act that could stand alone on these inputs.
+    Judging on the four probe worlds alone held chains that no
+    single act reproduces in general -- infer+contradict and
+    select+claims+select both look reproduced on the four probe
+    worlds and differ from every single act on rich worlds -- with
+    no route back, because the held reason said the combination
+    itself was degenerate.  A chain is degenerate here only when
+    the whole rich shape space fails to produce the witnesses,
+    the same measurement standard as the two-valued probe.  The
+    criterion (two distinct answers, two differing worlds per
+    single act) is not relaxed; only the evidence search widens.
     """
     key = tuple(acts)
     if key in _CHAIN_PROBE_CACHE:
         return _CHAIN_PROBE_CACHE[key]
     result = False
-    try:
-        worlds = _probe_worlds(acts[0])
-        composite = []
-        # One comparison row per world per distinct act.  Iterating
-        # ``acts`` itself would append a repeated act's answer once
-        # per occurrence, shifting its rows against the composite
-        # answers (world0, world0, world1, world1, ...) and letting
-        # chains pass that a single act actually reproduces on the
-        # aligned worlds.
-        singles = {act: [] for act in dict.fromkeys(acts)}
+    if acts and all(act in DOCUMENT_ACTS for act in acts) and all(
+            DOCUMENT_ACTS[a][2] == DOCUMENT_ACTS[b][1]
+            for a, b in zip(acts, acts[1:])):
+        # One comparison per distinct act, aligned to the same
+        # world as the composite answer.  Iterating ``acts`` itself
+        # would count a repeated act once per occurrence and let
+        # chains pass that a single act actually reproduces.
+        singles = [act for act in dict.fromkeys(acts)
+                   if DOCUMENT_ACTS[act][1]
+                   == DOCUMENT_ACTS[acts[0]][1]]
+        differences = {act: 0 for act in singles}
+        composite = set()
+
+        def apply(act, value):
+            marker = (act, repr(value))
+            if marker not in _ACT_APPLY_CACHE:
+                if len(_ACT_APPLY_CACHE) >= 200000:
+                    _ACT_APPLY_CACHE.clear()
+                _ACT_APPLY_CACHE[marker] = _apply_act(act, value)
+            return _ACT_APPLY_CACHE[marker]
+
+        try:
+            worlds = _probe_worlds(acts[0]) + _rich_worlds(acts[0])
+        except Exception:
+            worlds = []
         for world in worlds:
-            value = world
-            for act in acts:
-                value = _apply_act(act, value)
-            composite.append(repr(value))
-            for act in singles:
-                if DOCUMENT_ACTS[act][1] == DOCUMENT_ACTS[acts[0]][1]:
-                    singles[act].append(repr(_apply_act(act, world)))
-                else:
-                    singles[act].append(None)
-        result = len(set(composite)) >= 2 and all(
-            sum(1 for mine, theirs in zip(composite, rows)
-                if theirs is not None and mine != theirs) >= 2
-            for rows in singles.values()
-            if any(row is not None for row in rows))
-    except Exception:
-        result = False
+            try:
+                value = world
+                for act in acts:
+                    value = apply(act, value)
+                answer = repr(value)
+                composite.add(answer)
+                for act in singles:
+                    if differences[act] < 2 and \
+                            repr(apply(act, world)) != answer:
+                        differences[act] += 1
+            except Exception:
+                continue
+            if len(composite) >= 2 and all(
+                    count >= 2 for count in differences.values()):
+                result = True
+                break
     _CHAIN_PROBE_CACHE[key] = result
     return result
 
@@ -1163,6 +1219,88 @@ def chain_two_valued(acts):
         _CHAIN_TWO_VALUED_CACHE[key] = \
             len(chain_reachable_answers(list(acts))) == 2
     return _CHAIN_TWO_VALUED_CACHE[key]
+
+
+def chain_witness_worlds(acts, per_answer=4):
+    """Smallest witness worlds per reachable answer, for supply.
+
+    Returns [(answer_repr, [world, ...]), ...] with up to
+    ``per_answer`` smallest worlds (by world+answer size) for each
+    distinct final answer found over the probe worlds and the rich
+    shape worlds, plus the token/label variant passes when the
+    base pass reaches fewer than three answers and the chain is
+    not measured two-valued (the third answer then lives in a
+    variant pass, by the same measurement chain_two_valued uses).
+
+    This is the constructive half of the supply guarantee: an
+    accepted chain is non-degenerate over this shape space, so
+    witnesses for at least two answers exist here by construction,
+    and a chain that is not two-valued reaches a third answer here
+    too.  Supply generation renames a witness world's planted
+    tokens from its bank stream and verifies the renamed row
+    (reference answer, entry bound, exposure atoms, diversity)
+    before emitting it, so a witness is a shape template, never
+    material itself: no token, answer or row from this probe
+    reaches the learner.
+    """
+    if not acts or any(act not in DOCUMENT_ACTS for act in acts) \
+            or any(DOCUMENT_ACTS[a][2] != DOCUMENT_ACTS[b][1]
+                   for a, b in zip(acts, acts[1:])):
+        return []
+    witnesses = {}
+    cache = {}
+
+    def apply(act, value):
+        marker = (act, repr(value))
+        if marker not in cache:
+            cache[marker] = _apply_act(act, value)
+        return cache[marker]
+
+    def scan(worlds):
+        # Group by first-act output first: the final answer is a
+        # function of that output, so per output only the smallest
+        # worlds can be smallest witnesses for its answer.
+        grouped = {}
+        for world in worlds:
+            try:
+                first = apply(acts[0], world)
+            except Exception:
+                continue
+            marker = repr(first)
+            size = len(repr(world))
+            rows = grouped.setdefault(marker, [])
+            if all(existing != world
+                   for _size, existing, _first in rows):
+                rows.append((size, world, first))
+                rows.sort(key=lambda row: row[0])
+                del rows[per_answer:]
+        for rows in grouped.values():
+            for size, world, first in rows:
+                try:
+                    value = first
+                    for act in acts[1:]:
+                        value = apply(act, value)
+                except Exception:
+                    continue
+                answer = repr(value)
+                kept = witnesses.setdefault(answer, [])
+                if all(existing != world for _size, existing in kept):
+                    kept.append((size + len(answer), world))
+                    kept.sort(key=lambda row: row[0])
+                    del kept[per_answer:]
+
+    scan(_probe_worlds(acts[0]))
+    scan(_rich_worlds(acts[0]))
+    if len(witnesses) < 3 and not chain_two_valued(acts):
+        for variant in (1, 2, 3):
+            scan([_rich_variant_world(world, variant)
+                  for world in _rich_worlds(acts[0])])
+            if len(witnesses) >= 3:
+                break
+    return [(answer, [world for _size, world in rows])
+            for answer, rows in sorted(
+                witnesses.items(),
+                key=lambda item: item[1][0][0] if item[1] else 0)]
 
 
 def taste_only(criterion, operation):
