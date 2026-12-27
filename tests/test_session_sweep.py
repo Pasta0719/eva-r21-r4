@@ -194,3 +194,17 @@ def test_ledger_session_deadline_uses_journal_not_creation(tmp_path):
     result = audit(tmp_path / "eva.db", now=NOW)
     assert result["conclusion"] == "動いている", result["reason"]
     store.close()
+
+
+def test_starved_ready_session_dispatches_next():
+    from eva.cognition import session_policy
+    starved = {"id": "old", "dispatch_skips": 329, "stage": "reason",
+               "seed": {"table": "research_followup", "label": "old"},
+               "journal": []}
+    fresh = {"id": "new", "dispatch_skips": 0, "stage": "reason",
+             "seed": {"table": "research_followup", "label": "new"},
+             "journal": []}
+    row, trace = session_policy.choose(object(), [fresh, starved])
+    assert row["id"] == "old"
+    assert trace["policy"] == "starvation_override"
+    assert trace["dispatch_skips"] == 329

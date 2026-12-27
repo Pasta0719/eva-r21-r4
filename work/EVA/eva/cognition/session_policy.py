@@ -101,9 +101,33 @@ def _features(app,row, interests, emotion, *, rank_probe=None):
     return item,features
 
 
+STARVATION_SKIPS = 20
+
+
 def choose(app, candidates):
     if not candidates:
         return None
+    # Starvation guarantee: a ready session passed over this many
+    # times runs next, whatever the sampled scores say.  Aging
+    # bonuses are capped, and a learned negative weight on its
+    # stuck/duplicate features can outweigh them forever (observed:
+    # ready 10 hours, 329 skips).  The override is recorded in the
+    # dispatch trace like any other selection.
+    starved=[row for row in candidates
+             if isinstance(row.get("dispatch_skips"),int)
+             and row["dispatch_skips"]>=STARVATION_SKIPS]
+    if starved:
+        row=max(starved,key=lambda r:r["dispatch_skips"])
+        return row, {"policy":"starvation_override",
+                     "kind":"session:"+row["seed"]["table"]+":"+row["stage"],
+                     "features":[],"feature_names":list(FEATURES),
+                     "candidate_count":len(candidates),
+                     "dispatch_skips":row["dispatch_skips"],
+                     "skill_selection":None,"topology":None,
+                     "advisory_pressure":advisory_pressure(row),
+                     "specialist_comparison":None,
+                     "specialist_deltas":{},
+                     "candidates":[]}
     interests=app.store.rows("interests",24)
     emotion=app.store.get("emotion_states","current",{})
     from ..observation_feed import watching
