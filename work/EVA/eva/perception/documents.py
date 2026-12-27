@@ -125,14 +125,15 @@ def update_status(store, key, status, **extra):
 
 
 def save_chunks(store, key, text):
-    stamp = now()
     count = 0
     def rows():
         nonlocal count
         for i, chunk in split_chunks(text):
             count += 1
-            yield f"{key}:{i:08d}", canonical(chunk), stamp
-    store.db.executemany("INSERT INTO document_chunks VALUES (?,?,?)", rows())
+            yield f"{key}:{i:08d}", chunk
+    # Through Store.put_many so every chunk passes the work ledger;
+    # a direct INSERT would show up as a ledger hash mismatch.
+    store.put_many("document_chunks", rows())
     return count
 
 

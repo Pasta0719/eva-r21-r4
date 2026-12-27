@@ -19,6 +19,7 @@ import numpy as np
 
 from ..interest_record import normalize_interest
 from ..kernel import PRINCIPLE, CognitiveEvent, canonical, digest, elapsed, now, uid, unit
+from ..work_ledger import append_ledger, ensure_ledger
 
 TABLES = frozenset("""
     events episodes concepts relations knowledge_claims embeddings thoughts interests goals skills
@@ -82,6 +83,11 @@ class Store:
         for table in sorted(TABLES):
             self.db.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated TEXT NOT NULL)")
             self.db.execute(f"CREATE INDEX IF NOT EXISTS {table}_updated ON {table}(updated)")
+        # Common work ledger: every put/delete appends one entry in the
+        # same transaction (see eva/work_ledger.py). Existing rows are
+        # backfilled once here so no work predates the ledger.
+        with self.transaction():
+            ensure_ledger(self.db, now())
         self._initialize_genome_pointer_epoch()
         self._initialize()
         if recovered:
@@ -304,6 +310,10 @@ class Store:
         # Historic observations and unrelated settings remain as archived.
         disabled = ["web", "sensors", "external_backends", "devices",
                     "local_file_policy", "method_custody"]
+        # Recovery rewrites rows directly; the old ledger would no longer
+        # match them. Drop it so Store re-backfills a fresh ledger from
+        # the restored state instead of reporting false mismatches.
+        restored.execute("DROP TABLE IF EXISTS work_ledger")
         tables = {row[0] for row in restored.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
             "('permissions','operational','intelligence_backends','devices')")}
@@ -734,6 +744,7 @@ class Store:
                 return
             stamp = now()
             self.db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?)", (key, body, stamp))
+            append_ledger(self.db, table, key, "put", body, stamp)
             if table == "permissions" and key == "web":
                 before = json.loads(last["body"]) if last else None
                 self._record_web_switches(before, item)
@@ -748,12 +759,21 @@ class Store:
                 self.db.execute("INSERT INTO sync_events(event_id,table_name,row_id,body,created) VALUES (?,?,?,?,?)",
                                 (uid(), table, key, sync_body, stamp))
 
+    def put_many(self, table: str, items):
+        """Bulk put that still passes every row through the work ledger."""
+        self._table(table)
+        with self.transaction():
+            for key, item in items:
+                self.put(table, key, item)
+
     def delete(self, table: str, key: str):
         self._table(table)
         with self.transaction():
             is_web = table == "permissions" and key == "web"
             old=self.get(table,key,{}) if table in SHARED or is_web else {}
             deleted = self.db.execute(f"DELETE FROM {table} WHERE id=?", (key,)).rowcount
+            if deleted:
+                append_ledger(self.db, table, key, "delete", None, now())
             if deleted and is_web:
                 self._record_web_switches(old, None)
             if (deleted and table in SHARED and not old.get("_local_experience")

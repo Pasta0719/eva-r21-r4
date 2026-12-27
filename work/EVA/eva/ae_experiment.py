@@ -210,6 +210,9 @@ def build_arm(donor_db: Path, out_db: Path, arm: str) -> dict:
         removed: dict = {}
         # Sync residue could resurrect stripped rows on a peer; never sync arms.
         removed.update(_purge(db, ["sync_events"]))
+        # Arm construction rewrites rows directly; drop the work ledger
+        # so Store re-backfills it from the arm state on first open.
+        db.execute("DROP TABLE IF EXISTS work_ledger")
         removed["operational"] = _purge_operational(db, OPERATIONAL_PURGE_PREFIXES)
         if not spec["memory"]:
             removed.update(_purge(db, MEMORY_TABLES))
