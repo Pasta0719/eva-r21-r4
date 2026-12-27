@@ -1172,7 +1172,7 @@ class Daily:
             try:
                 checked = verify_unverified(app.store)
                 # Certification re-audit: provisional skills are
-                # judged on the five gates; only a certified
+                # judged on the six gates; only a certified
                 # capability raises the generation and counts as
                 # a part.  Undetermined (evidence missing) stays
                 # open for the next sweep.

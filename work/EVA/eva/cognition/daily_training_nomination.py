@@ -111,14 +111,16 @@ def select_candidate(candidates, require_composed=False, part_skill_ids=()):
     Single tasks keep the ordinary route; on a train-score tie a
     composed candidate wins over a primitive one.
 
-    When the proposal named certified parts, a candidate calling
-    every named part that reaches the same training-fit bar the
-    nomination itself requires is nominated ahead of a fit that
-    ignores the parts: the composite claim then rests on a recipe
-    that actually calls both parts.  A named-part candidate below
-    the bar never displaces a fitting one -- adoption criteria are
-    unchanged, and the part claim recorded for the nominated
-    candidate simply stays unrecognized in that case.
+    When the proposal named certified parts, only a candidate
+    calling every named part may be nominated at all (owner
+    instruction 2026-12-27: a proposal that said it would use the
+    parts must not be carried out without them).  A fitting
+    candidate that ignores the parts, calls only some of them, or
+    substitutes built-in operations / uncertified skills is not
+    nominated; if no named-part candidate reaches the training-fit
+    bar, the nomination is training_no_fit with the reason
+    recorded, and the criteria are not relaxed to let a
+    substitute through.
     """
     pool = list(candidates or [])
     if require_composed:
@@ -126,27 +128,15 @@ def select_candidate(candidates, require_composed=False, part_skill_ids=()):
                 if "call" in _candidate_ops(item.get("program"))
                 and (item.get("program") or {}).get("ast", {}).get(
                     "op") != "call"]
+    named = {str(value) for value in part_skill_ids or []
+             if isinstance(value, str) and value}
+    if named:
+        from ..learning import calls_all_named_parts
+        pool = [item for item in pool
+                if calls_all_named_parts(
+                    (item.get("program") or {}).get("ast"), named)]
     if not pool:
         return None
-    named = {str(value) for value in part_skill_ids or []}
-    if len(named) >= 2:
-        def calls_named(item):
-            found = set()
-            def walk(node):
-                if isinstance(node, dict):
-                    if node.get("op") == "call" and node.get("skill"):
-                        found.add(node["skill"])
-                    for value in node.values():
-                        walk(value)
-                elif isinstance(node, list):
-                    for value in node:
-                        walk(value)
-            walk((item.get("program") or {}).get("ast") or {})
-            return named <= found
-        bound_fits = [item for item in pool
-                      if item["train_score"] >= .999 and calls_named(item)]
-        if bound_fits:
-            return max(bound_fits, key=lambda item: item["train_score"])
     return max(pool, key=lambda item: (
         item["train_score"],
         "call" in _candidate_ops(item.get("program"))))
@@ -285,6 +275,9 @@ class TrainingInbox:
             began = time.monotonic()
             stages = []
             candidate = None
+            part_binding = {"part_skill_ids": list(part_skill_ids),
+                            "best_named_train_score": None,
+                            "best_ignoring_train_score": None}
             comparison = None
             strategy = method_spec["stages"][0]
             # select_method already drops an empty reuse stage when no
@@ -302,6 +295,19 @@ class TrainingInbox:
                 best = select_candidate(
                     candidates, require_composed=require_composed,
                     part_skill_ids=part_skill_ids)
+                if part_skill_ids:
+                    from ..learning import calls_all_named_parts
+                    for item in candidates:
+                        key = ("best_named_train_score"
+                               if calls_all_named_parts(
+                                   (item.get("program") or {}).get("ast"),
+                                   part_skill_ids)
+                               else "best_ignoring_train_score")
+                        score = item.get("train_score")
+                        if isinstance(score, (int, float)) and (
+                                part_binding[key] is None
+                                or score > part_binding[key]):
+                            part_binding[key] = score
                 # With-skill vs without-skill on this frontier; kept
                 # at the top level so the recorded stage shape the
                 # matched replay reproduces stays unchanged.
@@ -343,6 +349,15 @@ class TrainingInbox:
                                                     "part_claim": named_part_claim(
                                                         part_skill_ids,
                                                         (candidate or {}).get("ast")),
+                                                    "part_binding": {
+                                                        **part_binding,
+                                                        "bound": bool(part_skill_ids),
+                                                        "reason": (
+                                                            None if candidate is not None
+                                                            or not part_skill_ids else
+                                                            "named_part_candidate_below_training_bar"
+                                                            if part_binding["best_named_train_score"] is not None
+                                                            else "no_candidate_calling_all_named_parts")},
                                                     "primitive_only_fit": any(
                                                         item["train_score"] >= .999
                                                         and "call" not in _candidate_ops(
@@ -351,7 +366,12 @@ class TrainingInbox:
                                                     "skipped_stages": skipped_stages,
                                                     "training": digest(visible.training), "available_in_order": list(search_skills),
                                                     "milliseconds": round((time.monotonic() - began) * 1000)},
-                              "status": "training_no_fit", "at": now(), "_local_experience": True}
+                              "status": "training_no_fit", "at": now(), "_local_experience": True,
+                              **({"reason": record_reason} if (record_reason := (
+                                  None if candidate is not None or not part_skill_ids else
+                                  "named_part_candidate_below_training_bar"
+                                  if part_binding["best_named_train_score"] is not None
+                                  else "no_candidate_calling_all_named_parts")) else {})}
                     if transfer:
                         s.put("operational","daily-transfer-use:"+ident,{"hint":transfer,
                             "attempts":record["attempts"],"candidate":digest(candidate) if candidate else None})
@@ -402,3 +422,4 @@ class TrainingInbox:
             return False
         publish(output / (row["id"] + ".json"), {"format": "eva-daily-training-nomination/1", **record})
         return True
+

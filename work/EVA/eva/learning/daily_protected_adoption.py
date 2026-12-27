@@ -5,7 +5,7 @@ import re
 
 from eva.evolution import Evolution
 from eva.kernel import canonical, digest, now as timestamp
-from eva.learning import Task, input_signature, named_part_claim, record_method, typecheck
+from eva.learning import Task, calls_all_named_parts, input_signature, named_part_claim, record_method, typecheck
 from eva.learning.daily_protected_receipt import verify
 
 from eva.cognition.daily_training_nomination import NOMINATION_DOMAIN
@@ -161,7 +161,24 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
                      verdict["prior_capabilities_preserved"],
                  "reuse_comparison": result.get("reuse_comparison"),
                  "used_skills": dependencies(nomination.program["ast"])}, admit_recipe=False)
-        if verdict["decision"] == "passed":
+        # Hard part binding (owner instruction 2026-12-27): a
+        # proposal accepted as using named certified parts must
+        # not be adopted through a recipe that ignores them, even
+        # if the signed verdict passed that recipe.  The verdict
+        # is consumed and the rejection reason recorded; no
+        # substitute adoption.
+        named_parts_bound = (measured.get("part_skill_ids")
+                             if measured else None)
+        part_binding_failed = bool(named_parts_bound) and not \
+            calls_all_named_parts(nomination.program["ast"],
+                                  named_parts_bound)
+        if part_binding_failed:
+            result["reason"] = "named_parts_not_all_called"
+            result["part_binding"] = {
+                "part_skill_ids": list(named_parts_bound),
+                "bound": True,
+                "reason": "named_parts_not_all_called"}
+        if verdict["decision"] == "passed" and not part_binding_failed:
             ref = verdict["receipt_sha256"]
             cand = {"id": digest(["daily-protected-candidate/1", verdict["trial"], verdict["candidate"]]),
                     "target_capability": task.key, "parent_genome_id": head,

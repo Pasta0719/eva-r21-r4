@@ -141,8 +141,11 @@ def test_nomination_prefers_fitting_named_part_candidate():
                               part_skill_ids=["s1", "s2"])
     assert chosen is bound
 
-    # Below the fit bar the named-part candidate does not displace
-    # a fitting one: criteria are not relaxed for the claim.
+    # Hard binding (2026-12-27): below the fit bar the named-part
+    # candidate is the only eligible one, so nothing is nominated
+    # -- a fitting substitute that ignores the parts, or calls an
+    # uncertified skill instead, must not be carried out under a
+    # proposal that said it would use the parts.
     weak_bound = candidate(0.5, bound["program"]["ast"])
     composed_ignoring = candidate(1.0, node(
         "general_summarize", "texts",
@@ -150,10 +153,19 @@ def test_nomination_prefers_fitting_named_part_candidate():
     chosen = select_candidate([composed_ignoring, weak_bound],
                               require_composed=True,
                               part_skill_ids=["s1", "s2"])
-    assert chosen is composed_ignoring
-    claim = named_part_claim(["s1", "s2"],
-                             chosen["program"]["ast"])
-    assert claim["composite_claim_recognized"] is False
+    assert chosen is weak_bound
+    # And with no named-part candidate at all, no nomination.
+    assert select_candidate([composed_ignoring, ignoring],
+                            require_composed=True,
+                            part_skill_ids=["s1", "s2"]) is None
+    # One named part binds too.
+    one_part = candidate(1.0, node(
+        "general_summarize", "texts",
+        node("call", "texts", inp, skill="s1")))
+    assert select_candidate([ignoring, one_part],
+                            part_skill_ids=["s1"]) is one_part
+    assert select_candidate([ignoring],
+                            part_skill_ids=["s1"]) is None
 
 
 def test_intended_parts_read_back_from_acceptance_journal():

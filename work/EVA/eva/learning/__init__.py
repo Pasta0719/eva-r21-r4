@@ -381,6 +381,13 @@ def reuse_comparison(candidates):
     }
 
 
+def calls_all_named_parts(ast, part_skill_ids):
+    """True when the recipe calls every named part (vacuously if none)."""
+    named = {str(value) for value in part_skill_ids or []
+             if isinstance(value, str) and value}
+    return named <= _ast_skill_ids(ast or {})
+
+
 def named_part_claim(part_skill_ids, ast):
     """Whether a recipe may claim the named-part composite.
 
@@ -537,7 +544,7 @@ def _finalists(ranking, part_skill_ids=()):
     # candidate even when perfect candidates that ignore the parts
     # fill the frontier first.
     named = {str(value) for value in part_skill_ids or []}
-    if len(named) >= 2:
+    if named:
         reserve(next((row for row in distinct
                       if named <= _ast_skill_ids(
                           row["program"]["ast"])), None))

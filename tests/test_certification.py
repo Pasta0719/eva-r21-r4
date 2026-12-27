@@ -36,14 +36,20 @@ def _skill(**extra):
             "capability_claim": {"claim": "new_capability"},
             "holdout_score": 1.0,
             "skill_precheck": {"status": "not_covered",
-                               "covered_by": []}},
+                               "covered_by": []},
+            "part_claim": {"part_skill_ids": ["p1", "p2"],
+                           "called_part_skill_ids": ["p1", "p2"],
+                           "missing_part_skill_ids": []},
+            "contribution": {
+                "status": "positive",
+                "necessary_for_acquisition": True}},
         "evaluation_results": [],
     }
     skill.update(extra)
     return skill
 
 
-def test_all_five_gates_pass_certifies():
+def test_all_six_gates_pass_certifies():
     verdict = assess(_skill(), _skill()["certification_evidence"])
     assert verdict["status"] == "certified"
     assert all(gate["status"] == "pass"
@@ -59,7 +65,9 @@ def test_single_builtin_equivalent_is_rejected_not_undetermined():
 
 
 def test_missing_baseline_is_undetermined_not_rejected():
-    skill = _skill(certification_evidence={"holdout_score": 1.0})
+    evidence = {k: v for k, v in _skill()["certification_evidence"].items()
+                if k != "capability_claim"}
+    skill = _skill(certification_evidence=evidence)
     verdict = assess(skill, skill["certification_evidence"])
     assert verdict["status"] == "undetermined"
     assert verdict["gates"]["beyond_prior"]["status"] == \
@@ -165,3 +173,93 @@ def test_certified_part_binds_and_is_presented(tmp_path):
     parts = lf.proposal_parts(store, task)
     assert parts["bound"] is True
     assert parts["part_skill_ids"] == ["s1"]
+
+
+def test_no_named_parts_stops_at_provisional_not_rejected():
+    evidence = {k: v for k, v in _skill()["certification_evidence"].items()
+                if k not in ("part_claim", "contribution")}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "provisional"
+    assert verdict["gates"]["part_contribution"]["status"] == "blocked"
+    assert verdict["gates"]["part_contribution"]["reason"] == \
+        "no_named_certified_parts"
+
+
+def test_first_capability_exception():
+    evidence = {k: v for k, v in _skill()["certification_evidence"].items()
+                if k not in ("part_claim", "contribution")}
+    verdict = assess(_skill(), {**evidence, "first_capability": True})
+    assert verdict["status"] == "certified"
+    assert verdict["gates"]["part_contribution"]["reason"] == \
+        "first_capability_exception"
+
+
+def test_named_parts_not_all_called_stops_at_provisional():
+    evidence = dict(_skill()["certification_evidence"])
+    evidence["part_claim"] = {
+        "part_skill_ids": ["p1", "p2"],
+        "called_part_skill_ids": ["p1"],
+        "missing_part_skill_ids": ["p2"]}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "provisional"
+    assert verdict["gates"]["part_contribution"]["reason"] == \
+        "named_parts_not_all_called"
+
+
+def test_contribution_unmeasured_is_undetermined():
+    evidence = dict(_skill()["certification_evidence"])
+    del evidence["contribution"]
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "undetermined"
+    assert verdict["gates"]["part_contribution"]["status"] == \
+        "undetermined"
+
+
+def test_acquired_without_parts_stops_at_provisional():
+    evidence = dict(_skill()["certification_evidence"])
+    evidence["contribution"] = {
+        "status": "tie", "necessary_for_acquisition": False}
+    verdict = assess(_skill(), evidence)
+    assert verdict["status"] == "provisional"
+    assert verdict["gates"]["part_contribution"]["reason"] == \
+        "acquired_without_named_parts"
+
+
+def test_reaudit_demotes_and_reconciles_generation(tmp_path):
+    # Two skills certified under version 1; under version 2 only
+    # the first-capability exception survives, the single second
+    # skill returns to provisional, history is kept, and the
+    # generation is recomputed as 1 + certified count.
+    store = Store(tmp_path / 'eva.db')
+    genome = store.genome()
+    first = _skill(id="first")
+    second = _skill(id="second")
+    for skill in (first, second):
+        skill["certification"] = {
+            "status": "certified", "version": 1,
+            "generation_counted": True, "generation_certified": 2,
+            "at": "2026-12-27T00:00:00Z",
+            "gates": {}}
+        # No part evidence: both were single acquisitions.
+        skill["certification_evidence"] = {
+            k: v for k, v in skill["certification_evidence"].items()
+            if k not in ("part_claim", "contribution")}
+        store.put("skills", skill["id"], skill)
+    child = {**genome, "generation": 22,
+             "inherited_skill_ids": ["first", "second"]}
+    child.pop("genome_id", None)
+    from eva.kernel import digest
+    target = digest(child)
+    store.put("genomes", target, {"genome_id": target, **child})
+    assert store.move_genome(genome["genome_id"], target)
+    judged = certify_sweep(store)
+    assert judged["first"]["status"] == "certified"
+    assert judged["second"]["status"] == "provisional"
+    assert judged["second"]["history"][0]["status"] == "certified"
+    assert judged["second"]["history"][0]["version"] == 1
+    assert certification_counts(store)["certified"] == 1
+    assert store.genome()["generation"] == 2
+    # History row preserved operationally too.
+    rows = store.rows("operational", 10,
+                      kind="certification_history")
+    assert {row["skill_id"] for _k, row in rows} == {"first", "second"}

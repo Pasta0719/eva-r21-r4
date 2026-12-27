@@ -4,7 +4,9 @@ Adoption (independent symbol evaluation) only registers a
 *provisional* skill.  It is not counted as a capability, cannot be
 used as a part for composite/cumulative claims, and does not raise
 the generation.  Certification is the separate judgement the owner
-asked for on 2026-12-27, with five gates:
+asked for on 2026-12-27, with six gates (the sixth added the
+same day after an audit showed certified skills that never used
+their named parts):
 
 1. claim_fixed        -- what it does, input/output types and the
                          executable form are fixed on the skill row.
@@ -20,6 +22,18 @@ asked for on 2026-12-27, with five gates:
 5. practical_transfer -- it passed the real-data practical
                          verification (transfer beyond the symbol
                          test).
+6. part_contribution  -- it actually calls every certified part
+                         named at proposal acceptance, and the
+                         contribution measurement shows it could
+                         not be acquired with those parts removed.
+                         The only exception is the first capability
+                         (no certified part existed to name).  A
+                         skill that did not use its named parts, or
+                         was acquired just as well without them,
+                         stops at provisional: that is not a
+                         content rejection.  Unmeasured contribution
+                         is undetermined and can be re-judged when
+                         the measurement arrives.
 
 Each gate is pass / fail / undetermined.  ``undetermined`` means
 only that evidence is insufficient; it is never a pass and never a
@@ -39,7 +53,7 @@ from __future__ import annotations
 
 from ..kernel import digest, now
 
-CERTIFICATION_VERSION = 1
+CERTIFICATION_VERSION = 2
 
 STATUS_PROVISIONAL = "provisional"
 STATUS_CERTIFIED = "certified"
@@ -47,7 +61,7 @@ STATUS_REJECTED = "rejected"
 STATUS_UNDETERMINED = "undetermined"
 
 GATES = ("claim_fixed", "non_equivalent", "beyond_prior",
-         "unseen_stable", "practical_transfer")
+         "unseen_stable", "practical_transfer", "part_contribution")
 
 
 def certification_record(skill):
@@ -185,15 +199,92 @@ def assess(skill, evidence=None):
         gates["practical_transfer"] = _gate(
             "undetermined", "practical_not_verified_yet")
 
+    # 6. Named certified parts actually used, and necessary.
+    part_claim = evidence.get("part_claim") or {}
+    named = [value for value in part_claim.get("part_skill_ids") or []
+             if isinstance(value, str) and value]
+    missing = [value for value in
+               part_claim.get("missing_part_skill_ids") or []
+               if isinstance(value, str) and value]
+    contribution = evidence.get("contribution") or {}
+    if not named:
+        if evidence.get("first_capability"):
+            gates["part_contribution"] = _gate(
+                "pass", "first_capability_exception")
+        else:
+            # Single acquisition after certified parts exist (or
+            # with no part record at all) is not certifiable and
+            # does not raise the generation.  Provisional stop,
+            # not a content rejection.
+            gates["part_contribution"] = _gate(
+                "blocked", "no_named_certified_parts")
+    elif missing:
+        gates["part_contribution"] = _gate(
+            "blocked", "named_parts_not_all_called")
+    elif not contribution or contribution.get("status") in (
+            None, "unmeasured"):
+        gates["part_contribution"] = _gate(
+            "undetermined", "contribution_unmeasured")
+    elif contribution.get("necessary_for_acquisition") is True:
+        gates["part_contribution"] = _gate(
+            "pass", "not_acquired_without_named_parts")
+    elif contribution.get("necessary_for_acquisition") is False:
+        gates["part_contribution"] = _gate(
+            "blocked", "acquired_without_named_parts")
+    else:
+        gates["part_contribution"] = _gate(
+            "undetermined", "contribution_unmeasured")
+
     statuses = [gates[name]["status"] for name in GATES]
     if "fail" in statuses:
         status = STATUS_REJECTED
     elif all(value == "pass" for value in statuses):
         status = STATUS_CERTIFIED
+    elif "blocked" in statuses:
+        # Evidence shows the part condition is not met: stop at
+        # provisional.  Distinct from undetermined (evidence
+        # missing) and from rejected (content itself fails).
+        status = STATUS_PROVISIONAL
     else:
         status = STATUS_UNDETERMINED
     return {"status": status, "gates": gates,
             "version": CERTIFICATION_VERSION, "at": now()}
+
+
+def _contribution_evidence(store, skill):
+    """Necessity verdict from the growth-attribution record.
+
+    The attribution measurement re-runs acquisition with the
+    certified parts removed (collectively and one at a time).
+    Certification needs the collective statement: with the named
+    parts removed, the capability was not acquired under the same
+    conditions.  A positive-but-acquired verdict (higher cost /
+    lower exact rate) is not necessity.
+    """
+    try:
+        rows = store.rows("operational", 64,
+                          kind="daily-growth-attribution",
+                          new_skill=skill.get("id"))
+    except Exception:
+        rows = []
+    for _key, row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        collective = (row.get("collective_contributions") or {}).get(
+            "all_certified_parts") or {}
+        necessary = collective.get("necessary_for_acquisition")
+        if necessary is None:
+            necessary = row.get("necessary_for_acquisition")
+        return {
+            "status": row.get("status"),
+            "reason": row.get("reason"),
+            "necessary_for_acquisition": necessary,
+            "certified_dependencies":
+                row.get("certified_dependencies"),
+            "certified_contributions":
+                row.get("certified_contributions"),
+        }
+    return None
 
 
 def _evidence_for(store, skill):
@@ -207,29 +298,39 @@ def _evidence_for(store, skill):
                 evidence.setdefault("holdout_score",
                                     experiment["score"])
             break
-    if evidence.get("capability_claim") and \
-            evidence.get("skill_precheck"):
-        return evidence
-    # Fall back to the adopted learning result for this task
-    # (records made before evidence was stored on the skill row).
-    try:
-        rows = store.rows("learning_results", 400)
-    except Exception:
-        rows = []
-    for _key, row in rows or []:
-        if not isinstance(row, dict):
-            continue
-        if row.get("task") != skill.get("task"):
-            continue
-        if row.get("status") != "adopted":
-            continue
-        for field in ("capability_claim", "model_baseline",
-                      "skill_precheck", "holdout_score"):
-            if field not in evidence and row.get(field) is not None:
-                evidence[field] = row[field]
-        break
+    if not (evidence.get("capability_claim")
+            and evidence.get("skill_precheck")
+            and evidence.get("part_claim")):
+        # Fall back to the adopted learning result for this task
+        # (records made before evidence was stored on the skill
+        # row).  Prefer the row whose part claim matches this
+        # skill's actual dependencies.
+        try:
+            rows = store.rows("learning_results", 400)
+        except Exception:
+            rows = []
+        dependencies = set(skill.get("dependencies") or [])
+        adopted = [row for _key, row in rows or []
+                   if isinstance(row, dict)
+                   and row.get("task") == skill.get("task")
+                   and row.get("status") == "adopted"]
+        adopted.sort(key=lambda row: 0 if dependencies and
+                     dependencies <= set(
+                         (row.get("part_claim") or {}).get(
+                             "called_part_skill_ids") or [])
+                     else 1)
+        for row in adopted:
+            for field in ("capability_claim", "model_baseline",
+                          "skill_precheck", "holdout_score",
+                          "part_claim", "part_binding"):
+                if field not in evidence and row.get(field) is not None:
+                    evidence[field] = row[field]
+            break
+    if "contribution" not in evidence:
+        contribution = _contribution_evidence(store, skill)
+        if contribution is not None:
+            evidence["contribution"] = contribution
     return evidence
-
 
 def certification_counts(store):
     counts = {STATUS_CERTIFIED: 0, STATUS_PROVISIONAL: 0,
@@ -292,18 +393,84 @@ def _certify_transition(store, skill_id, record):
         return record
 
 
+def _reconcile_generation(store, *, previous_generation, demoted):
+    """Generation is 1 + certified count, after a re-audit.
+
+    The old counting (adoption counted, then certification counted
+    again for some) left the generation higher than the number of
+    certified capabilities.  When a version-change re-audit
+    demotes skills, the generation is recomputed from the
+    certified count and the move is recorded in generation
+    history; nothing is deleted.
+    """
+    certified = certification_counts(store)[STATUS_CERTIFIED]
+    target_generation = 1 + certified
+    genome = store.genome()
+    if genome["generation"] == target_generation:
+        return target_generation
+    with store.transaction():
+        genome = store.genome()
+        child = {**genome, "generation": target_generation,
+                 "created_at": now(),
+                 "parent_genome_ids": [genome["genome_id"]]}
+        child.pop("genome_id", None)
+        target = digest(child)
+        store.put("genomes", target, {"genome_id": target, **child})
+        if not store.move_genome(genome["genome_id"], target):
+            raise RuntimeError("DNAの親世代が更新されています")
+        store.put("generation_history", target, {
+            "previous": genome["genome_id"],
+            "generation": target_generation,
+            "previous_generation": previous_generation,
+            "certified_count": certified,
+            "demoted_skill_ids": list(demoted),
+            "status": "adopted",
+            "transition": "certification_reaudit",
+            "created_at": child["created_at"],
+            "skills": list(demoted),
+            **({"_local_experience": True}
+               if child.get("_local_experience") else {})})
+    return target_generation
+
+
 def certify_sweep(store, *, limit=None):
-    """Re-audit provisional/undetermined skills; certify passers.
+    """Re-audit skills; certify passers, demote non-passers.
 
     Returns {skill_id: record} for skills judged this time.
     Certified and rejected skills are not re-judged unless the
-    certification version changes.  Undetermined stays open: when
-    the missing evidence arrives (practical verification, a
-    baseline), the next sweep judges again.
+    certification version changes; a version change re-judges
+    everyone under the new ruler, preserving the previous record
+    in the new record's history and in an operational history
+    row.  Undetermined and provisional stay open: when missing
+    evidence arrives (practical verification, contribution
+    measurement), the next sweep judges again.
+
+    The first-capability exception goes to the earliest inherited
+    skill that passes every other gate; only that one may certify
+    without named parts.
     """
     genome = store.genome()
+    skill_ids = list(genome.get("inherited_skill_ids") or [])
+    previous_generation = genome["generation"]
+    # First pass: who passes the other five gates, in adoption
+    # order, so the exception is assigned deterministically.
+    first_capability_id = None
+    evidence_by_id = {}
+    for skill_id in skill_ids:
+        skill = store.get("skills", skill_id)
+        if not isinstance(skill, dict):
+            continue
+        evidence = _evidence_for(store, skill)
+        evidence_by_id[skill_id] = evidence
+        if first_capability_id is None:
+            probe = assess(skill, {**evidence,
+                                   "first_capability": True})
+            if probe["status"] == STATUS_CERTIFIED:
+                first_capability_id = skill_id
     judged = {}
-    for skill_id in list(genome.get("inherited_skill_ids") or []):
+    demoted = []
+    reaudit = False
+    for skill_id in skill_ids:
         skill = store.get("skills", skill_id)
         if not isinstance(skill, dict):
             continue
@@ -312,9 +479,53 @@ def certify_sweep(store, *, limit=None):
                 and record.get("status") in (STATUS_CERTIFIED,
                                               STATUS_REJECTED):
             continue
-        verdict = assess(skill, _evidence_for(store, skill))
+        if record and record.get("version") != CERTIFICATION_VERSION:
+            reaudit = True
+        evidence = dict(evidence_by_id.get(skill_id)
+                        or _evidence_for(store, skill))
+        evidence["first_capability"] = (
+            skill_id == first_capability_id)
+        verdict = assess(skill, evidence)
+        if record:
+            verdict = {**verdict,
+                       "history": [*(record.get("history") or []),
+                                   {key: record.get(key) for key in
+                                    ("status", "version", "gates",
+                                     "at", "generation_counted",
+                                     "generation_certified")
+                                    if record.get(key) is not None}]}
+            with store.transaction():
+                store.put(
+                    "operational",
+                    f"certification-history:{skill_id}:"
+                    f"{record.get('version')}:{record.get('at')}",
+                    {**record, "kind": "certification_history",
+                     "skill_id": skill_id,
+                     "skill_task": skill.get("task")})
+        if (record and record.get("status") == STATUS_CERTIFIED
+                and verdict["status"] != STATUS_CERTIFIED):
+            demoted.append(skill_id)
         if verdict["status"] == STATUS_CERTIFIED:
-            verdict = _certify_transition(store, skill_id, verdict)
+            if record and record.get("status") == STATUS_CERTIFIED:
+                # Re-audit confirms it; generation is reconciled
+                # once at the end, not counted again here.
+                verdict = {**verdict, "generation_counted": True,
+                           "generation_certified":
+                               record.get("generation_certified"),
+                           "certified_at":
+                               record.get("certified_at")
+                               or verdict.get("at")}
+                with store.transaction():
+                    current = store.get("skills", skill_id) or skill
+                    store.put("skills", skill_id,
+                              {**current, "certification": verdict})
+                    store.put("operational",
+                              f"certification:{skill_id}", {
+                                  **verdict, "kind": "certification",
+                                  "skill_id": skill_id,
+                                  "skill_task": skill.get("task")})
+            else:
+                verdict = _certify_transition(store, skill_id, verdict)
         else:
             previous = record or {}
             verdict = {**verdict,
@@ -332,4 +543,8 @@ def certify_sweep(store, *, limit=None):
         judged[skill_id] = verdict
         if limit is not None and len(judged) >= limit:
             break
+    if reaudit or demoted:
+        _reconcile_generation(
+            store, previous_generation=previous_generation,
+            demoted=demoted)
     return judged

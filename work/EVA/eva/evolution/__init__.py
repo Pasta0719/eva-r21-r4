@@ -16,7 +16,7 @@ from ..laboratory import (EvaluationAdmissionChanged, Laboratory, collect_worker
                           evaluate_worker, score, worker_authority)
 from ..laboratory.guarded_input import bound_source
 from ..perception.file_access import ReadDenied
-from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, named_part_claim, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
+from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, calls_all_named_parts, commit_method_recipe, named_part_claim, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
 
 
 def initial_tasks():
@@ -981,6 +981,55 @@ class Evolution:
                 # only. A real negative leaves all four incumbent slots intact.
                 work.insert(0, ({"program":materialize_typed(nomination),"recipe":None,"train_score":None},nomination))
                 nomination = None
+            if named_parts:
+                # Hard part binding (owner instruction 2026-12-27):
+                # a proposal accepted as using named certified
+                # parts may only be adopted through a candidate
+                # calling every named part and reaching the
+                # training-fit bar.  Candidates ignoring the parts,
+                # calling only some, or substituting built-in
+                # operations / uncertified skills are removed from
+                # the adoption work list entirely (they remain in
+                # the reuse-comparison measurement above).  If no
+                # bound candidate reaches the bar, this learning
+                # is not established and the reason is recorded
+                # where EVA can see it; criteria are not relaxed
+                # to let a substitute through.  Single proposals
+                # (no named parts) keep the ordinary route.
+                def _bound(item):
+                    proposal = item[0]
+                    score = proposal.get("train_score")
+                    return (calls_all_named_parts(
+                                proposal["program"]["ast"], named_parts)
+                            and (score is None or score >= .999))
+                named_scores = [p["train_score"] for p in candidates
+                                if calls_all_named_parts(
+                                    p["program"]["ast"], named_parts)
+                                and isinstance(p.get("train_score"),
+                                               (int, float))]
+                ignoring_scores = [p["train_score"] for p in candidates
+                                   if not calls_all_named_parts(
+                                       p["program"]["ast"], named_parts)
+                                   and isinstance(p.get("train_score"),
+                                                  (int, float))]
+                part_binding = {
+                    "part_skill_ids": list(named_parts),
+                    "bound": True,
+                    "best_named_train_score":
+                        max(named_scores) if named_scores else None,
+                    "best_ignoring_train_score":
+                        max(ignoring_scores) if ignoring_scores else None,
+                    "eligible_candidates":
+                        sum(1 for item in work if _bound(item)),
+                }
+                work = [item for item in work if _bound(item)]
+                if not work:
+                    part_binding["reason"] = (
+                        "named_part_candidate_below_training_bar"
+                        if named_scores else
+                        "no_candidate_calling_all_named_parts")
+                    last_rejection_reason = part_binding["reason"]
+                outcome = {**outcome, "part_binding": part_binding}
             if not work:
                 complete_setback_evidence = False
             for proposal, typed in work:
@@ -1195,7 +1244,7 @@ class Evolution:
                                     or not result["independent_replay"]):
                                 raise ValueError("typed_method_independent_candidate_unverified")
                             generation = self._adopt(genome, task, candidate, accepted_typed.method_id, typed_method=True,
-                                    evidence={k: learning.get(k) for k in ("capability_claim", "model_baseline", "skill_precheck", "holdout_score") if learning.get(k) is not None})
+                                    evidence={k: learning.get(k) for k in ("capability_claim", "model_baseline", "skill_precheck", "holdout_score", "part_claim", "part_binding") if learning.get(k) is not None})
                             trace_key = "typed-method-acquisition:" + key
                             self.store.put("operational",trace_key,
                                 {**self.store.get("operational",trace_key),"status":"adopted","generation":generation})
@@ -1204,7 +1253,7 @@ class Evolution:
                             if automatic_teacher is not None or source_check is not None:
                                 method=record_method(self.store,task,chosen_method,True,attempts,outcome,admit_recipe=False)
                             generation = self._adopt(genome, task, candidate, method,
-                                    evidence={k: learning.get(k) for k in ("capability_claim", "model_baseline", "skill_precheck", "holdout_score") if learning.get(k) is not None})
+                                    evidence={k: learning.get(k) for k in ("capability_claim", "model_baseline", "skill_precheck", "holdout_score", "part_claim", "part_binding") if learning.get(k) is not None})
                         from ..learning.recipe_origin import registered_adoption
                         registered_adoption(self.store,task,outcome.get("recipe"),candidate,recipes)
                         if accepted_typed is None:
@@ -1492,3 +1541,4 @@ class Evolution:
             for old in sorted(order,key=lambda ident:-ranks[ident])[storage.CAPACITY:]:
                 self.store.delete("archive",old)
         return novelty
+
