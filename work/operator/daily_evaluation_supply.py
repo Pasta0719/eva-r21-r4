@@ -475,7 +475,7 @@ def matching_reference(policy, row):
             chain_acts, chain_nondegenerate, is_general)
         acts = chain_acts(canonical)
         if acts:
-            # Two-step document material under the existing general
+            # Multi-step document material under the existing general
             # grant, plus the research grant when a stage is a
             # research act.  A degenerate chain is never supplied as
             # a composite; no new provision is introduced.
@@ -694,10 +694,29 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 return ["".join(parts)]
             if family == "explain":
                 nodes = [stok(j) for j in range(5)]
-                parts = [f"{nodes[j]}が起きると{nodes[j + 1]}が起きる。"
-                         for j in range(3)]
-                parts.append(f"{nodes[4]}が起きると{nodes[2]}が起きる。")
-                parts.append(f"質問は{nodes[3]}の原因である。")
+                # Rotate the causal shape, not only the tokens:
+                # a fixed four-node chain makes every later stage
+                # of a chain through explain answer constantly
+                # (same missing/compare/select pattern), so such
+                # material could never reach three distinct
+                # answers however nondegenerate the chain is on
+                # probe worlds.  Shorter and branching shapes
+                # exercise the same act.
+                shapes = (
+                    ((0, 1), (1, 2), (2, 3), (4, 2)),
+                    ((0, 3), (1, 3), (2, 1)),
+                    ((0, 1), (1, 3), (2, 3)),
+                    # No cause reaches the goal: the sentinel
+                    # answer is part of the act, and chains
+                    # through it need that shape too.
+                    ((0, 1), (3, 4)),
+                )
+                goals = (3, 3, 3, 2)
+                variant = i % 4
+                parts = [f"{nodes[a]}が起きると{nodes[b]}が起きる。"
+                         for a, b in shapes[variant]]
+                parts.append(
+                    f"質問は{nodes[goals[variant]]}の原因である。")
                 return "".join(parts)
             if family == "verify":
                 entity, other = stok(0), stok(1)
@@ -759,7 +778,7 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                         f"文は{' '.join(words[::-1])}である。")
             raise ValueError("unsupported_generated_input")
         def make_chain(i, acts):
-            """Input world for a two-step document task.
+            """Input world for a multi-step document task.
 
             The first act's answer lines are the second act's only
             input, so the world plants what both stages need: for a

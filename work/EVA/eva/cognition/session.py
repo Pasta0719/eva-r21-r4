@@ -2688,6 +2688,27 @@ def log_session_input(app,row,stage,packet,sent,diag,audit=None,*,current_attemp
     offered=sent.get("packet_ids",{})
     sent_to_provider=bool(last.get("http_request_started") or
                           (last.get("provider_started") and last.get("finish_reason")))
+    # Composite candidates actually carried by this model call:
+    # generated candidates the budget packer dropped (from the end
+    # of the list) were never presented and must not be counted
+    # as presented.  Recorded below so presentation, proposal
+    # and acceptance can be counted afterwards.
+    _candidates=packet.get("composite_candidates") or []
+    _omitted=(last.get("omitted_units") or {}).get(
+        "packet.composite_candidates",0)
+    _sent_ids=offered.get("composite_candidates")
+    if sent_to_provider and isinstance(_candidates,list) and _sent_ids:
+        presented_candidates=[c for c in _candidates
+                              if isinstance(c,dict)
+                              and c.get("id") in _sent_ids]
+    else:
+        presented_candidates=(
+            _candidates[:max(0,len(_candidates)-_omitted)]
+            if sent_to_provider and isinstance(_candidates,list)
+            else [])
+    from .learning_flow import candidate_record as _candidate_record
+    presented_records=[_candidate_record(c)
+                       for c in presented_candidates]
     scope=cited_refs(app,row,refs_for(app,row))
     source_rows=[{**{k:r[k] for k in ("id","file","line","end_line","origin","origin_witness") if k in r},
                   **({"record_id":scope[r["id"]].get("document_id"),"source_sha256":scope[r["id"]].get("sha256")}
@@ -2702,6 +2723,8 @@ def log_session_input(app,row,stage,packet,sent,diag,audit=None,*,current_attemp
                                        and not (last.get("omitted_units") or {}).get("packet.specialists")),
             "supplied":{k:sorted(v) for k,v in offered.items()} if sent_to_provider else {},
             "offered_dataset_ids":[d["id"] for d in packet.get("datasets",[])],
+            **({"composite_candidates":presented_records}
+               if presented_candidates else {}),
             **({"continuation":{"selected":packet["continuation_context"],
               "sent":bool(sent_to_provider and
               "packet.continuation_context" in (last.get("input_parts") or {}))}}
@@ -2734,6 +2757,15 @@ def log_session_input(app,row,stage,packet,sent,diag,audit=None,*,current_attemp
                 for d in diag[-6:]]}
         key="session_input:"+row["id"]
         app.store.put("operational",key,receipt)
+        if presented_candidates:
+            from .learning_flow import record_presentation
+            record_presentation(
+                app.store,presented_candidates,
+                session_id=row["id"],stage=stage,
+                key=("composite-presentation:"+row["id"]+":"+stage
+                     +":"+str(row["reason_calls"])
+                     +":"+str(row["action_calls"])
+                     +":"+str(last.get("budget_phase"))))
         if stage=="reason" and audit is not None:
             # One receipt per bounded reasoning turn. This adds no inference
             # and preserves the latest-receipt API used by older observers.
@@ -4537,7 +4569,8 @@ async def _reason(app,row):
                                     noncumulative_return_feedback,
                                     old_known_reason_check,
                                     old_known_return_feedback,
-                                    proposal_parts, same_form_covered,
+                                    proposal_form_acts, proposal_parts,
+                                    same_form_covered,
                                     same_form_return_feedback,
                                     single_attempt_count,
                                     single_reason_check, single_return_feedback,
@@ -4603,7 +4636,13 @@ async def _reason(app,row):
                                       "old_known_combination")
                                   else "single"),
                               action=action,
-                              form_acts=covered.get("form_acts") or [],
+                              # The proposal's own form, so a
+                              # returned proposal counts in the
+                              # presentation funnel by the form
+                              # EVA actually proposed.
+                              form_acts=(proposal_form_acts(
+                                  task,acceptance)
+                                  or covered.get("form_acts") or []),
                               task_shape=[str(task.get("dataset") or ""),
                                           str(task.get("input_type") or ""),
                                           str(task.get("output_type") or "")],

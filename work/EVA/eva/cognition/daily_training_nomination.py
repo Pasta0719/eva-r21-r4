@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from ..dsl import validate
 from ..kernel import canonical, digest, now
-from ..learning import Task, input_signature, record_method, reusable_recipes, reuse_comparison, select_method, synthesize
+from ..learning import Task, input_signature, named_part_claim, record_method, reusable_recipes, reuse_comparison, select_method, synthesize
 from ..perception.example_manifest import parse_table, unique
 from ..research.public_lane import publish
 from .independent_material import HELD_REASON, PENDING_REASON, REQUEST, hold_expired
@@ -98,7 +98,7 @@ def _candidate_ops(program):
     return ops
 
 
-def select_candidate(candidates, require_composed=False):
+def select_candidate(candidates, require_composed=False, part_skill_ids=()):
     """Best training candidate, preferring skill reuse on ties.
 
     A bound composite task (its chain includes an inherited
@@ -110,6 +110,15 @@ def select_candidate(candidates, require_composed=False):
     stayed empty, which is how generation 6 was adopted.
     Single tasks keep the ordinary route; on a train-score tie a
     composed candidate wins over a primitive one.
+
+    When the proposal named certified parts, a candidate calling
+    every named part that reaches the same training-fit bar the
+    nomination itself requires is nominated ahead of a fit that
+    ignores the parts: the composite claim then rests on a recipe
+    that actually calls both parts.  A named-part candidate below
+    the bar never displaces a fitting one -- adoption criteria are
+    unchanged, and the part claim recorded for the nominated
+    candidate simply stays unrecognized in that case.
     """
     pool = list(candidates or [])
     if require_composed:
@@ -119,6 +128,25 @@ def select_candidate(candidates, require_composed=False):
                     "op") != "call"]
     if not pool:
         return None
+    named = {str(value) for value in part_skill_ids or []}
+    if len(named) >= 2:
+        def calls_named(item):
+            found = set()
+            def walk(node):
+                if isinstance(node, dict):
+                    if node.get("op") == "call" and node.get("skill"):
+                        found.add(node["skill"])
+                    for value in node.values():
+                        walk(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        walk(value)
+            walk((item.get("program") or {}).get("ast") or {})
+            return named <= found
+        bound_fits = [item for item in pool
+                      if item["train_score"] >= .999 and calls_named(item)]
+        if bound_fits:
+            return max(bound_fits, key=lambda item: item["train_score"])
     return max(pool, key=lambda item: (
         item["train_score"],
         "call" in _candidate_ops(item.get("program"))))
@@ -225,8 +253,19 @@ class TrainingInbox:
                        else str(exc)[:120]})
                 continue
             from ..evolution import stagnation
-            from .learning_flow import proposal_parts
-            require_composed = proposal_parts(
+            from .learning_flow import (intended_part_skill_ids,
+                                        proposal_parts)
+            # The certified parts named when this proposal was
+            # accepted, read back from the session journal / the
+            # request task.  Without this the search below knew
+            # only that some inherited act appears in the chain,
+            # and any decomposition -- other skills, uncertified
+            # skills, or no skill at all -- could be nominated
+            # under the composite claim.
+            session_row = s.get("operational", row.get("session") or "", {})
+            part_skill_ids = intended_part_skill_ids(
+                s, session_row, row.get("task"))
+            require_composed = bool(part_skill_ids) or proposal_parts(
                 s, {"criterion": visible.description,
                     "operation": ""})["bound"]
             stagnant = stagnation([item for _, item in s.rows("history", 12)])
@@ -258,9 +297,11 @@ class TrainingInbox:
                 candidates, attempts = await asyncio.to_thread(
                     synthesize, visible, search_skills, strategy, budget,
                     recipes,
-                    method_spec if method_id.startswith("method:") else None)
+                    method_spec if method_id.startswith("method:") else None,
+                    part_skill_ids)
                 best = select_candidate(
-                    candidates, require_composed=require_composed)
+                    candidates, require_composed=require_composed,
+                    part_skill_ids=part_skill_ids)
                 # With-skill vs without-skill on this frontier; kept
                 # at the top level so the recorded stage shape the
                 # matched replay reproduces stays unchanged.
@@ -298,6 +339,10 @@ class TrainingInbox:
                                                     "stagnant": stagnant,
                                                     "reuse_comparison": comparison,
                                                     "require_composed": require_composed,
+                                                    "part_skill_ids": part_skill_ids,
+                                                    "part_claim": named_part_claim(
+                                                        part_skill_ids,
+                                                        (candidate or {}).get("ast")),
                                                     "primitive_only_fit": any(
                                                         item["train_score"] >= .999
                                                         and "call" not in _candidate_ops(

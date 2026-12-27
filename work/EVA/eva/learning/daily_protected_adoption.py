@@ -5,7 +5,7 @@ import re
 
 from eva.evolution import Evolution
 from eva.kernel import canonical, digest, now as timestamp
-from eva.learning import Task, input_signature, record_method, typecheck
+from eva.learning import Task, input_signature, named_part_claim, record_method, typecheck
 from eva.learning.daily_protected_receipt import verify
 
 from eva.cognition.daily_training_nomination import NOMINATION_DOMAIN
@@ -122,6 +122,24 @@ def apply(evolution, nomination, expected, raw, signature, *, pinned_public_key,
                         "frontier", ()) for stage in stages)):
                 raise PermissionError("daily_protected_training_trace_invalid")
             from eva.evolution import dependencies
+            # The named certified parts the proposal was accepted
+            # as a composite of, and whether the measured recipe
+            # actually calls them all.  Adoption itself is decided
+            # by the signed verdict alone; this record is what
+            # keeps a composite / cumulative-growth claim from
+            # riding on a recipe that ignores the named parts.
+            # Traces recorded before part binding carry no list
+            # and stay unmeasured rather than claiming either way.
+            named_parts = measured.get("part_skill_ids")
+            if named_parts is not None and not (
+                    isinstance(named_parts, list) and len(named_parts) <= 3
+                    and all(isinstance(value, str) and value
+                            for value in named_parts)):
+                raise PermissionError("daily_protected_training_trace_invalid")
+            result["used_skills"] = dependencies(nomination.program["ast"])
+            if named_parts is not None:
+                result["part_claim"] = named_part_claim(
+                    named_parts, nomination.program["ast"])
             result["attempts"] = attempts
             result["strategy"] = strategy
             result["method"] = method_id

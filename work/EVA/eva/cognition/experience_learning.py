@@ -320,7 +320,7 @@ class ExperienceLearning:
                     from .session import LEARNING_BRIEF
                     contract=object_schema(**DECISION["properties"],learning_task=LEARNING_BRIEF)
                     guidance=("対応資料がない能力不足はlearning_taskに操作、型、採点条件、取得計画を記す。上限dataset64・operation160・criterion160・collection1000・method4000字。新しい学習方式はmethodに書けば候補として保持される（余分な欄があっても落ちない）。"
-                              "既存スキルを部品として使う複合課題が既定で、候補はcomposite_candidates（criterion_formが書ける形、part_skill_idsに部品ID。候補枠は新しい行為入りが最低2件・既知同士は最大1件で、2段スキルをそのまま部品にした3段候補も含む）。untrodden_mapは所有・未獲得・試行済み・失敗形の順位付けなしの地図で、目録にない行為を自分で名指ししてよい（self_named_act欄）。既に持っている能力と同じ形はデータセット名を変えても提案段階で返されるので、行為を変えた違う形を選ぶこと。部品を使わない課題は形が新しくても単体で、single_reasonに提示候補のスキル名を挙げてその複合では解けないことを説明した場合だけ受理される。小操作だけの課題も同じ。正解や評価例は作らない。課題がなければ文字欄は空欄。")
+                              "既存スキルを部品として使う複合課題が既定で、候補はcomposite_candidates（criterion_formが書ける形、part_skill_idsに部品ID。候補枠は新しい行為入りが最低2件・既知同士は最大1件で、多段スキルをそのまま部品にした候補も、認定済みスキル2件を部品にしてまだ持っていない行為を含む候補も含む）。untrodden_mapは所有・未獲得・試行済み・失敗形の順位付けなしの地図で、目録にない行為を自分で名指ししてよい（self_named_act欄）。既に持っている能力と同じ形はデータセット名を変えても提案段階で返されるので、行為を変えた違う形を選ぶこと。部品を使わない課題は形が新しくても単体で、single_reasonに提示候補のスキル名を挙げてその複合では解けないことを説明した場合だけ受理される。小操作だけの課題も同じ。正解や評価例は作らない。課題がなければ文字欄は空欄。")
                 plan, model = await self.deliberation.infer("経験からの学習課題",
                     "結果が伸びない理由を区別：information=別資料や追加観測が必要、"
                     "knowledge=既存根拠の理解や統合が不足、capability=再利用可能な操作ができない、unclear=不明。"
@@ -348,6 +348,18 @@ class ExperienceLearning:
         if not diagnosis:
             sent=supplied.get("packet_ids",{})
             choices={k:v for k,v in choices.items() if k in sent.get("datasets",choices)}
+            # Record the candidates this call actually carried
+            # (budget packing may have dropped some), so the
+            # presentation funnel counts this path too.
+            _sent_candidate_ids=sent.get("composite_candidates") or set()
+            _presented=[c for c in composite_candidates
+                        if c.get("id") in _sent_candidate_ids]
+            if _presented:
+                from .learning_flow import record_presentation
+                record_presentation(
+                    self.store,_presented,session_id=row["id"],
+                    stage="experience_diagnosis",
+                    key="composite-presentation:experience:"+request)
         shared.receipt(self.store,"diagnosis:"+request,"activity",experience,
                        supplied=sent.get("related_experience",set()) if not diagnosis else set(),
                        mode="gap_diagnosis_context")
@@ -457,7 +469,19 @@ class ExperienceLearning:
                             else:
                                 protected_dispatch=True
                     if not protected_dispatch:
+                        # Certified parts named when the originating
+                        # proposal was accepted, read back from its
+                        # session journal so execution binds the
+                        # same parts the composite claim rests on.
+                        part_skill_ids = []
+                        if from_session:
+                            from .learning_flow import intended_part_skill_ids
+                            part_skill_ids = intended_part_skill_ids(
+                                self.store,
+                                self.store.get("operational", origin_id, {}),
+                                group.get("spec"))
                         result = await self.evolution.improve(task,source_check=source_check,
+                            part_skill_ids=part_skill_ids,
                             **({"component":component} if from_session and component else {}),
                             **({"rejected_programs":rejected_programs} if from_session and rejected_programs else {}),**kwargs)
                 else:

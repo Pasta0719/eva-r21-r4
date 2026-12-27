@@ -140,6 +140,28 @@ def _form_acts_from_text(text):
     except Exception:
         return []
     head = text.split(" [", 1)[0].strip()
+    # The form a wording states is read syntactically first: a
+    # chain supply would hold as degenerate, type-mismatched or
+    # over-long is still the form an adopted skill performs (and
+    # the form a proposal is proposing).  Reading it only through
+    # chain_from_wording truncated such a skill to its first act
+    # in the fallback below, so its later acts looked unacquired
+    # and it was presented as a single-act part it is not.
+    by_name = {name: act for act, (name, _src, _dst)
+               in DOCUMENT_ACTS.items()}
+    if "→" in head:
+        parts = [part.strip().strip("「」『』")
+                 for part in head.split("→") if part.strip()]
+        acts = [by_name.get(part) or (part if part in DOCUMENT_ACTS
+                                      else None)
+                for part in parts]
+        if len(acts) >= 2 and all(acts):
+            return acts
+    if head.startswith("general/1:") and "+" in head:
+        acts = head[len("general/1:"):].split("+")
+        if len(acts) >= 2 and all(act in DOCUMENT_ACTS
+                                  for act in acts):
+            return acts
     for wording in (head, text):
         acts, _error = chain_from_wording(wording)
         if acts:
@@ -291,11 +313,98 @@ def _writable_form(acts):
     return form
 
 
+def candidate_id_for(acts, skill_ids):
+    """Stable id of one presented candidate form + its parts.
+
+    Presentation, proposal and acceptance records carry this id
+    (or the form itself) so the funnel can be counted afterwards
+    instead of reconstructed from whichever packet happened to be
+    last.  It names the choice, never a conclusion: choosing it
+    stays EVA's decision.
+    """
+    import hashlib
+    seed = "+".join(acts) + "|" + ",".join(skill_ids)
+    return "cc-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+
+_PROBE_ANSWER_CACHE = {}
+
+
+def _probe_answers(acts):
+    """Chain answers on the degeneracy probe worlds, or None."""
+    key = tuple(acts)
+    if key not in _PROBE_ANSWER_CACHE:
+        try:
+            from .criterion_general import _apply_act, _probe_worlds
+            answers = []
+            for world in _probe_worlds(acts[0]):
+                value = world
+                for act in acts:
+                    value = _apply_act(act, value)
+                answers.append(repr(value))
+            _PROBE_ANSWER_CACHE[key] = answers
+        except Exception:
+            _PROBE_ANSWER_CACHE[key] = None
+    return _PROBE_ANSWER_CACHE[key]
+
+
+def _parts_bite(acts, part_forms):
+    """Every named part changes the answer on probe worlds.
+
+    A candidate naming two certified parts where removing one
+    part leaves every probe answer unchanged is a one-part task
+    wearing a two-part name: learning it would record reuse of
+    only the part that bites.  Such a form is not presented as a
+    two-part candidate (the one-part form itself may still be
+    presented through its own route).  A part whose removal
+    breaks the type chain, or changes the first act (so the
+    probe worlds are no longer the same inputs), is necessary
+    by construction and is not judged here.
+    """
+    try:
+        from .criterion_general import DOCUMENT_ACTS
+    except Exception:
+        return True
+    full = _probe_answers(acts)
+    if full is None:
+        return True
+    start = 0
+    for form in part_forms:
+        form = list(form)
+        found = None
+        for index in range(start, len(acts) - len(form) + 1):
+            if acts[index:index + len(form)] == form:
+                found = index
+                break
+        if found is None:
+            continue
+        start = found + len(form)
+        reduced = acts[:found] + acts[found + len(form):]
+        if not reduced or reduced[0] != acts[0]:
+            continue
+        if any(DOCUMENT_ACTS[a][2] != DOCUMENT_ACTS[b][1]
+               for a, b in zip(reduced, reduced[1:])):
+            continue
+        if _probe_answers(reduced) == full:
+            return False
+    return True
+
+
 def _candidate(acts, labels, skill_ids, skills_by_id, new_act=None,
-               part_skill=None):
+               part_skill=None, part_skills=None):
     """One presented candidate, or None when its form is unwritable."""
     form = _writable_form(acts)
     if not form:
+        return None
+    parts = list(part_skills or
+                 ([part_skill] if part_skill is not None else []))
+    # Parts whose forms are named in the candidate: the explicit
+    # part skills when given, otherwise every skill id (single x
+    # single and single x new act name their part that way).
+    bite_forms = [part["form_acts"] for part in parts] or [
+        skills_by_id[skill_id]["form_acts"]
+        for skill_id in skill_ids if skill_id in skills_by_id]
+    if bite_forms and not _parts_bite(list(acts), bite_forms):
         return None
     try:
         from .criterion_general import DOCUMENT_ACTS
@@ -304,6 +413,11 @@ def _candidate(acts, labels, skill_ids, skills_by_id, new_act=None,
     except Exception:
         return None
     candidate = {
+        # ``id`` mirrors candidate_id so the prompt-budget packer's
+        # packet_ids reports exactly which candidates survived
+        # packing and were actually presented.
+        "id": candidate_id_for(list(acts), list(skill_ids)),
+        "candidate_id": candidate_id_for(list(acts), list(skill_ids)),
         "skills": labels,
         "skill_ids": list(skill_ids),
         "acts": list(acts),
@@ -321,14 +435,23 @@ def _candidate(acts, labels, skill_ids, skills_by_id, new_act=None,
     }
     if new_act is not None:
         candidate["new_act"] = new_act
-    if part_skill is not None:
+    if parts:
         # The whole adopted skill is the part, not one of its acts:
         # its form appears in the chain unchanged and its id is the
         # id a proposal must name for the part binding to count.
-        candidate["part_skill_id"] = part_skill["skill_id"]
-        candidate["part_form"] = form_name(part_skill["form_acts"])
-        candidate["part_generation"] = part_skill.get(
-            "generation_acquired")
+        # Two certified skills used whole carry both ids/forms, in
+        # chain order, so a proposal naming both binds both.
+        candidate["part_skill_ids"] = [part["skill_id"]
+                                       for part in parts]
+        candidate["part_forms"] = [form_name(part["form_acts"])
+                                   for part in parts]
+        candidate["part_generations"] = [
+            part.get("generation_acquired") for part in parts]
+        if len(parts) == 1:
+            candidate["part_skill_id"] = parts[0]["skill_id"]
+            candidate["part_form"] = candidate["part_forms"][0]
+            candidate["part_generation"] = parts[0].get(
+                "generation_acquired")
     return candidate
 
 
@@ -348,7 +471,15 @@ def composite_candidates(store, limit=3):
     exist.  When fewer new-act candidates exist than the
     allocation needs, the remaining slots fill with known x known
     rather than presenting nothing -- an allocation cannot invent
-    candidates.  Duplicate forms and forms acceptance would return
+    candidates.  Two certified skills used whole (two-stage x
+    two-stage, three-stage x certified, any shape the chain cap
+    admits) are candidates in their own right, and with one
+    not-yet-owned act before, between or after them: merely
+    connecting the parts is a form the existing-skill judgement
+    can already reproduce, so the presented growth route carries
+    a new element, while the plain pair stays presented as the
+    known x known slot.  Duplicate forms and forms acceptance
+    would return
     (adjacent identical acts, type mismatch, degenerate, over-long)
     are not presented at all, and neither is a form an inherited
     skill already owns.  What to learn stays EVA's decision and
@@ -411,20 +542,25 @@ def composite_candidates(store, limit=3):
                 [new_act, act], [label, skill["description"]],
                 [skill["skill_id"]], skills_by_id, new_act=new_act))
 
-    # Three-stage candidates: a two-stage skill adopted from
-    # generation 7 onward, used whole as a part, plus one
-    # not-yet-owned act before or after it.  This is the presented
-    # route by which a skill that was itself taken by reusing a
-    # part becomes the part for the next capability.  A part from
-    # an older generation, or with no recorded generation, is not
-    # presented this way and never counts as cumulative proof.
-    for skill in skills:
-        form = list(skill.get("form_acts") or [])
-        generation = skill.get("generation_acquired")
-        if not skill.get("certified") or len(form) != 2 \
-                or not isinstance(generation, int) \
-                or generation < 7:
-            continue
+    # Multi-stage part + new act: a skill adopted from generation
+    # 7 onward, used whole as a part, plus one not-yet-owned act
+    # before or after it.  This is the presented route by which a
+    # skill that was itself taken by reusing a part becomes the
+    # part for the next capability -- including a three-stage
+    # skill, which the old len==2 condition excluded from ever
+    # being a part again.  A part from an older generation, or
+    # with no recorded generation, is not presented this way and
+    # never counts as cumulative proof.
+    certified = [skill for skill in skills
+                 if skill.get("certified")
+                 and skill.get("form_acts")]
+    multi_parts = [
+        skill for skill in certified
+        if len(skill["form_acts"]) >= 2
+        and isinstance(skill.get("generation_acquired"), int)
+        and skill["generation_acquired"] >= 7]
+    for skill in multi_parts:
+        form = list(skill["form_acts"])
         for new_act in unacquired:
             label = DOCUMENT_ACTS[new_act][0] + "（まだ持っていない行為）"
             add(_candidate(
@@ -436,10 +572,113 @@ def composite_candidates(store, limit=3):
                 [skill["skill_id"]], skills_by_id, new_act=new_act,
                 part_skill=skill))
 
+    # Two certified skills used whole, plain and with one
+    # not-yet-owned act before, between or after them.  Until now
+    # presentation only ever built one-part forms (single x
+    # single, single/multi x new act), so once the certified
+    # stock was mostly two- and three-stage skills and the
+    # supplyable new acts were owned, no candidate existed at
+    # all -- certified x certified composition was not merely
+    # unchosen, it was unpresentable.  At least one part must be
+    # a multi-stage part from generation 7 onward (single x
+    # single is the known x known pair above, and an old or
+    # unrecorded multi-stage part is not presented as cumulative
+    # proof, as with the multi-stage part above); the other part
+    # is any certified skill, single or multi-stage, with no
+    # shape restriction beyond the chain cap and type matching.
+    # The plain pair is the known x known form; the pair with a
+    # new act is the growth form, because a task merely
+    # connecting the parts is one the existing-skill judgement
+    # already reproduces, so it needs the new element to be a
+    # new capability.  Pair x bridge combinations multiply, and
+    # each writable check probes the chain, so specs are
+    # evaluated in a bounded, prioritised order (new-element
+    # forms first, shorter before longer, least-recently-proposed
+    # before repeated) and evaluation stops once enough of each
+    # class is collected; the probe cache makes repeats cheap.
+    recent = recent_form_counts(store)
+    multi_ids = {skill["skill_id"] for skill in multi_parts}
+    specs = []
+    for first in certified:
+        for second in certified:
+            if first["skill_id"] == second["skill_id"]:
+                continue
+            if first["skill_id"] not in multi_ids \
+                    and second["skill_id"] not in multi_ids:
+                continue
+            form_first = list(first["form_acts"])
+            form_second = list(second["form_acts"])
+            variants = [(form_first + form_second, None,
+                         [first["description"],
+                          second["description"]])]
+            for new_act in unacquired:
+                label = (DOCUMENT_ACTS[new_act][0]
+                         + "（まだ持っていない行為）")
+                variants.extend((
+                    ([new_act] + form_first + form_second, new_act,
+                     [label, first["description"],
+                      second["description"]]),
+                    (form_first + [new_act] + form_second, new_act,
+                     [first["description"], label,
+                      second["description"]]),
+                    (form_first + form_second + [new_act], new_act,
+                     [first["description"],
+                      second["description"], label])))
+            for acts, new_act, labels in variants:
+                if len(acts) > 7 or tuple(acts) in owned_forms:
+                    continue
+                # Cheap rejections before the degeneracy probe:
+                # adjacent identical acts and type mismatches are
+                # returned at acceptance whatever the probe says.
+                if any(a == b for a, b in zip(acts, acts[1:])):
+                    continue
+                if any(DOCUMENT_ACTS[a][2] != DOCUMENT_ACTS[b][1]
+                       for a, b in zip(acts, acts[1:])):
+                    continue
+                generations = [
+                    part.get("generation_acquired")
+                    for part in (first, second)]
+                specs.append((
+                    new_act is None, len(acts),
+                    recent.get(tuple(acts), 0),
+                    -max([gen for gen in generations
+                          if isinstance(gen, int)] or [-1]),
+                    tuple(acts), acts, labels,
+                    [first, second], new_act))
+    specs.sort(key=lambda spec: spec[:5])
+    collected = {True: 0, False: 0}
+    evaluated = {True: 0, False: 0}
+    # Separate probe budgets per class: new-element specs are far
+    # more numerous and mostly degenerate, and a shared budget
+    # spent entirely on them never reached a plain pair at all.
+    budgets = {True: 160, False: 80}
+    targets = {True: 12, False: 6}
+    for spec in specs:
+        if all(collected[key] >= targets[key]
+               or evaluated[key] >= budgets[key]
+               for key in (True, False)):
+            break
+        _plain, _stages, _recent, _gen, _key, acts, labels, \
+            parts, new_act = spec
+        key = new_act is not None
+        if collected[key] >= targets[key] \
+                or evaluated[key] >= budgets[key]:
+            continue
+        evaluated[key] += 1
+        candidate = _candidate(
+            acts, labels, [part["skill_id"] for part in parts],
+            skills_by_id, new_act=new_act, part_skills=parts)
+        if candidate is not None \
+                and tuple(acts) not in owned_forms:
+            candidates.append(candidate)
+            collected[new_act is not None] += 1
+
     # One candidate per form.  The same form reached through
     # different part skills is one choice wearing several names;
-    # keep the part from the latest recorded generation, so the id
-    # presented is the strongest part claim the form can carry.
+    # keep the strongest part claim the form can carry: more
+    # certified parts first (a two-part candidate must not be
+    # deduped away in favour of the same form naming one part),
+    # then the part from the latest recorded generation.
     by_form = {}
     for candidate in candidates:
         key = tuple(candidate["form_acts"])
@@ -447,8 +686,9 @@ def composite_candidates(store, limit=3):
             skills_by_id[skill_id].get("generation_acquired")
             for skill_id in candidate["skill_ids"]
             if skill_id in skills_by_id]
-        rank = max([value for value in generations
-                    if isinstance(value, int)] or [-1])
+        rank = (len(candidate["skill_ids"]),
+                max([value for value in generations
+                     if isinstance(value, int)] or [-1]))
         if key not in by_form or rank > by_form[key][0]:
             by_form[key] = (rank, candidate)
     candidates = [candidate for _rank, candidate in by_form.values()]
@@ -457,8 +697,8 @@ def composite_candidates(store, limit=3):
     # the same deterministic top candidate every session is how the
     # same shape kept being proposed.  Counting recent proposals
     # (not results) rotates presentation toward new shapes without
-    # forbidding any shape.
-    recent = recent_form_counts(store)
+    # forbidding any shape.  (recent was read above, where it also
+    # prioritises which pair forms get probed.)
     knownness_rates = pair_knownness_rates(store)
     generations = {skill["skill_id"]: skill.get("generation_acquired")
                    for skill in skills}
@@ -501,7 +741,8 @@ def composite_candidates(store, limit=3):
                 candidate["knownness_rate"]
                 if candidate.get("knownness_rate") is not None
                 else 0.5,
-                candidate["recent_uses"], index)
+                candidate["recent_uses"],
+                candidate.get("stages") or 0, index)
 
     ordered = [candidate for _index, candidate in sorted(
         enumerate(candidates), key=order_key)]
@@ -569,23 +810,58 @@ def composite_candidates(store, limit=3):
 
     select_from(new_candidates, new_target)
     select_from(known_candidates, known_target)
-    # A three-stage candidate, when one exists, is always among
-    # the presented slots: it is the route by which a skill taken
-    # by reusing a part becomes the next part, and diversity
-    # deferral must not bury it behind two-stage forms.  It
-    # replaces the last selected new-act candidate, so the
-    # allocation above is unchanged.
-    if limit >= 3 and selected and not any(
-            candidate.get("stages") == 3 for candidate in selected):
-        three = next((candidate for candidate in ordered
-                      if candidate.get("stages") == 3
-                      and candidate not in selected), None)
-        if three is not None:
-            replace = max(
-                (index for index, candidate in enumerate(selected)
-                 if candidate["includes_unacquired_act"]),
-                default=len(selected) - 1)
-            selected[replace] = three
+    # Guaranteed presented slots, when such candidates exist: a
+    # two-certified-parts candidate carrying a new element, and a
+    # three-stage candidate.  They are the routes by which skills
+    # taken by reusing parts become parts again, and diversity
+    # deferral must not bury them behind shorter forms -- a
+    # candidate that exists only in a longer internal list was
+    # never presented to EVA at all.  Each replaces a selected
+    # candidate of the same new/known class where possible, so
+    # the allocation above is unchanged, and an already-guaranteed
+    # candidate is never the one replaced.
+    if limit >= 3 and selected:
+        protected = set()
+
+        def ensure(predicate):
+            if any(predicate(candidate) for candidate in selected):
+                protected.update(
+                    id(candidate) for candidate in selected
+                    if predicate(candidate))
+                return
+            wanted = next(
+                (candidate for candidate in ordered
+                 if predicate(candidate)
+                 and candidate not in selected), None)
+            if wanted is None:
+                return
+            if len(selected) < limit:
+                selected.append(wanted)
+            else:
+                replaceable = [
+                    index for index, candidate in enumerate(selected)
+                    if id(candidate) not in protected]
+                same_class = [
+                    index for index in replaceable
+                    if selected[index]["includes_unacquired_act"]
+                    == wanted["includes_unacquired_act"]]
+                pool = same_class or replaceable
+                if not pool:
+                    return
+                selected[pool[-1]] = wanted
+            protected.add(id(wanted))
+
+        ensure(lambda candidate: len(candidate["skill_ids"]) >= 2
+               and candidate["includes_unacquired_act"]
+               and len(candidate.get("part_skill_ids") or []) >= 2)
+        # The three-stage route specifically: one multi-stage
+        # part whole plus a new act.  A two-part candidate that
+        # happens to total three stages does not discharge it.
+        ensure(lambda candidate: candidate.get("stages") == 3
+               and candidate.get("part_form")
+               and candidate["includes_unacquired_act"])
+        ensure(lambda candidate:
+               len(candidate.get("part_skill_ids") or []) >= 2)
     # Presentation order: new-act candidates head the list, so
     # the first form read -- and the draft default -- is one that
     # can grow; then exempt known x known, then burdened old x
@@ -596,8 +872,146 @@ def composite_candidates(store, limit=3):
         bool(candidate.get("reason_burden")),
         candidate["knownness_rate"]
         if candidate.get("knownness_rate") is not None else 0.5,
-        candidate["recent_uses"]))
+        candidate["recent_uses"], candidate.get("stages") or 0))
     return selected[:limit]
+
+
+def candidate_record(candidate):
+    """Countable summary of one presented candidate.
+
+    Form, parts and the new act only -- no material, no answer,
+    nothing that steers beyond what was already presented.
+    """
+    candidate = candidate or {}
+    acts = list(candidate.get("form_acts")
+                or candidate.get("acts") or [])
+    skill_ids = list(candidate.get("skill_ids") or [])
+    return {
+        "candidate_id": candidate.get("candidate_id")
+        or candidate_id_for(acts, skill_ids),
+        "form_acts": acts,
+        "criterion_form": candidate.get("criterion_form")
+        or (form_name(acts) if acts else ""),
+        "skill_ids": skill_ids,
+        "part_skill_ids": list(candidate.get("part_skill_ids")
+                               or skill_ids),
+        "stages": candidate.get("stages") or len(acts),
+        "includes_unacquired_act": bool(
+            candidate.get("includes_unacquired_act")
+            or candidate.get("new_act")),
+        "new_act": candidate.get("new_act"),
+    }
+
+
+def record_presentation(store, candidates, *, session_id=None,
+                        stage=None, key=None):
+    """Record the candidate list actually presented, or None.
+
+    Presentation used to leave no record at all: the packet was
+    rebuilt every turn and only the latest session-input receipt
+    survived, without the candidates, so afterwards nobody could
+    count what was presented, what EVA proposed from it, and what
+    was accepted -- the funnel was reconstructed by guesswork.
+    One operational row per presentation (keyed by the caller so
+    a repeated receipt for the same model call overwrites rather
+    than double-counts), carrying candidate_record summaries.
+    Recording never blocks presentation: failures return None.
+    """
+    records = [candidate_record(candidate)
+               for candidate in candidates or []
+               if isinstance(candidate, dict)]
+    if not records or store is None:
+        return None
+    from ..kernel import now, uid
+    row = {
+        "kind": "composite_candidate_presentation",
+        "session_id": session_id,
+        "stage": stage,
+        "at": now(),
+        "count": len(records),
+        "candidates": records,
+    }
+    row_key = key or ("composite-presentation:" + uid())
+    try:
+        store.put("operational", row_key, row)
+    except Exception:
+        return None
+    return {**row, "id": row_key}
+
+
+def candidate_funnel_counts(store):
+    """Presented / proposed / accepted counts, by candidate form.
+
+    Presented: composite_candidate_presentation rows (one per
+    model call that actually carried the candidates).  Proposed:
+    learning proposals recorded in session journals -- accepted
+    preparations plus proposals returned at the gate, each by
+    its act form.  Accepted: learning_preparation entries, the
+    proposals that passed the gate.  ``matched_*`` counts only
+    forms that were presented at some point, so a proposal EVA
+    wrote without a presented candidate is visible as such
+    instead of being silently credited to presentation.  This
+    is counting only; it steers nothing.
+    """
+    presented = {}
+    presentations = 0
+    try:
+        rows = store.rows(
+            "operational", 1000,
+            kind="composite_candidate_presentation")
+    except Exception:
+        rows = []
+    for _key, row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        presentations += 1
+        for record in row.get("candidates") or []:
+            form = tuple(record.get("form_acts") or [])
+            if form:
+                presented[form] = presented.get(form, 0) + 1
+    proposed = {}
+    accepted = {}
+    try:
+        sessions = store.rows("operational", 1000,
+                              kind="cognition_session")
+    except Exception:
+        sessions = []
+    for _key, row in sessions or []:
+        for entry in (row or {}).get("journal") or []:
+            if entry.get("kind") == "learning_preparation":
+                form = tuple(proposal_form_acts(
+                    entry.get("task") or {}))
+                if form:
+                    proposed[form] = proposed.get(form, 0) + 1
+                    accepted[form] = accepted.get(form, 0) + 1
+            elif entry.get("status") == (
+                    "already_covered_by_inherited_skill"):
+                form = tuple(entry.get("form_acts") or [])
+                if form:
+                    proposed[form] = proposed.get(form, 0) + 1
+
+    def total(counts, forms=None):
+        return sum(count for form, count in counts.items()
+                   if forms is None or form in forms)
+
+    presented_forms = set(presented)
+    return {
+        "presentations": presentations,
+        "presented_candidates": total(presented),
+        "presented_forms": len(presented_forms),
+        "proposed": total(proposed),
+        "accepted": total(accepted),
+        "matched_proposed": total(proposed, presented_forms),
+        "matched_accepted": total(accepted, presented_forms),
+        "by_form": {
+            form_name(list(form)): {
+                "presented": presented.get(form, 0),
+                "proposed": proposed.get(form, 0),
+                "accepted": accepted.get(form, 0),
+            }
+            for form in sorted(
+                presented_forms | set(proposed), key=form_name)},
+    }
 
 
 def untrodden_map(store):
@@ -738,7 +1152,7 @@ def composite_guide(packet_value):
             "決まらない形にすること。資料系も同じで、criterionに"
             + example + "のように資料系の"
             "行為を→でつなげば、前段の出力行だけが後段の入力になる"
-            "2段材料が供給される（単体で再現できる組み合わせは理由"
+            "多段材料が供給される（単体で再現できる組み合わせは理由"
             "付きで保持される。候補のcriterion_formが書ける形）。"
             "既に持っている能力と同じ形の提案は、データセット名を"
             "変えても形は同じで新しい能力にならないため、提案の"
@@ -746,9 +1160,15 @@ def composite_guide(packet_value):
             "候補が最低2件、既知の行為同士の組み合わせは最大1件に"
             "割り当てられている（新しい行為の候補が足りる場合）。"
             "下書き（composite_draft）の既定も新しい行為入りの候補で"
-            "ある。2段の既存スキルをそのまま部品にして新しい行為を"
-            "1つ足した3段の候補（part_skill_idに部品スキルのID、"
-            "part_formにその形）も含まれる。部品として数えられるのは、"
+            "ある。多段の既存スキルをそのまま部品にして新しい行為を"
+            "1つ足した候補（part_skill_idに部品スキルのID、"
+            "part_formにその形）も、認定済みスキル2件をそのまま"
+            "部品として使い、まだ持っていない行為を前・間・後の"
+            "どこかに含む候補（part_skill_idsに部品2件のID、"
+            "part_formsにその形）も含まれる。部品をそのままつなぐ"
+            "だけの形は既存スキル判定で再現できるため、新しい能力"
+            "としては新しい行為を含む形を選ぶこと。部品として"
+            "数えられるのは、"
             "part_skill_idsに挙げたスキルの形がcriterionの鎖の中に"
             "そのまま連続して入っている場合だけである。部品として"
             "数えられるのは能力として認定されたスキルだけで、"
@@ -836,7 +1256,20 @@ def composite_draft(packet_value, intent=""):
     first, second = (list(candidate["skills"]) + ["", ""])[:2]
     intent = " ".join(str(intent or "").split())
     acts = candidate.get("acts") or []
-    if candidate.get("part_form"):
+    if len(candidate.get("part_skill_ids") or []) >= 2:
+        # Two certified skills used whole, with or without a new
+        # act: name every segment in chain order (the labels are
+        # already in that order), so the second part is not
+        # silently dropped from the declaration.
+        operation = (
+            "「" + "」の後に「".join(candidate["skills"])
+            + "」を組み合わせ、前段の出力を後段の入力にして"
+            + f"{candidate.get('stages') or len(acts)}段の課題を解く"
+            + ("（認定済みスキル2件をそのまま部品として使い、"
+               "まだ持っていない行為を含む）"
+               if candidate.get("new_act") else
+               "（認定済みスキル2件をそのまま部品として使う）"))
+    elif candidate.get("part_form"):
         # Three-stage draft: the adopted two-stage skill whole as
         # the part (named by its id in part_skill_ids), plus the
         # not-yet-owned act.  The part's own form stays unchanged
@@ -849,7 +1282,8 @@ def composite_draft(packet_value, intent=""):
             f"既存スキル「{part_label}」"
             f"（形「{candidate['part_form']}」をそのまま部品として使う）"
             f"{order}まだ持っていない行為「{new_label}」を組み合わせ、"
-            "前段の出力を後段の入力にして3段の課題を解く")
+            "前段の出力を後段の入力にして"
+            f"{candidate.get('stages') or 3}段の課題を解く")
     elif candidate.get("new_act") and acts \
             and acts[0] == candidate["new_act"]:
         operation = (f"まだ持っていない行為「{first}」の後に"
@@ -937,8 +1371,8 @@ def composite_writing_guide(packet_value):
         "textにする変換で、スキル間の型をつなぐ。")
     if skills:
         lines.append(
-            "記入例: learning_task.operationに「既存スキル『"
-            + skills[0] + "』の後に『" + (skills[1] if len(skills) > 1 else "")
+            "記入例: learning_task.operationに「『"
+            + "』の後に『".join(skills)
             + "』を組み合わせ、前段の出力を後段の入力にして課題を解く」、"
             "criterionに組み合わせで何を判定するか、input_type="
             + str(candidate.get("input_type") or "texts")
@@ -951,9 +1385,24 @@ def composite_writing_guide(packet_value):
             + "」と同じである。複合と宣言しスキル名を書くだけでは、"
             "criterionは単体の種類に写像され、供給材料も単体になって"
             "そのスキルが再現できるため、提案段階で返される。")
-    if candidate.get("part_form"):
+    if len(candidate.get("part_skill_ids") or []) >= 2:
         lines.append(
-            "この候補は3段である:既存スキル（形「"
+            f"この候補は{candidate.get('stages') or ''}段である:"
+            "認定済みスキル2件（形「"
+            + "」「".join(candidate.get("part_forms") or [])
+            + "」）をそのまま部品として使う"
+            + ("。まだ持っていない行為を含む形であり、部品を"
+               "そのままつなぐだけでは既存スキル判定で再現できる"
+               if candidate.get("new_act") else "")
+            + "。learning_task.part_skill_idsに部品2件のID「"
+            + "」「".join(candidate["part_skill_ids"])
+            + "」を挙げること。部品として数えられるのは、それぞれの"
+            "形がcriterionの鎖の中にそのまま連続して入っている"
+            "場合だけである。")
+    elif candidate.get("part_form"):
+        lines.append(
+            f"この候補は{candidate.get('stages') or 3}段である:"
+            "既存スキル（形「"
             + str(candidate["part_form"])
             + "」）をそのまま部品として使い、新しい行為を1つ足す。"
             "learning_task.part_skill_idsに部品スキルのID「"
@@ -989,7 +1438,7 @@ def composite_writing_guide(packet_value):
     lines.append(
         "composite_draftがあれば、そのlearning_taskを確認・修正して"
         "送れる（単体のlearning_draftと同じ書きやすさ）。下書きの"
-        "criterionが→の2段の形ならそのまま複合として供給される。"
+        "criterionが→の多段の形ならそのまま複合として供給される。"
         "宣言文のままでは上記の理由で返されることがある。"
         "recent_outcomesに返却記録があれば、そのsummaryが返却理由で、"
         "同じ単体提案を繰り返さず、複合に切り替えるかsingle_reasonに"
@@ -1271,6 +1720,45 @@ def proposal_parts(store, task, acceptance=None):
             "part_skill_ids": bound_ids,
             "uncertified_part_skill_ids": [
                 skill["skill_id"] for skill in uncertified_binding]}
+
+
+def intended_part_skill_ids(store, session=None, task=None):
+    """Certified parts named at proposal acceptance, for execution.
+
+    Acceptance records the bound certified parts as
+    ``intended_parts`` on the session journal, and the supply
+    request keeps the proposal's ``part_skill_ids`` -- but neither
+    was ever read back, so learning execution searched the whole
+    inherited catalogue without knowing which parts the composite
+    claim rested on.  This is the read-back: the latest journal
+    record wins, then the session's saved preparation, then the
+    request task, each re-checked through proposal_parts so only
+    parts still inherited, certified, and bound by the chain are
+    passed on.  A part that lost certification or inheritance in
+    the meantime is dropped here, and the claim record downstream
+    shows the shorter list it actually bound.
+    """
+    candidates = []
+    if isinstance(session, dict):
+        for entry in reversed(session.get("journal") or []):
+            if isinstance(entry, dict) and entry.get("intended_parts"):
+                candidates.append((entry.get("task") or task,
+                                   entry["intended_parts"]))
+                break
+        preparation = session.get("learning_preparation")
+        if isinstance(preparation, dict) and \
+                preparation.get("part_skill_ids"):
+            candidates.append((preparation,
+                               preparation["part_skill_ids"]))
+    if isinstance(task, dict) and task.get("part_skill_ids"):
+        candidates.append((task, task["part_skill_ids"]))
+    for source, named in candidates:
+        probe = dict(source or task or {})
+        probe["part_skill_ids"] = list(named)
+        bound = proposal_parts(store, probe)["part_skill_ids"]
+        if bound:
+            return bound
+    return []
 
 
 def pair_knownness_rates(store):

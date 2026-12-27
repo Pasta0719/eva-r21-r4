@@ -16,7 +16,7 @@ from ..laboratory import (EvaluationAdmissionChanged, Laboratory, collect_worker
                           evaluate_worker, score, worker_authority)
 from ..laboratory.guarded_input import bound_source
 from ..perception.file_access import ReadDenied
-from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
+from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, commit_method_recipe, named_part_claim, policy_sample, record_method, reusable_recipes, reuse_comparison, select_method, select_strategy, strategy_inputs, synthesize
 
 
 def initial_tasks():
@@ -233,7 +233,8 @@ class Evolution:
 
     async def improve(self, task: Task, *, explore=False, cognition_origin=None, automatic_teacher=None,
                       experience_attempt=None, source_check=None, automatic_teacher_admitted=None,
-                      _typed_scope_ref=None, component=None, rejected_programs=()):
+                      _typed_scope_ref=None, component=None, rejected_programs=(),
+                      part_skill_ids=()):
         from ..memory.genome_scope import local_only
         if source_check is not None:
             source_check()
@@ -253,7 +254,8 @@ class Evolution:
                                        automatic_teacher=automatic_teacher,experience_attempt=experience_attempt,
                                        source_check=source_check,automatic_teacher_admitted=automatic_teacher_admitted,
                                        cost_admitted=cost_admitted, typed_scope_ref=_typed_scope_ref,
-                                       founder_admitted=founder_admitted, component=component,rejected_programs=rejected_programs)
+                                       founder_admitted=founder_admitted, component=component,rejected_programs=rejected_programs,
+                                       part_skill_ids=part_skill_ids)
             except BaseException as exc:
                 # A failure record must say which evaluation stage was
                 # running, how large the batch was and how long it took;
@@ -267,7 +269,7 @@ class Evolution:
 
     async def _improve(self, task, genome, standalone, *, explore=False, cognition_origin=None,
                        automatic_teacher=None, experience_attempt=None, source_check=None,
-                       automatic_teacher_admitted=None,cost_admitted=None,typed_scope_ref=None,founder_admitted=None,component=None, rejected_programs=()):
+                       automatic_teacher_admitted=None,cost_admitted=None,typed_scope_ref=None,founder_admitted=None,component=None, rejected_programs=(),part_skill_ids=()):
         def check_source():
             if source_check is not None:
                 source_check()
@@ -332,6 +334,16 @@ class Evolution:
         experiential = task.key.startswith("experience:")
         available = {key: skill for key, skill in skills.items()
                      if not self.store.get("skills", key)["task"].startswith("telemetry:")}
+        # Certified parts named at proposal acceptance.  Only
+        # inherited, certified skills bind: naming anything else
+        # cannot ground a composite claim, and the search below
+        # must know the parts to reserve its dedicated budget.
+        from ..learning.certification import is_certified as _is_certified
+        named_parts = [skill_id for skill_id in dict.fromkeys(
+            str(value) for value in part_skill_ids or []
+            if isinstance(value, str) and value)
+            if skill_id in available
+            and _is_certified(self.store.get("skills", skill_id, {}) or {})]
         method_trial = None
         method_trace=(policy_sample(self.store,"policy:method_search",
                      strategy_inputs(task,any(s["input_type"]==task.input_type for s in available.values()),explore),0.)[1]
@@ -774,7 +786,8 @@ class Evolution:
                 candidates, stage_attempts = await asyncio.to_thread(
                     synthesize, training_only, available, strategy,
                     int(method_spec.get("budget", 40)), recipes,
-                    method_spec if str(chosen_method).startswith("method:") else None)
+                    method_spec if str(chosen_method).startswith("method:") else None,
+                    named_parts)
                 total_attempts += stage_attempts
                 attempts = total_attempts
             check_pending_nomination()
@@ -914,6 +927,8 @@ class Evolution:
                        # is recorded even when the adopted candidate
                        # does not reuse anything.
                        "reuse_comparison": reuse_comparison(candidates),
+                       **({"part_claim": named_part_claim(named_parts, None)}
+                          if named_parts else {}),
                        "acquisition_method_trial":method_trial,"strategy_policy":method_trace,"recipe_policy":trace,
                        **({"component_revision":component_trace} if component_trace else {}),
                        **({"teacher_fit":fit_record} if automatic_teacher is not None else {})}
@@ -944,6 +959,11 @@ class Evolution:
                             kept.append(item)
                             return
                 keep(lambda ast: True)
+                # The named-part candidate keeps a slot here too:
+                # truncating to three must not drop the very
+                # candidate the composite claim rests on.
+                keep(lambda ast: bool(named_parts) and
+                     set(named_parts) <= set(dependencies(ast)))
                 keep(lambda ast: bool(dependencies(ast)) and ast.get("op") != "call")
                 keep(lambda ast: ast.get("op") == "call" and bool(dependencies(ast)))
                 keep(lambda ast: not dependencies(ast))
@@ -1017,7 +1037,10 @@ class Evolution:
                     # overwrite the skills behind the recorded score.
                     best_outcome = (result["score"], used)
                     outcome = {**outcome, "holdout_score": result["score"],
-                               "used_skills": used}
+                               "used_skills": used,
+                               **({"part_claim": named_part_claim(
+                                   named_parts, program["ast"])}
+                                  if named_parts else {})}
                 with guarded_commit():
                     check_candidate()
                     archive_diagnostic = {}
@@ -1042,6 +1065,7 @@ class Evolution:
                             "budget": int(method_spec.get("budget", 40)),
                             "directives": (method_spec.get("directives")
                                            if str(chosen_method).startswith("method:") else None),
+                            "part_skill_ids": list(named_parts),
                             "stages": list(ordinary_search),
                         }} if trace_ordinary_search else {}),
                         **({"archive_diagnostic": archive_diagnostic} if archive_diagnostic else {}),
@@ -1097,6 +1121,9 @@ class Evolution:
                     # score/skills pair, not an earlier candidate's.
                     best_outcome = (result["score"], used)
                     outcome.update(holdout_score=result["score"], used_skills=used,
+                                   **({"part_claim": named_part_claim(
+                                       named_parts, program["ast"])}
+                                      if named_parts else {}),
                                    # Regression gate confirmed prior
                                    # capabilities preserved; recorded on
                                    # the trial as method-adoption

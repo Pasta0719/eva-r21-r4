@@ -51,12 +51,58 @@ _LINE_FACTS = (
 )
 
 
-def _line_facts(index, line):
-    """Facts carried by one intermediate answer line."""
+# Answer lines that state "nothing to report" for their act.  They
+# carry no fact for a following act; without naming them here a
+# bare-token reading below would invent an entity out of the
+# sentinel itself.
+_SENTINEL_LINES = frozenset((
+    "矛盾なし", "不足なし", "該当なし", "条件が無い",
+    "導ける事実なし", "質問が無い", "原因が無い", "主張が無い",
+    "支持される", "反する", "根拠が無い", "根拠なし",
+    "現在か目標が無い", "既に目標", "到達できない", "手順が無い",
+    "順序を決められない", "履歴が無い", "規則が無い", "制約が無い",
+    "条件を満たす案が無い", "文が無い", "事実なし"))
+
+
+def _line_facts(index, line, whole_line=False):
+    """Facts carried by one intermediate answer line.
+
+    Every document act's answer lines must be readable here, or a
+    chain through that act is degenerate by construction: the next
+    act sees an empty table and answers constantly, so the chain
+    is never supplied however new the act is.  That was the state
+    of explain/plan/procedure/predict/choose/select -- exactly the
+    acts left unacquired once the fact-table acts were owned, so
+    no candidate including a not-yet-owned act could be presented.
+    """
     line = line.strip()
-    if not line or line in ("矛盾なし", "不足なし", "該当なし",
-                            "条件が無い", "導ける事実なし"):
+    if not line or line in _SENTINEL_LINES:
         return []
+    # The shapes below are whole answer lines.  A prose sentence
+    # segment that merely looks like one (a bare ``Xである`` fact,
+    # say) is native material, not an intermediate line, and must
+    # not gain facts the oracle side does not compute.
+    match = whole_line and re.fullmatch(
+        r"費用(-?\d+(?:\.\d+)?)、効果(-?\d+(?:\.\d+)?)", line)
+    if match:  # choose verdict line: cost/effect of the chosen案
+        return [(index, "選定案", "費用", match.group(1)),
+                (index, "選定案", "効果", match.group(2))]
+    if whole_line and "→" in line \
+            and not re.search(r"[\s、。]", line):
+        # explain answer: the causal chain root→...→goal.
+        parts = [part for part in line.split("→") if part]
+        if len(parts) >= 2:
+            # The root is its own root and has no cause in the
+            # chain: carrying it as an entity lets a following
+            # missing/compare stage judge the whole chain, not
+            # only the entities that have a cause.
+            return ([(index, effect, "原因", cause)
+                     for cause, effect in zip(parts, parts[1:])]
+                    + [(index, parts[-1], "根源", parts[0]),
+                       (index, parts[0], "根源", parts[0])])
+    if whole_line and re.fullmatch(r"-?\d+(?:\.\d+)?", line):
+        # predict answer: the predicted value alone.
+        return [(index, "予測", "値", line)]
     match = re.fullmatch(r"([^\s、。：:]+)の([^\s、。：:]+): (.+)", line)
     if match:  # contradiction line: one fact per conflicting value
         entity, attr, values = match.groups()
@@ -81,6 +127,18 @@ def _line_facts(index, line):
         if "が無い" in line:
             return [(index, match.group(1), "不足", match.group(2))]
         return [(index, match.group(1), "根拠", match.group(2))]
+    if whole_line and re.fullmatch(r"[^\s、。：:=|]+", line):
+        # Bare-token answer line: a plan/procedure step, a selected
+        # entity, or the chosen案 (``案<name>``).  Its position in
+        # the answer list is the order the act decided, and being
+        # listed at all is the selection verdict; both are facts
+        # the next act can judge from.  ``index`` is the line's
+        # position because each answer line is one input document
+        # for the next act.
+        name = line[1:] if line.startswith("案") and len(line) > 1 \
+            else line
+        return [(index, name, "順序", str(index + 1)),
+                (index, name, "該当", "有")]
     return []
 
 
@@ -104,8 +162,14 @@ def _facts(value):
                 out.append((index, *match.groups()))
                 continue
             # No prose fact in this segment: it may be an intermediate
-            # answer line from a previous document act.
-            out.extend(_line_facts(index, sentence[:-1]))
+            # answer line from a previous document act.  It is a
+            # whole answer line only when the document itself is
+            # that line (no sentence terminator, no spaces): each
+            # answer line is one input document for the next act.
+            whole = "。" not in str(doc) \
+                and not re.search(r"\s", str(doc).strip())
+            out.extend(_line_facts(index, sentence[:-1],
+                                   whole_line=whole))
     return out
 
 
@@ -115,7 +179,11 @@ def claims(value):
         line = f"{entity}の{attr}は{val}（資料{index + 1}）"
         if line not in seen:
             seen.append(line)
-    return sorted(seen)
+    # Like every other act, an empty table answers with a
+    # sentinel line, not an empty list: a chain whose previous
+    # act reported nothing (unreachable plan, no contradiction)
+    # still has a checkable final answer.
+    return sorted(seen) or ["事実なし"]
 
 
 def summarize(value):
@@ -124,7 +192,7 @@ def summarize(value):
         line = f"{entity}の{attr}は{val}"
         if line not in seen:
             seen.append(line)
-    return sorted(seen)
+    return sorted(seen) or ["事実なし"]
 
 
 def contradict(value):

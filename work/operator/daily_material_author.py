@@ -607,8 +607,39 @@ def _general_facts(value):
             rows.extend(prose)
             continue
         line = str(doc).strip()
-        if not line or line in ("矛盾なし", "不足なし", "該当なし",
-                                "条件が無い", "導ける事実なし"):
+        if not line or line in (
+                "矛盾なし", "不足なし", "該当なし", "条件が無い",
+                "導ける事実なし", "質問が無い", "原因が無い",
+                "主張が無い", "支持される", "反する", "根拠が無い",
+                "根拠なし", "現在か目標が無い", "既に目標",
+                "到達できない", "手順が無い", "順序を決められない",
+                "履歴が無い", "規則が無い", "制約が無い",
+                "条件を満たす案が無い", "文が無い", "事実なし"):
+            continue
+        # Answer lines of the text-input acts and of select, read
+        # back as facts exactly as the learner side reads them
+        # (separate code, same shapes): a choose verdict, an
+        # explain causal chain, a predict value, and below a
+        # bare-token step/selected entity.  Without these a chain
+        # through such an act is degenerate on both sides and is
+        # never supplied.
+        match = re.fullmatch(
+            r"費用(-?\d+(?:\.\d+)?)、効果(-?\d+(?:\.\d+)?)", line)
+        if match:
+            rows.append((index, "選定案", "費用", match.group(1)))
+            rows.append((index, "選定案", "効果", match.group(2)))
+            continue
+        if "→" in line and not re.search(r"[\s、。]", line):
+            parts = [part for part in line.split("→") if part]
+            if len(parts) >= 2:
+                rows.extend((index, effect, "原因", cause)
+                            for cause, effect
+                            in zip(parts, parts[1:]))
+                rows.append((index, parts[-1], "根源", parts[0]))
+                rows.append((index, parts[0], "根源", parts[0]))
+                continue
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", line):
+            rows.append((index, "予測", "値", line))
             continue
         match = re.fullmatch(r"([^\s、。：:]+)の([^\s、。：:]+): (.+)",
                              line)
@@ -643,6 +674,15 @@ def _general_facts(value):
         if match:
             rows.append((index, match.group(1), "根拠",
                          match.group(2)))
+            continue
+        if re.fullmatch(r"[^\s、。：:=|]+", line):
+            # Bare-token answer line (plan/procedure step, selected
+            # entity, chosen案): position is the decided order and
+            # being listed is the selection verdict.
+            name = line[1:] if line.startswith("案") \
+                and len(line) > 1 else line
+            rows.append((index, name, "順序", str(index + 1)))
+            rows.append((index, name, "該当", "有"))
     return rows
 
 
@@ -654,9 +694,10 @@ def _general_expected(value, family):
     facts = _general_facts(value)
     if family == "claims":
         return sorted({f"{e}の{a}は{v}（資料{i + 1}）"
-                       for i, e, a, v in facts})
+                       for i, e, a, v in facts}) or ["事実なし"]
     if family == "summarize":
-        return sorted({f"{e}の{a}は{v}" for _i, e, a, v in facts})
+        return sorted({f"{e}の{a}は{v}"
+                       for _i, e, a, v in facts}) or ["事実なし"]
     if family == "contradict":
         table = {}
         for _i, e, a, v in facts:

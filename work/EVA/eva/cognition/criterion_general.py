@@ -120,7 +120,7 @@ def general_family(reference_id):
 # Every document act that can stand in a ``→`` chain: the general
 # families plus research extraction/comparison (canonical names and
 # types mirror criterion_research).  A chain reference id is
-# ``general/1:<act>+<act>`` (two or three acts); its canonical
+# ``general/1:<act>+<act>`` (two to seven acts); its canonical
 # criterion is the act names joined by ``→``.
 DOCUMENT_ACTS = {
     **FAMILIES,
@@ -129,7 +129,12 @@ DOCUMENT_ACTS = {
 }
 _ACT_BY_NAME = {canonical: act
                 for act, (canonical, _src, _dst) in DOCUMENT_ACTS.items()}
-MAX_CHAIN_ACTS = 3
+# Seven acts: two certified skills used whole (up to three stages
+# each) plus one not-yet-owned act between/around them.  A shorter
+# cap made a certified x certified candidate unwritable by
+# construction once the adopted skills themselves became two- and
+# three-stage forms, however the presentation layer combined them.
+MAX_CHAIN_ACTS = 7
 
 
 def chain_acts(reference_id):

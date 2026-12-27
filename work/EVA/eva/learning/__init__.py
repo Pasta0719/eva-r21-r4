@@ -381,7 +381,115 @@ def reuse_comparison(candidates):
     }
 
 
-def _finalists(ranking):
+def named_part_claim(part_skill_ids, ast):
+    """Whether a recipe may claim the named-part composite.
+
+    A proposal accepted as a composite of named certified parts
+    (part_skill_ids) only earns the composite / cumulative-growth
+    claim when the adopted recipe actually calls every named part.
+    Calling other skills instead -- or none -- may still be adopted
+    on the independent criteria, but the record must say plainly
+    that the named composite was not what was acquired, instead of
+    letting the proposal's claim ride on an unrelated decomposition
+    (generation 14 named generation 7 and was adopted through
+    generation 12 plus an uncertified part; generation 15 was
+    adopted calling no part at all).
+    """
+    named = [str(value) for value in part_skill_ids or []
+             if isinstance(value, str) and value]
+    named = list(dict.fromkeys(named))
+    called = _ast_skill_ids(ast or {})
+    used = [skill_id for skill_id in named if skill_id in called]
+    missing = [skill_id for skill_id in named if skill_id not in called]
+    recognized = len(named) >= 2 and not missing
+    return {
+        "part_skill_ids": named,
+        "called_part_skill_ids": used,
+        "missing_part_skill_ids": missing,
+        "composite_claim_recognized": recognized,
+        "cumulative_growth_claim_recognized": recognized,
+    }
+
+
+def _named_part_features(task, skills, part_skill_ids):
+    """Chains that call every named part, shortest first.
+
+    Breadth-first over typed expressions from the input: edges call
+    a named part not yet used, or apply a unary primitive adapter.
+    Only expressions that have called all named parts and reach the
+    output type (or num for a bool task, which the classifier head
+    wraps) are yielded, but the search continues past them so a
+    wrapper operation over the full chain is also offered.  This
+    stream is what the dedicated part budget in synthesize spends
+    on, so a named-part candidate exists by construction instead
+    of depending on the general stream reaching that combination
+    before an early perfect fit ends the search.
+    """
+    named = [skill_id for skill_id in part_skill_ids
+             if skill_id in skills]
+    if len(named) != len(part_skill_ids) or not named:
+        return
+    unary = [(op, params[0], kind)
+             for op, (params, kind) in SIGNATURES.items()
+             if len(params) == 1]
+    # Adapter order: the operation the stated criterion names
+    # first (the same form-level cue mechanism_pairs uses), then
+    # the mechanism families, then the rest in signature order.
+    # The new act a composite adds is usually one of those, and a
+    # bounded dedicated budget should reach it before junk
+    # wrappers; training fit still decides among them.
+    preferred = []
+    try:
+        from ..cognition.criterion_general import chain_from_wording
+        acts, _error = chain_from_wording(task.description)
+    except Exception:
+        acts = None
+    for act in acts or []:
+        if act in ("compare", "extract"):
+            try:
+                from ..cognition.criterion_research import research_op
+                preferred.append(research_op(
+                    act, task.input_type, task.output_type))
+            except Exception:
+                pass
+        else:
+            preferred.append(f"general_{act}")
+    unary.sort(key=lambda edge: (
+        preferred.index(edge[0]) if edge[0] in preferred
+        else len(preferred)
+        + (0 if edge[0].startswith(("research_", "general_")) else 1)))
+    arg = node("input", task.input_type)
+    agenda = [(arg, frozenset())]
+    visited = {digest(arg)}
+    # Each named part once, plus adapters before/between/after.
+    for _depth in range(len(named) + 3):
+        layer = []
+        for expr, used in agenda:
+            edges = [(node("call", skills[skill_id]["output_type"],
+                           expr, skill=skill_id), used | {skill_id})
+                     for skill_id in named
+                     if skill_id not in used
+                     and skills[skill_id]["input_type"] == expr["type"]]
+            edges.extend((node(op, target, expr), used)
+                         for op, source, target in unary
+                         if source == expr["type"])
+            for candidate, dependencies in edges:
+                key = digest(candidate)
+                if key in visited:
+                    continue
+                visited.add(key)
+                if len(dependencies) == len(named) and (
+                        candidate["type"] == task.output_type
+                        or (task.output_type == "bool"
+                            and candidate["type"] == "num")):
+                    yield candidate
+                layer.append((candidate, dependencies))
+        agenda = layer[:240]
+        if not agenda:
+            break
+
+
+def _finalists(ranking, part_skill_ids=()):
     """Fill the existing frontier with distinct evaluated executables.
 
     A different fitted feature is not a different experiment if its final
@@ -423,6 +531,16 @@ def _finalists(ranking):
                 accepted[index] = best
                 return
 
+    # A candidate calling every named part keeps a frontier slot
+    # however the rest ranked: the proposal was accepted as that
+    # composite, so independent evaluation must see the named-part
+    # candidate even when perfect candidates that ignore the parts
+    # fill the frontier first.
+    named = {str(value) for value in part_skill_ids or []}
+    if len(named) >= 2:
+        reserve(next((row for row in distinct
+                      if named <= _ast_skill_ids(
+                          row["program"]["ast"])), None))
     for predicate in (_is_composed,
                       lambda ast: ast.get("op") == "call"
                       and bool(_ast_skill_ids(ast)),
@@ -596,7 +714,7 @@ def _composed_possible(task, skills):
 
 
 def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=(),
-               method_spec=None):
+               method_spec=None, part_skill_ids=()):
     inputs, targets = map(list, zip(*task.training))
     ranking = []
     concrete = set()
@@ -617,18 +735,43 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
     without_best = 0.
     perfect_since = None
     composed_possible = _composed_possible(task, skills)
-    stream = features(task, skills, strategy, recipes)
-    if method_spec is not None:
-        stream = _method_ordered(stream, method_spec, budget)
-    for feature in stream:
-        if attempts >= budget or examined >= budget * 4:
-            break
-        examined += 1
+    # Named certified parts this task was accepted as a composite
+    # of.  The general stream searches the whole inherited
+    # catalogue (uncertified skills included) plus primitives by
+    # training fit, so the named parts could lose every slot to an
+    # early perfect fit that ignores them.  Reserve a dedicated
+    # slice of the same attempt budget for chains calling every
+    # named part: the main stream is capped below the budget by
+    # that slice, and the part-bound stream below always spends
+    # it, however the main stream ended.  Total attempts stay
+    # within budget, so recorded traces keep their shape.
+    named_parts = list(dict.fromkeys(
+        str(value) for value in part_skill_ids or []
+        if isinstance(value, str) and value))
+    part_features = []
+    if named_parts and task.key not in POLICY_SLOTS:
+        for feature in _named_part_features(task, skills, named_parts):
+            part_features.append(feature)
+            # Enough for the dedicated slice plus duplicates the
+            # main stream already evaluated; generating the whole
+            # chain space would tax every bound search.
+            if len(part_features) >= min(256, max(32, budget * 2)):
+                break
+    part_bound = bool(part_features)
+    part_reserve = (min(24, max(1, budget // 2))
+                    if part_bound and budget >= 2 else 0)
+    main_cap = budget - part_reserve
+    named_best = None
+
+    def evaluate_feature(feature):
+        """Score one feature on the training rows; None if unusable."""
+        nonlocal attempts, composed_evaluated, composed_best
+        nonlocal without_evaluated, without_best, named_best
         if feature["type"] != task.output_type and not (task.output_type == "bool" and feature["type"] == "num"):
-            continue
+            return None
         fingerprint = digest(feature)
         if fingerprint in concrete:
-            continue
+            return None
         concrete.add(fingerprint)
         attempts += 1
         try:
@@ -640,22 +783,38 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
                 choices = [affine(feature, predicted, targets)]
             else:
                 choices = [feature]
+            qualities = []
             for ast in choices:
                 candidate = program(task, ast)
                 evaluated = [execute(candidate, x, skills) for x in inputs]
                 quality = score([value for value, _ in evaluated], targets)
                 ranking.append((quality, fmean(cost for _, cost in evaluated), candidate, feature))
+                qualities.append(quality)
                 if _is_composed(ast):
                     composed_evaluated += 1
                     composed_best = max(composed_best, quality)
                 if not _ast_skill_ids(ast):
                     without_evaluated += 1
                     without_best = max(without_best, quality)
+                if named_parts and set(named_parts) <= _ast_skill_ids(ast):
+                    named_best = quality if named_best is None \
+                        else max(named_best, quality)
+            return qualities
         except (ValueError, ArithmeticError, LookupError, TypeError):
             # A domain-invalid candidate (sqrt of negative, mean of
             # empty, division by zero) is not a usable trial; it must
             # not starve later candidate families of the budget.
             attempts -= 1
+            return None
+
+    stream = features(task, skills, strategy, recipes)
+    if method_spec is not None:
+        stream = _method_ordered(stream, method_spec, budget)
+    for feature in stream:
+        if attempts >= main_cap or examined >= budget * 4:
+            break
+        examined += 1
+        if evaluate_feature(feature) is None:
             continue
         if ranking and max(row[0] for row in ranking) >= .999999 and strategy != "novelty":
             # A training-perfect mechanism/typed candidate used to end
@@ -688,13 +847,29 @@ def synthesize(task: Task, skills: dict, strategy="compose", budget=40, recipes=
                        and without_best >= .999999)
             if not waiting or attempts - perfect_since >= 48:
                 break
+    if part_bound and (named_best is None or named_best < .999999):
+        # Dedicated part-bound budget: spent even when the main
+        # stream ended on an early perfect fit that calls no named
+        # part, so a candidate calling every named part is always
+        # evaluated and (via _finalists) reaches the frontier.
+        # This slice is not reordered or filtered by a declared
+        # method's preferences: the binding was fixed when the
+        # composite proposal was accepted, before method choice.
+        part_examined = 0
+        for feature in part_features:
+            if attempts >= budget or part_examined >= budget * 4:
+                break
+            part_examined += 1
+            evaluate_feature(feature)
+            if named_best is not None and named_best >= .999999:
+                break
     # Equal training quality: a candidate that reuses an existing
     # capability is evaluated before one that does not, so cumulative
     # reuse gets its chance at the frontier instead of losing every
     # tie to a cheaper primitive. Quality still decides first.
     ranking.sort(key=lambda row: (
         -row[0], 0 if "call" in _ast_ops(row[2]["ast"]) else 1, row[1]))
-    return _finalists(ranking), attempts
+    return _finalists(ranking, named_parts), attempts
 
 
 def strategy_inputs(task, has_skills, stagnant):
