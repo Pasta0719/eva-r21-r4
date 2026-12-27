@@ -43,8 +43,38 @@ MATERIAL_REVIEW = "material_review"
 OUTCOME_RESEARCH = "outcome_research"
 DESIGN_HINT = "自己構造への仮説がある場合のみdesign_findingで比較案を残す。実行や承認ではない。"
 CONTINUATION_CLAIM = "learning-continuation-task:"
-RECOVERY_REVISION = "grounded-state-2"
+RECOVERY_REVISION = "prompt-budget-route-context-1"
 RESOURCE_CEILING = (8192, 6144, 240)
+
+
+def route_context(settings, stage="reason", packet=None):
+    """Context length of the route this stage will actually use.
+
+    The budget ceiling must come from the configured route, never
+    from packet contents.  The previous rule raised the ceiling to
+    min(16384, context) only when the packet held at least two
+    memories, so the split-complete stage -- whose shrink ladder had
+    already dropped memories to the protected few -- fell back to an
+    8192 ceiling against a 32768-context model, and its protected
+    input (instructions alone ~4400) exceeded 8192-1600 by a few
+    dozen tokens, pausing sessions with prompt_budget_exceeded
+    (real machine, 2026-12-27).  The router still caps each
+    candidate at that model's own context, so planning against the
+    primary route's context cannot overrun a smaller fallback: the
+    packer prunes for that candidate and the completion floor is
+    soft (backends.MIN_COMPLETION_TOKENS).
+    """
+    if not isinstance(settings, dict) or not settings.get("multi"):
+        return RESOURCE_CEILING[0]
+    from ..intelligence.daily_models import session_model
+    contexts = settings.get("contexts")
+    key = session_model(settings, stage, packet or {})
+    value = contexts.get(key) if isinstance(contexts, dict) else None
+    if type(value) is not int:
+        value = settings.get("context")
+    if type(value) is int and 4096 <= value <= 65536:
+        return value
+    return RESOURCE_CEILING[0]
 LIMITS = {"reason": 12, "actions": 8, "failures": 3}
 SEMANTIC = object_schema(understanding=STR(280), hypothesis=STR(180), goal=STR(170),
     question=STR(180), missing=STR(160), reason=STR(160), source=STR(8), quote=STR(110),
@@ -319,7 +349,8 @@ def _daily_fit_retry(app,row):
     ds=last.get("diagnostics") or []
     return (last.get("kind")=="technical_failure" and last.get("status")=="prompt_budget_exceeded"
             and last.get("phase")=="reason" and bool(ds) and _unsent_context_fit(ds[-1])
-            and ds[-1].get("context_length")==8192)
+            and ds[-1].get("context_length") in {8192,route_context(
+                app.store.get("operational","inference",{}))})
 
 
 def _old_preview_length(row):
@@ -2601,11 +2632,12 @@ async def infer(app,row,stage,packet,instructions,schema,protected=(),audit=None
         if citation_trace is not None:
             citation_trace.inference(row,citation_request_id,budget_phase,diag,sent.get("packet_ids",{}),packet=packet)
     preview=_preview_budget_route(app.store) or (stage=="reason" and _daily_fit_retry(app,row))
-    ceiling=RESOURCE_CEILING
     settings=app.store.get("operational","inference",{})
-    if (not preview and getattr(app,"daily",None) is not None and settings.get("multi")
-        and stage=="reason" and len(packet.get("memories",[]))>=2):
-        ceiling=(min(16384,settings["context"]),*RESOURCE_CEILING[1:])
+    # Ceiling from the route's real context for every stage and every
+    # packet shape (see route_context).  No content condition and no
+    # artificial 16384 cap: both made the same session plan against
+    # 16384 in one phase and 8192 in the next.
+    ceiling=(route_context(settings,stage,packet),*RESOURCE_CEILING[1:])
     tokens=hint(packet,stage,bool(row["failures"] or (row.get("pending") or {}).get("argument_attempts",0)>1))
     if preview:
         tokens=max(tokens,{"reason":2304,"calculate":1536,"learn":1152}[stage])
@@ -2734,10 +2766,15 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
 
     prior=[]
     design_contract=(packet,instructions,schema)
+    # Split/shrink decisions plan against the route's real context,
+    # not a hardcoded 8192: on a 32768 route the full contract fits
+    # in one call and splitting only adds a second failure surface.
+    _store=getattr(app,"store",None)
+    context=route_context(_store.get("operational","inference",{}) if _store else {},"reason",packet)
     # Trying the full contract first and recording its refusal every
     # turn inflates PromptBudgetExceeded even on recovered turns.
     # When the planning token estimate already exceeds the
-    # complete-phase input ceiling (8192 - 1600 floor), go straight
+    # complete-phase input ceiling (context - 1600 floor), go straight
     # to split; this is an audit note, not an error.  (Planning used
     # to count UTF-8 bytes, which split every ordinary Japanese
     # contract; see prompt_budget.token_estimate.)
@@ -2762,7 +2799,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                    +token_estimate(compact(schema))+256)
     # full_estimate already carries the 256 template guard; the old
     # extra 512 double-counted it and split contracts that fit.
-    skip_full=preview and full_estimate>8192-1600
+    skip_full=preview and full_estimate>context-1600
     if skip_full:
         audit["budget_strategy"]="split_full_fit_skipped_estimate"
         audit["full_fit_estimate"]=full_estimate
@@ -3013,7 +3050,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
         pkt,instructions,schema=shrink(level)
         return token_estimate(instructions)+token_estimate(compact(pkt))+token_estimate(compact(schema))+256
     level=0
-    while level<3 and complete_estimate(level)>8192-1600:
+    while level<3 and complete_estimate(level)>context-1600:
         level+=1
     if level:
         audit={**audit,"budget_strategy":f"action_scoped_complete_v4_shrink{level}"}

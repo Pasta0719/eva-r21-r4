@@ -17,6 +17,17 @@ from ..prompt_budget import LocalUsage, Packet, compact, length_cause, pack, pay
 
 LOCAL_NAMES = {"127.0.0.1", "::1", "localhost"}
 
+# The completion floor is a preference for how much generation room to
+# reserve, never a physical limit.  A request whose protected input
+# fits the context with at least this much generation room must be
+# sent with the room that remains; refusing it because the preferred
+# floor (e.g. 1600) does not fit paused whole cognition sessions over
+# a few dozen tokens on the real machine (2026-12-27: protected input
+# 6625 + floor 1600 > 8192, while 1567 tokens of generation room were
+# available).  Only input that cannot fit even with this minimum is
+# refused before HTTP.
+MIN_COMPLETION_TOKENS = 256
+
 
 class InferenceUnavailable(RuntimeError):
     pass
@@ -426,7 +437,10 @@ class InferenceBackend:
         def accept(path,body,metrics,count):
             guard=max(512,(count+4)//5)
             effective=min(req.token_budget,req.context_length-count-guard-req.extra_prompt_guard)
-            if effective<max(floor,req._prior_wire_completion+256 if req._prior_wire_completion else 0):
+            # Soft floor: see MIN_COMPLETION_TOKENS.  A prior wire
+            # completion still has to be beaten, or the retry is a
+            # duplicate; the preferred floor alone never refuses.
+            if effective<max(MIN_COMPLETION_TOKENS,req._prior_wire_completion+256 if req._prior_wire_completion else 0):
                 record["lamq_count_state"]="insufficient_guarded_headroom"
                 return None
             body["max_tokens"]=effective
@@ -520,6 +534,24 @@ class InferenceBackend:
                                         stream,structured_capable,thinking)
         path,body,metrics,fits=pack(req,render,factor)
         pack_target=req.token_budget
+        floor_relaxed=False
+        if not fits and req.context_length and req.token_budget>MIN_COMPLETION_TOKENS:
+            # Soft completion floor (MIN_COMPLETION_TOKENS): shrink the
+            # reserved generation room to what the protected input
+            # actually leaves, and repack against that larger input
+            # budget.  By construction the repack fits whenever the
+            # protected input plus the minimum generation room fits
+            # the context, so a few dozen tokens over the preferred
+            # floor can never pause a session again.  A prior wire
+            # completion must still be beaten (duplicate guard below).
+            room=req.context_length-metrics["input_estimate"]-req.extra_prompt_guard
+            needed=max(MIN_COMPLETION_TOKENS,
+                       req._prior_wire_completion+256 if req._prior_wire_completion else 0)
+            if room>=needed:
+                req=replace(req,token_budget=min(req.token_budget,room))
+                path,body,metrics,fits=pack(req,render,factor)
+                pack_target=req.token_budget
+                floor_relaxed=fits
         exact_retry=False
         if (self.kind=="compatible" and self.local and req._preview_retry_measurement
                 and not force_conservative and req.token_budget<packing_requested):
@@ -563,7 +595,8 @@ class InferenceBackend:
         metrics.update(packing_requested_tokens=packing_requested,
                        reclaimed_completion_tokens=reclaimed,
                        pre_trim_headroom_tokens=fit_headroom,completion_floor_tokens=selected_floor,
-                       fit_reasons=(["context_headroom_below_requested"] if req.token_budget<packing_requested else [])+
+                       fit_reasons=(["completion_floor_relaxed_to_fit"] if floor_relaxed else [])+
+                           (["context_headroom_below_requested"] if req.token_budget<packing_requested else [])+
                            (["completion_headroom_reclaimed_after_packing"] if reclaimed else [])+
                            (["exact_previous_wire_prompt_tokens_with_guard"] if exact_retry else [])+
                            (["optional_evidence_omitted_before_send"] if metrics["omitted_units"] else [])+
