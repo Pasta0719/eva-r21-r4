@@ -555,8 +555,9 @@ GUIDE = (
     "速度向上、複雑さ減少のいずれかを実測する。"
     "原文はself_rewrite_context目録とsource_read={target,start_line,end_line}だけの提案や"
     "pc.read_fileで読め、不一致時は近傍原文が返る。隔離テストと独立プローブを通れば自動判定・採用、"
-    "結果はself_rewrite_contextへ。不可は理念「人を助け、ともに歩む」書き換え、ログイン/認証情報、"
-    "独立評価干渉だけ。提案しない選択も正当。"
+    "結果はself_rewrite_contextへ。対象は既存の.pyファイルだけ（新規作成・.md・メモは不可。"
+    "メモや記憶の訂正は対話で伝える）。不可は理念「人を助け、ともに歩む」書き換え、ログイン/認証情報、独立評価干渉。"
+    "提案しない選択も正当。"
 )
 
 
@@ -2468,3 +2469,47 @@ def recent_results(store, *, limit=3, root=None, query="") -> dict:
                 "total_lines", "excerpt", "feedback")
             if latest.get(k) is not None}
     return context
+
+
+def evaluate_pending(store, *, root=None, limit=3):
+    """Run isolated evaluation for stored proposals (daily loop).
+
+    Without this the gate's evaluate() was never called in normal
+    operation and accepted proposals stayed 'proposed' forever while
+    the guide promised automatic judgement.  Adoption still requires
+    the independent evaluator verdict; this only advances proposals
+    to a judged state whose result returns to EVA.
+    """
+    root = root or Path(__file__).resolve().parent
+    judged = []
+    try:
+        rows = store.rows("operational", 400)
+    except Exception:
+        return judged
+    for key, row in rows:
+        if len(judged) >= limit:
+            break
+        if not isinstance(row, dict):
+            continue
+        if not str(key).startswith(PREFIX):
+            continue
+        if row.get("status") not in ("proposed", INCONCLUSIVE_STATUS):
+            continue
+        payload = row.get("payload") or {}
+        if not payload.get("target"):
+            continue
+        gate = SelfRewriteGate(root)
+        record = gate.propose(**{k: v for k, v in payload.items()
+                                 if k in ("target", "problem",
+                                          "expected_improvement",
+                                          "old_snippet", "new_snippet",
+                                          "declared_symbols",
+                                          "declared_effects",
+                                          "verification")})
+        if record.get("status") == "proposed":
+            record = gate.evaluate(record["id"])
+        updated = {**row, **record, "payload": payload}
+        store.put("operational", key, updated)
+        judged.append({"id": record.get("id"),
+                       "status": record.get("status")})
+    return judged

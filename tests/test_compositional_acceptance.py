@@ -187,8 +187,16 @@ def test_learner_feedback_mirrors_grammar():
             "criterion_triple_authorized", criterion
     task = dict(criterion="絶対値の二乗", input_type="num",
                 output_type="num")
-    # Non-taste wording outside the catalogue maps to general evaluation.
-    assert session_prompt.criterion_acceptance(task)["status"] == \
+    # Non-taste wording outside the catalogue with no declaration is
+    # held with the reason, not silently converted to a neighbouring
+    # kind; declaring the composition maps it in its own structure.
+    held = session_prompt.criterion_acceptance(task)
+    assert held["status"] == \
+        "criterion_triple_outside_approved_references"
+    assert held["general_mapping"] == "undeclared"
+    declared = dict(criterion="絶対値→二乗", input_type="num",
+                    output_type="num")
+    assert session_prompt.criterion_acceptance(declared)["status"] == \
         "criterion_triple_authorized"
     assert "→" in session_prompt.PREPARE_LEARNING_GUIDE
     assert "64種" in session_prompt.SUPPLY_GUIDE

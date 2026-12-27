@@ -18,13 +18,24 @@ from eva.cognition.session_prompt import criterion_acceptance
 def test_taste_words_do_not_swallow_checkable_tasks():
     # 物質/質量/性質 contain 質 but are checkable subject matter.
     assert not taste_only("物質の質量を資料から抽出する", "条件値を列挙する")
-    ref, _status = general_from_wording(
+    # Without a declaration the wording is held as undeclared,
+    # not refused as taste and not silently converted.
+    ref, status = general_from_wording(
         "物質の質量と性質を資料から抽出する", "条件値を列挙する",
         "texts", "texts")
-    assert ref is not None
-    ref, _status = research_from_wording(
+    assert (ref, status) == (None, "undeclared")
+    ref, status = research_from_wording(
         "資料ごとに物質の質量を抽出し一致・分岐を列挙", "条件を抽出する",
         "texts", "texts")
+    assert (ref, status) == (None, "undeclared")
+    # Declaring the method maps the same checkable wording.
+    ref, _status = general_from_wording(
+        "物質の質量と性質を資料から抽出する",
+        "条件値を列挙する plan/1:claims", "texts", "texts")
+    assert ref is not None
+    ref, _status = research_from_wording(
+        "資料ごとに物質の質量を抽出し一致・分岐を列挙",
+        "条件を抽出する plan/1:compare", "texts", "texts")
     assert ref is not None
     # Genuine taste still stays out.
     assert taste_only("論述の質を評価する", "良い文章かどうか判断する")
@@ -108,7 +119,7 @@ def test_supply_authorization_reason_names_missing_grant():
     from daily_evaluation_supply import supply_reason
     row = {"task": {"criterion": "general/1:summarize",
                     "criterion_original": "資料を要約する",
-                    "operation": "要約する",
+                    "operation": "要約する plan/1:summarize",
                     "input_type": "texts", "output_type": "texts"},
            "sources": ["a" * 64]}
     assert supply_reason(row, policies=[{"references": []}]) == \

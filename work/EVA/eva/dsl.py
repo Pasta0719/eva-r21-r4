@@ -69,6 +69,11 @@ SIGNATURES = {
     "general_select": (("texts",), "texts"),
     "general_choose": (("text",), "texts"),
     "general_translate": (("text",), "text"),
+    "general_table": (("texts",), "texts"),
+    "general_state_action": (("texts",), "texts"),
+    "general_dialogue": (("texts",), "texts"),
+    "general_procedure_record": (("texts",), "texts"),
+    "general_record": (("texts",), "texts"),
 }
 MAX_ITEMS = 128
 MAX_TEXT = 4096

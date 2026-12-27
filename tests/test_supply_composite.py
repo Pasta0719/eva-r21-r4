@@ -159,12 +159,21 @@ def test_candidates_and_draft_show_writable_form():
 
 
 def test_declaration_only_still_returned_and_single_route_open():
-    acceptance = session_prompt.criterion_acceptance(DECLARED)
-    covered = lf.composite_single_solvable(FakeStore(), DECLARED,
+    # The undeclared composite prose is held, not converted; with an
+    # explicit plan/1 declaration it maps to the single kind it
+    # declares and the return judgement still catches it.
+    held = session_prompt.criterion_acceptance(DECLARED)
+    assert held["status"] == \
+        "criterion_triple_outside_approved_references"
+    assert held["general_mapping"] == "undeclared"
+    task = {**DECLARED, "criterion": "plan/1:missing",
+            "output_type": "texts"}
+    acceptance = session_prompt.criterion_acceptance(task)
+    covered = lf.composite_single_solvable(FakeStore(), task,
                                            acceptance)
     assert covered and covered["declared_composite"] is True
     fb = lf.composite_return_feedback(
-        FakeStore(), {"id": "a", "journal": []}, DECLARED, covered)
+        FakeStore(), {"id": "a", "journal": []}, task, covered)
     # The example form is a presented candidate form, not fixed.
     assert "→" in fb["detail"]
     assert "single_reason" in fb["detail"]

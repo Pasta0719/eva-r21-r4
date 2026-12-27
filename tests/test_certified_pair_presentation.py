@@ -36,7 +36,9 @@ from eva.kernel import canonical
 
 # Generations 7-15: eight multi-stage forms and one single.
 # Owned acts are exactly the nine supplyable fact-table acts;
-# unacquired are explain/plan/procedure/predict/choose/translate.
+# unacquired are the text-input acts, translate, and the newer
+# texts->texts families (table/state_action/dialogue/
+# procedure_record/record).
 FORMS = [
     ["missing", "compare"],            # generation 7
     ["contradict", "missing"],         # 8
@@ -111,7 +113,8 @@ def test_fixture_is_the_exhausted_real_shape():
     assert {"summarize", "select"} <= owned
     assert [a for a in DOCUMENT_ACTS if a not in owned] == \
         ["explain", "plan", "procedure", "predict", "choose",
-         "translate"]
+         "translate", "table", "state_action", "dialogue",
+         "procedure_record", "record"]
 
 
 def test_head_presents_two_certified_parts_with_new_act():
@@ -128,7 +131,9 @@ def test_head_presents_two_certified_parts_with_new_act():
     assert pair
     candidate = pair[0]
     assert candidate["new_act"] in (
-        "explain", "plan", "procedure", "predict", "choose")
+        "explain", "plan", "procedure", "predict", "choose",
+        "table", "state_action", "dialogue", "procedure_record",
+        "record")
     assert candidate["candidate_id"] == candidate["id"]
     acts, error = chain_from_wording(candidate["criterion_form"])
     assert error is None and acts == candidate["form_acts"]
@@ -293,8 +298,12 @@ def test_head_pair_candidate_is_learnable_using_both_parts(tmp_path):
             "output_type": DOCUMENT_ACTS[form[-1]][2],
             "ast": ast_for(form)}
         for i, form in enumerate(FORMS)}
+    # The accepted composite binds its two named parts, and the
+    # real learning path passes that binding to synthesize so the
+    # dedicated part-bound slice searches chains calling both.
     finalists, _attempts = synthesize(
-        task, skills, strategy="compose", budget=40)
+        task, skills, strategy="compose", budget=40,
+        part_skill_ids=candidate["part_skill_ids"])
     assert finalists
     best = max(finalists, key=lambda f: f["train_score"])
     assert best["train_score"] >= 0.999999

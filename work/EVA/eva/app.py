@@ -743,7 +743,19 @@ class EVA:
             # how many candidates are presented. A scan failure here
             # must not stop the cognition loop (handled below).
             experiences = {}
-            for table, limit in (("episodes", 400), ("events", 200),
+            # Stratified episode read: dialogue must not be pushed out
+            # of the newest-400 window by autonomous research episodes.
+            try:
+                all_episodes = [row for _, row in store.rows("episodes", 4000)
+                                if isinstance(row, dict)]
+                dialogue = [r for r in all_episodes
+                            if r.get("kind") in ("dialogue", "assistant",
+                                                 "human", "user")]
+                others = [r for r in all_episodes if r not in dialogue][:400]
+                experiences["episodes"] = dialogue + others
+            except Exception:
+                experiences["episodes"] = []
+            for table, limit in (("events", 200),
                                  ("history", 200), ("thoughts", 200),
                                  ("observed_documents", 200),
                                  ("research_sources", 200),

@@ -48,7 +48,10 @@ class FakeStore:
 
 
 # The shape EVA actually sent: composite declaration, skill names,
-# declared texts->text, criterion prose that maps to one family.
+# declared texts->text, criterion prose with no evaluation plan.
+# It used to map silently to one family by cue words; now it is held
+# undeclared, and only an explicit plan/1 declaration maps it (to the
+# single kind it declares, which the return judgement then catches).
 DECLARED = {
     "dataset": "不足の確認",
     "operation": "既存スキル「不足情報の特定」の後に"
@@ -61,26 +64,43 @@ DECLARED = {
 }
 
 
-def test_declared_composite_mapping_to_single_kind_is_returned():
+def test_undeclared_composite_wording_is_held_not_converted():
     acceptance = session_prompt.criterion_acceptance(DECLARED)
+    # No evaluation plan is declared, so nothing maps: held with the
+    # reason, not silently converted to the missing/research kind
+    # its cue words suggest.
+    assert acceptance["status"] == \
+        "criterion_triple_outside_approved_references"
+    assert acceptance["general_mapping"] == "undeclared"
+    assert acceptance["research_mapping"] == "undeclared"
+    assert "plan/1:<family>" in acceptance["reason"]
+    assert lf.composite_single_solvable(
+        FakeStore(), DECLARED, acceptance) is None
+
+
+def test_declared_composite_mapping_to_single_kind_is_returned():
+    task = {**DECLARED, "criterion": "plan/1:missing",
+            "output_type": "texts"}
+    acceptance = session_prompt.criterion_acceptance(task)
     # Supply reality: one general family, whose form is texts->texts.
     assert acceptance["canonical_criterion"] == "general/1:missing"
     covered = lf.composite_single_solvable(
-        FakeStore(), DECLARED, acceptance)
+        FakeStore(), task, acceptance)
     assert covered["declared_composite"] is True
     assert covered["description"] == "不足情報の特定"
-    # Effective shape, not the declared texts->text, is judged.
     assert covered["effective_shape"] == ["texts", "texts"]
     assert lf.single_skill_covered(
-        FakeStore(), DECLARED, acceptance)["skill_id"] == "s1"
+        FakeStore(), task, acceptance)["skill_id"] == "s1"
 
 
 def test_return_feedback_states_reason_and_two_step_form():
-    acceptance = session_prompt.criterion_acceptance(DECLARED)
+    task = {**DECLARED, "criterion": "plan/1:missing",
+            "output_type": "texts"}
+    acceptance = session_prompt.criterion_acceptance(task)
     covered = lf.composite_single_solvable(
-        FakeStore(), DECLARED, acceptance)
+        FakeStore(), task, acceptance)
     fb = lf.composite_return_feedback(
-        FakeStore(), {"id": "a", "journal": []}, DECLARED, covered)
+        FakeStore(), {"id": "a", "journal": []}, task, covered)
     assert "general/1:missing" in fb["detail"]
     assert "不足情報の特定" in fb["detail"]
     assert "宣言やスキル名を書くだけでは" in fb["detail"]
@@ -132,14 +152,17 @@ def test_general_family_arrow_is_a_real_composition():
 
 def test_shape_no_single_skill_has_still_needs_reason():
     # Shape novelty alone no longer exempts a proposal that binds
-    # no existing skill as a part.
+    # no existing skill as a part.  This wording declares no
+    # evaluation plan, so it is held undeclared at acceptance
+    # instead of being converted to an owned act by cue words.
     task = {**DECLARED, "criterion": "複合課題:組み合わせで判定する",
             "input_type": "graph", "output_type": "bool"}
+    acceptance = session_prompt.criterion_acceptance(task)
+    assert acceptance["status"] == \
+        "criterion_triple_outside_approved_references"
+    assert acceptance["general_mapping"] == "undeclared"
     assert lf.composite_single_solvable(FakeStore(), task) is None
-    covered = lf.single_skill_covered(FakeStore(), task)
-    # Returned either as part-free or, since the canonical kind is
-    # an owned act, as the same owned form.
-    assert covered.get("noncumulative") or covered.get("same_form")
+    assert lf.single_skill_covered(FakeStore(), task) is None
 
 
 def test_single_route_unchanged():

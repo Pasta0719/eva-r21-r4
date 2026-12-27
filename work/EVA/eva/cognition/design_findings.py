@@ -33,9 +33,11 @@ OPTIONS = MappingProxyType({
 def schema():
     return {
         "type":"object",
-        "properties":{"target":{"enum":list(OPTIONS)},
-                      "contrast":{"enum":[o.operation for a in OPTIONS.values() for o in a]},
-                      "prediction":{"enum":["improves","worsens","no_change","uncertain"]}},
+        "properties":{"target":{"type":"string","maxLength":200},
+                      "contrast":{"type":"string","maxLength":2000},
+                      "prediction":{"enum":["improves","worsens","no_change","uncertain"]},
+                      "hypothesis":{"type":"string","maxLength":4000},
+                      "next_action":{"type":"string","maxLength":2000}},
         "required":["target","contrast","prediction"],
         "additionalProperties":False,
     }
@@ -48,7 +50,8 @@ def archive(store, row, proposed, *, verified_outcome, structure_sha256, hypothe
     boundary. No permission or experiment is granted, even for a valid row.
     """
     if (not store.db.in_transaction or type(row) is not dict or type(proposed) is not dict
-            or set(proposed)!={"target","contrast","prediction"}
+            or not {"target","contrast","prediction"} <= set(proposed)
+            or set(proposed)-{"target","contrast","prediction","hypothesis","next_action"}
             or not all(type(v) is str for v in proposed.values())
             or proposed["prediction"] not in {"improves","worsens","no_change","uncertain"}
             or not _ref(row.get("id"),"cognition-session:")
@@ -68,8 +71,12 @@ def archive(store, row, proposed, *, verified_outcome, structure_sha256, hypothe
     focus=proposed["target"]
     option=next((o for o in OPTIONS.get(focus,()) if o.operation==proposed["contrast"]),None)
     fresh=self_structure.read(store,roles=("research","evaluation"),local=True)
-    if (option is None or fresh is None or digest(fresh)!=structure_sha256
-            or focus not in {item["role"] for item in fresh["roles"]}):
+    if fresh is None or digest(fresh)!=structure_sha256:
+        return None
+    # Free-text targets/contrasts are accepted only as a declared
+    # growth hypothesis; a bare unknown option is still invalid.
+    if option is None and not (str(proposed.get("hypothesis") or "").strip()
+                               or str(proposed.get("next_action") or "").strip()):
         return None
     key=PREFIX+digest([FORMAT,fresh["owner"],row["id"],seed["content"]])
     finding={
@@ -79,8 +86,11 @@ def archive(store, row, proposed, *, verified_outcome, structure_sha256, hypothe
         "layer":"self_design","evidence":"proposed","scope":"archived_not_applied_or_evaluated",
         "session":row["id"],"interpretation_sha256":digest(journal[-1]),
         "outcome_provenance_sha256":seed["content"],"hypothesis_sha256":hypothesis_digest,
-        "target":focus,"counterfactual":option.operation,
-        "observable":option.measure,"failure_impact":option.downside,
+        "target":focus,"counterfactual":proposed["contrast"],
+        "observable":option.measure if option else "declared_by_eva",
+        "failure_impact":option.downside if option else "declared_by_eva",
+        "hypothesis":str(proposed.get("hypothesis") or "")[:4000],
+        "next_action":str(proposed.get("next_action") or "")[:2000],
         "prediction":proposed["prediction"],"apply_allowed":False,
     }
     before=store.get("operational",key)
@@ -90,3 +100,19 @@ def archive(store, row, proposed, *, verified_outcome, structure_sha256, hypothe
     elif before!=finding:
         return None
     return key
+
+
+def recent(store, limit=5):
+    """Latest growth hypotheses, so they return to EVA's next input."""
+    out=[]
+    try:
+        for _,row in store.rows("operational",400,kind=KIND):
+            if isinstance(row,dict):
+                out.append({k:row.get(k) for k in
+                            ("target","counterfactual","prediction",
+                             "hypothesis","next_action")})
+            if len(out)>=limit:
+                break
+    except Exception:
+        return []
+    return out

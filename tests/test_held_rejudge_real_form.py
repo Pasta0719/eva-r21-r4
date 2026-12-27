@@ -1,11 +1,14 @@
 """Real-machine held requests must pass in their actual form.
 
 The five requests held on the real machine (2026-12-23) are research
-extraction/comparison wording.  Mapping them in isolation already
-worked; they stayed held because re-judgment only happened on an
-identical re-proposal, stale supply notices re-held them on every
-restart, and form details (declared types, wording length) could
-still seal similar proposals.
+extraction/comparison wording.  Free wording alone no longer maps
+silently to a research family: without a declaration both sides
+hold it with a reason.  With ``plan/1:compare`` declared in the
+operation, the original wording is kept and both sides map it the
+same way; re-judgment then releases held requests without an
+identical re-proposal, stale supply notices do not re-hold them,
+and form details (declared types, wording length) do not seal
+similar declared proposals.
 """
 from types import SimpleNamespace
 
@@ -35,29 +38,54 @@ REAL_TASKS = [
 ]
 
 
+def _declared(task):
+    return {**task, "operation": task["operation"] + " plan/1:compare"}
+
+
 def test_real_five_map_on_both_sides():
     for task in REAL_TASKS:
+        # The original free wording is not silently converted.
         result = session_prompt.criterion_acceptance(task)
-        assert result["status"] == "criterion_triple_authorized", task
+        assert result["status"] == \
+            "criterion_triple_outside_approved_references", task
+        assert result["research_mapping"] == "undeclared"
+        assert "plan/1:<family>" in result["reason"]
+        assert row_canonical_criterion({"task": task}) == (None, False)
+        assert supply_reason({"task": task}) == \
+            "criterion_triple_outside_approved_references"
+        # Declaring the evaluation method keeps the original
+        # criterion and maps identically on both sides.
+        declared = _declared(task)
+        result = session_prompt.criterion_acceptance(declared)
+        assert result["status"] == "criterion_triple_authorized", declared
         assert result["research_mapping"] == "compare"
-        canonical_criterion, _ = row_canonical_criterion({"task": task})
+        canonical_criterion, _ = row_canonical_criterion(
+            {"task": declared})
         assert canonical_criterion == result["canonical_criterion"]
-        assert supply_reason({"task": task}) == "no_approved_match"
+        assert supply_reason({"task": declared}) == "no_approved_match"
 
 
 def test_form_details_do_not_seal_similar_proposals():
-    # Declared types and wording length are form, not meaning.
+    # Declared types and wording length are form, not meaning,
+    # once the evaluation method itself is declared.
     for task in REAL_TASKS:
-        for variant in ({**task, "input_type": "num", "output_type": "num"},
-                        {**task, "input_type": "", "output_type": ""},
-                        {**task, "operation": task["operation"] + "。" * 900}):
+        declared = _declared(task)
+        for variant in (
+                {**declared, "input_type": "num", "output_type": "num"},
+                {**declared, "input_type": "", "output_type": ""},
+                {**declared,
+                 "operation": declared["operation"] + "。" * 900}):
             result = session_prompt.criterion_acceptance(variant)
             assert result["status"] == "criterion_triple_authorized", variant
-    # A non-taste task with no text side still maps (claims fallback).
+    # A non-taste task with no declaration is held with the
+    # declaration route named, not converted to claims.
     result = session_prompt.criterion_acceptance(
         {"criterion": "未知の操作", "operation": "初めて見る言い回しで処理する",
          "input_type": "num", "output_type": "num"})
-    assert result["status"] == "criterion_triple_authorized"
+    assert result["status"] == \
+        "criterion_triple_outside_approved_references"
+    assert result["general_mapping"] == "undeclared"
+    assert "plan/1:<family>" in result["reason"]
     # Taste-only wording is still the only refusal.
     result = session_prompt.criterion_acceptance(
         {"criterion": "論述の質", "operation": "良い文章を書く",
@@ -72,7 +100,7 @@ def _held_store(tmp_path):
     key = digest([url, body])
     store.put("research_sources", key, dict(body=body, url=url, private=False))
     idents = []
-    for index, task in enumerate(REAL_TASKS):
+    for index, task in enumerate(map(_declared, REAL_TASKS)):
         ident = digest(["real-held", index])
         session_id = "cognition-session:" + digest(["real-session", index])
         store.put("operational", session_id, dict(

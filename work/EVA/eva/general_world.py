@@ -62,7 +62,10 @@ _SENTINEL_LINES = frozenset((
     "現在か目標が無い", "既に目標", "到達できない", "手順が無い",
     "順序を決められない", "履歴が無い", "規則が無い", "制約が無い",
     "条件を満たす案が無い", "文が無い", "事実なし",
-    "判定なし", "抽出なし"))
+    "判定なし", "抽出なし",
+    # Open-learning families: table / state_action / dialogue /
+    # procedure_record / record report-nothing lines.
+    "集計なし", "行動なし", "意図なし", "記録なし"))
 
 
 def _line_facts(index, line, whole_line=False):
@@ -439,10 +442,309 @@ def translate(value):
                     for token in sentence.group(1).split())
 
 
+def _fmt_number(number):
+    return str(int(number)) if float(number) == int(number) \
+        else str(float(number))
+
+
+def _numeric(raw):
+    return float(raw) if isinstance(raw, str) and re.fullmatch(
+        r"-?\d+(?:\.\d+)?", raw) else None
+
+
+# --- Open-learning families -------------------------------------------
+# Each answer is fact lines (``entityのattrはvalue``), the same shape
+# claims/summarize emit, so the intermediate-line reader above (and
+# the oracle/research readers) read them back as a fact table with no
+# new line grammar.  Native worlds plant the structure the act judges;
+# when that structure was dropped by a previous act, the act derives
+# its question from the intermediate table itself, as missing/select
+# already do.
+
+
+def table(value):
+    """Aggregate rows by category: count and quantity sum per group.
+
+    Native rows carry 分類/数量 facts.  Without them (a previous act
+    dropped the row structure) the intermediate table is aggregated
+    by attribute instead: how many entries each attribute has, and
+    their sum when every value is numeric.
+    """
+    facts = _facts(value)
+    rows = {}
+    for _index, entity, attr, val in facts:
+        rows.setdefault(entity, {})[attr] = val
+    if any("分類" in fields for fields in rows.values()):
+        groups = {}
+        for fields in rows.values():
+            category = fields.get("分類")
+            if category is None:
+                continue
+            count, total, seen = groups.get(category, (0, 0.0, False))
+            quantity = _numeric(fields.get("数量", ""))
+            groups[category] = (
+                count + 1, total + (quantity or 0.0),
+                seen or quantity is not None)
+        out = []
+        for category in sorted(groups):
+            count, total, seen = groups[category]
+            out.append(f"{category}の件数は{count}")
+            # A group whose rows carry no quantity has no sum to
+            # report; inventing 合計は0 would hide the missing data
+            # a following act should be able to judge.
+            if seen:
+                out.append(f"{category}の合計は{_fmt_number(total)}")
+        return out
+    if not facts:
+        return ["集計なし"]
+    by_attr = {}
+    for _index, entity, attr, val in facts:
+        by_attr.setdefault(attr, set()).add((entity, val))
+    out = []
+    for attr in sorted(by_attr):
+        entries = by_attr[attr]
+        out.append(f"{attr}の件数は{len(entries)}")
+        numbers = [_numeric(val) for _entity, val in entries]
+        if all(number is not None for number in numbers):
+            out.append(f"{attr}の合計は{_fmt_number(sum(numbers))}")
+    return out
+
+
+def state_action(value):
+    """Decide the next action from the current state.
+
+    Native form states 現在/目標 and 行動<name>は<state>のときに<next>に
+    する transitions with a 費用 fact per action.  The decision rule
+    is part of the act: an action that reaches the goal wins first,
+    then the cheapest, then the lexicographically smallest name.
+    Every candidate action also gets a 判定 line so a following act
+    sees the whole decision, not only the winner.  Without the native
+    sentences, the intermediate table's fullest entity is the state
+    and its first attribute the action taken from it.
+    """
+    text = " ".join(str(doc) for doc in _docs(value))
+    current = re.search(r"現在は([^\s、。]+)である。", text)
+    goal = re.search(r"目標は([^\s、。]+)である。", text)
+    actions = {}
+    for name, pre, eff in re.findall(
+            r"行動([^\s、。]+)は([^\s、。]+)のときに([^\s、。]+)にする。",
+            text):
+        actions.setdefault(name, (pre, eff))
+    costs = {}
+    for _index, entity, attr, val in _facts(value):
+        if attr == "費用" and _numeric(val) is not None:
+            costs[entity] = _numeric(val)
+    if current and actions:
+        here = current.group(1)
+        target = goal.group(1) if goal else None
+        candidates = [(name, eff) for name, (pre, eff)
+                      in actions.items() if pre == here]
+        if not candidates:
+            return ["行動なし"]
+        name, eff = sorted(
+            candidates,
+            key=lambda item: (0 if item[1] == target else 1,
+                              costs.get(item[0], float("inf")),
+                              item[0]))[0]
+        cost = costs.get(name)
+        out = [f"{here}の行動は{name}", f"{here}の遷移先は{eff}",
+               f"{here}の費用は"
+               f"{_fmt_number(cost) if cost is not None else '不明'}"]
+        for other in sorted(actions):
+            other_cost = costs.get(other)
+            out.append(
+                f"{other}の判定は{'採用' if other == name else '不採用'}")
+            out.append(f"{other}の遷移先は{actions[other][1]}")
+            out.append(
+                f"{other}の費用は"
+                f"{_fmt_number(other_cost) if other_cost is not None else '不明'}")
+        return out
+    facts = _facts(value)
+    if not facts:
+        return ["行動なし"]
+    fields = {}
+    for _index, entity, attr, val in facts:
+        fields.setdefault(entity, []).append((attr, val))
+    here = sorted(fields, key=lambda e: (-len(fields[e]), e))[0]
+    attr, val = sorted(fields[here])[0]
+    out = [f"{here}の行動は{attr}", f"{here}の遷移先は{val}",
+           f"{here}の費用は{len(fields[here])}"]
+    for other in sorted(fields):
+        other_attr, other_val = sorted(fields[other])[0]
+        out.append(
+            f"{other}の判定は{'採用' if other == here else '不採用'}")
+        out.append(f"{other}の遷移先は{other_val}")
+        out.append(f"{other}の費用は{len(fields[other])}")
+    return out
+
+
+def dialogue(value):
+    """Guess each utterance's intent from its planted cues.
+
+    Native form: ``<utterance>の手がかりは<cue>`` facts plus
+    ``<cue>の意図は<intent>`` facts; the intent with the most cues
+    wins (ties to the smallest intent name), and the smallest winning
+    cue is reported as the 根拠.  An utterance whose cues name no
+    intent is 不明, not dropped.  Without cue facts, each entity in
+    the intermediate table is classified by its most frequent value.
+    """
+    facts = _facts(value)
+    cues = {}
+    intent_of = {}
+    for _index, entity, attr, val in facts:
+        if attr == "手がかり":
+            cues.setdefault(entity, []).append(val)
+        elif attr == "意図":
+            intent_of[entity] = val
+    if cues:
+        out = []
+        for utterance in sorted(cues):
+            votes = {}
+            for cue in cues[utterance]:
+                intent = intent_of.get(cue)
+                if intent is not None:
+                    votes.setdefault(intent, []).append(cue)
+            if not votes:
+                # No root cue to report: the 根拠 line is absent, not
+                # filled with a placeholder a following act cannot
+                # tell from a real root.
+                out.append(f"{utterance}の意図は不明")
+                out.append(
+                    f"{utterance}の手がかり数は{len(cues[utterance])}")
+                continue
+            intent = sorted(votes,
+                            key=lambda i: (-len(votes[i]), i))[0]
+            out.append(f"{utterance}の意図は{intent}")
+            out.append(f"{utterance}の根拠は{sorted(votes[intent])[0]}")
+            out.append(f"{utterance}の手がかり数は{len(cues[utterance])}")
+        return out
+    if not facts:
+        return ["意図なし"]
+    fields = {}
+    for _index, entity, attr, val in facts:
+        fields.setdefault(entity, []).append((attr, val))
+    out = []
+    for entity in sorted(fields):
+        counts = {}
+        for _attr, val in fields[entity]:
+            counts[val] = counts.get(val, 0) + 1
+        intent = sorted(counts, key=lambda v: (-counts[v], v))[0]
+        root = sorted(attr for attr, val in fields[entity]
+                      if val == intent)[0]
+        out.append(f"{entity}の意図は{intent}")
+        out.append(f"{entity}の根拠は{root}")
+        out.append(f"{entity}の手がかり数は{len(fields[entity])}")
+    return out
+
+
+def procedure_record(value):
+    """Organize and check a record of an executed procedure.
+
+    Native form states the required 手順 order plus a 記録 (and
+    時刻) fact per completed step.  Each step reports its 順序, its
+    状態 (the recorded value, or 未了), and a 判定: 未了 when not
+    completed, 順序違反 when an earlier step is incomplete or a
+    timestamp runs backwards along the required order, else 順序通り.
+    Without the 手順 sentence, entities are ordered by their 順序
+    fact when present and judged against their position.
+    """
+    text = " ".join(str(doc) for doc in _docs(value))
+    facts = _facts(value)
+    recorded = {}
+    stamps = {}
+    for _index, entity, attr, val in facts:
+        if attr == "記録":
+            recorded[entity] = val
+        elif attr == "時刻" and _numeric(val) is not None:
+            stamps[entity] = _numeric(val)
+    match = re.search(r"手順は([^。]+)である。", text)
+    if match:
+        steps = [step.strip() for step in match.group(1).split("、")
+                 if step.strip()]
+        out = []
+        for position, step in enumerate(steps):
+            status = recorded.get(step, "未了")
+            if status != "完了":
+                verdict = "未了"
+            elif any(recorded.get(earlier) != "完了"
+                     for earlier in steps[:position]):
+                verdict = "順序違反"
+            elif step in stamps and any(
+                    stamps.get(earlier, float("-inf")) > stamps[step]
+                    for earlier in steps[:position]):
+                verdict = "順序違反"
+            else:
+                verdict = "順序通り"
+            out.append(f"{step}の順序は{position + 1}")
+            out.append(f"{step}の状態は{status}")
+            if step in stamps:
+                out.append(f"{step}の時刻は{_fmt_number(stamps[step])}")
+            out.append(f"{step}の判定は{verdict}")
+        return out or ["記録なし"]
+    if not facts:
+        return ["記録なし"]
+    fields = {}
+    for _index, entity, attr, val in facts:
+        fields.setdefault(entity, {})[attr] = val
+
+    def order_key(entity):
+        raw = fields[entity].get("順序", "")
+        number = _numeric(raw)
+        return (number if number is not None else float("inf"), entity)
+
+    out = []
+    for position, entity in enumerate(sorted(fields, key=order_key)):
+        status = fields[entity].get("状態", "完了")
+        declared = _numeric(fields[entity].get("順序", ""))
+        if status != "完了":
+            verdict = "未了"
+        elif declared is not None and declared != position + 1:
+            verdict = "順序違反"
+        else:
+            verdict = "順序通り"
+        out.append(f"{entity}の順序は{position + 1}")
+        out.append(f"{entity}の状態は{status}")
+        stamp = _numeric(fields[entity].get("時刻", ""))
+        if stamp is not None:
+            out.append(f"{entity}の時刻は{_fmt_number(stamp)}")
+        out.append(f"{entity}の判定は{verdict}")
+    return out
+
+
+def record(value):
+    """Consolidate records: one current value per entity/attribute.
+
+    Each document is one record entry carrying a 記録順 sentence;
+    for every (entity, attribute) the value from the highest record
+    order wins (ties to the later document), duplicates collapse,
+    and the consolidated record is emitted sorted.  Intermediate
+    answer lines carry no 記録順, so their document order is the
+    record order and the last line for a key wins -- the same rule,
+    not a special case.
+    """
+    sequences = []
+    for doc in _docs(value):
+        match = re.search(r"記録順は(\d+)である。", str(doc))
+        sequences.append(int(match.group(1)) if match else None)
+    best = {}
+    for index, entity, attr, val in _facts(value):
+        sequence = sequences[index] if index < len(sequences) \
+            and sequences[index] is not None else index
+        key = (sequence, index)
+        if (entity, attr) not in best or key >= best[(entity, attr)][0]:
+            best[(entity, attr)] = (key, val)
+    out = [f"{entity}の{attr}は{best[(entity, attr)][1]}"
+           for entity, attr in sorted(best)]
+    return out or ["記録なし"]
+
+
 OPERATIONS = {
     "claims": claims, "summarize": summarize, "infer": infer,
     "explain": explain, "verify": verify, "contradict": contradict,
     "missing": missing, "plan": plan, "procedure": procedure,
     "predict": predict, "select": select, "choose": choose,
     "translate": translate,
+    "table": table, "state_action": state_action,
+    "dialogue": dialogue, "procedure_record": procedure_record,
+    "record": record,
 }

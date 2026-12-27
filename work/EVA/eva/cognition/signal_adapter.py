@@ -870,6 +870,7 @@ def normalise_experiences(rows_by_source) -> list[dict]:
     becomes one pool entry; nothing is filtered out here. Only
     structured fields survive."""
     out = []
+    seen_documents = set()
     for source, rows in (rows_by_source or {}).items():
         for row in rows or []:
             if not isinstance(row, dict):
@@ -937,6 +938,16 @@ def normalise_experiences(rows_by_source) -> list[dict]:
                             "origin": None})
                 if len(out) > before:
                     continue
+            # One document written to several tables (research source,
+            # episode, knowledge claims) is one experience, not three.
+            document_key = (row.get("document_id") or row.get("source_id")
+                            or (row.get("id") if source in (
+                                "research_sources", "observed_documents")
+                                else None))
+            if document_key:
+                if document_key in seen_documents:
+                    continue
+                seen_documents.add(document_key)
             provenance = row.get("provenance") or {}
             if not isinstance(provenance, dict):
                 provenance = {}

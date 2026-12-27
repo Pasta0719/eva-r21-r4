@@ -38,19 +38,24 @@ from daily_supply_review import list_drafts, sign_draft
 ROOT = Path(__file__).resolve().parents[1]
 
 # The real-machine shape: three research comparisons and the general
-# claims / summarize / select families.
+# claims / summarize / select families.  Each operation declares its
+# evaluation method (plan/1:<family>); the free wording alone is
+# held undeclared rather than silently converted.
 SIX = [
     ("O2とO3の場強・散乱・温度を原文から抽出し一致・衝突を判定",
-     "条件文抽出と照合", "texts", "texts"),
+     "条件文抽出と照合 plan/1:compare", "texts", "texts"),
     ("資料ごとに4条件を埋め、一致条件と分岐点を列挙できること",
      "各資料から対象者・評価尺度・用量・継続期間を抽出し、"
-     "条件を対比表にまとめる", "texts", "texts"),
+     "条件を対比表にまとめる plan/1:compare", "texts", "texts"),
     ("t>T",
      "2資料の結論節を抽出し、駆動要因の共通軸で一致点と分岐を"
-     "根拠ID付きで並べる", "text", "texts"),
-    ("未知の現象の調査報告", "資料を調べて報告する", "texts", "texts"),
-    ("論文の要約", "要点をまとめて報告する", "texts", "texts"),
-    ("条件を満たす対象の分類", "該当する対象を絞り込む", "texts", "texts"),
+     "根拠ID付きで並べる plan/1:compare", "text", "texts"),
+    ("未知の現象の調査報告", "資料を調べて報告する plan/1:claims",
+     "texts", "texts"),
+    ("論文の要約", "要点をまとめて報告する plan/1:summarize",
+     "texts", "texts"),
+    ("条件を満たす対象の分類", "該当する対象を絞り込む plan/1:select",
+     "texts", "texts"),
 ]
 
 
@@ -360,19 +365,24 @@ def test_draft_replaced_only_with_reason(tmp_path):
 
 @pytest.mark.parametrize("criterion,operation,source,target", [
     ("絶対値を求める", "絶対値を取る", "num", "num"),
-    # Paraphrase maps but the triple is unauthorized: acceptance falls
-    # through to the general claims family; supply must derive the same.
-    ("絶対値", "絶対値を取る", "text", "text"),
+    # Paraphrase maps but the triple is unauthorized: the declared
+    # general claims family is used; supply must derive the same.
+    ("絶対値", "絶対値を取る plan/1:claims", "text", "text"),
     ("偶数かどうか", "偶数かどうか判定する", "num", "bool"),
     ("論述の質", "良い文章を書く", "texts", "texts"),
-    # Specific general act wins over research cues.
-    ("資料の条件から結論を推論する", "各資料の条件を照合して推論する",
+    # A declared general act wins over research wording.
+    ("資料の条件から結論を推論する",
+     "各資料の条件を照合して推論する plan/1:infer",
      "texts", "texts"),
-    # Research wins over general summarize/claims.
+    # A declared research act is used for comparison wording.
     ("条件と結論の一致点の列挙",
-     "各資料から条件と結論を抜き出し、一致点と相違を列挙する",
+     "各資料から条件と結論を抜き出し、一致点と相違を列挙する "
+     "plan/1:compare",
      "texts", "texts"),
+    # Undeclared free wording is held identically on both sides.
     ("論文の要約", "要点をまとめて報告する", "texts", "texts"),
+    ("論文の要約", "要点をまとめて報告する plan/1:summarize",
+     "texts", "texts"),
 ])
 def test_mapping_priority_matches_acceptance(criterion, operation,
                                              source, target):
@@ -385,15 +395,18 @@ def test_mapping_priority_matches_acceptance(criterion, operation,
     assert derived == acceptance.get("canonical_criterion")
 
 
-def test_operation_empty_and_legacy_types_still_supply(tmp_path):
-    # Operation empty, original wording present, proposal types carried
-    # instead of the family types: acceptance authorized this shape, so
-    # supply must not refuse it on form.
+def test_operation_declaration_only_and_legacy_types_still_supply(tmp_path):
+    # Operation carries only the method declaration, original wording
+    # present, proposal types carried instead of the family types:
+    # acceptance authorized this shape, so supply must not refuse it
+    # on form.  (An operation emptied of its declaration is held
+    # undeclared on both sides instead of cue-mapped.)
     research = make_row(*SIX[1], dataset="a")
-    research["task"] = {**research["task"], "operation": "",
+    research["task"] = {**research["task"],
+                        "operation": "plan/1:compare",
                         "input_type": "num", "output_type": "num"}
     general = make_row(*SIX[5], dataset="b")
-    general["task"] = {**general["task"], "operation": ""}
+    general["task"] = {**general["task"], "operation": "plan/1:select"}
     rows = [research, general]
     harness = Harness(tmp_path, rows)
     assert matching_reference(harness.policy, research) == \

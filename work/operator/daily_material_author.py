@@ -196,6 +196,32 @@ def parse_criterion_steps(criterion):
     return steps if _chain_ok(steps) else None
 
 
+def composition_steps_raw(criterion):
+    """Step ids when every ``→`` part names a calculation step, else None.
+
+    Unlike parse_criterion_steps this does not apply _chain_ok: a
+    statically degenerate composition (adjacent identical step, type
+    mismatch, split-count, clip after absolute, ...) still parses
+    here, so the supply derivation can hold it with the same gate the
+    learner-side acceptance applies instead of letting it fall
+    through to a neighbouring kind.  Mirrors _composition_steps() in
+    session_prompt.py.
+    """
+    if not isinstance(criterion, str) or not criterion \
+            or len(criterion) > 200:
+        return None
+    parts = criterion.split("\u2192")
+    if not 1 <= len(parts) <= MAX_COMPOSE_STEPS:
+        return None
+    steps = []
+    for part in parts:
+        step = _CRITERION_TO_REF.get(part) or _param_step(part)
+        if step is None:
+            return None
+        steps.append(step)
+    return steps
+
+
 def composition_reference_id(steps):
     if len(steps) == 1 and steps[0] in REFERENCES:
         return steps[0]
@@ -286,6 +312,55 @@ def parse_triple(criterion, source, target):
     if not _nondegenerate(steps):
         return None
     return composition_reference_id(steps)
+
+
+# --- Answer diversity ---------------------------------------------------
+# One predicate for the supply generation repair loop and the
+# auto-review acceptance check, so a kind accepted on one side is not
+# refused on the other for a diversity standard it cannot meet.  The
+# standard is three distinct answers with no answer taking more than
+# six of eight rows, except where the answer space is intrinsically
+# smaller: a boolean (both outcomes) and a sign selection (the sign
+# of one element, -1 or 1 inside the exposure atom scope, where zero
+# is not an unseen atom).  There both values must appear; requiring a
+# third distinct answer would make such a task unsupplyable however
+# it was accepted, which is a form refusal, not a diversity check.
+_SIGN_PRESERVING = {"reverse/1", "ascending/1", "descending/1",
+                    "first/1", "last/1"}
+
+
+def answer_space_size(reference_id):
+    """Intrinsic answer-space size when it is below three, else None."""
+    triple = reference_triple(reference_id)
+    if triple is None:
+        return None
+    if triple[2] == "bool":
+        return 2
+    if isinstance(reference_id, str) \
+            and reference_id.startswith(COMPOSE_PREFIX):
+        steps = reference_id[len(COMPOSE_PREFIX):].split("+")
+        if "sign-list/1" in steps:
+            tail = steps[steps.index("sign-list/1") + 1:]
+            if tail and all(step in _SIGN_PRESERVING for step in tail) \
+                    and triple[2] == "num":
+                return 2
+    return None
+
+
+def answers_diverse(reference_id, answers):
+    """True when a split's answers meet the diversity standard.
+
+    ``answers`` are comparable answer keys (canonical or repr
+    strings); the same predicate judges generation and auto-review.
+    """
+    from collections import Counter
+    counts = Counter(answers)
+    if not counts:
+        return False
+    space = answer_space_size(reference_id)
+    if space is not None and space < 3:
+        return len(counts) >= space
+    return len(counts) >= 3 and max(counts.values()) <= 6
 
 
 def _param_answer(step, value):
@@ -588,7 +663,11 @@ def _general_facts(value):
     back as a fact table with the same shapes the learner side reads
     (summarized fact, missing line, contradiction line, extracted
     field, comparison verdict, derived fact), computed here by
-    separate code so the two implementations must agree.
+    separate code so the two implementations must agree.  The
+    open-learning families (table/state_action/dialogue/
+    procedure_record/record) emit fact lines, so their intermediate
+    lines read back through the summarized-fact shape; their
+    report-nothing sentinels carry no fact.
     """
     docs = value if isinstance(value, list) else [value]
     patterns = [
@@ -619,7 +698,8 @@ def _general_facts(value):
                 "到達できない", "手順が無い", "順序を決められない",
                 "履歴が無い", "規則が無い", "制約が無い",
                 "条件を満たす案が無い", "文が無い", "事実なし",
-                "判定なし", "抽出なし"):
+                "判定なし", "抽出なし",
+                "集計なし", "行動なし", "意図なし", "記録なし"):
             continue
         # Answer lines of the text-input acts and of select, read
         # back as facts exactly as the learner side reads them
@@ -889,6 +969,215 @@ def _general_expected(value, family):
             return "文が無い"
         return " ".join(glossary.get(token, token)
                         for token in sentence.group(1).split())
+    # Open-learning families: second implementations of the learner
+    # mechanisms in eva/general_world.py, computed here from the same
+    # rendered prose / intermediate fact table by separate code.
+    def num(raw):
+        return float(raw) if isinstance(raw, str) and re.fullmatch(
+            r"-?\d+(?:\.\d+)?", raw) else None
+
+    def fmt(number):
+        return str(int(number)) if number == int(number) else str(number)
+
+    if family == "table":
+        per_entity = {}
+        for _i, e, a, v in facts:
+            per_entity.setdefault(e, {})[a] = v
+        categories = {}
+        for fields in per_entity.values():
+            if "分類" in fields:
+                bucket = categories.setdefault(
+                    fields["分類"], [0, 0.0, False])
+                bucket[0] += 1
+                quantity = num(fields.get("数量", ""))
+                bucket[1] += quantity or 0.0
+                bucket[2] = bucket[2] or quantity is not None
+        if categories:
+            rows = []
+            for category in sorted(categories):
+                count, total, seen = categories[category]
+                rows.append(f"{category}の件数は{count}")
+                if seen:
+                    rows.append(f"{category}の合計は{fmt(total)}")
+            return rows
+        if not facts:
+            return ["集計なし"]
+        per_attr = {}
+        for _i, e, a, v in facts:
+            per_attr.setdefault(a, set()).add((e, v))
+        rows = []
+        for attr in sorted(per_attr):
+            entries = per_attr[attr]
+            rows.append(f"{attr}の件数は{len(entries)}")
+            values = [num(v) for _e, v in entries]
+            if all(v is not None for v in values):
+                rows.append(f"{attr}の合計は{fmt(sum(values))}")
+        return rows
+    if family == "state_action":
+        current = re.search(r"現在は([^\s、。]+)である。", text)
+        goal = re.search(r"目標は([^\s、。]+)である。", text)
+        moves = {}
+        for name, pre, eff in re.findall(
+                r"行動([^\s、。]+)は([^\s、。]+)のときに"
+                r"([^\s、。]+)にする。", text):
+            moves.setdefault(name, (pre, eff))
+        price = {e: num(v) for _i, e, a, v in facts
+                 if a == "費用" and num(v) is not None}
+        if current and moves:
+            here = current.group(1)
+            target = goal.group(1) if goal else None
+            options = [(name, eff) for name, (pre, eff) in moves.items()
+                       if pre == here]
+            if not options:
+                return ["行動なし"]
+            options.sort(key=lambda item: (
+                item[1] != target,
+                price.get(item[0], float("inf")), item[0]))
+            name, eff = options[0]
+            rows = [f"{here}の行動は{name}", f"{here}の遷移先は{eff}",
+                    f"{here}の費用は"
+                    f"{fmt(price[name]) if name in price else '不明'}"]
+            for other in sorted(moves):
+                rows.append(f"{other}の判定は"
+                            f"{'採用' if other == name else '不採用'}")
+                rows.append(f"{other}の遷移先は{moves[other][1]}")
+                rows.append(
+                    f"{other}の費用は"
+                    f"{fmt(price[other]) if other in price else '不明'}")
+            return rows
+        if not facts:
+            return ["行動なし"]
+        table_rows = {}
+        for _i, e, a, v in facts:
+            table_rows.setdefault(e, []).append((a, v))
+        here = min(table_rows, key=lambda e: (-len(table_rows[e]), e))
+        attr, val = min(table_rows[here])
+        rows = [f"{here}の行動は{attr}", f"{here}の遷移先は{val}",
+                f"{here}の費用は{len(table_rows[here])}"]
+        for other in sorted(table_rows):
+            _other_attr, other_val = min(table_rows[other])
+            rows.append(
+                f"{other}の判定は{'採用' if other == here else '不採用'}")
+            rows.append(f"{other}の遷移先は{other_val}")
+            rows.append(f"{other}の費用は{len(table_rows[other])}")
+        return rows
+    if family == "dialogue":
+        heard = {}
+        meaning = {}
+        for _i, e, a, v in facts:
+            if a == "手がかり":
+                heard.setdefault(e, []).append(v)
+            elif a == "意図":
+                meaning[e] = v
+        rows = []
+        if heard:
+            for utterance in sorted(heard):
+                tally = {}
+                for cue in heard[utterance]:
+                    if cue in meaning:
+                        tally.setdefault(meaning[cue], []).append(cue)
+                if not tally:
+                    rows.append(f"{utterance}の意図は不明")
+                    rows.append(
+                        f"{utterance}の手がかり数は"
+                        f"{len(heard[utterance])}")
+                    continue
+                intent = min(tally, key=lambda i: (-len(tally[i]), i))
+                rows.append(f"{utterance}の意図は{intent}")
+                rows.append(f"{utterance}の根拠は{min(tally[intent])}")
+                rows.append(
+                    f"{utterance}の手がかり数は{len(heard[utterance])}")
+            return rows
+        if not facts:
+            return ["意図なし"]
+        per_entity = {}
+        for _i, e, a, v in facts:
+            per_entity.setdefault(e, []).append((a, v))
+        for entity in sorted(per_entity):
+            tally = {}
+            for _a, v in per_entity[entity]:
+                tally[v] = tally.get(v, 0) + 1
+            intent = min(tally, key=lambda v: (-tally[v], v))
+            root = min(a for a, v in per_entity[entity] if v == intent)
+            rows.append(f"{entity}の意図は{intent}")
+            rows.append(f"{entity}の根拠は{root}")
+            rows.append(f"{entity}の手がかり数は{len(per_entity[entity])}")
+        return rows
+    if family == "procedure_record":
+        status_of = {}
+        stamp_of = {}
+        for _i, e, a, v in facts:
+            if a == "記録":
+                status_of[e] = v
+            elif a == "時刻" and num(v) is not None:
+                stamp_of[e] = num(v)
+        match = re.search(r"手順は([^。]+)である。", text)
+        rows = []
+        if match:
+            steps = [x.strip() for x in match.group(1).split("、")
+                     if x.strip()]
+            for position, step in enumerate(steps):
+                status = status_of.get(step, "未了")
+                earlier = steps[:position]
+                if status != "完了":
+                    verdict = "未了"
+                elif any(status_of.get(x) != "完了" for x in earlier) \
+                        or (step in stamp_of and any(
+                            stamp_of.get(x, float("-inf"))
+                            > stamp_of[step] for x in earlier)):
+                    verdict = "順序違反"
+                else:
+                    verdict = "順序通り"
+                rows.append(f"{step}の順序は{position + 1}")
+                rows.append(f"{step}の状態は{status}")
+                if step in stamp_of:
+                    rows.append(f"{step}の時刻は{fmt(stamp_of[step])}")
+                rows.append(f"{step}の判定は{verdict}")
+            return rows or ["記録なし"]
+        if not facts:
+            return ["記録なし"]
+        per_entity = {}
+        for _i, e, a, v in facts:
+            per_entity.setdefault(e, {})[a] = v
+
+        def rank(entity):
+            declared = num(per_entity[entity].get("順序", ""))
+            return (declared if declared is not None
+                    else float("inf"), entity)
+
+        for position, entity in enumerate(sorted(per_entity, key=rank)):
+            status = per_entity[entity].get("状態", "完了")
+            declared = num(per_entity[entity].get("順序", ""))
+            if status != "完了":
+                verdict = "未了"
+            elif declared is not None and declared != position + 1:
+                verdict = "順序違反"
+            else:
+                verdict = "順序通り"
+            rows.append(f"{entity}の順序は{position + 1}")
+            rows.append(f"{entity}の状態は{status}")
+            stamp = num(per_entity[entity].get("時刻", ""))
+            if stamp is not None:
+                rows.append(f"{entity}の時刻は{fmt(stamp)}")
+            rows.append(f"{entity}の判定は{verdict}")
+        return rows
+    if family == "record":
+        docs = value if isinstance(value, list) else [value]
+        order_of = []
+        for doc in docs:
+            hit = re.search(r"記録順は(\d+)である。", str(doc))
+            order_of.append(int(hit.group(1)) if hit else None)
+        latest = {}
+        for index, e, a, v in facts:
+            sequence = order_of[index] \
+                if index < len(order_of) and order_of[index] is not None \
+                else index
+            stamp = (sequence, index)
+            if (e, a) not in latest or stamp >= latest[(e, a)][0]:
+                latest[(e, a)] = (stamp, v)
+        rows = [f"{e}の{a}は{latest[(e, a)][1]}"
+                for e, a in sorted(latest)]
+        return rows or ["記録なし"]
     raise ValueError("unsupported_reference")
 
 

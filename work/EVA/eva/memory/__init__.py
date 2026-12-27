@@ -1016,7 +1016,8 @@ class Knowledge:
                     self.store.put("knowledge_claims", other_id, other)
             self.store.put("knowledge_claims", key, {"subject_id": subject_id, "subject": subject,
                 "predicate": predicate, "value": value, "kind": kind, "confidence": unit(confidence),
-                "provenance": provenance, "evidence": evidence, "contradictions": contradictions, "scope": scope})
+                "provenance": provenance, "evidence": evidence, "contradictions": contradictions, "scope": scope,
+                "status": "active", "confirmed": kind == "fact" and confidence >= 0.9})
             for other_key in contradictions:
                 self.connect(self.concept(value), self.concept(self.store.get("knowledge_claims", other_key)["value"]),
                              "contradicts", .75, confidence, provenance)
@@ -1024,6 +1025,33 @@ class Knowledge:
                 self.store.emit(CognitiveEvent("knowledge", "contradiction",
                     {"text": f"{subject} / {predicate} / {value}", "claim_ids": [key, *contradictions]},
                     uncertainty=.85, related_concept_ids=[subject_id], provenance=provenance))
+        return key
+
+    def record_owner_correction(self, text, provenance=None):
+        """Receiver for owner corrections/memos from dialogue.
+
+        The correction is stored as a first-class record that returns
+        to EVA's input (growth_state), instead of living only in the
+        recent conversation window.  Superseding a specific claim is
+        done by subject/predicate when EVA or the owner names it.
+        """
+        key = digest(["owner_correction", text, now()])
+        self.store.put("operational", "owner_correction:" + key, {
+            "kind": "owner_correction", "text": str(text)[:4000],
+            "status": "active", "provenance": provenance or {},
+            "at": now()})
+        return key
+
+    def supersede_claim(self, subject, predicate, value, provenance=None):
+        key = self.claim(subject, predicate, value, kind="fact",
+                         confidence=1.0, provenance=provenance or {},
+                         evidence=["owner_correction"], compare=True)
+        for other_id, other in self.store.rows(
+                "knowledge_claims", 200, predicate=predicate):
+            if other_id != key and other.get("subject") == subject:
+                other["status"] = "superseded"
+                other["superseded_by"] = key
+                self.store.put("knowledge_claims", other_id, other)
         return key
 
     def conflict(self, left, right, reason, provenance):

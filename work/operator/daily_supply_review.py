@@ -10,7 +10,6 @@ full mechanical check -- including request/policy/exposure binding and
 answer-diversity checks -- passes.  Listing drafts is read-only.
 """
 import argparse
-from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -300,12 +299,15 @@ def auto_review_problems(root, envelope, request, profile=None):
             continue
         answers = [canonical(row[1]) for row in split_rows
                    if isinstance(row, list) and len(row) == 2]
-        counts = Counter(answers)
-        if triple is not None and triple[2] == "bool":
-            if set(answers) != {"true", "false"}:
+        # The same diversity predicate supply generation repairs
+        # against, including intrinsically small answer spaces
+        # (bool, sign selection) judged by their space.
+        from daily_material_author import answers_diverse
+        if not answers_diverse(envelope.get("reference"), answers):
+            if triple is not None and triple[2] == "bool":
                 problems.append(f"{split}_answers_not_both_outcomes")
-        elif len(counts) < 3 or (counts and max(counts.values()) > 6):
-            problems.append(f"{split}_answers_not_diverse")
+            else:
+                problems.append(f"{split}_answers_not_diverse")
     if atoms.get("training") & (atoms.get("holdout", set())
                                  | atoms.get("replay", set())
                                  | atoms.get("comparison", set())):

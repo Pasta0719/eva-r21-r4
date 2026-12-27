@@ -21,4 +21,70 @@ def current(store, *, local=True):
                 skills.append({"id":key,"capability":str(row.get("description") or row.get("task") or "")[:80]})
         result["current_capabilities"]={"inherited_count":len(ids),"sample":skills,
                                          "scope":"registered_not_usage_or_outcome"}
+        result["growth_state"]=_growth_state(store, ids)
     return result
+
+
+def _growth_state(store, skill_ids):
+    """Certification / method / self-rewrite state, always visible to EVA.
+
+    Without this EVA cannot tell certified from provisional skills, how
+    many learning-method candidates exist, or what evidence is missing,
+    so it cannot reason about how to grow.  Read-only; any failure
+    degrades to an explicit unavailable marker instead of silence.
+    """
+    growth={}
+    try:
+        from ..learning.certification import certification_counts, certification_record
+        growth["certification"]=certification_counts(store)
+        blocked=[]
+        for key in skill_ids:
+            row=store.get("skills",key,{}) or {}
+            record=certification_record(row) or {}
+            if record.get("status") in ("provisional","undetermined"):
+                gates=record.get("gates") or {}
+                missing=[name for name,gate in gates.items()
+                         if isinstance(gate,dict) and gate.get("status")!="pass"]
+                blocked.append({"id":key,"status":record.get("status"),
+                                "capability":str(row.get("description") or row.get("task") or "")[:80],
+                                "missing_gates":missing})
+        growth["uncertified"]=blocked[-8:]
+        growth["uncertified_count"]=len(blocked)
+    except Exception as error:
+        growth["certification"]={"unavailable":type(error).__name__}
+    try:
+        from ..learning.method_evidence import proposed_methods
+        methods=proposed_methods(store)
+        adopted=[m for m in methods.values() if m.get("status")=="adopted"]
+        growth["learning_methods"]={"candidates":len(methods)-len(adopted),
+                                    "adopted":len(adopted),
+                                    "note":"adopted methods are eligible for selection; "
+                                           "candidates need 3 trials, 2 shapes, quality>=0.8, "
+                                           "no-degradation evidence"}
+    except Exception as error:
+        growth["learning_methods"]={"unavailable":type(error).__name__}
+    try:
+        pending=0
+        for _,row in store.rows("operational",400):
+            if isinstance(row,dict) and str(row.get("id","")).startswith("self_rewrite_proposal:") \
+                    and row.get("status") in ("proposed","pending_external_review","held"):
+                pending+=1
+        growth["self_rewrite_pending"]=pending
+    except Exception:
+        growth["self_rewrite_pending"]="unavailable"
+    try:
+        from .design_findings import recent as _recent_findings
+        growth["growth_hypotheses"]=_recent_findings(store)
+    except Exception:
+        growth["growth_hypotheses"]=[]
+    try:
+        corrections=[]
+        for _,row in store.rows("operational",400,kind="owner_correction"):
+            if isinstance(row,dict) and row.get("status")=="active":
+                corrections.append(str(row.get("text") or "")[:300])
+            if len(corrections)>=5:
+                break
+        growth["owner_corrections"]=corrections
+    except Exception:
+        growth["owner_corrections"]=[]
+    return growth

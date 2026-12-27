@@ -208,13 +208,17 @@ def _derive_canonical(criterion, operation, source, target):
     is derived to the same kind here (and vice versa): exact triple,
     paraphrase (criterion wording, then operation wording; only when the
     mapped triple is itself authorized, otherwise fall through), authored
-    spec (criterion, then operation), then research/general where a
-    specific general act wins over research cues and research wins over
-    the general summarize/claims families.  Returns (canonical,
+    spec (criterion, then operation), then declared general
+    (plan/1:<family>, exact canonical name or reference id) over
+    research cues.  A stated calculation composition that the
+    acceptance side holds as degenerate is held here too, in the
+    same position, instead of falling through to paraphrase, spec,
+    research or general as a neighbouring kind.  Returns (canonical,
     paraphrased); paraphrased is True whenever the kind was re-derived
     from free wording rather than stated as an exact canonical triple.
     """
-    from daily_material_author import REFERENCES, parse_triple
+    from daily_material_author import (
+        REFERENCES, composition_steps_raw, parse_triple)
     from eva.cognition.criterion_paraphrase import canonicalize_criterion
     from eva.cognition.criterion_research import research_from_wording
     from eva.cognition.criterion_spec import spec_from_wording
@@ -226,6 +230,16 @@ def _derive_canonical(criterion, operation, source, target):
             return chain_reference_id(acts), True
         if chain_error:
             return None, False
+    # Degenerate calculation composition gate, mirroring
+    # criterion_acceptance(): every part names a calculation step but
+    # the composition is adjacent-identical, type-mismatched,
+    # statically degenerate, or constant on probes.  Held, never
+    # silently supplied as claims or any other neighbouring kind.
+    for wording in (criterion, operation):
+        if isinstance(wording, str) and "→" in wording \
+                and composition_steps_raw(wording) is not None \
+                and parse_triple(wording, source, target) is None:
+            return None, False
     triples = tuple(REFERENCES.values())
     if (criterion, source, target) in triples \
             or parse_triple(criterion, source, target) is not None:
@@ -235,6 +249,12 @@ def _derive_canonical(criterion, operation, source, target):
     if canonical is None and operation:
         canonical, _mapping = canonicalize_criterion(
             operation, source, target, triples)
+    if canonical is not None and "→" in canonical \
+            and composition_steps_raw(canonical) is not None \
+            and parse_triple(canonical, source, target) is None:
+        # Paraphrase landed on a degenerate composition: same gate,
+        # same held result as the acceptance side.
+        return None, False
     if canonical is not None and (
             (canonical, source, target) in triples
             or parse_triple(canonical, source, target) is not None):
@@ -244,19 +264,17 @@ def _derive_canonical(criterion, operation, source, target):
         spec, _spec_status = spec_from_wording(operation, source, target)
     if spec is not None:
         return spec, True
+    from eva.cognition.criterion_general import general_from_wording
+    general, _general_status = general_from_wording(
+        criterion, operation, source, target)
+    if general is not None:
+        # Declared general evaluation wins over research cues: the
+        # proposer stated how the task is checked.
+        return general, True
     research, _research_status = research_from_wording(
         criterion, operation, source, target)
-    from eva.cognition.criterion_general import general_from_wording
-    general, general_status = general_from_wording(
-        criterion, operation, source, target)
-    if general is not None and (research is None
-                                or general_status not in ("summarize",
-                                                          "claims")):
-        return general, True
     if research is not None:
         return research, True
-    if general is not None:
-        return general, True
     return None, False
 
 
@@ -793,6 +811,107 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 pairs = "、".join(f"{a}が{b}" for a, b in zip(words, mapped))
                 return (f"用語対応は{pairs}である。"
                         f"文は{' '.join(words[::-1])}である。")
+            # Open-learning families.  Structural shape rotates with
+            # i (not only the tokens), as infer/explain do: a chain
+            # through one of these acts is judged by the following
+            # stage on counts/agreement/missing patterns, and a fixed
+            # shape would answer constantly there however the tokens
+            # varied.  Sentence forms carry である。 and planted
+            # tokens, so exposure atoms pass general_atoms.
+            if family == "table":
+                cats = [stok(20 + j) for j in range(3)]
+                shapes = (
+                    ((0, 10), (0, 20), (1, None)),
+                    ((0, 7), (1, 7), (1, 7)),
+                    ((0, 3), (1, None), (2, 9), (2, 1)),
+                    ((0, 6), (0, 6), (0, 6), (1, 18)),
+                )
+                parts = ["集計は分類ごとの件数と数量の合計である。"]
+                for j, (cat, qty) in enumerate(shapes[i % 4]):
+                    row = stok(j)
+                    parts.append(f"{row}の分類は{cats[cat]}である。")
+                    if qty is not None:
+                        parts.append(f"{row}の数量は{qty}である。")
+                return ["".join(parts)]
+            if family == "state_action":
+                states = [stok(j) for j in range(4)]
+                actions = [stok(10 + j) for j in range(3)]
+                shapes = (
+                    (((0, 0, 1, 9), (1, 0, 2, 1), (2, 1, 3, 1)), 0, 1),
+                    (((0, 0, 1, 5),), 0, 1),
+                    (((0, 0, 1, 4), (1, 0, 2, 4), (2, 0, 3, 7)), 0, 3),
+                    (((0, 1, 2, 3), (1, 2, 3, 3), (2, 3, 1, 2)), 0, 3),
+                )
+                moves, current, goal = shapes[i % 4]
+                parts = [f"現在は{states[current]}である。",
+                         f"目標は{states[goal]}である。"]
+                for name, pre, eff, cost in moves:
+                    parts.append(
+                        f"行動{actions[name]}は{states[pre]}のときに"
+                        f"{states[eff]}にする。")
+                    parts.append(
+                        f"{actions[name]}の費用は{cost}である。")
+                return ["".join(parts)]
+            if family == "dialogue":
+                utterances = [stok(j) for j in range(3)]
+                cues = [stok(10 + j) for j in range(5)]
+                intents = [stok(20 + j) for j in range(2)]
+                shapes = (
+                    (((0, 1, 2), (3,)),
+                     ((0, 0), (1, 0), (2, 1), (3, 1))),
+                    (((0, 1), (0, 1)),
+                     ((0, 0), (1, 0), (2, 1), (3, 1))),
+                    (((4,), (1,)),
+                     ((0, 0), (1, 1))),
+                    (((0,), (1,), (2, 3)),
+                     ((0, 0), (1, 0), (2, 1), (3, 1))),
+                )
+                heard, mapping = shapes[i % 4]
+                parts = []
+                for j, cue_indexes in enumerate(heard):
+                    for cue in cue_indexes:
+                        parts.append(
+                            f"{utterances[j]}の手がかりは"
+                            f"{cues[cue]}である。")
+                for cue, intent in mapping:
+                    parts.append(
+                        f"{cues[cue]}の意図は{intents[intent]}である。")
+                return ["".join(parts)]
+            if family == "procedure_record":
+                steps = [stok(j) for j in range(3)]
+                shapes = (
+                    {0: 10, 1: 20, 2: 30},
+                    {0: 10, 2: 30},
+                    {0: 30, 1: 20, 2: 40},
+                    {},
+                )
+                parts = [f"手順は{'、'.join(steps)}である。"]
+                for j, stamp in sorted(shapes[i % 4].items()):
+                    parts.append(f"{steps[j]}の記録は完了である。")
+                    parts.append(f"{steps[j]}の時刻は{stamp}である。")
+                return ["".join(parts)]
+            if family == "record":
+                entities = [stok(j) for j in range(2)]
+                values = [stok(10 + j) for j in range(5)]
+                shapes = (
+                    ((2, ((0, 0, 1),)), (1, ((0, 0, 0), (0, 1, 2))),
+                     (3, ((1, 0, 3),))),
+                    ((1, ((0, 0, 0), (1, 0, 0))),
+                     (2, ((0, 0, 0), (1, 1, 1)))),
+                    ((1, ((0, 0, 0),)), (2, ((0, 1, 1),)),
+                     (3, ((0, 0, 2), (1, 0, 3)))),
+                    ((1, ((0, 0, 0), (0, 1, 1))),
+                     (1, ((0, 0, 2),))),
+                )
+                docs = []
+                for seq, facts in shapes[i % 4]:
+                    parts = [f"記録順は{seq}である。"]
+                    for entity, attr, tag in facts:
+                        parts.append(
+                            f"{entities[entity]}の{attrs[attr]}は"
+                            f"{values[tag]}である。")
+                    docs.append("".join(parts))
+                return docs
             raise ValueError("unsupported_generated_input")
         def make_chain(i, acts):
             """Input world for a multi-step document task.
@@ -906,6 +1025,15 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 second_parts.append(
                     f"{entities[0]}については別の記録もある。")
                 return [first, "".join(second_parts)]
+            if acts[0] in ("table", "state_action", "dialogue",
+                           "procedure_record", "record"):
+                # Open-learning first stage: its native world already
+                # plants the structure the second stage judges (group
+                # counts/sums, candidate verdicts, intent votes, step
+                # statuses, consolidated records), with the shape
+                # rotating per row, so the chain world is the native
+                # world rather than the fact-matrix world above.
+                return make_general(i, acts[0])
             return make_general(i, acts[0])
         def make(i):
             from eva.cognition.criterion_general import chain_acts
@@ -976,11 +1104,13 @@ def generate_domain(policy,row,root,tmp,epoch=None):
             # Cache row answers across attempts: the oracle is
             # deterministic, and impossible kinds run all 512 attempts.
             current=outputs(values)
+            from daily_material_author import answers_diverse
             def diverse_now():
-                if target=="bool":
-                    return set(current)=={"True","False"}
-                return len(set(current))>=3 and max(
-                    current.count(value) for value in set(current))<=6
+                # Same predicate auto-review acceptance applies,
+                # including the intrinsically small answer spaces
+                # (bool, sign selection) where both values appearing
+                # is the whole standard.
+                return answers_diverse(ref,current)
             attempts=0
             while not diverse_now() and attempts<512:
                 attempts+=1
@@ -1010,12 +1140,12 @@ def generate_domain(policy,row,root,tmp,epoch=None):
                 if target=="bool" or (isinstance(ref,str) and ref.startswith(
                         ("spec/1:", "general/1:"))):
                     raise ValueError("input_generation_exhausted")
-                # A non-boolean kind whose answer range inside the
-                # atom scope has fewer than three values (e.g. the
-                # sign of the first element: only -1 or 1, since zero
-                # is not an unseen atom) still drafts for
-                # manual review; auto-review diversity is not weakened
-                # to let it through, and its refusal names the reason.
+                # A kind that still cannot reach the shared diversity
+                # standard (answers_diverse, the same predicate
+                # auto-review applies) drafts for manual review; its
+                # refusal there names the reason.  Intrinsically
+                # small answer spaces are judged by their space in
+                # that predicate, so they are not stuck here.
         record=dict(format="eva-daily-evaluator-records/1",origin=origin,inputs=values,split=split)
         path=tmp/("generated-"+split+".json")
         with path.open("xb") as f:f.write(canonical(record).encode())

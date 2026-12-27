@@ -11,10 +11,14 @@ or their answers in advance, and no answer from the learner participates.
 
 This module is only the deterministic wording -> canonical-kind mapping,
 shared by the learner side (feedback) and re-derived operator-side before
-anything is supplied.  Only sensibility/preference wording (quality of an essay, which
-conclusion feels right) does not map and stays held with a reason.
-Everything else that can be stated as extraction/comparison over
-documents is evaluable here; form alone is not a reason to refuse.
+anything is supplied.  Mapping is by declaration only -- the exact
+canonical name, the exact ``research/1:...`` reference id, or
+``plan/1:compare`` / ``plan/1:extract``.  Free wording that merely
+mentions documents and a comparison/extraction cue is not silently
+converted into one of these kinds; it stays held with the reason
+recorded until the proposer declares the evaluation, so an unknown
+task keeps its original structure instead of becoming a neighbouring
+kind the mapper guessed.
 """
 from __future__ import annotations
 
@@ -26,18 +30,7 @@ GRAMMAR_ID = "research/1"
 COMPARE_CRITERION = "資料間の条件一致・分岐の列挙"
 EXTRACT_CRITERION = "資料ごとの条件値の抽出"
 
-# Wording cues.  A research task must mention documents/sources and an
-# extraction or comparison act; a bare calculation wording never maps.
-_DOCUMENT_CUES = ("資料", "論文", "記事", "文書", "原文", "各資料", "2資料",
-                  "複数資料", "条件", "結論")
-_COMPARE_CUES = ("一致", "分岐", "衝突", "照合", "対比", "対応表", "分かれる",
-                 "共通", "相違", "比べ", "比較", "判定", "推論")
-_EXTRACT_CUES = ("抽出", "抜き出", "埋め", "列挙", "取り出", "条件値",
-                 "条件語", "項目", "特定", "見つけ", "答える", "確認する")
-# Subjective / open-ended judgement cannot be independently answered.
-_SUBJECTIVE = ("論述の質", "文章の質", "質が高い", "良い文章", "よい文章", "優れた文章", "面白", "感想", "意見の良さ",
-               "正しい結論", "どちらが正しい", "評価が高い")
-_NEGATION = ("ではない", "でない", "以外", "除く", "含まない")
+_PLAN = re.compile(r"plan/1:(compare|extract)")
 
 
 def research_reference_id(kind, source, target="texts"):
@@ -90,12 +83,15 @@ def research_triple(reference_id):
 
 
 def research_from_wording(criterion, operation, source, target):
-    """Map research wording to a canonical reference id.
+    """Map declared research wording to a canonical reference id.
 
-    Returns (reference_id, status) with status compare/extract, or
-    (None, "unmapped").  Both the criterion and the operation wording are
-    considered together, because EVA often puts the extraction act in the
-    operation and a compressed label in the criterion (or vice versa).
+    Returns (reference_id, status) with status compare/extract when
+    the wording declares the act -- exact canonical name, exact
+    ``research/1:...`` id, or ``plan/1:compare`` / ``plan/1:extract``
+    in either the criterion or the operation -- and
+    (None, "undeclared") for free wording, however strongly it cues
+    extraction/comparison.  Cue words no longer convert an unknown
+    task into a research kind silently.
     """
     # Declared types are form, not meaning: a research act stated with
     # numeric or missing types is still extraction/comparison over
@@ -109,21 +105,16 @@ def research_from_wording(criterion, operation, source, target):
     if not texts:
         return None, "unmapped"
     joined = " ".join(texts)
-    # Exact canonical wording always maps.
+    plan = _PLAN.search(joined)
+    if plan:
+        kind = plan.group(1)
+        return research_reference_id(kind, source, target), kind
     for kind, canonical in (("compare", COMPARE_CRITERION),
                             ("extract", EXTRACT_CRITERION)):
         if canonical in texts:
             return research_reference_id(kind, source, target), kind
-    if any(word in joined for word in _SUBJECTIVE):
-        return None, "unmapped"
-    if not any(word in joined for word in _DOCUMENT_CUES):
-        return None, "unmapped"
-    compare = any(word in joined for word in _COMPARE_CUES)
-    extract = any(word in joined for word in _EXTRACT_CUES)
-    if compare:
-        # Comparison proposals usually also say 抽出; the evaluated act is
-        # the agreement/divergence list, which subsumes extraction.
-        return research_reference_id("compare", source, target), "compare"
-    if extract:
-        return research_reference_id("extract", source, target), "extract"
-    return None, "unmapped"
+    for text in texts:
+        triple = research_triple(text)
+        if triple is not None:
+            return text, text.rsplit(":", 1)[1]
+    return None, "undeclared"

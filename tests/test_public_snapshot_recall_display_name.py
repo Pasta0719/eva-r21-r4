@@ -112,7 +112,7 @@ def test_normal_daily_ticks_research_followup_and_requests_independent_material(
                 elif new and packet.get("pending_search_review") and "prepare_learning" in packet["available_actions"]:
                     seen.append("prepare_learning")
                     result=assessment("prepare_learning",source=new[0]["id"],missing="検証できる能力がない",
-                        learning_task={"dataset":"threshold transform","operation":"測定値の表記を正規化する",
+                        learning_task={"dataset":"threshold transform","operation":"測定値の表記を正規化する plan/1:claims",
                                        "input_type":"text","output_type":"text","criterion":"未知の測定値の表記",
                                        "collection":"独立の試験者に参照測定と分割を依頼する"})
                 result.pop("quote")
@@ -138,9 +138,10 @@ def test_normal_daily_ticks_research_followup_and_requests_independent_material(
             e=next(x for x in row["journal"] if x["kind"]=="retrieval_assessment")
             assert e["status"]=="criterion_witnessed_provisional"
             assert e["provenance"]["quote"]==fresh
-            # Non-taste wording outside the approved references is now
-            # accepted under the general evaluation family, so the
-            # session waits pending (not held) for independent supply.
+            # Non-taste wording outside the approved references, with
+            # its evaluation method declared, is accepted under the
+            # general evaluation family, so the session waits pending
+            # (not held) for independent supply.
             assert row["reason"]=="pending_independent_material"
             assert requests[0]["task"]["criterion"]=="general/1:claims"
             assert requests[0]["task"]["criterion_original"]=="未知の測定値の表記"

@@ -369,8 +369,9 @@ def test_guide_explains_supply_and_held_meaning():
 
 
 def test_prepare_learning_outside_triple_holds_session(tmp_path):
-    """Ordinary cognition: a non-taste task outside the catalogue is
-    accepted for general evaluation instead of being held."""
+    """Ordinary cognition: a non-taste task outside the catalogue,
+    with its evaluation method declared, is accepted for general
+    evaluation instead of being held."""
     from eva.app import EVA
     from eva.daily import Daily, LAMQ, MODEL
     from eva.research import public_lane
@@ -389,8 +390,9 @@ def test_prepare_learning_outside_triple_holds_session(tmp_path):
         app.resources.pressure = lambda *_: .1
         app.configure(semantic_memory=False, initiative=False)
         task = dict(dataset="river-codes", criterion="観測地点名の正規化",
-                    operation="観測地点名を正規化する", input_type="text",
-                    output_type="text", collection="訓練とは独立した記録の評価例")
+                    operation="観測地点名を正規化する plan/1:claims",
+                    input_type="text", output_type="text",
+                    collection="訓練とは独立した記録の評価例")
 
         def llm(request):
             if request.method == "GET":

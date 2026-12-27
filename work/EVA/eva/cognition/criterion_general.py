@@ -18,19 +18,22 @@ How a task becomes evaluable here, without relaxing any criterion:
   derived facts with their rule chain, a plan whose steps are simulated,
   entities satisfying a condition, ...), so coverage and unsupported
   claims are both visible in exact comparison against the planted answer.
-* Wording maps to a *family* by the act it states (summarize, infer,
-  explain, verify, plan, order, predict, select, choose, translate, find
-  contradictions, find what is missing).  A non-taste task that matches no
-  family still maps: to the claims family, where the output is decomposed
-  into cited fact lines.  Form alone never refuses a task.
-* A proposal may also state its evaluation plan explicitly,
-  ``plan/1:<family>``, which is how a genuinely new kind of task declares
-  how it is to be checked instead of waiting for a catalogue entry.
-* Only sensibility/preference wording (quality of an essay, which
-  conclusion feels right, what is interesting) does not map, and stays
-  held with a reason.  A mixed proposal (checkable act + taste) maps its
-  checkable part; the taste part is recorded as excluded, not silently
-  evaluated and not a reason to refuse the rest.
+* Wording maps to a *family* only by declaration: an explicit
+  ``plan/1:<family>`` evaluation plan, the family's exact canonical
+  name, or its exact ``general/1:<family>`` reference id.  Free wording
+  is never silently converted by cue words or a claims fallback: an
+  undeclared task stays held with the reason recorded, however
+  checkable it looks, until the proposer declares how it is to be
+  checked (``plan/1:<family>`` here, or a ``spec/1`` expression on the
+  authored-spec path).  The original structure of the proposal is
+  therefore the structure that gets evaluated, not a neighbouring kind
+  the mapper guessed.
+* Sensibility/preference wording (quality of an essay, which
+  conclusion feels right, what is interesting) does not map either,
+  and stays held with its own reason.  A mixed proposal (declared
+  checkable act + taste) maps its declared part; the taste part is
+  recorded as excluded, not silently evaluated and not a reason to
+  refuse the rest.
 * Document acts compose with ``→``: ``不足情報の特定→資料間の矛盾の特定``
   is a two-step task whose supplied material is a document world, whose
   intermediate answer lines are the second act's only input, and whose
@@ -63,10 +66,23 @@ FAMILIES = {
     "select": ("条件を満たす対象の抽出と順序付け", "texts", "texts"),
     "choose": ("制約下での選択肢の決定", "text", "texts"),
     "translate": ("用語対応に基づく翻訳・変換", "text", "text"),
+    # Open-learning families (stage 2): kinds a proposal actually
+    # states -- aggregating a table, deciding the next action from a
+    # state, guessing dialogue intent, checking a procedure record,
+    # and consolidating records -- each with its own planted world
+    # instead of being folded into claims/summarize.  All texts->texts
+    # so they compose with the other document acts.
+    "table": ("表の集計（分類ごとの件数と合計）", "texts", "texts"),
+    "state_action": ("状態に応じた行動の決定", "texts", "texts"),
+    "dialogue": ("対話の意図の推測", "texts", "texts"),
+    "procedure_record": ("手順記録の整理と点検", "texts", "texts"),
+    "record": ("記録の整理（重複と更新の統合）", "texts", "texts"),
 }
 
-# Act cues per family, most specific first.  Matching is by the act the
-# wording states, not by topic: the same family serves any subject matter.
+# Act cues per family.  These no longer convert wording into a family
+# (declaration only, above); they only tell taste_only() that a
+# checkable act is stated alongside taste wording, so the held reason
+# is "undeclared" rather than "taste".
 _CUES = (
     ("contradict", ("矛盾", "食い違", "不一致", "衝突する記述")),
     ("missing", ("不足", "欠け", "未入手", "未確認の項目", "情報が足り")),
@@ -90,6 +106,11 @@ _CUES = (
                 "並べ替え", "ランキング", "絞り込")),
     ("summarize", ("要約", "まとめ", "概要", "要点", "整理して報告",
                    "報告文", "分析結果を述べ")),
+    ("table", ("集計", "表の合計", "分類ごとの件数")),
+    ("state_action", ("状態に応じた行動", "次の行動を決", "行動の決定")),
+    ("dialogue", ("意図の推測", "発話の意図", "対話の意図")),
+    ("procedure_record", ("手順記録", "実施記録", "手順の記録")),
+    ("record", ("記録の整理", "重複を統合", "記録を統合")),
 )
 
 # Sensibility/preference: success is decided by the reader's taste, so no
@@ -97,8 +118,7 @@ _CUES = (
 _TASTE = ("感性", "好み", "論述の質", "文章の質", "質が高い", "質の良さ", "良い文章", "よい文章", "面白", "感想",
           "美し", "感動", "優れた文章", "どちらが好き", "センス",
           "魅力", "味わい", "詩的")
-_NEGATION = ("ではない", "でない", "以外", "除く", "含まない")
-_PLAN = re.compile(r"plan/1:([a-z]+)")
+_PLAN = re.compile(r"plan/1:([a-z_]+)")
 
 
 def general_reference_id(family):
@@ -305,6 +325,113 @@ def _probe_worlds(first_act):
             other += f"{entities[0]}については別の記録もある。"
             worlds.append([head + facts, other])
         return worlds
+    if first_act in ("table", "state_action", "dialogue",
+                     "procedure_record", "record"):
+        # Native worlds for the open-learning families, four
+        # structural shapes each (not token variants of one shape):
+        # a following stage judges counts, agreement, missing items
+        # and verdict patterns, so the pattern itself must rotate --
+        # equal group sums, a goal-reaching action that is not the
+        # cheapest, tied intent votes, a skipped procedure step, a
+        # record whose latest entry is not the last document, and
+        # the sentinel shape where the act reports nothing.
+        worlds = []
+        for v in range(4):
+            if first_act == "table":
+                # (category index, quantity) per row; categories are
+                # tokens so group lines carry planted values.
+                rows = (
+                    ((0, 10), (0, 20), (1, None)),
+                    ((0, 7), (1, 7), (1, 7)),
+                    ((0, 3), (1, None), (2, 9), (2, 1)),
+                    ((0, 6), (0, 6), (0, 6), (1, 18)),
+                )[v]
+                cats = [f"Zcat{v}{j}x" for j in range(3)]
+                parts = ["集計は分類ごとの件数と数量の合計である。"]
+                for j, (cat, qty) in enumerate(rows):
+                    parts.append(f"Zrow{v}{j}xの分類は{cats[cat]}である。")
+                    if qty is not None:
+                        parts.append(f"Zrow{v}{j}xの数量は{qty}である。")
+                worlds.append(["".join(parts)])
+            elif first_act == "state_action":
+                # (actions: (name, from, to, cost), current, goal)
+                shapes = (
+                    (((0, 0, 1, 9), (1, 0, 2, 1), (2, 1, 3, 1)), 0, 1),
+                    (((0, 0, 1, 5),), 0, 1),
+                    (((0, 0, 1, 4), (1, 0, 2, 4), (2, 0, 3, 7)), 0, 3),
+                    (((0, 1, 2, 3), (1, 2, 3, 3)), 0, 3),
+                )[v]
+                actions, current, goal = shapes
+                states = [f"Zsta{v}{j}x" for j in range(4)]
+                parts = [f"現在は{states[current]}である。",
+                         f"目標は{states[goal]}である。"]
+                for name, pre, eff, cost in actions:
+                    parts.append(
+                        f"行動Zact{v}{name}xは{states[pre]}のときに"
+                        f"{states[eff]}にする。")
+                    parts.append(f"Zact{v}{name}xの費用は{cost}である。")
+                worlds.append(["".join(parts)])
+            elif first_act == "dialogue":
+                # (utterance cues, cue -> intent); votes majority,
+                # tie, unknown cue, and a shared intent across
+                # utterances so a following compare stage can agree.
+                shapes = (
+                    (((0, 1, 2), (3,)), ((0, 0), (1, 0), (2, 1), (3, 1))),
+                    (((0, 1), (0, 1)), ((0, 0), (1, 0), (2, 1), (3, 1))),
+                    (((9,), (1,)), ((0, 0), (1, 1))),
+                    (((0,), (1,), (2, 3)),
+                     ((0, 0), (1, 0), (2, 1), (3, 1))),
+                )[v]
+                utterances, mapping = shapes
+                parts = []
+                for j, cues in enumerate(utterances):
+                    for cue in cues:
+                        parts.append(
+                            f"Zutt{v}{j}xの手がかりはZcue{v}{cue}xである。")
+                for cue, intent in mapping:
+                    parts.append(
+                        f"Zcue{v}{cue}xの意図はZint{v}{intent}xである。")
+                worlds.append(["".join(parts)])
+            elif first_act == "procedure_record":
+                # (completed step -> timestamp); in order, a skipped
+                # middle step, a timestamp inversion, none completed.
+                done = (
+                    {0: 10, 1: 20, 2: 30},
+                    {0: 10, 2: 30},
+                    {0: 30, 1: 20, 2: 40},
+                    {},
+                )[v]
+                steps = [f"Zstp{v}{j}x" for j in range(3)]
+                parts = [f"手順は{'、'.join(steps)}である。"]
+                for j, stamp in sorted(done.items()):
+                    parts.append(f"{steps[j]}の記録は完了である。")
+                    parts.append(f"{steps[j]}の時刻は{stamp}である。")
+                worlds.append(["".join(parts)])
+            else:  # record
+                # Entries as separate documents with explicit record
+                # order; the latest entry wins per entity/attribute,
+                # and it is not always the last document.
+                entries = (
+                    ((2, ((0, 0, "b"),)), (1, ((0, 0, "a"), (0, 1, "c"))),
+                     (3, ((1, 0, "d"),))),
+                    ((1, ((0, 0, "a"), (1, 0, "a"))),
+                     (2, ((0, 0, "a"), (1, 1, "b")))),
+                    ((1, ((0, 0, "a"),)), (2, ((0, 1, "b"),)),
+                     (3, ((0, 0, "c"), (1, 0, "d")))),
+                    ((1, ((0, 0, "a"), (0, 1, "b"))),
+                     (1, ((0, 0, "c"),))),
+                )[v]
+                attrs = ("温度", "所属")
+                docs = []
+                for seq, facts in entries:
+                    parts = [f"記録順は{seq}である。"]
+                    for entity, attr, tag in facts:
+                        parts.append(
+                            f"Zent{v}{entity}xの{attrs[attr]}は"
+                            f"Zval{v}{tag}xである。")
+                    docs.append("".join(parts))
+                worlds.append(docs)
+        return worlds
     templates = {
         # Four derivation shapes, not two token variants of one
         # shape: chain+branch, converging, branching from one
@@ -441,13 +568,20 @@ def taste_only(criterion, operation):
 
 
 def general_from_wording(criterion, operation, source, target):
-    """Map any non-taste wording to a general reference id.
+    """Map declared wording to a general reference id; hold the rest.
 
-    Returns (reference_id, status) where status is the family, or
-    "claims" for the universal decomposition fallback, or (None, "taste")
-    / (None, "unmapped") when the wording is taste-only or carries no
-    text task at all.  The declared input/output types of the proposal do
-    not gate acceptance: the family fixes the evaluated form, and the
+    Returns (reference_id, status) where status is the family when the
+    wording declares its evaluation -- ``plan/1:<family>``, the exact
+    canonical name, the exact ``general/1:<family>`` id, or a stated
+    document chain of exact act names -- and (None, reason) otherwise:
+    "taste" for sensibility/preference wording, "undeclared" for free
+    wording that states no evaluation plan (cue words and a claims
+    fallback no longer convert it silently into a neighbouring kind),
+    "unknown_plan_family" for a plan naming no known family, and
+    "unmapped" when there is no wording at all.  Held is not refused:
+    the reason is recorded and declaring the plan reopens the task in
+    its original structure.  The declared input/output types do not
+    gate acceptance: the family fixes the evaluated form, and the
     original wording is carried and re-derived operator-side.
     """
     texts = [t for t in (criterion, operation)
@@ -469,22 +603,16 @@ def general_from_wording(criterion, operation, source, target):
     # An explicitly stated evaluation plan is how a new kind of task
     # declares its check; it is honoured for any family.
     plan = _PLAN.search(joined)
-    if plan and plan.group(1) in FAMILIES:
-        return general_reference_id(plan.group(1)), plan.group(1)
-    # Exact canonical wording always maps.
+    if plan:
+        if plan.group(1) in FAMILIES:
+            return general_reference_id(plan.group(1)), plan.group(1)
+        return None, "unknown_plan_family"
+    # Exact canonical wording, or the exact reference id, is itself a
+    # declaration of the family.
     for family, (canonical, _src, _dst) in FAMILIES.items():
-        if canonical in texts:
+        if canonical in texts \
+                or general_reference_id(family) in texts:
             return general_reference_id(family), family
-    for family, cues in _CUES:
-        if any(word in joined for word in cues):
-            return general_reference_id(family), family
-    if any(word in joined for word in _TASTE):
+    if taste_only(criterion, operation):
         return None, "taste"
-    if any(word in joined for word in _NEGATION) and len(joined) < 12:
-        return None, "unmapped"
-    # Universal fallback: decompose the output into cited fact lines.
-    # Any analysis, report, description or investigation over material
-    # can be checked this way; refusing it for its form (including the
-    # declared types) would break the principle.  Taste-only wording
-    # above is the only refusal.
-    return general_reference_id("claims"), "claims"
+    return None, "undeclared"

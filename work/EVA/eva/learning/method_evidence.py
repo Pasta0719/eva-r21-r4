@@ -896,8 +896,7 @@ def select_method(store, task, has_skills, stagnant=False):
         # toward the initial-evidence quota so allocation does not
         # keep handing the same candidate slots while judgement is
         # outstanding.
-        if raw_trials + pending < 3 or (len(shapes) < 2
-                                        and task.features not in shapes):
+        if raw_trials + pending < 3 or (len(shapes) < 2 and raw_trials >= 3):
             exploration.append(name)
         elif raw_trials >= 3 and len(entry["shapes"]) >= 2:
             # Initial evidence complete but adoption not reached:
@@ -955,7 +954,11 @@ def select_method(store, task, has_skills, stagnant=False):
             near_adoption[name],
             -receipt["methods"][name]["quality"], name))
         receipt["reason"] = "near_adoption_trial_slot"
-    elif exploration:
+    elif exploration and selection_count % 4 in (1, 2):
+        # Ratio allocation: exploration gets half the slots, so an
+        # adopted method (or the best-scoring one) is actually used
+        # in the other half instead of being shelved forever while
+        # unmeasured candidates keep arriving.
         # Finish partly measured candidates before starting fresh
         # ones: most trials first, then most shapes. A fresh
         # candidate (0 trials) still gets its slot as soon as no

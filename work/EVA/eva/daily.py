@@ -1209,6 +1209,13 @@ class Daily:
                 # open for the next sweep.
                 from .learning.certification import certify_sweep
                 judged = certify_sweep(app.store)
+                # Self-rewrite proposals must actually be judged in
+                # normal operation, not stay 'proposed' forever.
+                try:
+                    from .self_rewrite import evaluate_pending
+                    evaluate_pending(app.store)
+                except Exception:
+                    pass
                 certified = [skill_id for skill_id, record
                              in judged.items()
                              if record.get("status") == "certified"]

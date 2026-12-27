@@ -106,8 +106,8 @@ SUPPLY_GUIDE = (
     "要求で独立評価側が訓練・未見評価・再利用資料を供給。"
     "小操作64種・合成（→最大4段）・言い換え・仕様:式も受理。"
     "資料系も→で2段可（例:不足情報の特定→資料間の矛盾の特定。前段の出力だけが後段の入力で、単体で再現できる組み合わせは不受理）。"
-    "抽出・照合等、感性・好み以外はすべて受理"
-    "（plan/1:claims|summarize|infer|explain|verify|contradict|missing|plan|procedure|predict|select|choose|translateで評価方法宣言可）。感性のみ理由付き保持、適合資料で再開可。"
+    "資料系は評価方法の宣言で受理"
+    "（plan/1:claims|summarize|infer|explain|verify|contradict|missing|plan|procedure|predict|select|choose|translate|table|state_action|dialogue|procedure_record|record|compare|extract、または行為の正式名そのまま）。宣言の無い自由文は別の種類へ黙って変換されず理由付き保持、感性・好みも理由付き保持。宣言すれば元の構造のまま再開可。"
     "知識不足はrecall/public、操作不足はprepare_learning、保存のみdefer。"
 )
 
@@ -679,17 +679,17 @@ def criterion_acceptance(task):
                 "spec_mapping": spec_status, "mapped_from": spec_from,
                 "mapper": SPEC_GRAMMAR_ID}
     # Research extraction/comparison and general evaluation: neither is
-    # a calculation, both are evaluable.  A specific general act
-    # (infer, contradict, plan, ...) wins over the broader research
-    # cues; extraction/comparison wording keeps its research kind.
-    # Only taste-only wording stays outside, held with the reason.
+    # a calculation, both are evaluable.  General evaluation now maps
+    # only by declaration (plan/1:<family> or the exact canonical
+    # name), and a declared evaluation wins over research cues: the
+    # proposer stated how the task is checked.  Undeclared free
+    # wording and taste-only wording stay outside, held with the
+    # reason recorded.
     research, research_status = research_from_wording(
         triple[0], task.get("operation"), triple[1], triple[2])
     general, general_status = general_from_wording(
         triple[0], task.get("operation"), triple[1], triple[2])
-    if general is not None and (research is None
-                                or general_status not in ("summarize",
-                                                          "claims")):
+    if general is not None:
         return {"status": "criterion_triple_authorized",
                 "criterion": triple[0], "input_type": triple[1],
                 "output_type": triple[2],
@@ -718,14 +718,14 @@ def criterion_acceptance(task):
             "spec_mapping": spec_status,
             "research_mapping": research_status,
             "general_mapping": general_status,
-            "reason": ("独立評価資料の供給は、感性・好みで決まる課題以外すべてを受理する。"
+            "reason": ("独立評価資料の供給は、感性・好みで決まる課題を受理しない。"
                       "この課題は感性・好みで決まるため対象外で、保持され理由が記録される。"
                       "確かめられる部分に分けて提案し直せば再開できる。"
                       if general_status == "taste" else
-                      "この課題は今の写像では評価方法を決められなかったため保持され、"
-                      "理由が記録される。感性・好みで決まる課題ではない。"
-                      "plan/1:<family>で評価方法を宣言するか、確かめられる部分に"
-                      "分けて提案し直せば再開できる。")}
+                      "この課題は評価方法の宣言が無いため保持され、理由が記録される。"
+                      "別の種類へ黙って変換はしない。"
+                      "plan/1:<family>で評価方法を宣言するか、行為の正式名か"
+                      "spec/1の式で書き直せば、元の構造のまま再開できる。")}
 
 
 def preview_budget_packet(packet, *, phase=None, action=None):

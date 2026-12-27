@@ -4541,6 +4541,17 @@ async def _reason(app,row):
         drafted,prefilled_fields=draft_learning_task(
             plan.get("missing") or "", plan.get("learning_task") or {})
         task=drafted or dict(plan.get("learning_task") or {})
+        # A proposed learning method is registered before any gate can
+        # return the task: the method is EVA's growth hypothesis and
+        # must not disappear because this particular task was held.
+        if str(task.get("method") or "").strip():
+            try:
+                from ..learning.method_evidence import register_proposed_method
+                register_proposed_method(
+                    store, str(task["method"]).strip(),
+                    f"{task.get('input_type')}>{task.get('output_type')}")
+            except Exception:
+                pass
         detail=[]
         signal_seed=signal_adapter.is_signal_seed(row.get("seed"))
         if "prepare_learning" not in menu: detail.append("not_offered")

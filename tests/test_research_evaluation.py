@@ -3,8 +3,11 @@
 EVA's real proposals extract conditions from several documents and list
 agreement/divergence.  The capability is evaluated on unseen synthetic
 documents with planted labelled fields; answers are computed by two
-independent implementations.  Only sensibility/preference wording stays
-outside.  Explicit policy authorization and reviewer signing remain.
+independent implementations.  Mapping is by declaration only
+(plan/1:compare|extract or the exact canonical name): undeclared
+free wording is held with the reason instead of being silently
+converted by document/comparison cue words.  Explicit policy
+authorization and reviewer signing remain.
 """
 import json
 import os
@@ -76,8 +79,13 @@ def _row(criterion, operation, source, target, **extra):
                 status="pending_independent_material")
 
 
-def test_real_research_proposals_map_to_compare():
+def test_real_research_proposals_map_to_compare_when_declared():
     for criterion, operation, source, target in REAL_PROPOSALS:
+        # The original wording alone no longer converts silently.
+        assert research_from_wording(criterion, operation,
+                                     source, target) == \
+            (None, "undeclared"), criterion
+        operation = operation + " plan/1:compare"
         ref, status = research_from_wording(criterion, operation,
                                             source, target)
         assert status == "compare", criterion
@@ -88,7 +96,7 @@ def test_real_research_proposals_map_to_compare():
              "input_type": source, "output_type": target})
         assert result["status"] == "criterion_triple_authorized"
         assert result["research_mapping"] == "compare"
-    assert "抽出・照合" in session_prompt.PREPARE_LEARNING_GUIDE
+    assert "compare|extract" in session_prompt.PREPARE_LEARNING_GUIDE
 
 
 def test_only_sensibility_stays_outside():
@@ -96,10 +104,13 @@ def test_only_sensibility_stays_outside():
             ("論述の質", "良い文章を書く"),
             ("面白い結論かどうか", "資料を読んで感想を書く")):
         assert research_from_wording(criterion, operation,
-                                     "texts", "texts") == (None, "unmapped")
-    # Extraction without comparison maps to extract.
+                                     "texts", "texts") == \
+            (None, "undeclared")
+    # Declared extraction maps to extract; the exact canonical name
+    # is a declaration itself.
     ref, status = research_from_wording(
-        "各資料の条件値を抽出", "資料ごとに項目を抜き出す", "texts", "texts")
+        "各資料の条件値を抽出", "資料ごとに項目を抜き出す plan/1:extract",
+        "texts", "texts")
     assert (ref, status) == ("research/1:texts>texts:extract", "extract")
 
 
@@ -130,6 +141,7 @@ def test_dual_oracle_and_learner_program_agree():
 
 def test_matching_requires_explicit_policy_research():
     criterion, operation, source, target = REAL_PROPOSALS[2]
+    operation = operation + " plan/1:compare"
     legacy = _row(criterion, operation, source, target)
     assert matching_reference(_policy(), legacy) == \
         "research/1:texts>texts:compare"
@@ -185,6 +197,7 @@ def test_research_draft_review_and_issue_end_to_end(tmp_path):
     provision(root)
     policy = json.loads((root / "issuer/policy-standing.json").read_text())
     criterion, operation, source, target = REAL_PROPOSALS[2]
+    operation = operation + " plan/1:compare"
     row = _row("research/1:texts>texts:compare", operation, source, target,
                criterion_original=criterion,
                paraphrase_mapped_from="criterion")

@@ -9,7 +9,7 @@ from ..kernel import digest
 
 from ..kernel import elapsed, now
 
-TRACE_STAGES = ("scope", "retrieval", "reasoning", "response")
+TRACE_STAGES = ("scope", "retrieval", "reasoning", "action", "response")
 
 
 class TurnTrace:

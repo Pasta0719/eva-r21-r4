@@ -1,12 +1,16 @@
-"""General evaluation: everything not decided by taste is evaluable.
+"""General evaluation: declared non-taste tasks are evaluable.
 
 Summary, inference, explanation, verification, planning, procedure,
 prediction, selection, decision, translation, contradiction/missing
-detection, and any other non-taste task (cited-claims decomposition
-fallback, or an explicitly stated plan/1:<family>) are evaluated on
+detection, table aggregation, state/action decisions, dialogue
+intent, procedure records and record consolidation are evaluated on
 unseen prose worlds whose answers are computed by two independent
-implementations.  Only sensibility/preference wording stays outside.
-Explicit policy authorization and reviewer signing remain.
+implementations, when the proposal declares its evaluation
+(plan/1:<family> or the exact canonical name).  Undeclared free
+wording is held with the reason instead of being silently converted
+by cue words or a claims fallback; sensibility/preference wording
+stays outside with its own reason.  Explicit policy authorization
+and reviewer signing remain.
 """
 import json
 import os
@@ -23,22 +27,23 @@ from daily_evaluation_supply import (
 from daily_material_author import REFERENCES, reference, reference_triple
 from daily_supply_provision import provision
 
-# (criterion, operation, expected family): one per family plus the
-# fallback and an explicitly declared plan for a new kind of task.
+# (criterion, operation, expected family): declared proposals, one
+# per family shape; exact canonical names (contradict/missing) map
+# as declarations themselves, the rest state plan/1:<family>.
 PROPOSALS = [
-    ("論文の要約", "要点をまとめて報告する", "summarize"),
-    ("規則から結論を導く推論", "条件から結論を導く", "infer"),
-    ("なぜ起きたか原因を説明", "因果の連鎖を説明できること", "explain"),
-    ("主張の真偽判定", "主張を検証し裏付けを示す", "verify"),
+    ("論文の要約", "要点をまとめて報告する plan/1:summarize", "summarize"),
+    ("規則から結論を導く推論", "条件から結論を導く plan/1:infer", "infer"),
+    ("なぜ起きたか原因を説明", "因果の連鎖を説明できること plan/1:explain", "explain"),
+    ("主張の真偽判定", "主張を検証し裏付けを示す plan/1:verify", "verify"),
     ("資料間の矛盾の特定", "食い違う記述を見つける", "contradict"),
     ("不足情報の特定", "未入手の項目を挙げる", "missing"),
-    ("目標達成の計画", "段取りを作成する", "plan"),
-    ("作業手順の点検", "手順の順序を正す", "procedure"),
-    ("次の状態の予測", "今後どうなるか予測する", "predict"),
-    ("条件を満たす対象の分類", "該当する対象を絞り込む", "select"),
-    ("選択肢の意思決定", "制約を満たす案を選定する", "choose"),
-    ("用語の翻訳", "対応表で変換する", "translate"),
-    ("未知の現象の調査報告", "資料を調べて報告する", "claims"),
+    ("目標達成の計画", "段取りを作成する plan/1:plan", "plan"),
+    ("作業手順の点検", "手順の順序を正す plan/1:procedure", "procedure"),
+    ("次の状態の予測", "今後どうなるか予測する plan/1:predict", "predict"),
+    ("条件を満たす対象の分類", "該当する対象を絞り込む plan/1:select", "select"),
+    ("選択肢の意思決定", "制約を満たす案を選定する plan/1:choose", "choose"),
+    ("用語の翻訳", "対応表で変換する plan/1:translate", "translate"),
+    ("未知の現象の調査報告", "資料を調べて報告する plan/1:claims", "claims"),
     ("plan/1:plan", "新しい種類の課題", "plan"),
 ]
 
@@ -93,11 +98,13 @@ def test_every_non_taste_family_maps():
         assert result["status"] == "criterion_triple_authorized", criterion
         assert result["general_mapping"] == family
     # The guide is byte-budget compact; it states the same rule in
-    # short form (everything except taste is accepted, taste is held
-    # with a reason).
-    assert "感性・好み以外はすべて受理" in \
+    # short form (declaration maps, undeclared free wording and taste
+    # are held with a reason, never silently converted).
+    assert "宣言の無い自由文は別の種類へ黙って変換されず理由付き保持" in \
         session_prompt.PREPARE_LEARNING_GUIDE
-    assert "感性のみ理由付き保持" in session_prompt.PREPARE_LEARNING_GUIDE
+    assert "plan/1:claims|" in session_prompt.PREPARE_LEARNING_GUIDE
+    assert "table|state_action|dialogue|procedure_record|record" in \
+        session_prompt.PREPARE_LEARNING_GUIDE
 
 
 def test_only_taste_stays_outside_and_mixed_maps_checkable_part():
@@ -113,10 +120,16 @@ def test_only_taste_stays_outside_and_mixed_maps_checkable_part():
         assert result["status"] == \
             "criterion_triple_outside_approved_references"
         assert result["general_mapping"] == "taste"
-    # Mixed: the checkable act proceeds; taste is not a refusal reason.
+    # Mixed: the declared checkable act proceeds; taste is not a
+    # refusal reason.  Without the declaration the same wording is
+    # held undeclared, not converted by its cue words.
     ref, status = general_from_wording(
-        "良い要約を書く", "要点をまとめる", "texts", "texts")
+        "良い要約を書く", "要点をまとめる plan/1:summarize",
+        "texts", "texts")
     assert (ref, status) == ("general/1:summarize", "summarize")
+    assert general_from_wording(
+        "良い要約を書く", "要点をまとめる", "texts", "texts") == \
+        (None, "undeclared")
 
 
 def test_dual_oracle_and_learner_program_agree():
@@ -192,7 +205,7 @@ def test_policy_shape_and_provision_authorize(tmp_path):
     assert report["general_authoring"] == FULL_GENERAL
     assert report["general_drift"] is False
     policy_path = root / "issuer/policy-standing.json"
-    policy = json.loads(policy_path.read_text())
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
     del policy["general_authoring"]
     policy_path.write_text(canonical(policy), encoding="utf8")
     assert general_drift(policy) is True
@@ -219,8 +232,8 @@ def test_general_draft_review_and_issue_end_to_end(tmp_path):
 
     root = tmp_path / "EVA-Eval"
     provision(root)
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
-    criterion, operation = "目標達成の計画", "段取りを作成する"
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
+    criterion, operation = "目標達成の計画", "段取りを作成する plan/1:plan"
     row = _row("general/1:plan", operation, "text", "texts",
                criterion_original=criterion,
                paraphrase_mapped_from="criterion")
@@ -252,7 +265,7 @@ def test_general_draft_review_and_issue_end_to_end(tmp_path):
     listed = list_drafts(root)
     assert listed == [(row["id"], "pending", "general/1:plan", [])]
     envelope = json.loads(
-        (root / "reviewer/drafts" / (row["id"] + ".draft.json")).read_text())
+        (root / "reviewer/drafts" / (row["id"] + ".draft.json")).read_text(encoding="utf-8"))
     assert envelope["general"]["original_criterion"] == criterion
     for split in ("training", "holdout"):
         rows = envelope["draft"]["material"][split]["rows"]
@@ -289,7 +302,7 @@ def test_every_family_generates_diverse_unseen_material(tmp_path):
 
     root = tmp_path / "EVA-Eval"
     provision(root)
-    policy = json.loads((root / "issuer/policy-standing.json").read_text())
+    policy = json.loads((root / "issuer/policy-standing.json").read_text(encoding="utf-8"))
     for family, (_criterion, source, target) in FAMILIES.items():
         row = _row(f"general/1:{family}", f"plan/1:{family}", source, target,
                    criterion_original=f"plan/1:{family}",
@@ -300,7 +313,7 @@ def test_every_family_generates_diverse_unseen_material(tmp_path):
         seen = set()
         for split in ("training", "holdout", "replay"):
             data = json.loads(
-                (tmp / resolved["records"][split]["file"]).read_text())
+                (tmp / resolved["records"][split]["file"]).read_text(encoding="utf-8"))
             assert len(data["inputs"]) == 8
             answers = [reference(value, f"general/1:{family}")
                        for value in data["inputs"]]

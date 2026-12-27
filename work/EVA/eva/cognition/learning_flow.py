@@ -691,6 +691,29 @@ def composite_candidates(store, limit=3):
                     tuple(acts), acts, labels,
                     [first, second], new_act))
     specs.sort(key=lambda spec: spec[:5])
+    # Evaluate pair shapes round-robin, not shortest-first to
+    # exhaustion.  Adding supplyable texts->texts acts made the
+    # shortest pair shape (two-stage x single x new act) valid in
+    # bulk; a purely length-ordered probe budget then collected
+    # only that shape and never reached two-stage x two-stage or
+    # a three-stage part, although those forms were writable.
+    # Within each shape the prioritised order above is kept.
+    shape_groups = {}
+    for spec in specs:
+        shape = (spec[0], tuple(
+            len(part["form_acts"]) for part in spec[7]))
+        shape_groups.setdefault(shape, []).append(spec)
+    shape_totals = {shape: len(queue)
+                    for shape, queue in shape_groups.items()}
+    specs = []
+    shape_queues = list(shape_groups.values())
+    while shape_queues:
+        remaining = []
+        for queue in shape_queues:
+            specs.append(queue.pop(0))
+            if queue:
+                remaining.append(queue)
+        shape_queues = remaining
     collected = {True: 0, False: 0}
     evaluated = {True: 0, False: 0}
     # Separate probe budgets per class: new-element specs are far
@@ -698,18 +721,39 @@ def composite_candidates(store, limit=3):
     # spent entirely on them never reached a plain pair at all.
     budgets = {True: 160, False: 80}
     targets = {True: 12, False: 6}
+    # The class target is a floor, not a shape cap: keep probing
+    # a shape that has produced no candidate yet (within the same
+    # budget) even after the class target is met, so a shape whose
+    # first few specs are degenerate is not silently absent.
+    shape_evaluated = {shape: 0 for shape in shape_groups}
+    shape_collected = {shape: 0 for shape in shape_groups}
+
+    def class_done(key):
+        if evaluated[key] >= budgets[key]:
+            return True
+        if collected[key] < targets[key]:
+            return False
+        return all(
+            shape_collected[shape] > 0
+            or shape_evaluated[shape] >= shape_totals[shape]
+            for shape in shape_groups
+            if (not shape[0]) == key)
+
     for spec in specs:
-        if all(collected[key] >= targets[key]
-               or evaluated[key] >= budgets[key]
-               for key in (True, False)):
+        if all(class_done(key) for key in (True, False)):
             break
         _plain, _stages, _recent, _gen, _key, acts, labels, \
             parts, new_act = spec
         key = new_act is not None
+        shape = (_plain, tuple(
+            len(part["form_acts"]) for part in parts))
+        if evaluated[key] >= budgets[key]:
+            continue
         if collected[key] >= targets[key] \
-                or evaluated[key] >= budgets[key]:
+                and shape_collected[shape] > 0:
             continue
         evaluated[key] += 1
+        shape_evaluated[shape] += 1
         candidate = _candidate(
             acts, labels, [part["skill_id"] for part in parts],
             skills_by_id, new_act=new_act, part_skills=parts)
@@ -717,6 +761,7 @@ def composite_candidates(store, limit=3):
                 and tuple(acts) not in owned_forms:
             candidates.append(candidate)
             collected[new_act is not None] += 1
+            shape_collected[shape] += 1
 
     # One candidate per form.  The same form reached through
     # different part skills is one choice wearing several names;
@@ -907,6 +952,28 @@ def composite_candidates(store, limit=3):
                and candidate["includes_unacquired_act"])
         ensure(lambda candidate:
                len(candidate.get("part_skill_ids") or []) >= 2)
+        if limit >= 12:
+            # A longer presented list must also show the pair
+            # shapes themselves, not only the shortest pair:
+            # plain certified x certified, two-stage x two-stage,
+            # and a three-stage part used whole.  Without this,
+            # bulk one-part candidates from a larger act catalogue
+            # bury every longer pair beyond the presented list.
+            def part_lengths(candidate):
+                return tuple(
+                    len(skills_by_id[skill_id]["form_acts"])
+                    for skill_id in
+                    candidate.get("part_skill_ids") or []
+                    if skill_id in skills_by_id)
+
+            ensure(lambda candidate:
+                   len(candidate.get("part_skill_ids") or []) >= 2
+                   and not candidate["includes_unacquired_act"])
+            ensure(lambda candidate:
+                   part_lengths(candidate) == (2, 2))
+            ensure(lambda candidate:
+                   len(candidate.get("part_skill_ids") or []) >= 2
+                   and 3 in part_lengths(candidate))
     # Presentation order: new-act candidates head the list, so
     # the first form read -- and the draft default -- is one that
     # can grow; then exempt known x known, then burdened old x

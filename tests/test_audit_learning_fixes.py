@@ -20,7 +20,8 @@ from eva.kernel import canonical, digest
 from eva.learning import Task, record_method, select_method, synthesize
 from eva.learning.method_evidence import (
     register_proposed_method, score_method)
-from daily_material_author import REFERENCES, parse_triple, reference
+from daily_material_author import (
+    REFERENCES, answers_diverse, parse_triple, reference)
 
 
 def _rows(source, target, function, seed=7, count=8):
@@ -147,7 +148,9 @@ def test_guide_discloses_limits_and_plan_families():
     guide = session_prompt.SUPPLY_GUIDE
     for family in ("claims", "summarize", "infer", "explain", "verify",
                    "contradict", "missing", "plan", "procedure", "predict",
-                   "select", "choose", "translate"):
+                   "select", "choose", "translate", "table",
+                   "state_action", "dialogue", "procedure_record",
+                   "record", "compare", "extract"):
         assert family in guide
     meanings = session_prompt.MENU_MEANINGS["prepare_learning"]
     assert "4000字" in meanings and "400回" in meanings
@@ -342,15 +345,13 @@ def _generated_inputs(tmp_path, criterion, source, target, composition=False):
 
 
 def _assert_diverse(ref, target, inputs):
-    from collections import Counter
+    # The same predicate generation and auto-review use: three
+    # distinct answers with no answer over six of eight, scaled
+    # to the intrinsic space when that space is smaller (bool,
+    # sign-valued compositions).
     for split, values in inputs.items():
         answers = [repr(reference(value, ref)) for value in values]
-        counts = Counter(answers)
-        if target == "bool":
-            assert set(answers) == {"True", "False"}, (ref, split)
-        else:
-            assert len(counts) >= 3 and max(counts.values()) <= 6, \
-                (ref, split, counts)
+        assert answers_diverse(ref, answers), (ref, split, answers)
 
 
 def test_every_accepted_kind_generates_diverse_disjoint_splits(tmp_path):
@@ -383,15 +384,18 @@ def test_saturating_compositions_diverse_impossible_stays_manual(tmp_path):
         tmp_path, "数列の合計→0-1制限", "nums", "num", composition=True)
     _assert_diverse(ref, "num", inputs)
     # Sign of the first element is only ever -1 or 1 inside the atom
-    # scope (zero is not an unseen atom), so three distinct answers are
-    # impossible without weakening diversity: generation still drafts
-    # for manual review instead of pretending otherwise.
+    # scope (zero is not an unseen atom).  The diversity standard
+    # scales to that intrinsic two-answer space -- the same
+    # predicate on the generation and auto-review sides -- so both
+    # signs in every split is diverse, and a single-sign split
+    # still is not.
     ref, inputs = _generated_inputs(
         tmp_path, "各要素の符号→先頭の要素", "nums", "num",
         composition=True)
+    _assert_diverse(ref, "num", inputs)
     for values in inputs.values():
         answers = {reference(value, ref) for value in values}
-        assert answers <= {-1, 1}
+        assert answers == {-1, 1}
 
 
 def test_fraction_atoms_covered_by_literal_journal():
