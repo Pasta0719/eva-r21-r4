@@ -480,6 +480,17 @@ def supply_reason_text(reason, acceptance=None) -> str:
             "独立評価側の審査が必要なため、今は供給できない。",
         "invalid_request":
             "要求の形が独立評価側で受理できないため供給できない。",
+        "input_overlap_or_exposure":
+            "独立評価側が生成した入力が、既に見た入力や露出済みの"
+            "材料と重なったため供給できない。同じ形のまま書き直しても"
+            "解消しない。要求は残り、再試行時刻を過ぎると生成の種を"
+            "変えて再試行される。それまでは別の課題を選べる。",
+        "bank_separation":
+            "独立評価側の材料の分離条件を満たせないため供給できない。"
+            "要求は残り、再試行時刻を過ぎると再試行される。",
+        "method_input_type":
+            "この課題の入力の型では独立評価側が材料を作れないため"
+            "供給できない。",
     }
     text = known.get(reason)
     if text is None:
@@ -492,6 +503,8 @@ def supply_reason_text(reason, acceptance=None) -> str:
                     f"{reason}）。")
     if detail and detail not in text:
         text = f"{text} {detail}"
+    if reason == "input_overlap_or_exposure":
+        return text + "評価基準が緩んだわけではない。"
     return (text + "課題の書き方を変えて再提案するか、材料の到着を"
             "待つか、別の課題を選べる。評価基準が緩んだわけではない。")
 
@@ -513,8 +526,16 @@ def hold_request(store, wants, reason, *, at=None, rejection=None):
                  or (wants.get("supply_rejection") or {}).get("reason")
                  == rejection.get("reason")):
         return False  # already held for this reason; do not churn held_at
-    stamp = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).isoformat()
-    updated = {**wants, "supply_state": "held", "held_reason": reason, "held_at": stamp}
+    moment = time.time() if at is None else at
+    stamp = datetime.fromtimestamp(moment, timezone.utc).isoformat()
+    # The exit is dated, not implied: EVA and the operator can see
+    # when this hold is re-judged and supply retries with a varied
+    # generation seed (held_retry_count feeds that seed).
+    retry_after = datetime.fromtimestamp(
+        moment + HELD_RETRY_SECONDS, timezone.utc).isoformat()
+    updated = {**wants, "supply_state": "held", "held_reason": reason,
+               "held_at": stamp, "retry_after": retry_after,
+               "held_retry_count": wants.get("held_retry_count") or 0}
     if rejection is not None:
         updated["supply_rejection"] = rejection
     if updated == wants:
@@ -531,6 +552,7 @@ def hold_request(store, wants, reason, *, at=None, rejection=None):
                 store, current, "independent_material_held",
                 status=reason, request=wants["id"],
                 summary=supply_reason_text(reason),
+                retry_after=retry_after,
                 **({"detail": rejection["detail"]}
                    if rejection and rejection.get("detail") else {}),
                 **({"accepted_forms": rejection["accepted_forms"]}
@@ -730,11 +752,20 @@ def rejudge_held(store, *, at=None):
             store.put("operational", key, {
                 k: v for k, v in {**wants, "task": updated_task,
                                   **({"at": now(),
-                                      "held_retry_at": now()}
+                                      "held_retry_at": now(),
+                                      "held_retry_count":
+                                          (wants.get(
+                                              "held_retry_count")
+                                           or 0) + 1}
                                      if retry else {})}.items()
                 # supply_rejection stays: it is what stops the stale
                 # notice file from re-holding a retried request.
-                if k not in {"supply_state", "held_reason", "held_at"}})
+                # held_retry_count is published with the request so
+                # the supply side varies its generation seed; a
+                # retry with the identical seed regenerates the
+                # identical overlapping inputs and fails identically.
+                if k not in {"supply_state", "held_reason", "held_at",
+                             "retry_after"}})
             current = store.get("operational", wants.get("session") or "", {})
             if current.get("independent_request") == wants["id"]:
                 current = session.record(
@@ -1195,11 +1226,15 @@ def accept_supply_notice(store, raw, signer, stem):
     wants = store.get("operational", REQUEST + ":" + stem, {})
     if not wants or wants.get("identity") != notice["identity"]:
         raise ValueError("supply_notice_unbound")
+    _prior_rejection = wants.get("supply_rejection") or {}
+    _notice_newer = bool(
+        notice.get("at") and _prior_rejection.get("at")
+        and str(notice["at"]) > str(_prior_rejection["at"]))
     if criterion_acceptance(wants.get("task") or {})["status"] \
             == "criterion_triple_authorized" and (
             notice["reason"] == "criterion_triple_outside_approved_references"
-            or (wants.get("supply_rejection") or {}).get("reason")
-            == notice["reason"]):
+            or (_prior_rejection.get("reason")
+                == notice["reason"] and not _notice_newer)):
         # A notice for a now-authorized task must not (re-)hold it:
         # acceptance/policy widening postdates the notice, and the
         # supply side withdraws it once it can draft.  Re-holding on

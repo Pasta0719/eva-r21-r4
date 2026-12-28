@@ -72,6 +72,33 @@ def classify(rate):
     return "unstable"
 
 
+def is_complete_baseline(baseline):
+    """Whether a baseline record is complete certification evidence.
+
+    The same ruler gate 3 (beyond_prior) judges by: measured
+    status, an exact rate the classification re-derives from, the
+    one model that answered named by its real model id, and a
+    format-mismatch rate showing the answers were readable.  A
+    record missing any of those (for example the pre-version-6
+    records that carry only a registry digest in ``model``) is
+    incomplete evidence: undetermined, never a pass, and eligible
+    for re-measurement instead of standing forever.
+    """
+    if not isinstance(baseline, dict):
+        return False
+    rate = baseline.get("exact_rate")
+    mismatch = baseline.get("format_mismatch_rate")
+    if not (baseline.get("status") == "measured"
+            and type(rate) in (int, float) and 0.0 <= rate <= 1.0
+            and isinstance(baseline.get("model_id"), str)
+            and bool(baseline.get("model_id"))
+            and baseline.get("models") == [baseline.get("model_id")]
+            and type(mismatch) in (int, float)
+            and 0.0 <= mismatch <= 0.5):
+        return False
+    return baseline.get("classification") == classify(rate)
+
+
 def exact_match(observed, expected):
     if type(expected) in (int, float) and type(observed) in (int, float):
         return abs(observed - expected) <= 1e-6 * max(1.0, abs(expected))
@@ -480,111 +507,205 @@ _FORMAT_HINTS = {
 
 async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                         max_examples=MAX_EXAMPLES,
-                        explicit_format=False):
-    """One measurement attempt; see ``measure`` for the contract."""
+                        explicit_format=False, budget_seconds=None,
+                        prior=None, checkpoint=None):
+    """One measurement attempt; see ``measure`` for the contract.
+
+    Budgeted calls are resumable: completed rounds (and, when the
+    budget is smaller than one full round can fit, completed
+    chunks of a round) are checkpointed as aggregates only, and a
+    later call with ``prior`` continues from there instead of
+    restarting.  Three sequential full rounds cannot fit the
+    learning run's 60-second measurement arm; cancelling the whole
+    measurement discarded every completed round, so the baseline
+    timed out on every attempt and never completed.
+    """
+    import time as _time
+    deadline = (None if budget_seconds is None
+                else _time.monotonic() + max(0.0, budget_seconds))
     pairs = list(task.holdout)[:max_examples]
     if not pairs:
         return {"status": "unmeasured", "reason": "no_unseen_examples",
                 "classification": "unmeasured", "exact_rate": None,
                 "at": now()}
-    inputs = [pair[0] for pair in pairs]
-    expected = [pair[1] for pair in pairs]
-    schema = _answer_schema(task.output_type, len(pairs))
-    tokens = min(2048, 256 + 192 * len(pairs))
-    correct = 0
-    trials = 0
-    completed = 0
-    readable = 0
-    format_mismatch = 0
-    format_normalised = 0
-    identities = []
-    failures = []
-    for _ in range(rounds):
-        try:
-            instruction = (
-                "次の課題を、既存スキルや教材なしで、素の推論だけで解いてください。"
-                "inputsの各入力に対する答えを、同じ順序でanswersに入れてください。"
-                "答えの型はoutput_typeに従ってください。分からなくても最善の答えを入れてください。")
-            if explicit_format:
-                # The first attempt measured the form, not the
-                # model.  State the form exactly -- derived from
-                # the output type alone, carrying no answer.
-                instruction += (
-                    "形式の指定: answersは入力と同数の要素を持つ配列で、"
-                    + _FORMAT_HINTS.get(
-                        task.output_type,
-                        "answersの各要素はoutput_typeの型そのもの")
-                    + "にしてください。説明文や単位を付けないでください。")
-            response, returned_model = await deliberation.infer(
-                "学習前ベースライン測定", instruction,
-                # Preset current_eva so the lean contract does not
-                # attach inherited-skill names: model alone means no
-                # skills, not even their descriptions.
-                {"current_eva": {"status": "baseline_measurement"},
-                 "task": task.description,
-                 "input_type": task.input_type,
-                 "output_type": task.output_type,
-                 "inputs": inputs},
-                schema, tokens=tokens, timeout=120, report_failure=True,
-                lean_contract=True)
-        except Exception as exc:  # measurement must not block learning
-            failures.append(type(exc).__name__)
-            continue
-        answers = response.get("answers") if isinstance(response, dict) else None
-        if not isinstance(answers, list):
-            failures.append("invalid_response")
-            continue
-        completed += 1
-        identities.append(_model_identity(deliberation,
-                                          returned_model))
-        for index, want in enumerate(expected):
-            trials += 1
-            got = answers[index] if index < len(answers) else None
-            value, is_readable, folded = _normalise(got, want)
-            if not is_readable:
-                format_mismatch += 1
+    state = {
+        "correct": 0, "trials": 0, "readable": 0,
+        "format_mismatch": 0, "format_normalised": 0,
+        "completed_rounds": 0, "failed_rounds": 0,
+        "chunk_index": 0, "failures": [],
+        "identities": [], "chunk_size": None,
+        "explicit_format": bool(explicit_format)}
+    if isinstance(prior, dict) and prior.get(
+            "explicit_format") == bool(explicit_format) and \
+            (prior.get("completed_rounds") or 0) < rounds:
+        # A prior that already spent every round (all failed, or
+        # format-mismatched) is not resumable progress; start
+        # fresh instead of returning its verdict forever.
+        for field in state:
+            if field in prior:
+                state[field] = prior[field]
+    chunk_size = state.get("chunk_size") or (
+        2 if budget_seconds is not None and budget_seconds < 120
+        and len(pairs) > 2 else len(pairs))
+    state["chunk_size"] = chunk_size
+    chunks = [pairs[i:i + chunk_size]
+              for i in range(0, len(pairs), chunk_size)]
+    budget_spent = False
+    failures_this_call = 0
+    while state["completed_rounds"] < rounds:
+        while state["chunk_index"] < len(chunks):
+            if deadline is not None and \
+                    deadline - _time.monotonic() <= 0.1:
+                budget_spent = True
+                break
+            chunk = chunks[state["chunk_index"]]
+            inputs = [pair[0] for pair in chunk]
+            expected = [pair[1] for pair in chunk]
+            schema = _answer_schema(task.output_type, len(chunk))
+            tokens = min(2048, 256 + 192 * len(chunk))
+            timeout = 120
+            if deadline is not None:
+                timeout = max(1.0, min(
+                    120.0, deadline - _time.monotonic()))
+            try:
+                instruction = (
+                    "次の課題を、既存スキルや教材なしで、素の推論だけで解いてください。"
+                    "inputsの各入力に対する答えを、同じ順序でanswersに入れてください。"
+                    "答えの型はoutput_typeに従ってください。分からなくても最善の答えを入れてください。")
+                if explicit_format:
+                    instruction += (
+                        "形式の指定: answersは入力と同数の要素を持つ配列で、"
+                        + _FORMAT_HINTS.get(
+                            task.output_type,
+                            "answersの各要素はoutput_typeの型そのもの")
+                        + "にしてください。説明文や単位を付けないでください。")
+                response, returned_model = await deliberation.infer(
+                    "学習前ベースライン測定", instruction,
+                    {"current_eva": {"status": "baseline_measurement"},
+                     "task": task.description,
+                     "input_type": task.input_type,
+                     "output_type": task.output_type,
+                     "inputs": inputs},
+                    schema, tokens=tokens, timeout=timeout,
+                    report_failure=True, lean_contract=True)
+            except Exception as exc:  # measurement must not block
+                state["failures"] = [
+                    *state["failures"], type(exc).__name__][-12:]
+                failures_this_call += 1
+                if checkpoint is not None:
+                    checkpoint(dict(state))
+                # A failing model is retried on the next attempt,
+                # not hammered inside this one; without a budget
+                # the historical three tries still happen.
+                if budget_seconds is not None and \
+                        failures_this_call >= 2:
+                    budget_spent = True
+                    break
+                if budget_seconds is None:
+                    # Count this as a spent round, as before.
+                    state["completed_rounds"] += 0
+                    state["chunk_index"] = len(chunks)
+                    break
                 continue
-            readable += 1
-            format_normalised += int(folded)
-            if exact_match(value, want):
-                correct += 1
+            answers = response.get("answers") \
+                if isinstance(response, dict) else None
+            if not isinstance(answers, list):
+                state["failures"] = [
+                    *state["failures"], "invalid_response"][-12:]
+                failures_this_call += 1
+                if checkpoint is not None:
+                    checkpoint(dict(state))
+                if budget_seconds is not None:
+                    if failures_this_call >= 2:
+                        budget_spent = True
+                        break
+                    continue
+                state["chunk_index"] = len(chunks)
+                break
+            identity = _model_identity(deliberation, returned_model)
+            if identity not in state["identities"]:
+                state["identities"] = [*state["identities"], identity]
+            for index, want in enumerate(expected):
+                state["trials"] += 1
+                got = answers[index] if index < len(answers) else None
+                value, is_readable, folded = _normalise(got, want)
+                if not is_readable:
+                    state["format_mismatch"] += 1
+                    continue
+                state["readable"] += 1
+                state["format_normalised"] += int(folded)
+                if exact_match(value, want):
+                    state["correct"] += 1
+            state["chunk_index"] += 1
+            if checkpoint is not None:
+                checkpoint(dict(state))
+        if budget_spent:
+            break
+        if state["chunk_index"] >= len(chunks):
+            # A round only counts when every chunk answered; a
+            # failed round (chunk_index forced to the end without
+            # answers) is tracked through failures instead.
+            answered = state["trials"] >= (
+                state["completed_rounds"] + 1) * len(pairs)
+            if answered:
+                state["completed_rounds"] += 1
+            else:
+                state["completed_rounds"] += 1
+                state["failed_rounds"] = \
+                    state.get("failed_rounds", 0) + 1
+            state["chunk_index"] = 0
+            if checkpoint is not None:
+                checkpoint(dict(state))
+    completed = state["completed_rounds"] - \
+        state.get("failed_rounds", 0)
+    identities = state["identities"]
     identity = identities[0] if identities else _model_identity(
         deliberation, None)
     models_seen = sorted({item["model_id"] for item in identities
                           if item.get("model_id")})
-    aggregate = {"correct": correct, "trials": trials,
-                 "readable": readable,
-                 "format_mismatch": format_mismatch,
-                 "format_normalised": format_normalised,
+    trials = state["trials"]
+    aggregate = {"failures": list(state["failures"]),
+                 "correct": state["correct"], "trials": trials,
+                 "readable": state["readable"],
+                 "format_mismatch": state["format_mismatch"],
+                 "format_normalised": state["format_normalised"],
                  "format_mismatch_rate": (
-                     round(format_mismatch / trials, 4)
+                     round(state["format_mismatch"] / trials, 4)
                      if trials else None),
-                 "content_rate": (round(correct / readable, 4)
-                                  if readable else None),
+                 "content_rate": (
+                     round(state["correct"] / state["readable"], 4)
+                     if state["readable"] else None),
                  "models": models_seen, **identity}
+    partial = {"partial": dict(state),
+               "rounds_completed": completed,
+               "rounds_required": rounds}
+    if completed < rounds and budget_spent:
+        return {"status": "unmeasured",
+                "reason": "measurement_budget_exhausted",
+                "classification": "unmeasured", "exact_rate": None,
+                "examples": len(pairs), "at": now(),
+                **aggregate, **partial}
     if completed < 2 or not trials:
         return {"status": "unmeasured",
-                "reason": "model_unavailable:" + ",".join(failures[:3])
-                if failures else "insufficient_rounds",
+                "reason": "model_unavailable:" + ",".join(
+                    state["failures"][:3])
+                if state["failures"] else "insufficient_rounds",
                 "classification": "unmeasured", "exact_rate": None,
-                "rounds_completed": completed,
-                "examples": len(pairs), "at": now(), **aggregate}
+                "examples": len(pairs), "at": now(),
+                **aggregate, **partial}
     if len(models_seen) > 1 or not models_seen:
-        # Rounds answered by different models (fallback swap) or by
-        # an unnamed model cannot be averaged into one model's
-        # baseline; remeasure instead of misattributing the score.
         return {"status": "unmeasured",
                 "reason": "mixed_models" if len(models_seen) > 1
                 else "model_unknown",
                 "classification": "unmeasured", "exact_rate": None,
-                "rounds_completed": completed,
-                "examples": len(pairs), "at": now(), **aggregate}
-    if format_mismatch * 2 > trials:
+                "examples": len(pairs), "at": now(),
+                **aggregate, **partial}
+    if state["format_mismatch"] * 2 > trials:
         return {"status": "unmeasured", "reason": "format_mismatch",
                 "classification": "unmeasured", "exact_rate": None,
-                "rounds_completed": completed,
-                "examples": len(pairs), "at": now(), **aggregate}
-    rate = correct / trials
+                "examples": len(pairs), "at": now(),
+                **aggregate, **partial}
+    rate = state["correct"] / trials
     return {"status": "measured", "exact_rate": round(rate, 4),
             "rounds": completed, "examples": len(pairs),
             "classification": classify(rate),
@@ -593,7 +714,8 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
 
 
 async def measure(deliberation, task, *, rounds=ROUNDS,
-                  max_examples=MAX_EXAMPLES):
+                  max_examples=MAX_EXAMPLES, budget_seconds=None,
+                  prior=None, checkpoint=None):
     """Measure the bare model on unseen inputs of ``task``.
 
     ``deliberation`` is the cognition Deliberation (model inference
@@ -602,29 +724,75 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
     inference failure -- that is ``unmeasured``, not a zero.
 
     An unmeasured result is not a dead end.  When the instrument
-    failed (answers mostly unreadable in form, or rounds split
-    across models), the measurement is retried once here -- with
-    the answer form stated explicitly after a format failure --
-    because the model was never actually measured.  When the
-    model itself was unavailable, immediate retries would only
-    spend the learning session waiting, so the record carries a
-    recheck condition and ``cached_measure`` keeps it pending for
-    the next attempt instead of caching it as a result.
+    failed (answers mostly unreadable in form, rounds split
+    across models, or a round timed out), the measurement is
+    retried once here -- with the answer form stated explicitly
+    after a format failure, and with half the inputs per call
+    after a timeout -- because the model was never actually
+    measured.  When the budget ran out mid-measurement, the
+    partial aggregates are returned (and checkpointed) so the
+    next attempt resumes the remaining rounds instead of
+    restarting; when the model itself was unavailable, the
+    record carries a recheck condition and ``cached_measure``
+    keeps it pending for the next attempt instead of caching it
+    as a result.
     """
+    import time as _time
+    started = _time.monotonic()
     record = await _measure_once(
         deliberation, task, rounds=rounds,
-        max_examples=max_examples)
+        max_examples=max_examples, budget_seconds=budget_seconds,
+        prior=prior, checkpoint=checkpoint)
     if record.get("status") == "measured":
         return {**record, "measurement_attempts": 1}
     reason = record.get("reason") or ""
+    # A timeout under a budget is already handled by chunking
+    # and checkpoint resume: the partial rounds are the exit,
+    # and a split retry here would discard them and restart
+    # from zero inside the same budget.  The split retry is
+    # the exit for an unbudgeted measurement, which has no
+    # checkpoint to resume from.
+    timed_out = budget_seconds is None and any(
+        "timeout" in str(name).lower()
+        for name in record.get("failures") or [])
     if reason == "format_mismatch" or reason in (
-            "mixed_models", "model_unknown"):
+            "mixed_models", "model_unknown") or timed_out:
+        remaining = None
+        if budget_seconds is not None:
+            remaining = budget_seconds - (
+                _time.monotonic() - started)
+            if remaining <= 1.0:
+                return {**record, "measurement_attempts": 1,
+                        "retryable": True,
+                        "recheck_condition":
+                            "next_learning_attempt_or_model_return"}
+        # A timeout measured the wait, not the model.  Retry once
+        # with half the inputs per call (never below the four
+        # unseen examples a task must carry, taken in the same
+        # deterministic order): a shorter answer is the split
+        # that can finish inside the same per-round timeout.
+        # The thresholds do not move -- the rate is still over
+        # every trial of the retry, read the same way.  A split
+        # retry measures a different example set, so it does not
+        # write into the full measurement's checkpoint.
+        retry_examples = max_examples
+        if timed_out and reason not in (
+                "format_mismatch", "mixed_models",
+                "model_unknown"):
+            retry_examples = max(4, max_examples // 2)
         retry = await _measure_once(
             deliberation, task, rounds=rounds,
-            max_examples=max_examples,
-            explicit_format=reason == "format_mismatch")
+            max_examples=retry_examples,
+            explicit_format=reason == "format_mismatch",
+            budget_seconds=remaining,
+            checkpoint=(checkpoint
+                        if retry_examples == max_examples
+                        else None))
         retry = {**retry, "measurement_attempts": 2,
-                 "remeasured_after": reason}
+                 "remeasured_after": (
+                     "timeout_split" if timed_out
+                     and retry_examples != max_examples
+                     else "timeout" if timed_out else reason)}
         if retry.get("status") == "measured":
             return retry
         record = retry
@@ -669,29 +837,55 @@ def _cache_usable(store, cached):
     return configured in known
 
 
-async def cached_measure(store, deliberation, task):
+async def cached_measure(store, deliberation, task,
+                         budget_seconds=None):
     """Measure once per task revision; reuse the pre-learning record.
 
     A cached record was still measured before this task was learned,
     so reuse keeps the definition while sparing repeated inference
     on every retry.  An unmeasured result is kept as a pending
     re-measurement (status ``unmeasured``, attempt count, recheck
-    condition) -- never reused as a result, and visible instead of
-    silently absent -- so the next attempt measures again when the
-    model is back, and a later measured record replaces it.
+    condition, and the partial round aggregates) -- never reused
+    as a result, and visible instead of silently absent -- so the
+    next attempt resumes the remaining rounds when the model is
+    back, and a later measured record replaces it.  Partial rounds
+    are checkpointed as they complete, so even a cancelled call
+    does not lose the rounds already measured.
     """
     key = cache_key(task)
     cached = store.get("operational", key, {})
     if cached.get("status") == "measured" and _cache_usable(
             store, cached):
         return {**cached, "reused": True}
-    record = await measure(deliberation, task)
     attempts = (cached.get("pending_attempts") or 0) + 1 \
         if cached.get("status") == "unmeasured" else 1
+
+    def checkpoint(partial):
+        stored = {"status": "unmeasured",
+                  "reason": "measurement_in_progress",
+                  "classification": "unmeasured",
+                  "exact_rate": None, "kind": "model_baseline",
+                  "task": task.key, "partial": partial,
+                  "rounds_completed":
+                      partial.get("completed_rounds", 0)
+                      - partial.get("failed_rounds", 0),
+                  "pending_attempts": attempts,
+                  "retryable": True,
+                  "recheck_condition":
+                      "next_learning_attempt_or_model_return",
+                  "at": now()}
+        with store.local_experience():
+            store.put("operational", key, stored)
+
+    record = await measure(
+        deliberation, task, budget_seconds=budget_seconds,
+        prior=cached.get("partial"), checkpoint=checkpoint)
     stored = {**record, "kind": "model_baseline",
               "task": task.key,
               **({"pending_attempts": attempts}
                  if record.get("status") != "measured" else {})}
+    if record.get("status") == "measured":
+        stored.pop("partial", None)
     with store.local_experience():
         store.put("operational", key, stored)
     return record

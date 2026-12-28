@@ -40,7 +40,6 @@ from ..learning import BOOLEAN_POLICIES, POLICY_SLOTS, Task, calls_all_named_par
 ADOPTION_FAILURE_KINDS = {
     # Candidate verdicts.
     "holdout_failed": ("candidate", True),
-    "regression_mismatch": ("candidate", True),
     "named_part_candidate_below_training_bar": ("candidate", True),
     "no_candidate_calling_all_named_parts": ("candidate", True),
     "no_new_training_candidate": ("candidate", True),
@@ -52,6 +51,21 @@ ADOPTION_FAILURE_KINDS = {
     "evaluation_worker_error": ("system", False),
     "evaluation_result_malformed": ("system", False),
     "regression_worker_error": ("system", False),
+    # The regression gate compares each inherited skill's cases
+    # before and after the candidate is installed.  A mismatch
+    # that already exists before installation (e.g. semantics
+    # drift after adoption made the recorded cases stale) is
+    # attributed to the existing skill/case set, recorded as a
+    # repair target, and does not stop this candidate: the
+    # gate's ruler is degradation caused by adoption, and
+    # blaming the candidate for breakage that predates it is
+    # misattribution, not strictness.  regression_mismatch is
+    # now only the candidate-caused verdict (a case that
+    # reproduced before installation fails with the candidate
+    # installed, or the reproduced count drops); adoption
+    # stops as before, system-side, without consuming the
+    # task's bounded attempts or sealing it.
+    "regression_mismatch": ("system", False),
     "regression_cases_missing": ("system", False),
     "protected_regression_unresolved": ("system", False),
     "principle_mismatch": ("system", False),
@@ -439,15 +453,55 @@ class Evolution:
                     if _deadline is None:
                         model_baseline = await _measure(task)
                     else:
-                        model_baseline = await asyncio.wait_for(
-                            _measure(task),
-                            timeout=max(0.0, _deadline
-                                        - perf_counter()))
+                        # Hand the sub-budget to the measurement
+                        # itself: three sequential rounds cannot
+                        # fit a 60s arm, and cancelling the whole
+                        # call discarded every completed round and
+                        # the pending record, so the next attempt
+                        # restarted from zero and timed out again
+                        # (real DB 2026-12-28: four TimeoutError
+                        # baselines, no pending rows).  A budgeted
+                        # measurement checkpoints partial rounds
+                        # and resumes them next attempt instead.
+                        _budget = max(0.0, _deadline
+                                      - perf_counter())
+                        import inspect as _inspect
+                        if "budget_seconds" in _inspect.signature(
+                                _measure).parameters:
+                            model_baseline = await asyncio.wait_for(
+                                _measure(task,
+                                         budget_seconds=_budget),
+                                timeout=_budget + 5.0)
+                        else:
+                            model_baseline = await asyncio.wait_for(
+                                _measure(task), timeout=_budget)
                 except Exception as exc:
-                    model_baseline = {"status": "unmeasured",
-                                      "reason": type(exc).__name__,
-                                      "classification": "unmeasured",
-                                      "exact_rate": None, "at": now()}
+                    # Unmeasured is not a dead end: the record
+                    # carries its retry condition, and the
+                    # certification re-measurement sweep measures
+                    # the bare model again after adoption instead
+                    # of the skill staying undetermined because a
+                    # retry of the adopted task is returned by the
+                    # precheck before any baseline runs.
+                    model_baseline = {
+                        "status": "unmeasured",
+                        "reason": ("measurement_timeout"
+                                   if isinstance(exc, TimeoutError)
+                                   else type(exc).__name__),
+                        "classification": "unmeasured",
+                        "exact_rate": None, "at": now(),
+                        "retryable": True,
+                        "recheck_condition":
+                            "certification_baseline_remeasure"}
+                if isinstance(model_baseline, dict) and \
+                        model_baseline.get("status") != "measured":
+                    # An unmeasured baseline must always carry its
+                    # exit: why, and when it is measured again.
+                    model_baseline = {
+                        **model_baseline, "retryable": True,
+                        "recheck_condition": model_baseline.get(
+                            "recheck_condition")
+                        or "next_learning_attempt_or_model_return"}
                 check_source()
 
         def attempts_so_far():
@@ -954,15 +1008,44 @@ class Evolution:
         evaluation_errors = []
         evaluated_candidates = 0
         exploration = {}
+        # Every judged candidate's verdict, in order.  The final
+        # reason alone buried a holdout-passing candidate behind
+        # later weaker candidates' holdout_failed (real DB
+        # 2026-12-28: score 1.0, reason holdout_failed).
+        candidate_rejections = []
+
+        def current_rejection_reason():
+            """The one reason this run did not adopt, or None.
+
+            A candidate that passed holdout and was stopped by a
+            candidate-independent gate outranks later weaker
+            candidates: their holdout_failed must not overwrite
+            why the passing candidate was not adopted.
+            """
+            if deadline_blocked:
+                return "learning_evaluation_deadline_exceeded"
+            passing = [row for row in candidate_rejections
+                       if row.get("passed")]
+            if passing:
+                return passing[-1]["reason"]
+            if previously_rejected and not performed:
+                return "no_new_training_candidate"
+            return (last_rejection_reason
+                    or ("holdout_failed" if performed
+                        else "exploration_budget_exhausted"
+                        if exploration.get("budget_exhausted")
+                        else "no_candidate_evaluated"))
 
         def note_system_block(reason):
             nonlocal system_blocked
             system_blocked = True
             kind, _, skill_id = reason.partition(":")
             if kind not in ("regression_cases_missing",
+                            "regression_mismatch",
                             "protected_regression_unresolved"):
                 skill_id = ""
             repair_kinds = ("regression_cases_missing",
+                            "regression_mismatch",
                             "protected_regression_unresolved",
                             "regression_worker_error",
                             "principle_mismatch",
@@ -1551,8 +1634,15 @@ class Evolution:
                     else:
                         setback_proofs.append(setback_proof)
                 try:
+                    from ..learning.skill_identity import (
+                        for_adoption as _for_adoption)
+                    _candidate_skill_id = _for_adoption(
+                        self.store, task.key, program,
+                        standalone)[0]
                     preserved = result["passed"] and await self._regression(
                         genome,skills,**candidate_guarded,
+                        candidate={"skill_id": _candidate_skill_id,
+                                   "program": program},
                         **({"admitted":teacher_lease_ready} if automatic_teacher is not None else {}))
                     check_candidate()
                 except ReadDenied:
@@ -1593,7 +1683,56 @@ class Evolution:
                             "program_sha256":typed.candidate_sha256,"experiment":experiment,
                             "attempts":typed.attempts,"training_wall_s":typed.elapsed_s,
                             "status":"evaluated" if preserved else "rejected","at":now()})
+                # Pre-existing regression breakage found by the
+                # gate is a repair target on the existing skill,
+                # recorded whether or not this candidate is
+                # adopted, and carried on the outcome so EVA sees
+                # it beside the adoption it did not block.
+                for _pre in getattr(
+                        self, "_regression_preexisting", []) or []:
+                    _entry = {
+                        "kind": "regression_mismatch",
+                        "skill_id": _pre["skill_id"],
+                        "task": task.key,
+                        "reason": "regression_mismatch:"
+                                  + _pre["skill_id"],
+                        "status": "repair_needed",
+                        "attribution": "pre_existing",
+                        "reproduced": _pre["reproduced"],
+                        "cases": _pre["cases"],
+                        "pre_score": _pre["pre_score"],
+                        "post_score": _pre["post_score"],
+                        "at": now()}
+                    if all(old["reason"] != _entry["reason"]
+                           for old in regression_repairs):
+                        regression_repairs.append(_entry)
+                        with guarded_commit():
+                            check_attempt_source()
+                            self.store.put(
+                                "operational",
+                                "regression-repair:"
+                                + _pre["skill_id"],
+                                {**_entry,
+                                 "kind": "regression_repair",
+                                 "blocker_kind":
+                                     "regression_mismatch"})
+                        for _repair in self.repair_regression_cases(
+                                skill_ids=[_pre["skill_id"]]):
+                            if _repair.get("skill_id") == _pre["skill_id"]:
+                                _entry["repair_status"] = _repair.get("status")
+                                _entry["repair_source"] = _repair.get("source")
+                                if _repair.get("relearn_candidate"):
+                                    _entry["relearn_candidate"] = _repair["relearn_candidate"]
                 if preserved:
+                    if regression_repairs:
+                        outcome = {
+                            **outcome,
+                            "regression_repair": list(regression_repairs),
+                            "regression_gate": {
+                                "status": "passed_with_preexisting_mismatch",
+                                "preexisting": [
+                                    row for row in regression_repairs
+                                    if row.get("attribution") == "pre_existing"]}}
                     # A success records the accepted candidate's own
                     # score/skills pair, not an earlier candidate's.
                     best_outcome = (result["score"], used)
@@ -1617,6 +1756,11 @@ class Evolution:
                     else getattr(self, "_regression_reason", None)
                     or "regression_failed")
                 last_rejection_reason = candidate["rejection_reason"]
+                candidate_rejections.append({
+                    "reason": candidate["rejection_reason"],
+                    "holdout_score": result["score"],
+                    "passed": bool(result["passed"]),
+                    "stage": strategy})
                 system_reason = bool(result["passed"]) and (
                     candidate["rejection_reason"].split(":", 1)[0]
                     in SYSTEM_REGRESSION_REASONS
@@ -1678,11 +1822,23 @@ class Evolution:
                               or (not accepted and (system_blocked or deadline_blocked or no_candidate_judged)) else
                               record_method(self.store, task, chosen_method, accepted is not None, attempts, outcome,
                                             admit_recipe=False))
+                    _reason = None if accepted else \
+                        current_rejection_reason()
                     learning = {"task": task.key,
                                 "method": ("typed_proposal" if accepted_typed is not None else chosen_method),
                                 "attempts": (accepted_typed.attempts if accepted_typed is not None else attempts), **outcome,
                                 **baseline_fields(outcome.get("holdout_score"),
                                                   accepted is not None),
+                                # The learning record itself must say
+                                # why: it used to carry no reason at
+                                # all, so a score-1.0 rejection was
+                                # indistinguishable from a failure.
+                                "reason": _reason,
+                                "failure_side": (
+                                    adoption_failure_kind(_reason)[0]
+                                    if _reason else None),
+                                "candidate_rejections":
+                                    list(candidate_rejections),
                                 "status": "validated" if accepted else "rejected", "recorded_at": now()}
                     result_id = uid()
                     if source_check is None or not accepted:
@@ -1780,13 +1936,7 @@ class Evolution:
             check_attempt_source()
             from ..learning.method_evidence import capability_fingerprint
             prior_learned=self.store.get("operational",learned_key,{})
-            rejection_reason=("learning_evaluation_deadline_exceeded"
-                              if deadline_blocked else
-                              last_rejection_reason
-                              or ("holdout_failed" if performed else
-                                  "exploration_budget_exhausted"
-                                  if exploration.get("budget_exhausted")
-                                  else "no_candidate_evaluated"))
+            rejection_reason=current_rejection_reason()
             failure_side, _counts = adoption_failure_kind(rejection_reason)
             current_fingerprint=capability_fingerprint(self.store)
             # Count a reopening past three rejections here too, unless
@@ -1867,15 +2017,8 @@ class Evolution:
                 # Budget exhaustion is named as itself: it is not
                 # evidence the capability cannot be acquired, and
                 # must not be read (or sealed) as an ability failure.
-                "reason": ("learning_evaluation_deadline_exceeded"
-                           if deadline_blocked else
-                           "no_new_training_candidate"
-                           if previously_rejected and not performed else
-                           last_rejection_reason
-                           or ("holdout_failed" if performed
-                               else "exploration_budget_exhausted"
-                               if exploration.get("budget_exhausted")
-                               else "no_candidate_evaluated"))}
+                "candidate_rejections": list(candidate_rejections),
+                "reason": rejection_reason}
 
     def repair_regression_cases(self, skill_ids=None):
         """Read regression-repair records and act on them.
@@ -1959,12 +2102,39 @@ class Evolution:
                         "unrepairable_cases_unverified"
                         if had_cases else
                         "unrepairable_no_recorded_cases")
+                    if had_cases:
+                        # The skill no longer reproduces its own
+                        # recorded cases and no recorded evidence
+                        # restores a reproducing set: either the
+                        # skill drifted or the cases went stale
+                        # (e.g. an empty-answer semantics change
+                        # after adoption).  The system must not
+                        # fabricate fresh expected outputs, and
+                        # relearning against stale cases would
+                        # teach the stale semantics back, so the
+                        # repair route is a fresh independent
+                        # supply for the skill's own task.  Record
+                        # that as the relearn candidate on the
+                        # repair record the sweep reads, instead
+                        # of a terminal status nobody can act on.
+                        entry["relearn_candidate"] = {
+                            "skill_id": skill_id,
+                            "task": skill.get("task"),
+                            "description": skill.get("description"),
+                            "status": "awaiting_fresh_material",
+                            "reason": "regression_cases_unverified",
+                            "route": "fresh_independent_supply_for_skill_task"}
             entries.append(entry)
             if key is not None and (row.get("status") != entry["status"] \
-                    or row.get("repair_source") != entry["source"]):
+                    or row.get("repair_source") != entry["source"]
+                    or (entry.get("relearn_candidate")
+                        and row.get("relearn_candidate")
+                        != entry["relearn_candidate"])):
                 self.store.put("operational", key, {
                     **row, "status": entry["status"],
                     "repair_source": entry["source"],
+                    **({"relearn_candidate": entry["relearn_candidate"]}
+                       if entry.get("relearn_candidate") else {}),
                     "repair_checked_at": now()})
         return entries
 
@@ -2022,8 +2192,29 @@ class Evolution:
                 return inputs, outputs, source
         return None
 
-    async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None):
+    async def _regression(self, genome, skills, *, source_check=None, admitted=None, protected_rows=None, candidate=None):
+        """Adoption degradation gate, with attribution.
+
+        Each inherited skill's recorded cases are run in the
+        pre-adoption environment.  A mismatch there predates the
+        candidate (the candidate is not installed yet), so it is
+        recorded in ``_regression_preexisting`` as a repair
+        target on the existing skill/case set and does not stop
+        adoption -- unless installing the candidate makes it
+        worse.  Installing the candidate can only change an
+        existing skill's execution when the candidate's skill id
+        shadows an id already in ``skills`` (the skill itself or
+        one of its dependencies, resolved by id); only then is
+        the post-installation environment run and compared case
+        by case.  A case that reproduced before and fails after,
+        or a reproduced-count drop, is candidate-caused
+        degradation and stops adoption as before
+        (``regression_mismatch``).  Missing/unresolved cases
+        still stop adoption: without cases, degradation cannot
+        be measured at all, which is unknown, not pre-existing.
+        """
         self._regression_reason = None
+        self._regression_preexisting = []
         if self.store.identity()["principle"] != PRINCIPLE:
             self._regression_reason = "principle_mismatch"
             return False
@@ -2063,8 +2254,97 @@ class Evolution:
                 self._regression_reason = "regression_admission_changed"
                 return False
             if score(result.get("outputs", []), expected) < .99999:
-                self._regression_reason = "regression_mismatch:" + key
-                return False
+                # Present-but-unreproduced cases get the same
+                # repair read as missing ones: restore the
+                # recorded experiment/training cases (verified
+                # against the skill) and re-run once.  Without
+                # this, one corrupted or semantics-drifted case
+                # set blocked every later adoption forever and
+                # no repair record was ever created for it
+                # (real DB 2026-12-28).
+                if saved.get("protected_regression_ref") is None:
+                    self.repair_regression_cases(skill_ids=[key])
+                    repaired = self.store.get("skills", key) or {}
+                    new_inputs = repaired.get("regression_inputs")
+                    new_expected = repaired.get(
+                        "regression_outputs")
+                    if new_inputs and new_expected and (
+                            new_inputs != inputs
+                            or new_expected != expected):
+                        inputs, expected = new_inputs, new_expected
+                        result, = await evaluate_worker(
+                            [skills[key]], inputs, skills,
+                            self.lab.scratch,
+                            stage="regression_check",
+                            **worker_authority(
+                                source_check, admitted,
+                                transaction=self.store.transaction))
+            # Attribution.  ``result`` is the pre-installation
+            # reproduction: the candidate is not installed yet,
+            # so any mismatch here predates it.  Installing the
+            # candidate can only change this skill's execution
+            # when the candidate's id shadows an id already in
+            # ``skills`` (this skill or a dependency, resolved
+            # by id); only then run the post-installation
+            # environment and compare case by case, whether the
+            # pre-installation run reproduced fully or not.
+            pre_outputs = result.get("outputs", [])
+            pre_score = score(pre_outputs, expected)
+            reproduced = sum(
+                1 for got, want in zip(pre_outputs, expected)
+                if score([got], [want]) >= .99999)
+            post_score = pre_score
+            candidate_id = (candidate or {}).get("skill_id")
+            if candidate and candidate_id in skills:
+                post_skills = {**skills,
+                               candidate_id: candidate["program"]}
+                post_result, = await evaluate_worker(
+                    [post_skills[key]], inputs, post_skills,
+                    self.lab.scratch, stage="regression_check",
+                    **worker_authority(
+                        source_check, admitted,
+                        transaction=self.store.transaction))
+                if admitted is not None and not admitted():
+                    self._regression_reason = "regression_admission_changed"
+                    return False
+                post_outputs = post_result.get("outputs", [])
+                post_score = score(post_outputs, expected)
+                post_reproduced = sum(
+                    1 for got, want in zip(post_outputs, expected)
+                    if score([got], [want]) >= .99999)
+                newly_broken = [
+                    index for index, (got, want)
+                    in enumerate(zip(pre_outputs, expected))
+                    if score([got], [want]) >= .99999
+                    and (index >= len(post_outputs)
+                         or score([post_outputs[index]],
+                                  [want]) < .99999)]
+                if newly_broken or post_reproduced < reproduced:
+                    # Candidate-caused degradation: a case that
+                    # reproduced before installation fails with
+                    # the candidate installed, or fewer cases
+                    # reproduce.  Adoption stops as before.
+                    self._regression_reason = "regression_mismatch:" + key
+                    self._regression_attribution = {
+                        "skill_id": key,
+                        "attribution": "candidate_caused",
+                        "reproduced_before": reproduced,
+                        "reproduced_after": post_reproduced,
+                        "cases": len(expected),
+                        "newly_broken_cases": newly_broken}
+                    return False
+            if pre_score < .99999:
+                # Broken before the candidate existed, and
+                # installing it does not make it worse: repair
+                # target on the existing skill/case set, not a
+                # stop for this candidate.
+                self._regression_preexisting.append({
+                    "skill_id": key,
+                    "attribution": "pre_existing",
+                    "reproduced": reproduced,
+                    "cases": len(expected),
+                    "pre_score": pre_score,
+                    "post_score": post_score})
         return True
 
     def _adopt(self, previous, task, candidate, method, *, typed_method=False, evidence=None):

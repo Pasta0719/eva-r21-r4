@@ -226,9 +226,14 @@ def test_uncertified_part_does_not_bind_as_composite(tmp_path):
     assert covered is not None
     assert covered["uncertified_part_skill_ids"] == ["s1"]
     assert not lf.single_reason_check(task, 1, store, {})
+    # The reason names a presented candidate and its shortfall
+    # in one clause (the stated single-reason ruler); a generic
+    # reason only passed before because no candidate was
+    # presented from the certified multi-stage parts.
     reasoned = {**task, "single_reason":
-                "未認定の部品では複合として数えられず、"
-                "この課題は単体で学ぶ必要があるため"}
+                "提示候補「不足情報の特定→資料間の条件一致・"
+                "分岐の列挙」では未認定の部品を数えられず解けないため、"
+                "この課題は単体で学ぶ必要がある"}
     assert lf.single_reason_check(reasoned, 1, store, {})
 
 

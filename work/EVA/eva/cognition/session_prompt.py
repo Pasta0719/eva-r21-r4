@@ -870,6 +870,8 @@ def stage_packet(packet, phase, action=None):
             out.pop("composite_draft", None)
             out.pop("untrodden_map", None)
             out.pop("learning_draft", None)
+            out.pop("single_reason_burden", None)
+            out.pop("proposal_return_reason", None)
         if action != "public":
             out.pop("approved_public_topic", None)
         if action != "resume":
@@ -956,11 +958,8 @@ def completion_instructions(action, packet, comparing, attachment):
         # candidate, writing form, and draft must be visible here,
         # not only at the select stage that chose the action name.
         from .learning_flow import composite_guide, composite_writing_guide
-        lines.append(composite_guide(packet.get("composite_candidates")
-                                     or [{}]))
-        lines.append(composite_writing_guide(
-            packet.get("composite_candidates")
-            or packet.get("composite_draft")))
+        lines.append(composite_guide(packet))
+        lines.append(composite_writing_guide(packet))
     if packet.get("dataset_identity"):
         lines.append("dataset_relationは記録上の教材の同一性。適用可能性とは別。")
     if comparing:

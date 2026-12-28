@@ -198,7 +198,7 @@ def test_adoption_failure_table_is_complete_and_consistent():
         "adoption_commit_error:RuntimeError") == ("system", False)
     assert adoption_failure_kind("holdout_failed") == ("candidate", True)
     assert adoption_failure_kind(
-        "regression_mismatch:skill1") == ("candidate", True)
+        "regression_mismatch:skill1") == ("system", False)
     assert adoption_failure_kind(
         "exploration_budget_exhausted") == ("exploration", False)
 

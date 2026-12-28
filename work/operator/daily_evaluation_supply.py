@@ -2128,7 +2128,14 @@ def publish_supply_notice(inbox, private, row, reason, detail=None,
         if (notice.get("request") == row["id"] and notice.get("reason") == reason
                 and notice.get("identity") == row["identity"]
                 and notice.get("detail") == detail
-                and notice.get("accepted_forms") == accepted_forms):
+                and notice.get("accepted_forms") == accepted_forms
+                and not (row.get("held_retry_at")
+                         and str(notice.get("at") or "")
+                         <= str(row["held_retry_at"]))):
+            # After a held retry, the same failure must publish a
+            # fresh notice: the learner only re-holds on a notice
+            # newer than the recorded rejection, so deduping here
+            # left the retried request waiting in silence.
             return
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
@@ -2347,7 +2354,10 @@ def emit(requests, pool, inbox, ledger, private, *, review_queue=None, reviewed_
                         nonce = ("consumed:" + consumed_candidate[:16]
                                  if consumed_candidate else
                                  f"round{issuance_round}"
-                                 if issuance_round else None)
+                                 if issuance_round else
+                                 f"held-retry{row['held_retry_count']}"
+                                 if row.get("held_retry_count")
+                                 else None)
                         drafted = generated_draft(
                             row, generated_domains,
                             requests.parent / "evaluation-exposure.json",

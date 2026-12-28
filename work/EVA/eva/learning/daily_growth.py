@@ -817,91 +817,83 @@ def _recorded_task(store, skill, receipt):
     return task, None
 
 
-async def remeasure_undetermined(owner, check=lambda: None, *,
-                                 limit=2):
-    """Re-measure undetermined skills under the reproducibility ruler.
 
-    Skills judged undetermined only because their contribution
-    record predates the reproducibility measurement (or was never
-    measured) are replayed from their recorded acquisition: same
-    ticket documents, same candidate trace, same comparison
-    material, same parts that were certified at acquisition.  The
-    new attribution replaces the old one only after every recorded
-    binding has been verified, so a changed record leaves the old
-    measurement untouched and records why instead.  A skill whose
-    reproducibility verdict already exists (pass, blocked, or
-    borderline over enough trials) is not replayed again: the
-    trials are deterministic, so replaying would only repeat the
-    same numbers.  Returns {skill_id: attempt record}.
+
+# A failed baseline re-measurement (timeout, model identity not
+# confirmed, recorded material not found) is retried, but not on
+# every ten-minute sweep: the same failure inside the cooldown is
+# skipped so other skills drain first, and a changed record
+# (new baseline evidence, new attribution) retries at once.
+BASELINE_REMEASURE_COOLDOWN_SECONDS = 3600
+
+
+def _baseline_attempt_recent(attempt, fingerprint):
+    if not attempt or attempt.get("status") != "unmeasured":
+        return False
+    if attempt.get("fingerprint") != fingerprint:
+        return False
+    try:
+        from datetime import datetime, timezone
+        at = datetime.fromisoformat(str(attempt.get("at")))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - at).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return age < BASELINE_REMEASURE_COOLDOWN_SECONDS
+
+
+def _baseline_task(store, skill, attribution):
+    """Rebuild the recorded task for a baseline re-measurement.
+
+    The material is the acquisition ticket's own documents
+    (training + holdout), verified against the skill row: the
+    training rows must be exactly the examples the skill was
+    adopted from, the types must match, and Task.validate()
+    guarantees the holdout inputs do not overlap the training
+    inputs.  Material that cannot be bound to this skill is not
+    measured on -- an unverified task would produce evidence
+    about some other task.  Returns (task, source, reason).
     """
-    store = owner.store
-    results = {}
-    genome = store.genome()
-    for skill_id in genome.get("inherited_skill_ids") or []:
-        if len(results) >= limit:
-            break
-        skill = store.get("skills", skill_id)
-        if not isinstance(skill, dict):
-            continue
-        if certification_status(skill) != "undetermined":
-            continue
-        record = skill.get("certification") or {}
-        gate = (record.get("gates") or {}).get("part_contribution") \
-            or {}
-        if gate.get("status") != "undetermined":
-            continue
-        attribution = _attribution_row(store, skill_id)
-        attempt_key = "reproducibility-remeasure:" + skill_id
-
-        def save_attempt(status, reason, **fields):
-            value = {"kind": "reproducibility_remeasure",
-                     "skill_id": skill_id,
-                     "skill_task": skill.get("task"),
-                     "status": status, "reason": reason,
-                     "previous_attribution_at":
-                         (attribution or {}).get("at"),
-                     "at": now(), **fields}
-            store.put("operational", attempt_key, value)
-            results[skill_id] = value
-            return value
-
-        if attribution is None:
-            save_attempt("unmeasured", "attribution_record_missing")
-            continue
-        collective = (attribution.get("collective_contributions")
-                      or {}).get("all_certified_parts") or {}
-        reproducibility = collective.get("reproducibility") or {}
-        if reproducibility.get("verdict") in (
-                "pass", "blocked", "undetermined") and (
-                reproducibility.get("trials") or 0) \
-                >= MIN_REPRODUCIBILITY_TRIALS:
-            continue
-        previous_attempt = store.get("operational", attempt_key, {}) \
-            or {}
-        if (previous_attempt.get("status") == "unmeasured"
-                and previous_attempt.get(
-                    "previous_attribution_at")
-                == attribution.get("at")):
-            continue
+    receipts = []
+    if attribution and attribution.get("request"):
         receipt = store.get(
             "operational",
             "daily-evaluation-ticket:"
-            + str(attribution.get("request") or ""), {}) or {}
-        if not receipt.get("comparison"):
-            save_attempt("unmeasured",
-                         "independent_comparison_missing")
-            continue
+            + str(attribution["request"]), {}) or {}
+        if receipt:
+            receipts.append((receipt, "attribution_ticket"))
+    try:
+        tickets = store.rows(
+            "operational", 400, kind="daily-evaluation-ticket",
+            oldest=True)
+    except Exception:
+        tickets = []
+    seen = {id(receipt) for receipt, _source in receipts}
+    for _key, receipt in tickets or []:
+        if isinstance(receipt, dict) and id(receipt) not in seen:
+            receipts.append((receipt, "recorded_ticket"))
+    training_examples = skill.get("training_examples")
+    reasons = []
+    for receipt, source in receipts:
         task, reason = _recorded_task(store, skill, receipt)
         if task is None:
-            save_attempt("unmeasured", reason)
+            reasons.append(reason)
             continue
-        # Verify every recorded binding before assess() can replace
-        # the attribution row: a changed inventory, material, or
-        # comparison file must not erase the old measurement.
-        candidate = store.get(
-            "evolution_candidates",
-            skill.get("source_candidate", ""), {}) or {}
-        if not candidate:
+        if (task.input_type != skill.get("input_type")
+                or task.output_type != skill.get("output_type")):
+            reasons.append("recorded_task_type_mismatch")
+            continue
+        if training_examples is not None and \
+                digest(task.training) != digest(training_examples):
+            # A different acquisition's material: not this
+            # skill's task, however similar it looks.
+            reasons.append("recorded_training_not_skill_training")
+            continue
+        if training_examples is None:
+            # No training rows on the skill row to bind against:
+            # require the adopted candidate trace to bind both
+            # splits to this exact program instead.
             candidate = next(
                 (row for _key, row in store.rows(
                     "evolution_candidates", 16,
@@ -909,51 +901,343 @@ async def remeasure_undetermined(owner, check=lambda: None, *,
                  if row.get("status") == "adopted"
                  and row.get("proposed_structure")
                  == skill.get("executable_representation")), {})
-        trace = candidate.get("ordinary_search") or {}
-        ordered = trace.get("available_in_order") or []
-        inherited = {}
-        for ident in ordered:
-            row = store.get("skills", ident, {}) or {}
-            if row.get("executable_representation") is not None:
-                inherited[ident] = row["executable_representation"]
-        witness = receipt["comparison"]
-        staging = (store.path.parent / "evaluation-material"
-                   / (str(witness.get("id")) + ".json"))
-        try:
-            comparison_ok = staging.is_file() and hashlib.sha256(
-                staging.read_bytes()).hexdigest() == witness.get(
-                    "sha")
-        except OSError:
-            comparison_ok = False
-        if (not ordered or len(inherited) != len(ordered)
-                or digest({ident: inherited[ident]
-                           for ident in ordered})
-                != trace.get("available_sha256")
-                or trace.get("training") != digest(task.training)
-                or trace.get("holdout") != digest(task.holdout)):
-            save_attempt("unmeasured",
-                         "recorded_acquisition_changed")
+            trace = candidate.get("ordinary_search") or {}
+            if (trace.get("training") != digest(task.training)
+                    or trace.get("holdout")
+                    != digest(task.holdout)):
+                reasons.append("recorded_task_unbound")
+                continue
+        return task, source, None
+    return None, None, (
+        reasons[0] if reasons else "baseline_material_unavailable")
+
+
+def _baseline_identity_confirmed(store, record):
+    """The answering model is the configured thinking model.
+
+    A registry digest standing in for a name, a model the
+    registry does not know, or the fallback model answering in
+    place of the configured one cannot ground a beyond-prior
+    claim: identity unconfirmed is unmeasured, never a pass.
+    """
+    model_key = record.get("model_key")
+    model_id = record.get("model_id")
+    if not model_key or not model_id:
+        return "model_identity_unconfirmed"
+    try:
+        row = store.get("model_registry", model_key, {}) or {}
+    except Exception:
+        row = {}
+    if row.get("model_id") != model_id:
+        return "model_identity_unconfirmed"
+    try:
+        settings = store.get("operational", "inference", {}) or {}
+    except Exception:
+        settings = {}
+    routes = settings.get("routes") or {}
+    configured = routes.get("think") or routes.get("chat")
+    if configured and configured not in (
+            model_key, model_id, record.get("model")):
+        return "baseline_model_not_configured"
+    return None
+
+
+async def _remeasure_baseline(owner, skill, evidence, check):
+    """Measure the bare model again for one incomplete baseline.
+
+    The skill already exists, so this is a post-adoption
+    measurement and the record says so.  What makes it evidence
+    about the model alone is the measurement itself: no skills,
+    no training material and no answers in the packet (the same
+    lean contract as the pre-learning measurement), unseen
+    holdout inputs bound to the recorded acquisition and disjoint
+    from its training inputs, the configured model confirmed by
+    registry identity, and the unchanged thresholds.  A high
+    rate rejects the claim exactly as a pre-learning one would;
+    nothing about the old incomplete record is carried over as a
+    pass.  Returns the attempt record, or None when a recent
+    identical failure is still in cooldown.
+    """
+    from .model_baseline import capability_claim, measure
+    store = owner.store
+    skill_id = skill["id"]
+    previous = evidence.get("model_baseline") or {}
+    attribution = _attribution_row(store, skill_id)
+    # The attribution row's own stamp is excluded: a
+    # reproducibility replay rewrites that row, and that must not
+    # look like new baseline material and defeat the cooldown.
+    fingerprint = digest([
+        skill.get("task"), previous,
+        (attribution or {}).get("request"),
+        digest(skill.get("training_examples"))])
+    attempt_key = "baseline-remeasure:" + skill_id
+    prior_attempt = store.get("operational", attempt_key, {}) or {}
+    if _baseline_attempt_recent(prior_attempt, fingerprint):
+        return None
+    attempts = (prior_attempt.get("attempts") or 0) + 1
+
+    def save_attempt(status, reason, **fields):
+        value = {"kind": "baseline_remeasure",
+                 "skill_id": skill_id,
+                 "skill_task": skill.get("task"),
+                 "status": status, "reason": reason,
+                 "attempts": attempts,
+                 "fingerprint": fingerprint,
+                 "previous_baseline": {
+                     field: previous.get(field) for field in (
+                         "status", "classification", "exact_rate",
+                         "model", "model_id", "at")
+                     if previous.get(field) is not None},
+                 "at": now(), **fields}
+        store.put("operational", attempt_key, value)
+        return value
+
+    deliberation = getattr(owner, "deliberation", None)
+    if deliberation is None or not hasattr(deliberation, "infer"):
+        return save_attempt("unmeasured",
+                            "deliberation_unavailable")
+    task, source, reason = _baseline_task(store, skill, attribution)
+    if task is None:
+        return save_attempt("unmeasured", reason)
+    check()
+    try:
+        measured = await measure(deliberation, task)
+    except Exception as exc:
+        # measure() already turns ordinary inference failure into
+        # an unmeasured record; anything escaping it is still an
+        # unmeasured attempt with a retry, not a sweep failure.
+        return save_attempt(
+            "unmeasured",
+            "baseline_measurement_error:" + type(exc).__name__)
+    if measured.get("status") != "measured":
+        return save_attempt(
+            "unmeasured",
+            measured.get("reason") or "baseline_unmeasured",
+            measurement=measured)
+    identity_reason = _baseline_identity_confirmed(store, measured)
+    if identity_reason:
+        return save_attempt("unmeasured", identity_reason,
+                            measurement=measured)
+    record = {
+        **measured,
+        "measured_after_adoption": True,
+        "measurement_timing": "post_adoption_remeasure",
+        "remeasure_reason":
+            "baseline_evidence_incomplete_or_inconsistent",
+        "inputs_source": source,
+        "training_inputs_digest": digest(
+            [pair[0] for pair in task.training]),
+        "holdout_inputs_digest": digest(
+            [pair[0] for pair in task.holdout]),
+        "training_overlap_checked": True,
+        "model_identity_confirmed": True,
+        "replaced_baseline": {
+            field: previous.get(field) for field in (
+                "status", "classification", "exact_rate", "model",
+                "model_id", "models", "format_mismatch_rate", "at")
+            if previous.get(field) is not None},
+    }
+    claim = capability_claim(
+        record, evidence.get("holdout_score"), True)
+    with store.transaction():
+        current = store.get("skills", skill_id) or skill
+        current_evidence = dict(
+            current.get("certification_evidence") or {})
+        current_evidence["model_baseline"] = record
+        current_evidence["capability_claim"] = claim
+        store.put("skills", skill_id, {
+            **current,
+            "certification_evidence": current_evidence})
+    return save_attempt(
+        "measured", "baseline_remeasured_post_adoption",
+        baseline={field: record.get(field) for field in (
+            "exact_rate", "classification", "model", "model_id",
+            "models", "format_mismatch_rate", "rounds",
+            "examples", "trials", "measured_after_adoption")},
+        capability_claim=claim)
+
+
+async def _remeasure_reproducibility(owner, skill, check):
+    """Replay one recorded acquisition; attempt record or None.
+
+    Same ticket documents, same candidate trace, same comparison
+    material, same parts that were certified at acquisition.  The
+    new attribution replaces the old one only after every recorded
+    binding has been verified, so a changed record leaves the old
+    measurement untouched and records why instead.  A skill whose
+    reproducibility verdict already exists (pass, blocked, or
+    borderline over enough trials) is not replayed again: the
+    trials are deterministic, so replaying would only repeat the
+    same numbers.
+    """
+    store = owner.store
+    skill_id = skill["id"]
+    attribution = _attribution_row(store, skill_id)
+    attempt_key = "reproducibility-remeasure:" + skill_id
+
+    def save_attempt(status, reason, **fields):
+        value = {"kind": "reproducibility_remeasure",
+                 "skill_id": skill_id,
+                 "skill_task": skill.get("task"),
+                 "status": status, "reason": reason,
+                 "previous_attribution_at":
+                     (attribution or {}).get("at"),
+                 "at": now(), **fields}
+        store.put("operational", attempt_key, value)
+        return value
+
+    if attribution is None:
+        return save_attempt("unmeasured",
+                            "attribution_record_missing")
+    collective = (attribution.get("collective_contributions")
+                  or {}).get("all_certified_parts") or {}
+    reproducibility = collective.get("reproducibility") or {}
+    if reproducibility.get("verdict") in (
+            "pass", "blocked", "undetermined") and (
+            reproducibility.get("trials") or 0) \
+            >= MIN_REPRODUCIBILITY_TRIALS:
+        return None
+    previous_attempt = store.get("operational", attempt_key, {}) \
+        or {}
+    if (previous_attempt.get("status") == "unmeasured"
+            and previous_attempt.get(
+                "previous_attribution_at")
+            == attribution.get("at")):
+        return None
+    receipt = store.get(
+        "operational",
+        "daily-evaluation-ticket:"
+        + str(attribution.get("request") or ""), {}) or {}
+    if not receipt.get("comparison"):
+        return save_attempt("unmeasured",
+                            "independent_comparison_missing")
+    task, reason = _recorded_task(store, skill, receipt)
+    if task is None:
+        return save_attempt("unmeasured", reason)
+    # Verify every recorded binding before assess() can replace
+    # the attribution row: a changed inventory, material, or
+    # comparison file must not erase the old measurement.
+    candidate = store.get(
+        "evolution_candidates",
+        skill.get("source_candidate", ""), {}) or {}
+    if not candidate:
+        candidate = next(
+            (row for _key, row in store.rows(
+                "evolution_candidates", 16,
+                target_capability=task.key)
+             if row.get("status") == "adopted"
+             and row.get("proposed_structure")
+             == skill.get("executable_representation")), {})
+    trace = candidate.get("ordinary_search") or {}
+    ordered = trace.get("available_in_order") or []
+    inherited = {}
+    for ident in ordered:
+        row = store.get("skills", ident, {}) or {}
+        if row.get("executable_representation") is not None:
+            inherited[ident] = row["executable_representation"]
+    witness = receipt["comparison"]
+    staging = (store.path.parent / "evaluation-material"
+               / (str(witness.get("id")) + ".json"))
+    try:
+        comparison_ok = staging.is_file() and hashlib.sha256(
+            staging.read_bytes()).hexdigest() == witness.get(
+                "sha")
+    except OSError:
+        comparison_ok = False
+    if (not ordered or len(inherited) != len(ordered)
+            or digest({ident: inherited[ident]
+                       for ident in ordered})
+            != trace.get("available_sha256")
+            or trace.get("training") != digest(task.training)
+            or trace.get("holdout") != digest(task.holdout)):
+        return save_attempt("unmeasured",
+                            "recorded_acquisition_changed")
+    if not comparison_ok:
+        return save_attempt("unmeasured",
+                            "comparison_material_unavailable")
+    certified_parts = attribution.get("certified_dependencies")
+    if not certified_parts:
+        certified_parts = [
+            ident for ident in skill.get("dependencies") or []
+            if is_certified(store.get("skills", ident, {}))]
+    proof = await assess(owner, task, receipt, inherited, skill,
+                         check,
+                         certified_parts=certified_parts)
+    collective = (proof.get("collective_contributions")
+                  or {}).get("all_certified_parts") or {}
+    reproducibility = collective.get("reproducibility") or {}
+    return save_attempt(
+        "measured" if reproducibility.get("verdict")
+        else "unmeasured",
+        proof.get("reason"),
+        attribution_status=proof.get("status"),
+        reproducibility=reproducibility or None,
+        certified_parts=list(certified_parts))
+
+
+async def remeasure_undetermined(owner, check=lambda: None, *,
+                                 limit=2):
+    """Re-measure the open evidence of undetermined skills.
+
+    Two gates can be open only because evidence is missing, and
+    each has its own exit here, targeted by the gate itself --
+    never by the overall status, which used to hide an open
+    gate 3 behind a blocked gate 6 and report zero undetermined
+    skills while every baseline was still incomplete:
+
+    * Gate 3 (beyond_prior): the stored baseline is unmeasured or
+      in the old incomplete form.  The bare model is measured
+      again on the recorded acquisition's unseen holdout inputs
+      (post-adoption, and the record says so), and the complete
+      record replaces the incomplete one in the skill's
+      certification evidence for the next certify sweep.
+    * Gate 6 (part_contribution): the contribution record
+      predates the reproducibility measurement.  The recorded
+      acquisition is replayed under the reproducibility ruler.
+
+    Certified and rejected skills are terminal and untouched.
+    Each kind drains up to ``limit`` skills per sweep so one
+    kind cannot starve the other.  Returns {skill_id: attempt
+    record}; a skill measured both ways carries the baseline
+    attempt under ``baseline``.
+    """
+    from .certification import evidence_for
+    from .model_baseline import is_complete_baseline
+    store = owner.store
+    results = {}
+    baseline_done = 0
+    reproducibility_done = 0
+    genome = store.genome()
+    for skill_id in genome.get("inherited_skill_ids") or []:
+        if baseline_done >= limit and reproducibility_done >= limit:
+            break
+        skill = store.get("skills", skill_id)
+        if not isinstance(skill, dict):
             continue
-        if not comparison_ok:
-            save_attempt("unmeasured",
-                         "comparison_material_unavailable")
+        if certification_status(skill) in ("certified", "rejected"):
             continue
-        certified_parts = attribution.get("certified_dependencies")
-        if not certified_parts:
-            certified_parts = [
-                ident for ident in skill.get("dependencies") or []
-                if is_certified(store.get("skills", ident, {}))]
-        proof = await assess(owner, task, receipt, inherited, skill,
-                             check,
-                             certified_parts=certified_parts)
-        collective = (proof.get("collective_contributions")
-                      or {}).get("all_certified_parts") or {}
-        reproducibility = collective.get("reproducibility") or {}
-        save_attempt(
-            "measured" if reproducibility.get("verdict")
-            else "unmeasured",
-            proof.get("reason"),
-            attribution_status=proof.get("status"),
-            reproducibility=reproducibility or None,
-            certified_parts=list(certified_parts))
+        record = skill.get("certification") or {}
+        gates = record.get("gates") or {}
+        entry = None
+        if baseline_done < limit:
+            evidence = evidence_for(store, skill)
+            if not is_complete_baseline(
+                    evidence.get("model_baseline") or {}):
+                attempt = await _remeasure_baseline(
+                    owner, skill, evidence, check)
+                if attempt is not None:
+                    baseline_done += 1
+                    entry = attempt
+        gate = gates.get("part_contribution") or {}
+        if reproducibility_done < limit and \
+                gate.get("status") == "undetermined":
+            attempt = await _remeasure_reproducibility(
+                owner, skill, check)
+            if attempt is not None:
+                reproducibility_done += 1
+                if entry is not None:
+                    attempt = {**attempt, "baseline": entry}
+                entry = attempt
+        if entry is not None:
+            results[skill_id] = entry
     return results

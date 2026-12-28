@@ -6,7 +6,14 @@ or whose evaluation worker failed, has not received a verdict: the
 run must not consume the bounded task attempts or seal the task, the
 missing cases must be recorded as a repair target, and EVA must see
 part_binding / holdout_score / the system-side reason in the result.
-A genuine regression mismatch still rejects and still counts.
+A regression mismatch that already exists before the candidate
+is installed is attributed to the existing skill/case set: it
+creates a repair target and does not stop the candidate (the
+gate's ruler is degradation caused by adoption).  A mismatch the
+candidate itself causes -- a case that reproduced before
+installation fails with the candidate installed -- still stops
+adoption, system-side, without counting as the candidate's
+attempt or sealing the task.
 Post-adoption bookkeeping failures must not turn an adopted skill
 into a failed run.  Adoption criteria are unchanged throughout:
 nothing here lets a candidate through a gate it did not pass.
@@ -125,19 +132,50 @@ class RegressionSystemBlockTest(EvolutionCase):
             result["regression_repair"][0]["kind"],
             "protected_regression_unresolved")
 
-    def test_regression_mismatch_still_rejects_and_counts(self):
+    def test_preexisting_regression_mismatch_repairs_not_blocks(self):
+        # The existing skill no longer reproduces its recorded
+        # cases before the candidate is installed, and no
+        # recorded evidence restores a reproducing set.  That
+        # breakage predates the candidate, so it is recorded as
+        # a repair target (with a relearn candidate) and the
+        # holdout-passing candidate is adopted; the broken skill
+        # is not silently fixed or hidden.
         skill_id = self.adopt_sort()
         skill = self.store.get("skills", skill_id)
         skill["regression_outputs"] = [["zzz"]] * len(
             skill["regression_outputs"])
+        skill["evaluation_results"] = []
+        skill["training_examples"] = [
+            [row[0], ["zzz"]] for row in skill["training_examples"]]
         self.store.put("skills", skill_id, skill)
         result = self.improve(sort_task("sort-test-2", ROWS2, HOLD2))
-        self.assertEqual(result["status"], "rejected", result)
-        self.assertTrue(
-            result["reason"].startswith("regression_mismatch:"), result)
-        self.assertNotIn("system_blocked", result)
-        self.assertIs(result["prior_capabilities_preserved"], False)
-        self.assertEqual(self.learned("sort-test-2")["attempts"], 1)
+        self.assertEqual(result["status"], "adopted", result)
+        self.assertEqual(result["holdout_score"], 1.0)
+        gate = result["regression_gate"]
+        self.assertEqual(
+            gate["status"], "passed_with_preexisting_mismatch")
+        self.assertEqual(len(gate["preexisting"]), 1)
+        pre = gate["preexisting"][0]
+        self.assertEqual(pre["skill_id"], skill_id)
+        self.assertEqual(pre["attribution"], "pre_existing")
+        self.assertEqual(pre["reproduced"], 0)
+        self.assertGreater(pre["cases"], 0)
+        repair = self.store.get(
+            "operational", "regression-repair:" + skill_id, {})
+        self.assertEqual(repair["kind"], "regression_repair")
+        self.assertEqual(repair["attribution"], "pre_existing")
+        self.assertEqual(
+            repair["status"], "unrepairable_cases_unverified")
+        self.assertEqual(
+            repair["relearn_candidate"]["skill_id"], skill_id)
+        self.assertEqual(
+            repair["relearn_candidate"]["status"],
+            "awaiting_fresh_material")
+        # The broken skill's cases were not rewritten to match.
+        skill = self.store.get("skills", skill_id)
+        self.assertEqual(
+            skill["regression_outputs"],
+            [["zzz"]] * len(skill["regression_outputs"]))
 
 
 class EvaluationWorkerErrorTest(EvolutionCase):

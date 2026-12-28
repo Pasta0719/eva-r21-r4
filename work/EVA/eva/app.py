@@ -172,8 +172,10 @@ class EVA:
         # Pre-learning model-alone baseline: measured by evolution
         # before each task is learned, using bare model inference.
         from .learning.model_baseline import cached_measure
-        async def _model_baseline(task):
-            return await cached_measure(self.store, self.deliberation, task)
+        async def _model_baseline(task, budget_seconds=None):
+            return await cached_measure(
+                self.store, self.deliberation, task,
+                budget_seconds=budget_seconds)
         self.evolution.model_baseline_measure = _model_baseline
         self.chat_lock = asyncio.Lock()
         self.chat_pending = set()

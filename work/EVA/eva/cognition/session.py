@@ -577,11 +577,8 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
             packet.get("composite_candidates")
             or packet.get("composite_draft")):
         from .learning_flow import composite_guide, composite_writing_guide
-        instructions.append(composite_guide(
-            packet.get("composite_candidates") or [{}]))
-        instructions.append(composite_writing_guide(
-            packet.get("composite_candidates")
-            or packet.get("composite_draft")))
+        instructions.append(composite_guide(packet))
+        instructions.append(composite_writing_guide(packet))
     if packet.get("continuation_context"):
         instructions.append("continuation_contextは過去の結果。現在の手段と照合し、別の疑問、方法変更、合理的待機を検討する。")
     if packet.get("parent_learning_result"):
@@ -601,13 +598,13 @@ def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, c
     drive=signal_adapter.learning_drive_guide(packet.get("learning_drive"))
     if drive and "prepare_learning" in menu:
         instructions.append(drive)
-    from .learning_flow import composite_guide, learn_ready_guide
+    from .learning_flow import learn_ready_guide
     ready_guide=learn_ready_guide(packet.get("learning_ready"))
     if ready_guide and "learn" in menu:
         instructions.append(ready_guide)
-    composite=composite_guide(packet.get("composite_candidates"))
-    if composite and "prepare_learning" in menu:
-        instructions.append(composite)
+    # composite_guide is appended once above (with the writing
+    # guide); appending it again here sent the whole guide twice
+    # in one instruction text.
     return "\n".join(instructions)
 
 
@@ -771,7 +768,22 @@ def _promote_ready_budget_deferred(app,limit=None):
         store,reason=READY_BUDGET_DEFERRED_REASON)
         if row.get("state") in {"waiting","paused","switched",
                                 "finished","waiting_for_human"}]
+    def _supplied(row):
+        # Material already supplied for this session's learning
+        # proposal: the generation path is one learn action away,
+        # so it drains ahead of ordinary deferred work instead of
+        # sitting behind the whole backlog.
+        request_id=row.get("independent_request")
+        if not request_id or not row.get("learning_preparation"):
+            return False
+        request_row=store.get(
+            "operational","daily-evaluation-request:"+request_id,{})
+        return isinstance(request_row,dict) and (
+            request_row.get("supply_state")=="supplied"
+            or request_row.get("status")
+            =="independent_material_registered")
     candidates.sort(key=lambda row:(
+        0 if _supplied(row) else 1,
         row.get("ready_budget_deferred_at") or row.get("at") or "",
         row["id"]))
     promoted=[]
@@ -822,6 +834,14 @@ def save(store, row, _ready_lane="save", _ready_exempt=False, **patch):
                        "ready_budget_deferred_from":
                            row.get("reason"),
                        "ready_budget_deferred_at":now()}
+    if patch.get("state",row.get("state"))=="ready" and \
+            patch.get("reason",row.get("reason"))== \
+            READY_BUDGET_DEFERRED_REASON and \
+            "reason" not in patch:
+        # A ready row carrying the deferred reason (real DB
+        # 2026-12-28) is counted ready but reads as deferred;
+        # promotion already happened, so clear the stale reason.
+        patch={**patch,"reason":None}
     # Fix the cooldown origin at the moment the row enters
     # paused/waiting (or changes reason inside them): the sweep
     # measures cooldown from state_since, so journal writes while
@@ -3233,7 +3253,12 @@ def packet_for(app,row,refs,*,include_memories=True):
             held_reason={"code":request_row.get("held_reason"),
                          "summary":supply_reason_text(
                              request_row.get("held_reason"),
-                             row.get("learning_task_acceptance"))}
+                             row.get("learning_task_acceptance")),
+                         "retry_after":request_row.get("retry_after"),
+                         "held_retry_count":request_row.get(
+                             "held_retry_count") or 0,
+                         "detail":(request_row.get(
+                             "supply_rejection") or {}).get("detail")}
     if held_reason is None:
         for entry in reversed(row["journal"]):
             if isinstance(entry,dict) and \
@@ -3278,6 +3303,25 @@ def packet_for(app,row,refs,*,include_memories=True):
             # unlabelled replay result is not raw reasoner input.
             view.pop("暫定の処理結果",None)
         return {"id":card["id"],"record":view}
+    _candidates=_composite_candidates(app)
+    # The single-reason burden for a proposal written now and the
+    # latest proposal return reason, carried beside the candidates
+    # they govern: the burden was previously nowhere in the packet
+    # (EVA guessed the length/clause ruler), and the return reason
+    # fell out of recent_outcomes after five newer journal entries
+    # and never crossed sessions.  Fail open: a read error must
+    # not break an ordinary packet.
+    _burden=None
+    _return_reason=None
+    if _candidates:
+        try:
+            from .learning_flow import (
+                proposal_return_reason, single_reason_burden)
+            _burden=single_reason_burden(app.store,row)
+            _return_reason=proposal_return_reason(app.store,row)
+        except Exception:
+            _burden=None
+            _return_reason=None
     return {**({"self_rewrite_context":self_rewrite_context}
                if self_rewrite_context else {}),
          **({"pc_last_result":pc_last} if pc_last else {}),
@@ -3294,7 +3338,10 @@ def packet_for(app,row,refs,*,include_memories=True):
          # no record.  Stage packets for non-learning actions
          # still drop the key, and only a carried key is
          # recorded as a presentation opportunity.
-         "composite_candidates":_composite_candidates(app),
+         "composite_candidates":_candidates,
+         **({"single_reason_burden":_burden} if _burden else {}),
+         **({"proposal_return_reason":_return_reason}
+            if _return_reason else {}),
          **({"recent_owner_turns":_turns}
             if (_turns:=_recent_owner_turns(app)) else {}),
          **({"untrodden_map":_map}
@@ -3345,6 +3392,7 @@ _DROPPABLE_PACKET_FIELDS=(
     # evidence-adjacent sections, not before them.
     "pc_exploration_candidates","untrodden_map","recent_owner_turns",
     "composite_candidates","composite_draft","learning_draft","recent_outcomes",
+    "single_reason_burden","proposal_return_reason",
     "origin_note","prior_interpretation","prior_collection_plan","sources","skills")
 
 
@@ -3670,7 +3718,7 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
     ready_guide=learn_ready_guide(packet.get("learning_ready"))
     if ready_guide and "learn" in menu:
         select_instructions.append(ready_guide)
-    composite=composite_guide(packet.get("composite_candidates"))
+    composite=composite_guide(packet)
     if composite and "prepare_learning" in menu:
         select_instructions.append(composite)
         if packet.get("composite_draft"):
@@ -3777,7 +3825,8 @@ async def _infer_reason(app,row,packet,instructions,schema,protected,audit,*,pre
                 # repeating single proposals it could not read back.
                 core|={"learning_preparation","evaluation_access","learning_task_candidates",
                        "composite_candidates","composite_draft","learning_draft",
-                       "untrodden_map","recent_outcomes"}
+                       "untrodden_map","recent_outcomes",
+                       "single_reason_burden","proposal_return_reason"}
             if action=="pc_operate":
                 # The exploration candidates are what this stage
                 # writes the pc_request from; dropping them under
@@ -4870,12 +4919,11 @@ async def _reason(app,row):
     ready_guide=learn_ready_guide(packet.get("learning_ready"))
     if ready_guide and "learn" in menu:
         instructions+=ready_guide
-    composite=composite_guide(packet.get("composite_candidates"))
+    composite=composite_guide(packet)
     if composite and "prepare_learning" in menu:
         instructions+=composite
         from .learning_flow import composite_writing_guide
-        instructions+=composite_writing_guide(
-            packet.get("composite_candidates"))
+        instructions+=composite_writing_guide(packet)
     if "pc_operate" in menu:
         instructions+=session_prompt.PC_OPERATION_GUIDE
     instructions+=session_prompt.SELF_REWRITE_GUIDE+DESIGN_HINT+CORRECTION_HINT

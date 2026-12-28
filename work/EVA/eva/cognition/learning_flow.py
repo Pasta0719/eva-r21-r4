@@ -32,8 +32,117 @@ _ACTIVE_STATES = ("waiting", "ready", "paused", "switched")
 # EVA does not own yet, is exempt -- that is the growth direction
 # being steered toward.  A part whose generation is unrecorded is
 # not positively old, so it does not trigger the burden.
+#
+# The generation-7 line is a historical cutoff, not a measure of
+# newness: it marks adoption under the cumulative regime that
+# existed before the certification ruler.  After the certification
+# reset (generation back to 1, certified 0) the first certified
+# capability is adopted at generation 1, so the cutoff alone would
+# treat the newest certified part as old stock and close the next
+# growth route until generation 7.  A part therefore also counts
+# as new when it carries the current ruler's certification proof:
+# a certification record at the current CERTIFICATION_VERSION
+# with its ``generation_certified`` mark.  The mark/count alone
+# is not proof -- pre-reset certified stock carried both -- and
+# demotion clears them.  An old skill
+# that re-certifies under the current gates carries that proof
+# because it is a certified capability now, not because its old
+# adoption record counts; a provisional/uncertified old skill
+# never counts, exactly as before.
 OLD_PART_GENERATION_MAX = 6
 NEW_PART_GENERATION_MIN = 7
+
+
+def certified_part_is_new(skill):
+    """A certified part that counts as the previous generation.
+
+    Either adopted at generation 7 or later (the legacy cutoff)
+    or certified under the current ruler: a certification record
+    at the current CERTIFICATION_VERSION carrying its
+    ``generation_certified`` mark.  A mark/count from an older
+    ruler (pre-reset certified stock) is not proof, and
+    uncertified skills never count, whatever their generation.
+    """
+    if not (skill or {}).get("certified"):
+        return False
+    acquired = skill.get("generation_acquired")
+    if type(acquired) is int and acquired >= NEW_PART_GENERATION_MIN:
+        return True
+    mark = skill.get("generation_certified")
+    if type(mark) is not int or mark < 2:
+        return False
+    try:
+        from ..learning.certification import CERTIFICATION_VERSION
+    except Exception:
+        return False
+    return skill.get("certification_version") == \
+        CERTIFICATION_VERSION
+
+
+def part_is_positively_old(skill):
+    """Old pre-cumulative stock, positively: recorded generation
+    at most 6 and no current-ruler certification proof.  An
+    unrecorded generation is not positively old."""
+    acquired = (skill or {}).get("generation_acquired")
+    return (type(acquired) is int
+            and acquired <= OLD_PART_GENERATION_MAX
+            and not certified_part_is_new(skill))
+
+
+def single_reason_requirements(effective_attempt):
+    """(minimum length, minimum clauses) for a single_reason.
+
+    The one ruler ``single_reason_check`` applies, named here so
+    the guide and the return feedback state exactly what the
+    gate measures instead of leaving EVA to guess it.
+    """
+    attempt = max(1, int(effective_attempt or 1))
+    if attempt >= 4:
+        return 60, 3
+    if attempt >= 2:
+        return 30, 2
+    return 8, 1
+
+
+def single_reason_guide(burden=None):
+    """The single-reason ruler, stated to EVA in full.
+
+    Length/clause burden by attempt, the same-clause condition
+    (a presented candidate's skill name or criterion_form and a
+    shortfall wording in one clause), and the reuse rule
+    (similarity 0.55 or more against a reason that already
+    bought a single proposal; those past reasons are not shown,
+    so each reason must be written afresh around this task).
+    ``burden`` (from ``single_reason_burden``) adds the current
+    attempt and what this next proposal needs.
+    """
+    text = (
+        "single_reasonの物差し:試行1回目は8字以上、2〜3回目は"
+        "30字以上で2節以上、4回目以降は60字以上で3節以上"
+        "（節は「。」や「、」で区切られた4字以上の部分。"
+        "直近の採用に複合があれば試行回数の負担は軽くなる）。"
+        "提示候補のスキル名かcriterion_formと「解けない・不足・"
+        "届かない」等の不足表現は、同じ節の中に書くこと"
+        "（別の節に分かれていると、複合では解けない説明として"
+        "数えられない）。前に受理された理由と似た理由"
+        "（類似度0.55以上）も通らない。過去の理由は提示されない"
+        "ので、毎回この課題固有の不足や事情を入れて大きく"
+        "書き換えること。材料不足だけの理由も通らない。")
+    if isinstance(burden, dict) and burden.get("next_attempt"):
+        text += (
+            f"いま単体で提案すると{burden['next_attempt']}回目の"
+            f"試行（負担計算では{burden['effective_attempt']}回目）"
+            f"になり、single_reasonは{burden['min_length']}字以上・"
+            f"{burden['min_clauses']}節以上が要る。")
+    return text
+
+
+def _packet_burden(packet_value):
+    if isinstance(packet_value, dict):
+        burden = packet_value.get("single_reason_burden")
+        if isinstance(burden, dict):
+            return burden
+    return None
 
 
 def proposal_shape(task):
@@ -310,9 +419,22 @@ def inherited_skills(store):
                          and not isinstance(generation, bool)
                          else None)}
             from ..learning.certification import (
-                certification_status, is_certified)
+                certification_record, certification_status,
+                is_certified)
             entry["certification_status"] = certification_status(skill)
             entry["certified"] = is_certified(skill)
+            # Current-ruler certification proof (see
+            # certified_part_is_new): the mark/count a certified
+            # skill carries, cleared on demotion.  Without these
+            # the first certified capability (adopted at
+            # generation 1 after the reset) reads as old stock.
+            record = certification_record(skill) or {}
+            entry["certification_version"] = record.get("version")
+            mark = record.get("generation_certified")
+            entry["generation_certified"] = (
+                mark if type(mark) is int else None)
+            entry["generation_counted"] = (
+                record.get("generation_counted") is True)
             entry["form_acts"], entry["form_source"] = skill_form(
                 {**skill, **entry}, programs)
             entry["act"] = _skill_act(entry)
@@ -676,23 +798,25 @@ def composite_candidates(store, limit=3):
                 [new_act, act], [label, skill["description"]],
                 [skill["skill_id"]], skills_by_id, new_act=new_act))
 
-    # Multi-stage part + new act: a skill adopted from generation
-    # 7 onward, used whole as a part, plus one not-yet-owned act
-    # before or after it.  This is the presented route by which a
-    # skill that was itself taken by reusing a part becomes the
-    # part for the next capability -- including a three-stage
-    # skill, which the old len==2 condition excluded from ever
-    # being a part again.  A part from an older generation, or
-    # with no recorded generation, is not presented this way and
-    # never counts as cumulative proof.
+    # Multi-stage part + new act: a new certified skill (adopted
+    # from generation 7 onward, or carrying the current ruler's
+    # certification mark -- the first certified capability after
+    # the reset is adopted at generation 1 and must be usable as
+    # the next part at once), used whole as a part, plus one
+    # not-yet-owned act before or after it.  This is the presented
+    # route by which a skill that was itself taken by reusing a
+    # part becomes the part for the next capability -- including
+    # a three-stage skill, which the old len==2 condition
+    # excluded from ever being a part again.  An old part with no
+    # certification proof is not presented this way and never
+    # counts as cumulative proof.
     certified = [skill for skill in skills
                  if skill.get("certified")
                  and skill.get("form_acts")]
     multi_parts = [
         skill for skill in certified
         if len(skill["form_acts"]) >= 2
-        and isinstance(skill.get("generation_acquired"), int)
-        and skill["generation_acquired"] >= 7]
+        and certified_part_is_new(skill)]
     for skill in multi_parts:
         form = list(skill["form_acts"])
         for new_act in unacquired:
@@ -928,18 +1052,26 @@ def composite_candidates(store, limit=3):
         part_generations = [generations.get(skill_id)
                             for skill_id in candidate["skill_ids"]]
         candidate["part_generations"] = part_generations
+        candidate["part_generation_certified"] = [
+            skills_by_id[skill_id].get("generation_certified")
+            if skill_id in skills_by_id else None
+            for skill_id in candidate["skill_ids"]]
         # Reason burden only for old-parts-only known x known: a
-        # part acquired at generation 7 or later, or a
-        # not-yet-owned act, exempts.  An unrecorded generation is
-        # not positively old and does not trigger it.
+        # new certified part (generation 7 or later, or carrying
+        # the certification mark -- including the first certified
+        # capability adopted at generation 1), or a not-yet-owned
+        # act, exempts.  An unrecorded generation is not
+        # positively old and does not trigger it.
+        parts = [skills_by_id[skill_id]
+                 for skill_id in candidate["skill_ids"]
+                 if skill_id in skills_by_id]
         candidate["reason_burden"] = (
             "old_known_combination"
             if not candidate["includes_unacquired_act"]
             and not candidate.get("new_act")
-            and part_generations
-            and all(type(gen) is int
-                    and gen <= OLD_PART_GENERATION_MAX
-                    for gen in part_generations)
+            and parts
+            and len(parts) == len(candidate["skill_ids"])
+            and all(part_is_positively_old(part) for part in parts)
             else None)
         # Behavioural knownness measured by actually chaining this
         # pair on probe inputs in earlier prechecks (aggregate rate
@@ -1414,6 +1546,14 @@ def composite_guide(packet_value):
         return ""
     listed = packet_value if isinstance(packet_value, list) else (
         (packet_value or {}).get("composite_candidates") or [])
+    if isinstance(packet_value, dict) and not listed and not (
+            packet_value.get("composite_draft")):
+        # A whole packet with no candidates presented: no guide,
+        # exactly as passing the empty candidate list behaved.
+        # (Draft-only packets keep the generic guide, as the
+        # [{}] placeholder callers used to pass.)
+        return ""
+    burden_guide = single_reason_guide(_packet_burden(packet_value))
     if listed and all(
             isinstance(candidate, dict)
             and candidate.get("candidate_kind") == "first_capability"
@@ -1444,7 +1584,8 @@ def composite_guide(packet_value):
             "提案段階で返される。採用され、他の認定の門を全部"
             "通れば、最初の認定能力として部品なしで認定されうる。"
             "untrodden_mapの未獲得行為や、目録にない行為を自分で"
-            "名指しする形を選んでもよい。命令ではなく既定であり、"
+            "名指しする形を選んでもよい。" + burden_guide
+            + "命令ではなく既定であり、"
             "何を学ぶかは自分で決める。日常の思考や対話を止める"
             "ものではない。")
     forms = _candidate_forms(packet_value)
@@ -1507,11 +1648,12 @@ def composite_guide(packet_value):
             "複合の勧めは強くなり、必要な理由も具体的になる。"
             "ただし直近の採用に複合があれば単体の理由は簡易でよい"
             "（負担は一方通行に重くならない）。既知の行為同士の複合でも、"
-            "部品が世代6以前の古いスキルだけの場合は、なぜ既知の"
+            "部品が認定の世代印のない古いスキルだけの場合は、なぜ既知の"
             "組み合わせでなければならないかをsingle_reasonに説明する"
-            "こと。部品に世代7以降のスキルを使う場合と、まだ持って"
+            "こと。部品に認定済みで世代印のあるスキル（最初の認定能力を含む）を使う場合と、まだ持って"
             "いない行為を含む場合はその理由は要らない。"
-            "命令ではなく既定であり、何を学ぶかは自分で決める。"
+            + burden_guide
+            + "命令ではなく既定であり、何を学ぶかは自分で決める。"
             "日常の思考や対話を止めるものではない。")
 
 
@@ -1638,6 +1780,25 @@ def composite_draft(packet_value, intent=""):
         f"複合課題:「{first}」と「{second}」の組み合わせで、"
         + (intent[:80] if intent else "不足を解消できるか")
         + "を判定する")
+    # The draft reason must satisfy the heaviest burden (attempt
+    # 4 onward: 60+ characters, 3+ clauses, candidate form and
+    # shortfall in one clause), not only the first attempt: a
+    # two-clause draft sent as shown was returned from the fourth
+    # attempt onward however often EVA confirmed it.  EVA's own
+    # stated intent is woven in so the reason is about this task;
+    # reusing it near-verbatim for the next proposal still fails
+    # the reuse ruler, as the note says.
+    draft_reason = (
+        f"提示候補「{criterion}」は認定済み部品がないため"
+        "複合としては解けない。"
+        "暫定スキルを部品に挙げても複合にはならず、"
+        "部品を使った記録も付かない。"
+        + (f"自分の不足「{intent[:48]}」を埋める最初の認定能力を"
+           "目指し、この形の単体提案として選ぶ。"
+           if intent else
+           "最初の認定能力を目指す単体提案として、"
+           "この形で得たい新しい能力を自分の言葉で書き足して選ぶ。")
+        if first_capability else "")
     return {
         "learning_task": {
             "dataset": intent[:64],
@@ -1647,11 +1808,7 @@ def composite_draft(packet_value, intent=""):
             "output_type": candidate.get("output_type") or "text",
             "collection": "独立評価側の供給を待つ",
             "method": "",
-            "single_reason": (
-                f"提示候補「{criterion}」は認定済み部品がないため"
-                "複合としては解けず、最初の認定能力を目指す単体"
-                "提案としてこの形を選ぶ。"
-                if first_capability else ""),
+            "single_reason": draft_reason,
             "part_skill_ids": [value for value in
                                candidate.get("skill_ids") or []
                                if value],
@@ -1662,8 +1819,10 @@ def composite_draft(packet_value, intent=""):
         "note": (("最初の認定能力を目指す単体提案の下書き。"
                   "認定済み部品がまだないため複合候補は提示できず、"
                   "part_skill_idsは空である。暫定スキルを部品に"
-                  "挙げても複合にはならない。single_reasonは"
-                  "自分の言葉に書き換えること（同じ理由の使い回しは"
+                  "挙げても複合にはならない。single_reasonの下書きは"
+                  "試行4回目以降の負担（60字以上・3節以上）でも通る"
+                  "形にしてあるが、自分の言葉に書き換えること"
+                  "（前に受理された理由と類似度0.55以上の使い回しは"
                   "通らない）。datasetと課題の中身はEVAの判断で、"
                   "受理可否は独立評価側が決める。"
                   + (f"criterionの「{candidate['criterion_form']}」は"
@@ -1685,10 +1844,10 @@ def composite_draft(packet_value, intent=""):
                     + "criterionを→でつないだ2段以上の合成かspec/1の"
                     "式に書き直し、前段の出力が後段の入力になり最終の"
                     "答えが前段だけでは決まらない形にすること。")
-                 + ("この候補は部品が世代6以前の古いスキルだけの"
+                 + ("この候補は部品が認定の世代印のない古いスキルだけの"
                     "既知×既知なので、送る場合はsingle_reasonに"
                     "なぜ既知の組み合わせでなければならないかを"
-                    "説明すること。世代7以降の部品か未獲得行為を"
+                    "説明すること。認定済みで世代印のある部品か未獲得行為を"
                     "含む形に変えればその理由は要らない。"
                     if candidate.get("reason_burden") else "")
                  + "単体を選ぶ場合はsingle_reasonに複合では解けない"
@@ -1709,6 +1868,10 @@ def composite_writing_guide(packet_value):
         # Candidates exist but their detail was packed away: still
         # state the writing form so the choice stays choosable.
         if not packet_value:
+            return ""
+        if isinstance(packet_value, dict) and not (
+                packet_value.get("composite_candidates")
+                or packet_value.get("composite_draft")):
             return ""
         candidate = {}
     skills = candidate.get("skills") or []
@@ -1802,10 +1965,22 @@ def composite_writing_guide(packet_value):
         "送れる（単体のlearning_draftと同じ書きやすさ）。下書きの"
         "criterionが→の多段の形ならそのまま複合として供給される。"
         "宣言文のままでは上記の理由で返されることがある。"
-        "recent_outcomesに返却記録があれば、そのsummaryが返却理由で、"
-        "同じ単体提案を繰り返さず、複合に切り替えるかsingle_reasonに"
-        "複合では解けないことを新しく説明すること。命令ではなく既定で、"
-        "何を学ぶかは自分で決める。単体も説明できれば通る。")
+        "proposal_return_reasonがあれば、それが直近の提案返却理由で"
+        "（recent_outcomesから落ちても残る）、同じ単体提案を"
+        "繰り返さず、複合に切り替えるかsingle_reasonに複合では"
+        "解けないことを新しく説明すること。"
+        + (f"いま単体で提案すると{_packet_burden(packet_value)['next_attempt']}回目の"
+           f"試行で、single_reasonは"
+           f"{_packet_burden(packet_value)['min_length']}字以上・"
+           f"{_packet_burden(packet_value)['min_clauses']}節以上、"
+           "候補名/形と不足表現を同じ節に書き、類似度0.55以上の"
+           "使い回しは通らない（物差しの全体は複合案内の通り）。"
+           if _packet_burden(packet_value) else
+           "single_reasonの物差し（試行回数で変わる長さ・節数、"
+           "候補名/形と不足表現を同じ節に書くこと、類似度0.55"
+           "以上の使い回し不可）は複合案内の通り。")
+        + "命令ではなく既定で、何を学ぶかは自分で決める。"
+        "単体も説明できれば通る。")
     return "".join(lines)
 
 
@@ -2190,19 +2365,17 @@ def old_known_combination(store, task, acceptance=None,
     if len(acts) < 2:
         return None
     skills = inherited_skills(store)
-    # A part the proposal actually names, acquired at generation 7
-    # or later (or with unrecorded generation), exempts it: that
-    # is the candidate EVA was shown, and presentation and gate
-    # must agree.
+    # A part the proposal actually names that is not positively
+    # old -- new certified (including the first certified
+    # capability at generation 1), generation 7 or later, or
+    # unrecorded generation -- exempts it: that is the candidate
+    # EVA was shown, and presentation and gate must agree.
     named = [skill for skill in skills
              if skill["skill_id"] in {
                  str(value) for value in
                  task.get("part_skill_ids") or []}
              and skill.get("act") in acts]
-    if any(not (type(skill.get("generation_acquired")) is int
-                and skill["generation_acquired"]
-                <= OLD_PART_GENERATION_MAX)
-           for skill in named):
+    if any(not part_is_positively_old(skill) for skill in named):
         return None
     # Uncertified parts do not form a composite at all; such a
     # proposal is single and is judged by noncumulative_task.
@@ -2227,9 +2400,7 @@ def old_known_combination(store, task, acceptance=None,
                        if act in (skill.get("form_acts") or [])]
         if not options:
             return None  # a not-yet-owned act: exempt
-        if any(not (type(skill.get("generation_acquired")) is int
-                    and skill["generation_acquired"]
-                    <= OLD_PART_GENERATION_MAX)
+        if any(not part_is_positively_old(skill)
                for skill in options):
             return None  # a newer (or unrecorded) part can be used
         parts.append(max(options,
@@ -2620,18 +2791,20 @@ def single_burden_decay(store):
     after composite growth resumed.  Now the most recent adoptions
     count the other way: among the latest three adopted results,
     each adoption that actually used at least two inherited skills
-    as parts including a generation-7-or-later part lightens the
+    as parts including a new certified part (generation 7 or
+    later, or carrying the certification mark) lightens the
     required single reason by one step.  An adoption using only
-    old (generation <= 6) parts does not count -- that record is
+    old parts with no certification proof does not count -- that
+    record is
     not proof of cumulative growth -- and neither does a single
     adoption, so the decay expires as newer adoptions arrive
     instead of accumulating without bound.
     """
     if store is None:
         return 0
-    generations = {skill["skill_id"]: skill.get("generation_acquired")
-                   for skill in inherited_skills(store)
-                   if skill.get("certified")}
+    new_parts = {skill["skill_id"]
+                 for skill in inherited_skills(store)
+                 if certified_part_is_new(skill)}
     try:
         rows = store.rows("learning_results", 200)
     except Exception:
@@ -2651,10 +2824,7 @@ def single_burden_decay(store):
     for used in adopted:
         if len(used) < 2:
             continue
-        if any(type(generations.get(str(skill_id))) is int
-               and generations[str(skill_id)]
-               >= NEW_PART_GENERATION_MIN
-               for skill_id in used):
+        if any(str(skill_id) in new_parts for skill_id in used):
             decay += 1
     return decay
 
@@ -2662,6 +2832,80 @@ def single_burden_decay(store):
 def effective_single_attempt(attempt, store=None):
     """Single-attempt escalation after recent-composite decay."""
     return max(1, int(attempt or 1) - single_burden_decay(store))
+
+
+def single_reason_burden(store, row, task=None):
+    """What the next single proposal's reason must satisfy.
+
+    The attempt count the gate will use for a proposal written
+    now (prior single attempts across sessions + 1), the
+    decay-adjusted attempt, and the length/clause minimums for
+    it -- carried in the packet so EVA writes against the actual
+    ruler, not a guess.  Fail open to the first-attempt ruler.
+    """
+    try:
+        next_attempt = single_attempt_count(store, row, task or {}) + 1
+    except Exception:
+        next_attempt = 1
+    effective = effective_single_attempt(next_attempt, store)
+    min_length, min_clauses = single_reason_requirements(effective)
+    return {"next_attempt": next_attempt,
+            "effective_attempt": effective,
+            "min_length": min_length,
+            "min_clauses": min_clauses}
+
+
+def proposal_return_reason(store, row):
+    """Latest proposal return reason, across sessions, or None.
+
+    Return feedback used to reach EVA only through
+    ``recent_outcomes`` (the last five journal entries of its own
+    session): once newer entries pushed it out, or the next
+    proposal was written in another session, EVA repeated the
+    returned proposal without ever reading why.  This carries
+    the latest return summary until a proposal is accepted after
+    it, whichever session wrote either.  Summary only -- the
+    full detail stays in the journal.
+    """
+    journals = [((row or {}).get("id"), (row or {}).get("journal")
+                 or [])]
+    if store is not None:
+        try:
+            for _key, other in store.rows(
+                    "operational", 200, kind="cognition_session"):
+                if other.get("id") != (row or {}).get("id"):
+                    journals.append((other.get("id"),
+                                     other.get("journal") or []))
+        except Exception:
+            pass
+    latest_return = None
+    latest_accepted_at = ""
+    for session_id, journal in journals:
+        for entry in journal:
+            if not isinstance(entry, dict):
+                continue
+            at = str(entry.get("at") or "")
+            if entry.get("kind") == "learning_preparation":
+                latest_accepted_at = max(latest_accepted_at, at)
+            elif entry.get("status") == (
+                    "already_covered_by_inherited_skill") \
+                    and entry.get("summary"):
+                candidate = (at, str(session_id or ""), entry)
+                if latest_return is None or candidate[:2] >= \
+                        latest_return[:2]:
+                    latest_return = candidate
+    if latest_return is None or \
+            latest_return[0] < latest_accepted_at:
+        return None
+    entry = latest_return[2]
+    return {"summary": str(entry["summary"])[:320],
+            "at": latest_return[0],
+            "repeat_count": entry.get("repeat_count"),
+            "return_kind": entry.get("return_kind"),
+            "note": ("直近の提案返却理由。recent_outcomesから落ちても"
+                     "ここに残る。同じ提案を繰り返さず、複合に"
+                     "切り替えるかsingle_reasonの物差しに沿って"
+                     "新しく説明すること。")}
 
 
 # Broad necessity vocabulary for the old x old reason: the reason
@@ -2762,12 +3006,14 @@ def single_reason_check(task, attempt, store=None, row=None):
     clauses = _reason_clauses(reason)
     # Recent composite adoptions decay the escalation, so the
     # burden is not a one-way ratchet (see single_burden_decay).
+    # The length/clause ruler is single_reason_requirements, the
+    # same one the guide and return feedback state to EVA.
     attempt = effective_single_attempt(attempt, store)
-    if attempt >= 4:
-        return len(reason) >= 60 and len(clauses) >= 3
+    min_length, min_clauses = single_reason_requirements(attempt)
     if attempt >= 2:
-        return len(reason) >= 30 and len(clauses) >= 2
-    return len(reason) >= 8
+        return len(reason) >= min_length and \
+            len(clauses) >= min_clauses
+    return len(reason) >= min_length
 
 
 def composite_recommendation(store, attempt):
@@ -2798,6 +3044,35 @@ def composite_recommendation(store, attempt):
             candidate["skills"]) + "」を使う課題（" + candidate["shape"] +
             "）。")
     return {"detail": detail, "composite_candidate": candidate}
+
+
+def _next_reason_ruler(store, attempt):
+    """(detail, summary) ruler text for the next single proposal.
+
+    ``attempt`` is the returned proposal's number; this return is
+    recorded, so the next single proposal is attempt + 1 and is
+    judged at that burden.  Stating only "write a reason" left
+    EVA guessing the length, clause count, same-clause condition
+    and reuse similarity the gate actually measures.
+    """
+    next_attempt = attempt + 1
+    effective = effective_single_attempt(next_attempt, store)
+    min_length, min_clauses = single_reason_requirements(effective)
+    detail = (
+        f"次に単体で提案する時は{next_attempt}回目の試行"
+        f"（負担計算では{effective}回目）で、single_reasonは"
+        f"{min_length}字以上・{min_clauses}節以上が要る"
+        "（節は「。」や「、」で区切られた4字以上の部分）。"
+        "提示候補のスキル名かcriterion_formと「解けない・不足・"
+        "届かない」等の不足表現は同じ節の中に書くこと。"
+        "前に受理された理由と類似度0.55以上の使い回しも"
+        "通らない。過去の理由は提示されないので、この課題固有の"
+        "不足や事情を入れて大きく書き換えること。")
+    summary = (
+        f"次回{next_attempt}回目（負担{effective}回目）は"
+        f"{min_length}字以上・{min_clauses}節以上、候補名/形と"
+        "不足表現を同じ節に、類似度0.55以上の使い回し不可。")
+    return detail, summary
 
 
 def single_return_feedback(store, row, task, covered):
@@ -2838,6 +3113,8 @@ def single_return_feedback(store, row, task, covered):
                    "具体的に書くこと。")
     else:
         detail += "説明は一文で書くこと。"
+    ruler_detail, ruler_summary = _next_reason_ruler(store, attempt)
+    detail += ruler_detail
     detail += "命令ではなく、何を学ぶかは自分で決める。"
     # Short summary carried into the next packet (brief() truncates
     # the full detail away): why it was returned and the two ways
@@ -2847,7 +3124,7 @@ def single_return_feedback(store, row, task, covered):
                "複合課題に切り替えるか、learning_task.single_reasonに"
                "提示された複合候補では解けないことを新しく説明すること"
                "（材料不足だけ・同じ理由の使い回しは通らない）。"
-               + recommendation["detail"])
+               + ruler_summary)
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}
@@ -2896,6 +3173,8 @@ def composite_return_feedback(store, row, task, covered):
               "よい課題なら、learning_task.single_reasonに提示された"
               "複合候補では解けないことを説明すれば単体も通る。"
               "命令ではなく、何を学ぶかは自分で決める。")
+    ruler_detail, ruler_summary = _next_reason_ruler(store, attempt)
+    detail += ruler_detail
     detail += recommendation["detail"]
     summary = (f"複合宣言の提案{attempt}回目を返却: 宣言だけでは材料は"
                "2段にならず、" + mapped + "既存能力「"
@@ -2903,7 +3182,8 @@ def composite_return_feedback(store, row, task, covered):
                + "」で再現できる。criterionを→の2段以上の合成か"
                "spec/1の式に書き直し、前段の出力が後段の入力で最終の"
                "答えが前段だけでは決まらない形にすること。単体でよい"
-               "ならsingle_reasonに複合では解けないことを説明すること。")
+               "ならsingle_reasonに複合では解けないことを説明すること。"
+               + ruler_summary)
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}
@@ -2953,6 +3233,8 @@ def noncumulative_return_feedback(store, row, task, covered):
         "すること。材料不足だけ・同じ理由の使い回しは通らない。"
         "説明できれば単体も通る。命令ではなく、何を学ぶかは自分で"
         "決める。")
+    ruler_detail, ruler_summary = _next_reason_ruler(store, attempt)
+    detail += ruler_detail
     detail += recommendation["detail"]
     summary = (f"部品を使わない提案{attempt}回目を返却: "
                + ("小操作だけで既存スキルを部品に使っていない。"
@@ -2961,7 +3243,8 @@ def noncumulative_return_feedback(store, row, task, covered):
                + "複合候補のcriterion_formで既存スキルの行為を含む"
                "2段に書き直すか、single_reasonに提示候補のスキル名を"
                "挙げてその複合では解けないことを新しく説明すること"
-               "（材料不足だけ・同じ理由の使い回しは通らない）。")
+               "（材料不足だけ・同じ理由の使い回しは通らない）。"
+               + ruler_summary)
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": attempt,
             "composite_candidate": recommendation["composite_candidate"]}
@@ -3000,29 +3283,42 @@ def old_known_return_feedback(store, row, task, covered):
     detail = ("既知の行為同士の複合提案を返却する。形「"
               + str(covered.get("form") or "")
               + "」の部品「" + parts + "」は" + generations
-              + "の古いスキルだけで、世代7以降のスキルも、まだ"
+              + "の古いスキルだけで、認定済みで世代印のあるスキルも、まだ"
               "持っていない行為も含んでいない。このまま採用されても、"
               "古い部品を使った記録にはなっても、身につけた能力を"
               "使って次の能力を取る累積成長の証明にはならないため、"
               "提案の段階で理由を求める。組み合わせ自体は禁止では"
               "ない:learning_task.single_reasonに、部品名を挙げて、"
-              "なぜ既知の組み合わせでなければならないか（世代7以降の"
+              "なぜ既知の組み合わせでなければならないか（認定済みで世代印のある"
               "部品や未獲得行為ではなぜ足りないか）を新しく説明すれば"
               "この提案も通る。前に書いた理由と同じ・似た理由は"
-              "通らない。部品の片方を世代7以降のスキルに変えるか、"
+              "通らない。部品の片方を認定済みで世代印のあるスキルに変えるか、"
               "まだ持っていない行為を含む形にすれば、その理由は"
               "要らない"
               + (f"（理由の要らない候補の形:「"
                  f"{exempt['criterion_form']}」）" if exempt else "")
               + "。" + known
+              + ("理由の物差し:部品名か形と「必要・でなければ・"
+                 "不足」等の必要表現を同じ節に書き、"
+                 + ("既にできる組み合わせに近いため30字以上・"
+                    "2節以上が要る。"
+                    if isinstance(rate, (int, float))
+                    and rate >= 0.8 else "8字以上が要る。")
+                 + "前に受理された理由と類似度0.55以上の使い回しは"
+                 "通らない（過去の理由は提示されない）。")
               + "命令ではなく、何を学ぶかは自分で決める。"
               "日常の思考や対話を止めるものではない。")
     summary = ("古い部品だけの既知×既知の複合を返却: 形「"
                + str(covered.get("form") or "") + "」の部品は"
                + generations + "だけで、累積成長の証明にならない。"
                "single_reasonになぜ既知の組み合わせでなければ"
-               "ならないかを新しく説明するか、世代7以降の部品か"
-               "未獲得行為を含む形に変えること（その場合は理由不要）。")
+               "ならないかを新しく説明するか、認定済みで世代印のある部品か"
+               "未獲得行為を含む形に変えること（その場合は理由不要）。"
+               + ("理由は部品名/形と必要表現を同じ節に、"
+                  + ("30字以上・2節以上、" if isinstance(
+                      rate, (int, float)) and rate >= 0.8
+                     else "8字以上、")
+                  + "類似度0.55以上の使い回し不可。"))
     return {"detail": detail, "summary": summary[:320],
             "repeat_count": 1,
             "composite_candidate": exempt}

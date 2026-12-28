@@ -86,6 +86,32 @@ def _features(app,row, interests, emotion, *, rank_probe=None):
     age+=min(1.0,skips*.1) if isinstance(skips,int) else 0.
     priority=(.25*learn+.45*information+.22*interest+.24*novelty+.1*alignment-.25*cost+
               .23*past-.45*duplicate-.65*stuck+age+.18*bool(pending))
+    # Supplied learning material is the generation path's last
+    # step: the session already proposed, supply already arrived,
+    # and one learn action remains.  It used to rank exactly like
+    # ordinary research, so supplied sessions sat in a full ready
+    # queue behind fresh admissions while inference failures
+    # consumed the dispatches (real DB 2026-12-28: supplied 9,
+    # executed 4).  Priority only; the feature contract is
+    # unchanged and no action is authorized by ranking.
+    supplied_learning=False
+    if row.get("independent_request") and \
+            row.get("learning_preparation") and not any(
+                e.get("kind")=="skill_result"
+                for e in row["journal"]):
+        try:
+            _request=app.store.get(
+                "operational",
+                "daily-evaluation-request:"
+                + row["independent_request"],{})
+        except Exception:
+            _request={}
+        supplied_learning=isinstance(_request,dict) and (
+            _request.get("supply_state")=="supplied"
+            or _request.get("status")
+            =="independent_material_registered")
+    if supplied_learning:
+        priority+=.9
     exchange=row.get("human_exchange")
     if exchange is not None and exchange["state"]=="answered" and row["reason_calls"]==0:
         priority+=.55
@@ -97,6 +123,7 @@ def _features(app,row, interests, emotion, *, rank_probe=None):
         specialist_scores=specialists.steering(frame,row)
         priority+=sum(specialist_scores.values())
     item={"id":row["id"],"proposed_activity":kind,"priority":priority,
+          "supplied_learning":supplied_learning,
           "specialist_deltas":specialist_scores,"topology":topology}
     return item,features
 

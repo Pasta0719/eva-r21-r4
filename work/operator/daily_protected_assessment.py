@@ -159,8 +159,12 @@ async def assess(evolution, binding, task, program, *, baseline=None,
         independent_replay=True, policy=task.key in POLICY_SLOTS,
         archive_task=task.key, source_check=check, record_local=True)
     holdout_passed = result["passed"] is True
-    retained = holdout_passed and await evolution._regression(state, skills, source_check=check,
-                                                                protected_rows=protected_rows)
+    from eva.learning.skill_identity import identifier as _skill_identifier
+    retained = holdout_passed and await evolution._regression(
+        state, skills, source_check=check,
+        protected_rows=protected_rows,
+        candidate={"skill_id": _skill_identifier(task.key, program),
+                   "program": program})
     # The only learner-bound facts are the existing boolean gates and opaque
     # references. In particular, no label/output/hash of a single case leaves.
     projected = {"format": "eva-daily-protected-assessment/1", "trial": binding.trial,

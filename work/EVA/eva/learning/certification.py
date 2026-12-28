@@ -43,9 +43,15 @@ their named parts):
                          records) is undetermined and can be
                          re-judged when the measurement arrives.
 
-Each gate is pass / fail / undetermined.  ``undetermined`` means
-only that evidence is insufficient; it is never a pass and never a
-rejection of the content.  A gate that fails on evidence (single
+Each gate is pass / fail / undetermined (gate 6 may also be
+``blocked``: evidence shows the part condition is not met).
+``undetermined`` means only that evidence is insufficient; it is
+never a pass and never a rejection of the content.  The overall
+status never hides an undetermined gate behind a blocked one:
+fail > certified > undetermined > blocked (provisional), so a
+skill whose baseline evidence is incomplete reads undetermined
+-- and is counted and re-measured as such -- even when its part
+condition is also blocked.  A gate that fails on evidence (single
 built-in operation, already within the model, practical miss)
 rejects the capability claim: the skill row stays for execution
 and regression, but it is not a capability.  All five passing
@@ -245,17 +251,9 @@ def assess(skill, evidence=None):
     # side is wrong is unknown until re-measured.
     claim = (evidence.get("capability_claim") or {}).get("claim")
     baseline = evidence.get("model_baseline") or {}
-    mismatch = baseline.get("format_mismatch_rate")
     rate = baseline.get("exact_rate")
-    models = baseline.get("models")
-    baseline_complete = (
-        baseline.get("status") == "measured"
-        and type(rate) in (int, float) and 0.0 <= rate <= 1.0
-        and isinstance(baseline.get("model_id"), str)
-        and bool(baseline.get("model_id"))
-        and models == [baseline.get("model_id")]
-        and type(mismatch) in (int, float)
-        and 0.0 <= mismatch <= 0.5)
+    from .model_baseline import is_complete_baseline
+    baseline_complete = is_complete_baseline(baseline)
     derived = None
     if type(rate) in (int, float) and 0.0 <= rate <= 1.0:
         derived = ("already_capable" if rate >= 0.8 else
@@ -463,13 +461,20 @@ def assess(skill, evidence=None):
         status = STATUS_REJECTED
     elif all(value == "pass" for value in statuses):
         status = STATUS_CERTIFIED
-    elif "blocked" in statuses:
-        # Evidence shows the part condition is not met: stop at
-        # provisional.  Distinct from undetermined (evidence
-        # missing) and from rejected (content itself fails).
-        status = STATUS_PROVISIONAL
-    else:
+    elif "undetermined" in statuses:
+        # Missing evidence stays visible -- and countable and
+        # re-measurable -- even when another gate is blocked.
+        # Blocked used to win here, so a skill with an incomplete
+        # baseline and no named parts read plain provisional and
+        # the undetermined count showed zero while every gate-3
+        # judgement was still open.
         status = STATUS_UNDETERMINED
+    else:
+        # Only blocked gates remain: evidence shows the part
+        # condition is not met, stop at provisional.  Distinct
+        # from undetermined (evidence missing) and from rejected
+        # (content itself fails).
+        status = STATUS_PROVISIONAL
     return {"status": status, "gates": gates,
             "version": CERTIFICATION_VERSION, "at": now()}
 
@@ -572,9 +577,15 @@ def _evidence_for(store, skill):
                 evidence.setdefault("holdout_score",
                                     experiment["score"])
             break
+    from .model_baseline import is_complete_baseline
     stored_baseline = evidence.get("model_baseline") or {}
-    baseline_unmeasured = stored_baseline.get("status") != "measured"
-    if baseline_unmeasured or not (
+    # Incomplete is not only unmeasured: a measured record from
+    # before the complete-evidence ruler (digest-only model, no
+    # format-mismatch rate) cannot pass gate 3 either, so it is
+    # replaceable by a later complete record exactly like an
+    # unmeasured one.  A complete baseline is never replaced.
+    baseline_incomplete = not is_complete_baseline(stored_baseline)
+    if baseline_incomplete or not (
             evidence.get("capability_claim")
             and evidence.get("skill_precheck")
             and evidence.get("part_claim")):
@@ -599,31 +610,36 @@ def _evidence_for(store, skill):
                 dependencies <= set(
                     (row.get("part_claim") or {}).get(
                         "called_part_skill_ids") or [])
-            measured = (row.get("model_baseline") or {}).get(
-                "status") == "measured"
+            complete = is_complete_baseline(
+                row.get("model_baseline") or {})
             return (0 if dependency_match else 1,
-                    0 if measured or not baseline_unmeasured else 1)
+                    0 if complete or not baseline_incomplete else 1)
         adopted.sort(key=_row_rank)
-        for row in adopted:
-            for field in ("capability_claim", "model_baseline",
-                          "skill_precheck", "holdout_score",
-                          "part_claim", "part_binding"):
-                if field not in evidence and row.get(field) is not None:
-                    evidence[field] = row[field]
-            # A baseline that was unmeasured at adoption is not a
-            # dead end: a later learning attempt that measured it
-            # replaces the unmeasured record (and its claim), so
-            # the skill can leave undetermined.  A measured
+        for index, row in enumerate(adopted):
+            if index == 0:
+                for field in ("capability_claim", "model_baseline",
+                              "skill_precheck", "holdout_score",
+                              "part_claim", "part_binding"):
+                    if field not in evidence and \
+                            row.get(field) is not None:
+                        evidence[field] = row[field]
+            # A baseline that was unmeasured -- or measured in
+            # the old incomplete form -- at adoption is not a
+            # dead end: a later record that measured it completely
+            # replaces the incomplete record (and its claim), so
+            # the skill can leave undetermined.  A complete
             # baseline is never replaced by a later one -- the
-            # pre-learning measurement stands.
+            # pre-learning measurement stands.  Every adopted row
+            # is scanned: the first row carrying the old form must
+            # not hide a later complete one.
             later_baseline = row.get("model_baseline") or {}
-            if baseline_unmeasured and \
-                    later_baseline.get("status") == "measured":
+            if baseline_incomplete and is_complete_baseline(
+                    later_baseline):
                 evidence["model_baseline"] = later_baseline
                 if row.get("capability_claim") is not None:
                     evidence["capability_claim"] = \
                         row["capability_claim"]
-            break
+                break
     if "contribution" not in evidence:
         contribution = _contribution_evidence(store, skill)
         if contribution is not None:
@@ -632,6 +648,11 @@ def _evidence_for(store, skill):
     evidence["part_certification"] = _part_certification(
         store, evidence)
     return evidence
+
+# Public name for the sweep/remeasure paths that need the same
+# effective evidence assess() judges from.
+evidence_for = _evidence_for
+
 
 def certification_counts(store):
     counts = {STATUS_CERTIFIED: 0, STATUS_PROVISIONAL: 0,
@@ -1002,7 +1023,8 @@ def reconcile_generation_marks(store):
 
     The exit for ``generation_mark_discrepancies``: certification
     status is the source of truth and the marks are rewritten to
-    match it, in one transaction, with every change recorded --
+    match it, per skill so one failure cannot roll back the rest,
+    with every change recorded --
     nothing is silently renumbered and no history is deleted.
 
     * Certified skills get unique ``generation_certified`` marks
@@ -1076,8 +1098,17 @@ def reconcile_generation_marks(store):
         if row.get("kind") == "history_names_uncertified_skill" \
                 and row.get("history_key"):
             acknowledged.append(row["history_key"])
-    with store.transaction():
-        for skill_id in inherited:
+    # Per-skill transactions, not one all-or-nothing transaction:
+    # one skill's write failing used to roll back every mark and
+    # the genome generation with it, so a certified skill could
+    # sit behind a stale generation display sweep after sweep.
+    # Each skill's repair now stands or fails alone, the genome
+    # generation is updated on its own, failures are recorded in
+    # the repair row, and the remaining discrepancies stay listed
+    # for the next sweep to retry.
+    errors = []
+    for skill_id in inherited:
+        try:
             skill = skills[skill_id]
             record = certification_record(skill)
             acquired = skill.get("generation_acquired")
@@ -1123,15 +1154,21 @@ def reconcile_generation_marks(store):
                      "version": record.get("version"),
                      "generation_mark_repair": changed,
                      "at": now()}]
-                store.put("skills", skill_id,
-                          {**skill, "certification": record})
-                store.put("operational",
-                          f"certification:{skill_id}", {
-                              **record, "kind": "certification",
-                              "skill_id": skill_id,
-                              "skill_task": skill.get("task")})
+                with store.transaction():
+                    store.put("skills", skill_id,
+                              {**skill, "certification": record})
+                    store.put("operational",
+                              f"certification:{skill_id}", {
+                                  **record, "kind": "certification",
+                                  "skill_id": skill_id,
+                                  "skill_task": skill.get("task")})
                 actions.append({"skill_id": skill_id,
                                 "changed": changed})
+        except Exception as exc:
+            errors.append({"skill_id": skill_id,
+                           "error_type": type(exc).__name__,
+                           "error": str(exc)[:300]})
+    try:
         genome = store.genome()
         if genome.get("generation") != target_generation:
             child = {**genome, "generation": target_generation,
@@ -1139,46 +1176,57 @@ def reconcile_generation_marks(store):
                      "parent_genome_ids": [genome["genome_id"]]}
             child.pop("genome_id", None)
             target = digest(child)
-            store.put("genomes", target,
-                      {"genome_id": target, **child})
-            if not store.move_genome(genome["genome_id"], target):
-                raise RuntimeError("DNAの親世代が更新されています")
-            store.put("generation_history", target, {
-                "previous": genome["genome_id"],
-                "generation": target_generation,
-                "previous_generation": genome.get("generation"),
-                "certified_count": len(certified),
-                "status": "adopted",
-                "transition": "generation_mark_repair",
-                "created_at": child["created_at"],
-                "skills": list(ordered),
-                **({"_local_experience": True}
-                   if child.get("_local_experience") else {})})
+            with store.transaction():
+                store.put("genomes", target,
+                          {"genome_id": target, **child})
+                if not store.move_genome(genome["genome_id"], target):
+                    raise RuntimeError("DNAの親世代が更新されています")
+                store.put("generation_history", target, {
+                    "previous": genome["genome_id"],
+                    "generation": target_generation,
+                    "previous_generation": genome.get("generation"),
+                    "certified_count": len(certified),
+                    "status": "adopted",
+                    "transition": "generation_mark_repair",
+                    "created_at": child["created_at"],
+                    "skills": list(ordered),
+                    **({"_local_experience": True}
+                       if child.get("_local_experience") else {})})
             actions.append({
                 "genome_generation": [genome.get("generation"),
                                       target_generation]})
+    except Exception as exc:
+        errors.append({"skill_id": None,
+                       "error_type": type(exc).__name__,
+                       "error": str(exc)[:300]})
+    try:
         previous = store.get(
             "operational", "generation-mark-repair", {}) or {}
         all_acknowledged = sorted(set(
             previous.get("acknowledged_history_keys") or [])
             | set(acknowledged))
-        if actions or acknowledged:
+        if actions or acknowledged or errors:
             store.put("operational", "generation-mark-repair", {
                 "kind": "generation_mark_repair",
-                "status": "repaired",
+                "status": "pending" if errors else "repaired",
                 "actions": actions,
+                "errors": errors,
                 "acknowledged_history_keys": all_acknowledged,
                 "certified_skill_ids": ordered,
                 "generation": target_generation, "at": now()})
+    except Exception as exc:
+        errors.append({"skill_id": None,
+                       "error_type": type(exc).__name__,
+                       "error": str(exc)[:300]})
     after = generation_mark_discrepancies(store)
-    return {"status": ("pending" if after else
+    return {"status": ("pending" if after or errors else
                        "repaired" if actions or acknowledged
                        else "already_consistent"),
             "actions": actions,
+            "errors": errors,
             "discrepancies_before": before,
             "discrepancies_after": after,
             "generation": target_generation}
-
 
 def certify_sweep(store, *, limit=None):
     """Re-audit skills; certify passers, demote non-passers.
@@ -1337,29 +1385,37 @@ def certify_sweep(store, *, limit=None):
                 except Exception:
                     pass
     # Generation-mark repair exit: marks are rewritten to match
-    # certification status after judging, unless a judgement
-    # errored or the first-capability assignment was blocked --
-    # then the certified set is not settled and renumbering from
-    # it could bake in a wrong generation.  The repair stays
-    # pending and the next sweep retries it.
-    sweep_errors = bool(errors) or any(
-        isinstance(record, dict)
-        and record.get("status") == "error"
-        for record in judged.values())
-    if not sweep_errors and not exception_blocked:
+    # certification status after judging.  A judgement error or a
+    # blocked first-capability assignment does not skip the
+    # repair: the errored skill's record stands untouched, so the
+    # certified set as recorded is exactly what the marks and the
+    # genome generation must match (1 + certified count) -- and
+    # skipping it left certified skills behind a stale generation
+    # display whenever any one skill errored.  Renumbering cannot
+    # certify anyone; when the errored skill later certifies or
+    # demotes, the next sweep renumbers again preserving order.
+    try:
+        repair = reconcile_generation_marks(store)
+        for action in repair.get("actions") or []:
+            skill_id = action.get("skill_id")
+            if skill_id in judged:
+                current = store.get("skills", skill_id) or {}
+                if isinstance(
+                        current.get("certification"), dict):
+                    judged[skill_id] = \
+                        current["certification"]
+    except Exception as exc:
+        _certification_error(store, "generation-mark-repair",
+                             exc, "generation_mark_repair")
         try:
-            repair = reconcile_generation_marks(store)
-            for action in repair.get("actions") or []:
-                skill_id = action.get("skill_id")
-                if skill_id in judged:
-                    current = store.get("skills", skill_id) or {}
-                    if isinstance(
-                            current.get("certification"), dict):
-                        judged[skill_id] = \
-                            current["certification"]
-        except Exception as exc:
-            _certification_error(store, "generation-mark-repair",
-                                 exc, "generation_mark_repair")
+            store.put(
+                "operational", "generation-mark-repair",
+                {"kind": "generation_mark_repair",
+                 "status": "pending",
+                 "error_type": type(exc).__name__,
+                 "error": str(exc)[:300], "at": now()})
+        except Exception:
+            pass
     try:
         discrepancies = generation_mark_discrepancies(store)
         store.put("operational", "generation-mark-discrepancies", {
