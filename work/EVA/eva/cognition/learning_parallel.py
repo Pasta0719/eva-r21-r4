@@ -107,14 +107,44 @@ def lane_limit(recent_kinds):
 
 
 def recent_journal_kinds(store, kind, limit_rows=40):
-    """Journal kinds from recent sessions, for the failure-rate guard."""
-    kinds = []
+    """Journal kinds from recent sessions, for the failure-rate guard.
+
+    Chronological by journal timestamp, newest last: lane_limit
+    reads the tail of this list, so the tail must be the most
+    recent entries.  Concatenating per-state scans put finished
+    sessions' old journals at the tail, and the failure guard
+    judged those instead of the current failure rate (real
+    machine 2026-12-28: technical failures were 28% of the last
+    hour's journal entries while extra lanes stayed open).
+    Entries without a parseable timestamp sort first, so they
+    cannot masquerade as recent.
+    """
+    from datetime import datetime, timezone
+
+    def stamp(entry):
+        value = entry.get("at") if isinstance(entry, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        if isinstance(value, str) and value:
+            try:
+                parsed = datetime.fromisoformat(
+                    value.replace("Z", "+00:00"))
+            except ValueError:
+                return float("-inf")
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        return float("-inf")
+
+    entries = []
     for state in ("ready", "waiting", "paused", "finished"):
         for _key, row in store.rows("operational", limit_rows,
                                     kind=kind, state=state):
             for entry in row.get("journal") or []:
-                kinds.append(entry.get("kind") or "")
-    return kinds
+                if isinstance(entry, dict):
+                    entries.append((stamp(entry), entry.get("kind") or ""))
+    entries.sort(key=lambda item: item[0])
+    return [kind_name for _at, kind_name in entries]
 
 
 def pick_lane_session(rows, running_ids, running_shapes, *,

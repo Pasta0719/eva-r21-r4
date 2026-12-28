@@ -322,6 +322,8 @@ class ExperienceLearning:
                     from .session_prompt import SUPPLY_GUIDE
                     guidance=("対応資料がない能力不足はlearning_taskに操作、型、採点条件、取得計画を記す。上限dataset64・operation160・criterion160・collection1000・method4000字。新しい学習方式はmethodに書けば候補として保持される（余分な欄があっても落ちない）。"+SUPPLY_GUIDE+
                               "既存スキルを部品として使う複合課題が既定で、候補はcomposite_candidates（criterion_formが書ける形、part_skill_idsに部品ID。候補枠は新しい行為入りが最低2件・既知同士は最大1件で、多段スキルをそのまま部品にした候補も、認定済みスキル2件を部品にしてまだ持っていない行為を含む候補も含む）。untrodden_mapは所有・未獲得・試行済み・失敗形の順位付けなしの地図で、目録にない行為を自分で名指ししてよい（self_named_act欄）。既に持っている能力と同じ形はデータセット名を変えても提案段階で返されるので、行為を変えた違う形を選ぶこと。部品を使わない課題は形が新しくても単体で、single_reasonに提示候補のスキル名を挙げてその複合では解けないことを説明した場合だけ受理される。小操作だけの課題も同じ。正解や評価例は作らない。課題がなければ文字欄は空欄。")
+                    if composite_candidates and all(c.get("candidate_kind")=="first_capability" for c in composite_candidates):
+                        guidance+=("ただし今は認定済み部品がなく、composite_candidatesは最初の認定能力を目指す候補である（part_skill_idsは空、複合の主張ではない）。暫定スキルを部品に挙げても複合にはならない。その形で提案する場合は単体として、single_reasonに認定済み部品がないため複合として解けないことを候補のcriterion_formを挙げて説明すること。")
                 plan, model = await self.deliberation.infer("経験からの学習課題",
                     "結果が伸びない理由を区別：information=別資料や追加観測が必要、"
                     "knowledge=既存根拠の理解や統合が不足、capability=再利用可能な操作ができない、unclear=不明。"

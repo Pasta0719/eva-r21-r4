@@ -497,7 +497,17 @@ def _preview_reason_projection(packet):
     if isinstance(text,str) and text in known:
         # The stored interpretation keeps its unabridged text.
         out["prior_interpretation"]={"same_text_as":known[text]}
-    return session_prompt.preview_budget_packet({k:v for k,v in out.items() if v not in (None,{},[], "")})
+    # composite_candidates keeps its key even when empty: the
+    # empty list is the presentation opportunity that generated
+    # zero, and dropping it here made a closed candidate entrance
+    # leave no zero-presentation record at all (real machine
+    # 2026-12-28: certified parts demoted to zero, candidates
+    # generated zero for hours, latest presentation record stayed
+    # the last nonzero one and the watch could not conclude).
+    return session_prompt.preview_budget_packet(
+        {k: v for k, v in out.items()
+         if k == "composite_candidates"
+         or v not in (None, {}, [], "")})
 
 
 def _preview_reason_instructions(menu, packet, comparing, fresh_attachment, *, completion=False):
@@ -1568,6 +1578,43 @@ def _admission_blocked_by_backlog(app,moment=None):
     return False
 
 
+def _observe_backlog_backpressure(app,moment=None):
+    """Record the deferral clock without consuming a trickle share.
+
+    The gate below is only consulted when an ordinary admission is
+    actually wanted, which requires the ready queue to have room.
+    While the queue stays full -- exactly the stagnation this
+    bound exists for -- the gate is never consulted, the clock
+    never starts, and the recorded state stays empty (real
+    machine 2026-12-28: 258 deferred for hours, ready queue 16,
+    backlog_backpressure null in the status file and no state row
+    in the DB), so neither the bound nor its visibility worked.
+    Observing after every sweep starts the clock when deferral
+    starts and keeps deferred/blocked_seconds current; it never
+    lets an admission through or consumes the trickle share.
+    """
+    from datetime import datetime, timezone
+    moment=moment or datetime.now(timezone.utc)
+    deferred=_backlog_deferred(app,moment)
+    state=_backlog_state(app)
+    if not deferred:
+        if state.get("since"):
+            _save_backlog_state(app,{
+                "since":None,"last_trickle_at":None,
+                "trickle_admissions":state.get("trickle_admissions",0),
+                "deferred":0,"cleared_at":moment.isoformat()})
+        return
+    since=session_sweep._parse(state.get("since"))
+    if since is None or since>moment:
+        since=moment
+        state={"since":since.isoformat(),"last_trickle_at":None,
+               "trickle_admissions":state.get("trickle_admissions",0)}
+    state.update(deferred=deferred,
+                 blocked_seconds=int((moment-since).total_seconds()),
+                 updated_at=moment.isoformat())
+    _save_backlog_state(app,state)
+
+
 def _refund_backlog_trickle(app):
     """Give back a trickle share no admission actually used.
 
@@ -1596,6 +1643,7 @@ def next_session(app):
         # or expired with the reason recorded.  Without this, sessions
         # whose resume condition never matched sat open for days.
         session_sweep.run_sweep_if_due(app)
+        _observe_backlog_backpressure(app)
     if _preview_budget_route(store):
         _recheck_legacy_continuation(app)
         for _,old in ([] if autonomous else dialogue_threads(store)):

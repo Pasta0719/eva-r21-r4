@@ -547,6 +547,23 @@ def composite_candidates(store, limit=3):
     skill already owns.  What to learn stays EVA's decision and
     choosing a candidate is never forced; single with a reason
     passes as before.
+
+    No certified part at all (real machine 2026-12-28: a
+    certification-version change demoted the only two certified
+    skills, so every route below -- all of which require a
+    certified part -- generated nothing and presentation stopped
+    for hours): the entrance must not close silently, and it must
+    not reopen by calling a provisional skill a part.  Instead
+    first-capability candidates are presented: writable two-act
+    chains in a form no inherited skill owns, including a
+    not-yet-owned act when one exists, carrying no part claim
+    (``candidate_kind="first_capability"``, empty part ids).  A
+    proposal choosing one is single and still needs its reason;
+    if it is adopted and passes every other certification gate,
+    the first-capability exception is the existing route by
+    which it can certify without a named part, after which the
+    certified-part routes below reopen.  Certification criteria
+    and part binding are unchanged.
     """
     skills = inherited_skills(store)
     skills_by_id = {skill["skill_id"]: skill for skill in skills}
@@ -565,6 +582,60 @@ def composite_candidates(store, limit=3):
         if candidate is not None and tuple(
                 candidate["form_acts"]) not in owned_forms:
             candidates.append(candidate)
+
+    recent = recent_form_counts(store)
+    if skills and not any(skill.get("certified") for skill in skills):
+        # First-capability route (see docstring): no certified
+        # part exists to bind, so no candidate here names a part.
+        # Two-act chains only -- a single act is a single built-in
+        # operation and certification rejects it as equivalent --
+        # in a form no inherited skill owns, writable and
+        # non-degenerate by the same _candidate check every other
+        # route uses.  New-act forms are collected first and
+        # least-recently-proposed forms before repeated ones, so
+        # presentation rotates instead of pinning one head form.
+        def act_label(act):
+            kind = ("まだ持っていない行為" if act not in owned
+                    else "既知の行為")
+            return DOCUMENT_ACTS[act][0] + f"（{kind}）"
+
+        pairs = []
+        for first in DOCUMENT_ACTS:
+            for second in DOCUMENT_ACTS:
+                if first == second:
+                    continue
+                if DOCUMENT_ACTS[first][2] != \
+                        DOCUMENT_ACTS[second][1]:
+                    continue
+                acts = (first, second)
+                if acts in owned_forms:
+                    continue
+                pairs.append((
+                    not any(act not in owned for act in acts),
+                    recent.get(acts, 0), acts))
+        pairs.sort()
+        targets = {True: max(6, limit * 2), False: max(3, limit)}
+        collected = {True: 0, False: 0}
+        for _known_only, _recent, acts in pairs:
+            has_new = any(act not in owned for act in acts)
+            if collected[has_new] >= targets[has_new]:
+                continue
+            new_act = next(
+                (act for act in acts if act not in owned), None)
+            candidate = _candidate(
+                list(acts), [act_label(act) for act in acts], [],
+                skills_by_id, new_act=new_act)
+            if candidate is None:
+                continue
+            candidate["candidate_kind"] = "first_capability"
+            candidate["part_skill_ids"] = []
+            candidate["known_act"] = next(
+                (act for act in acts if act in owned), None)
+            add(candidate)
+            collected[has_new] += 1
+            if all(collected[key] >= targets[key]
+                   for key in targets):
+                break
 
     # Known act x known act: two single-act skills chained.  A
     # multi-stage skill is not entered here by its first act alone;
@@ -701,7 +772,6 @@ def composite_candidates(store, limit=3):
     # forms first, shorter before longer, least-recently-proposed
     # before repeated) and evaluation stops once enough of each
     # class is collected; the probe cache makes repeats cheap.
-    recent = recent_form_counts(store)
     multi_ids = {skill["skill_id"] for skill in multi_parts}
     specs = []
     for first in certified:
@@ -1073,6 +1143,8 @@ def candidate_record(candidate):
             or candidate.get("new_act")),
         "new_act": candidate.get("new_act"),
         "known_act": candidate.get("known_act"),
+        "candidate_kind": candidate.get("candidate_kind")
+        or "certified_part",
     }
 
 
@@ -1340,6 +1412,41 @@ def _candidate_forms(packet_value):
 def composite_guide(packet_value):
     if not packet_value:
         return ""
+    listed = packet_value if isinstance(packet_value, list) else (
+        (packet_value or {}).get("composite_candidates") or [])
+    if listed and all(
+            isinstance(candidate, dict)
+            and candidate.get("candidate_kind") == "first_capability"
+            for candidate in listed):
+        forms = _candidate_forms(packet_value)
+        example = ("「" + "」「".join(forms[:3]) + "」" if forms
+                   else "資料系の行為を→でつないだ形")
+        return (
+            "いま認定済みの能力が1件もないため、認定済みスキルを"
+            "部品として使う複合候補は提示できない。暫定・未認定の"
+            "スキルを部品に挙げても複合にはならず単体として扱われる"
+            "（部品として数えられるのは認定された能力だけ）。"
+            "composite_candidatesにあるのは、最初の認定能力を目指す"
+            "候補である:既存スキルが持っていない形の2段の鎖"
+            f"（例:{example}）で、part_skill_idsは空であり複合の"
+            "主張ではない。既定の次行動は、prepare_learningで"
+            "この候補のcriterion_formの形か、自分で選んだ別の形の"
+            "課題を提案すること。その提案は単体なので、"
+            "learning_task.single_reasonに、認定済み部品がないため"
+            "提示候補の形では複合として解けないことと、この課題で"
+            "得たい新しい能力を、候補の形を挙げて新しく説明する"
+            "こと。材料不足だけ・前に書いた理由と同じ理由では"
+            "通らない。単一の行為だけの課題は既存の単体操作と"
+            "等価と判定され認定されないため、2段以上の鎖か"
+            "spec/1の式で、前段の出力が後段の入力になり最終の"
+            "答えが前段だけでは決まらない形にすること。既に"
+            "持っている能力と同じ形はデータセット名を変えても"
+            "提案段階で返される。採用され、他の認定の門を全部"
+            "通れば、最初の認定能力として部品なしで認定されうる。"
+            "untrodden_mapの未獲得行為や、目録にない行為を自分で"
+            "名指しする形を選んでもよい。命令ではなく既定であり、"
+            "何を学ぶかは自分で決める。日常の思考や対話を止める"
+            "ものではない。")
     forms = _candidate_forms(packet_value)
     example = ("「" + "」「".join(forms[:3]) + "」" if forms
                else "資料系の行為を→でつないだ形")
@@ -1466,7 +1573,20 @@ def composite_draft(packet_value, intent=""):
     first, second = (list(candidate["skills"]) + ["", ""])[:2]
     intent = " ".join(str(intent or "").split())
     acts = candidate.get("acts") or []
-    if len(candidate.get("part_skill_ids") or []) >= 2:
+    first_capability = candidate.get(
+        "candidate_kind") == "first_capability"
+    if first_capability:
+        # No certified part exists: the draft must not declare a
+        # composite or name a provisional skill as a part.  It is
+        # a single proposal aiming at the first certified
+        # capability, with its reason stated against the presented
+        # form; EVA edits the reason into its own words (a reused
+        # reason does not buy a second single proposal).
+        operation = (
+            "「" + "」の後に「".join(candidate["skills"])
+            + "」を組み合わせ、前段の出力を後段の入力にして"
+            "課題を解く（認定済み部品がまだないため単体提案）")
+    elif len(candidate.get("part_skill_ids") or []) >= 2:
         # Two certified skills used whole, with or without a new
         # act: name every segment in chain order (the labels are
         # already in that order), so the second part is not
@@ -1527,7 +1647,11 @@ def composite_draft(packet_value, intent=""):
             "output_type": candidate.get("output_type") or "text",
             "collection": "独立評価側の供給を待つ",
             "method": "",
-            "single_reason": "",
+            "single_reason": (
+                f"提示候補「{criterion}」は認定済み部品がないため"
+                "複合としては解けず、最初の認定能力を目指す単体"
+                "提案としてこの形を選ぶ。"
+                if first_capability else ""),
             "part_skill_ids": [value for value in
                                candidate.get("skill_ids") or []
                                if value],
@@ -1535,7 +1659,19 @@ def composite_draft(packet_value, intent=""):
         "composite_candidate": candidate,
         "same_shape_single_skill": candidate.get(
             "same_shape_single_skill"),
-        "note": ("複合課題の下書き。datasetと課題の中身はEVAの判断で、"
+        "note": (("最初の認定能力を目指す単体提案の下書き。"
+                  "認定済み部品がまだないため複合候補は提示できず、"
+                  "part_skill_idsは空である。暫定スキルを部品に"
+                  "挙げても複合にはならない。single_reasonは"
+                  "自分の言葉に書き換えること（同じ理由の使い回しは"
+                  "通らない）。datasetと課題の中身はEVAの判断で、"
+                  "受理可否は独立評価側が決める。"
+                  + (f"criterionの「{candidate['criterion_form']}」は"
+                     f"供給可能な{candidate.get('stages') or 2}段の形で、"
+                     "前段の出力行だけが後段の入力になる。"
+                     if candidate.get("criterion_form") else ""))
+                 if first_capability else
+                 ("複合課題の下書き。datasetと課題の中身はEVAの判断で、"
                  "受理可否は独立評価側が決める。宣言文だけでは複合に"
                  "ならない:全体の形が既存スキル1件と同じでcriterionが"
                  "単体の種類に写像されると、供給材料も単体になり、その"
@@ -1556,7 +1692,7 @@ def composite_draft(packet_value, intent=""):
                     "含む形に変えればその理由は要らない。"
                     if candidate.get("reason_burden") else "")
                  + "単体を選ぶ場合はsingle_reasonに複合では解けない"
-                 "ことを説明する。"),
+                 "ことを説明する。")),
     }
 
 
@@ -1578,6 +1714,14 @@ def composite_writing_guide(packet_value):
     skills = candidate.get("skills") or []
     shape = candidate.get("shape") or ""
     lines = ["複合課題の書き方（課題を書く段階でも有効）:"]
+    if candidate.get("candidate_kind") == "first_capability":
+        lines.append(
+            "この候補は最初の認定能力を目指す候補で、認定済み部品は"
+            "まだない。learning_task.part_skill_idsは空のままにし、"
+            "暫定スキルを部品に挙げないこと（複合にはならない）。"
+            "提案は単体なのでsingle_reasonに、認定済み部品がない"
+            "ため提示候補の形では複合として解けないことと、得たい"
+            "新しい能力を候補の形を挙げて新しく説明すること。")
     if skills:
         lines.append("候補1件:「" + "」の後に「".join(skills) + "」"
                      + (f"（形 {shape}）" if shape else "") + "。")
@@ -2631,6 +2775,16 @@ def composite_recommendation(store, attempt):
     candidates = composite_candidates(store, limit=12)
     candidate = (candidates[(attempt - 1) % len(candidates)]
                  if candidates else None)
+    if candidate and candidate.get(
+            "candidate_kind") == "first_capability":
+        detail = (
+            "認定済み部品がまだないため複合候補は提示できない。"
+            "最初の認定能力を目指す候補を1つ示す:「"
+            + str(candidate.get("criterion_form") or "")
+            + "」（part_skill_idsは空で、単体提案として"
+            "single_reasonに認定済み部品がないため複合として"
+            "解けないことを候補の形を挙げて説明すること）。")
+        return {"detail": detail, "composite_candidate": candidate}
     if attempt >= 4:
         strength = ("複合課題を強く勧める。単体を続けるほど、"
                     "組み合わせでしか得られない能力が先送りになる。")

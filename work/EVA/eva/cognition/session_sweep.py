@@ -328,6 +328,20 @@ def classify(row, moment, *, superseded_by=None):
         # expire even if the queue never reached it, so a backlog
         # cannot outlive its lifetime by starvation.
         return "expire", "lifetime_exceeded_without_progress"
+    if age is not None and age > EXPIRY_AGE_SECONDS \
+            and (sweep.get("attempts") or 0) >= 1:
+        # Past the designed lifetime and already resumed once by
+        # the sweep: the idle condition above can never fire for a
+        # session the sweep itself keeps resuming (each resume and
+        # journal entry resets idle), and a token progress entry
+        # per cycle resets the attempts counter, so such a session
+        # could cycle resume -> pause -> resume past its lifetime
+        # forever, holding a ready-queue slot the deferred backlog
+        # needs (real machine 2026-12-28: 258 deferred behind a
+        # full ready queue, ready turnover ~2/hour).  The journal
+        # and seed material stay; supply may re-present the work
+        # as a fresh session.
+        return "expire", "lifetime_exceeded_after_resume"
     if row.get("pending") or row.get("inference_inflight"):
         if idle is not None and idle > STALE_INFLIGHT_SECONDS:
             return "resume", "stale_inflight_cleared"
