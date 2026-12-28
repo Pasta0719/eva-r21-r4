@@ -269,10 +269,19 @@ class InferenceBackend:
         return False
 
     async def list_models(self):
+        # Same transient-reset reasoning as health(): one dropped
+        # socket here used to flip a healthy backend offline.
+        path = "api/tags" if self.kind == "ollama" else "v1/models"
+        for attempt in range(3):
+            try:
+                payload = await self.request("GET", path, timeout=4)
+                break
+            except (httpx.HTTPError, ValueError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(1)
         if self.kind == "ollama":
-            payload = await self.request("GET", "api/tags", timeout=4)
             return [{"id": model["name"], "size": model.get("size"), **model} for model in payload["models"]]
-        payload = await self.request("GET", "v1/models", timeout=4)
         return payload.get("data", [])
 
     async def capabilities(self, model_id, metadata=None):

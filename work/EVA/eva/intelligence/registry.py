@@ -142,15 +142,16 @@ class Registry:
         return rows
 
     def transport_lost(self, key):
+        # A reset inference socket is not proof the model server is
+        # down: on 2026-12-28 Glimmer answered health/models in
+        # 2-3ms and direct inference succeeded while single
+        # ReadErrors flipped EVA offline/online 149 times, clearing
+        # availability each time and starving other lanes.  Ask the
+        # discovery loop to re-probe (health retries 3x); only a
+        # failed probe marks the backend offline.
         config = self.store.get("intelligence_backends", key, {})
         if not config.get("enabled") or config.get("status") != "online":
             return
-        with self.store.transaction():
-            self.store.put("intelligence_backends", key, {**config, "status": "offline", "error": "transport_lost"})
-            for row_id, record in self.store.rows("model_registry", 300, backend_id=key):
-                self.store.put("model_registry", row_id, {**record, "availability": False, "loaded": False})
-            self._transition(key, "online", "offline")
-        self._note_connection(key, "offline", "transport_lost")
         self.refresh_requested.set()
 
     def _transition(self, key, previous, status):
