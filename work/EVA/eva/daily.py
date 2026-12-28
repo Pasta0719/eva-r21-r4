@@ -744,10 +744,69 @@ class Daily:
                 provenance={"public_intent_feedback": intent["id"]}))
         return [intent for intent in intents if intent["id"] not in spent]
 
+    def _generation_gate(self, app, *, now_ts=None, fresh=False):
+        """Backlog gate for new inflow generation (2026-12-28).
+
+        Generation outran completion (journal ~119/hour, exits
+        1-2/hour): while the deferred backlog or ready queue is
+        large, publishing new public intents and ingesting new
+        daily-research batches only replaces every drained slot.
+        The gate pauses generation, never digestion: existing
+        sessions, boundary review and learning keep running, no
+        batch is receipted or dropped while gated (ingest simply
+        retries next loop), and intents republish once drained.
+        Fail-open on any read error: a broken count must not stop
+        research forever.
+        """
+        from .cognition import inference_drain
+        now_ts = time.time() if now_ts is None else now_ts
+        cached = getattr(self, "_generation_gate_cache", None)
+        if not fresh and cached and now_ts - cached[0] < 15:
+            return cached[1]
+        deferred = ready = 0
+        try:
+            state = app.store.get(
+                "operational", "backlog-backpressure:v1", {}) or {}
+            updated = state.get("updated_at")
+            fresh = False
+            if isinstance(updated, str):
+                try:
+                    fresh = (now_ts - datetime.fromisoformat(
+                        updated.replace("Z", "+00:00")).timestamp()
+                        < 600)
+                except ValueError:
+                    fresh = False
+            if fresh:
+                deferred = int(state.get("deferred") or 0)
+            ready = app.store.db.execute(
+                "SELECT count(*) FROM operational "
+                "WHERE json_extract(body,'$.kind')='cognition_session' "
+                "AND json_extract(body,'$.state')='ready'"
+            ).fetchone()[0]
+        except Exception:
+            return {"gated": False, "deferred": 0, "ready": 0}
+        gate = {"gated": inference_drain.generation_gated(
+                    deferred, ready),
+                "deferred": deferred, "ready": ready}
+        self._generation_gate_state = gate
+        self._generation_gate_cache = (now_ts, gate)
+        return gate
+
     def publish_public_intents(self, app, *, force=False, now_ts=None):
         """Write the intent queue for the lane (throttled, on change)."""
         now_ts = time.time() if now_ts is None else now_ts
         if not self.epoch or self.protected_training is not None:
+            return []
+        if self._generation_gate(app, now_ts=now_ts, fresh=force)["gated"]:
+            # Publish an empty queue so the lane stops searching
+            # new intents while the backlog drains.  Harvest (and
+            # its registry sweep/expiry) resumes on ungate.
+            queue = {"format": public_intent.FORMAT,
+                     "epoch": self.epoch, "intents": []}
+            if read(self.public / public_intent.QUEUE_FILE) != queue:
+                publish(self.public / public_intent.QUEUE_FILE, queue)
+            self._intent_published_at = now_ts
+            self._intent_epoch = self.epoch
             return []
         if not force and self._intent_epoch == self.epoch \
                 and now_ts - self._intent_published_at < 30:
@@ -825,6 +884,7 @@ class Daily:
                     app, "_session_sweep_counts", None),
                 "backlog_backpressure": getattr(
                     app, "_backlog_backpressure", None),
+                "ready_budget": getattr(app, "_ready_budget", None),
                 "fault_sweep": getattr(app, "_fault_sweep_counts", None),
                 "goal_sweep": getattr(
                     getattr(app, "workspace", None),
@@ -939,6 +999,11 @@ class Daily:
             self.backup_error = f"{type(exc).__name__}: {exc}"[:300]
 
     def ingest(self, app, state):
+        if self._generation_gate(app)["gated"]:
+            # No receipt is written, so every batch stays
+            # ingestible once the backlog drains; the publish
+            # gate above stops the lane producing more meanwhile.
+            return
         batches = state.get("batches", []) if isinstance(state, dict) else []
         for group in (batches[-32:] if isinstance(batches, list) else []):
             try:

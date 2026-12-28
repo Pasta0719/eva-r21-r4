@@ -18,6 +18,15 @@ from ..preview_model_transport import BACKEND as PREVIEW_BACKEND, MODEL as PREVI
 
 FALLBACK_ERRORS = (httpx.HTTPError, ValueError, TypeError, KeyError, ValidationError, TimeoutError, InferenceUnavailable)
 
+# Transport circuit breaker (2026-12-28): consecutive network
+# failures (ReadError et al., ~12 inference_unavailable/hour with
+# the same-endpoint retry multiplying them) pause BACKGROUND
+# inference briefly instead of letting every lane rediscover the
+# dead endpoint at full prompt cost.  Dialogue (priority<=2) is
+# never blocked; a dialogue success also closes the breaker.
+TRANSPORT_BREAKER_THRESHOLD = 3
+TRANSPORT_BREAKER_OPEN_SECONDS = 60.0
+
 
 def _local_destination(backend, model):
     # A stored locality flag is not permission to send to the live HTTP client.
@@ -55,6 +64,8 @@ class Router:
         # requests; background work never waits here (discovery
         # retries and cognition resumes when the route appears).
         self.model_wait_seconds = 6.
+        self._transport_streak = 0
+        self._transport_open_until = 0.0
 
     def _policy(self, request):
         settings=self.store.get("operational","inference",{})
@@ -314,7 +325,33 @@ class Router:
             if self.ranked(request):
                 return
 
+    def _transport_failure(self):
+        streak = getattr(self, "_transport_streak", 0) + 1
+        self._transport_streak = streak
+        if streak >= TRANSPORT_BREAKER_THRESHOLD:
+            self._transport_open_until = (
+                monotonic() + TRANSPORT_BREAKER_OPEN_SECONDS)
+            publish(self.store, "inference_circuit_open",
+                    reason="transport_streak", status="open")
+        return streak
+
+    def _transport_success(self):
+        self._transport_streak = 0
+        self._transport_open_until = 0.0
+
+    def circuit_open_remaining(self):
+        return max(0.0, getattr(self, "_transport_open_until", 0.0)
+                   - monotonic())
+
     async def generate(self, request):
+        if request.priority > 2:
+            remaining = self.circuit_open_remaining()
+            if remaining > 0:
+                exc = InferenceUnavailable(
+                    "背景推論は輸送障害のため短時間停止中です")
+                exc.circuit_open = True
+                exc.retry_after_s = round(remaining, 1)
+                raise exc
         if request.priority <= 2 and not self.closing:
             await self._await_route(request)
         return await self._submit(request, self._generate)
@@ -455,6 +492,16 @@ class Router:
                 lap=monotonic()
                 attempt["_attempt_start"]=lap
                 try:
+                    if candidate.local_only and candidate.local_source_check is not None:
+                        # Heavy authority revalidation runs BEFORE
+                        # the endpoint lock is taken (it consumed
+                        # ~260s/hour inside the lock, delaying the
+                        # generation it guarded and every lane
+                        # behind it).  The in-lock call in _invoke
+                        # still runs, but the session-side memo
+                        # makes it exact-cheap unless the store
+                        # changed during the endpoint wait.
+                        candidate.local_source_check()
                     if endpoint is not None:
                         # A cancelled client need not mean the server has released its GPU.
                         # Queueing behind another lane at the single
@@ -618,6 +665,19 @@ class Router:
                     failures.append(f"{model['display_name']} ({type(exc).__name__})")
                     break
                 finally:
+                    if attempt.get("status") == "decoded" or \
+                            attempt.get("http_response_received"):
+                        self._transport_success()
+                    elif attempt.get("error") in {
+                            "ReadError", "ConnectError",
+                            "ConnectTimeout", "ReadTimeout",
+                            "WriteError", "WriteTimeout",
+                            "PoolTimeout", "NetworkError",
+                            "RemoteProtocolError"}:
+                        attempt["transport_streak"] = \
+                            self._transport_failure()
+                        if self.circuit_open_remaining() > 0:
+                            attempt["circuit_open"] = True
                     if attempt.get("error") and not attempt.get("failure_stage"):
                         attempt["failure_stage"]=("endpoint_wait" if not attempt.get("provider_started") else
                             "generation" if attempt.get("error")=="IncompleteGeneration" else
