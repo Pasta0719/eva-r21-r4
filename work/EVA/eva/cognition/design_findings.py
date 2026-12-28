@@ -179,9 +179,18 @@ def verify_pending(store, limit=1000):
                 "evidence_degraded_successes"),
         }
         if outcome != "candidate_trialling":
+            # Only an "improves" prediction is judged by this
+            # route: adoption supports it, retirement without
+            # adoption refutes it.  Retirement does not prove a
+            # "worsens" prediction (it may be lifetime/insufficient
+            # evidence), and no_change/uncertain are not decided
+            # by adoption either way.
+            prediction = current.get("prediction")
             verification["prediction_supported"] = (
-                (current.get("prediction") == "improves")
-                == (outcome == "adopted_applied"))
+                outcome == "adopted_applied"
+                if prediction == "improves" else
+                False if prediction == "worsens"
+                and outcome == "adopted_applied" else None)
         updated = {
             **current, "verification": verification,
             "scope": ("adopted_method_applied_by_selection"

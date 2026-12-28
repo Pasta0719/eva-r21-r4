@@ -264,7 +264,7 @@ class Evolution:
             if source_check is not None:
                 source_check()
             started=perf_counter()
-            candidates,attempts=await asyncio.to_thread(synthesize,training_only,available,"compose",TRIAL_BUDGET,seeds)
+            candidates,attempts=await asyncio.to_thread(synthesize,training_only,available,"compose",TRIAL_BUDGET,seeds,deadline=(perf_counter()+learning_deadline_remaining() if learning_deadline_remaining() is not None else None))
             arms[name]={"attempts":attempts,"search_seconds":round(perf_counter()-started,6),
                  "score":None,"repeatable":False,"all_examples_matched":False,"candidate":bool(candidates)}
             if candidates:
@@ -430,7 +430,19 @@ class Evolution:
             if callable(_measure) and automatic_teacher is None \
                     and not task.key.startswith("policy:"):
                 try:
-                    model_baseline = await _measure(task)
+                    # A measurement arm like the others: it shares
+                    # the whole-learning cap and may not eat the
+                    # candidate evaluation's reserve.  Past the
+                    # sub-budget it is unmeasured (retryable), not
+                    # a reason to occupy the lane past 240s.
+                    _deadline = measurement_deadline()
+                    if _deadline is None:
+                        model_baseline = await _measure(task)
+                    else:
+                        model_baseline = await asyncio.wait_for(
+                            _measure(task),
+                            timeout=max(0.0, _deadline
+                                        - perf_counter()))
                 except Exception as exc:
                     model_baseline = {"status": "unmeasured",
                                       "reason": type(exc).__name__,
@@ -803,7 +815,7 @@ class Evolution:
 
             async def fit(view, inherited, strategy, cap, seeds):
                 check_source()
-                return await asyncio.to_thread(synthesize,view,inherited,strategy,cap,seeds)
+                return await asyncio.to_thread(synthesize,view,inherited,strategy,cap,seeds,deadline=measurement_deadline())
 
             async def check(programs, inputs, inherited):
                 return await evaluate_worker(programs,inputs,inherited,self.lab.scratch,
@@ -993,7 +1005,7 @@ class Evolution:
                 check_attempt_source()
 
         total_attempts = 0
-        stage_budget = int(method_spec.get("budget", 40))
+        stage_budget = max(1, min(400, int(method_spec.get("budget", 40))))
         # Best (holdout_score, used_skills) pair, kept together from
         # the same candidate across every stage of this one task.
         best_outcome = None
@@ -1052,7 +1064,7 @@ class Evolution:
                 # one a single search at the final budget produces
                 # (which is what the recorded stage budget replays).
                 from ..learning.method_evidence import MAX_BUDGET
-                stage_budget = int(method_spec.get("budget", 40))
+                stage_budget = max(1, min(400, int(method_spec.get("budget", 40))))
                 budget_retries = []
                 while True:
                     stage_exploration = {}
@@ -1921,10 +1933,19 @@ class Evolution:
             elif skill.get("regression_inputs") \
                     and skill.get("regression_outputs") \
                     and len(skill["regression_inputs"]) \
-                    == len(skill["regression_outputs"]):
+                    == len(skill["regression_outputs"]) \
+                    and self._reproduces(
+                        skill, skill["regression_inputs"],
+                        skill["regression_outputs"]):
                 entry["status"] = "repaired"
                 entry["source"] = "already_present"
             else:
+                # Present-but-unreproduced cases are not repaired:
+                # leaving them would blame the next candidate
+                # (regression_mismatch) for corrupted system data.
+                # Restore from recorded evidence instead; if no
+                # recorded cases reproduce either, say so.
+                had_cases = bool(skill.get("regression_inputs"))
                 restored = self._restore_regression_cases(skill)
                 if restored is not None:
                     inputs, outputs, source = restored
@@ -1934,8 +1955,10 @@ class Evolution:
                     entry["status"] = "repaired"
                     entry["source"] = source
                 else:
-                    entry["status"] = \
-                        "unrepairable_no_recorded_cases"
+                    entry["status"] = (
+                        "unrepairable_cases_unverified"
+                        if had_cases else
+                        "unrepairable_no_recorded_cases")
             entries.append(entry)
             if key is not None and (row.get("status") != entry["status"] \
                     or row.get("repair_source") != entry["source"]):
@@ -1944,6 +1967,22 @@ class Evolution:
                     "repair_source": entry["source"],
                     "repair_checked_at": now()})
         return entries
+
+    def _reproduces(self, skill, inputs, outputs):
+        """True when the skill still reproduces these cases."""
+        program = skill.get("executable_representation")
+        if not isinstance(program, dict) or not inputs:
+            return False
+        try:
+            skills = self.inherited()
+        except Exception:
+            skills = {}
+        try:
+            observed = [execute(program, value, skills)[0]
+                        for value in inputs]
+        except Exception:
+            return False
+        return score(observed, outputs) >= .99999
 
     def _restore_regression_cases(self, skill):
         """Recorded (inputs, outputs, source) the skill reproduces."""

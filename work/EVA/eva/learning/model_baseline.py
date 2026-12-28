@@ -107,6 +107,11 @@ def _parse_kanji_number(text):
 
     Algorithmic place-value reading, not a spelling list: digits,
     small units and big units compose the same way for any value.
+    The grammar is enforced, not just the alphabet: a digit may
+    not follow a digit (一二), a small unit may not repeat or
+    ascend within a section (十十, 十百), and big units descend
+    (億 before 万).  A malformed numeral is unreadable, never a
+    different number.
     """
     if not text or any(ch not in _KANJI_DIGITS
                        and ch not in _KANJI_UNITS
@@ -114,18 +119,35 @@ def _parse_kanji_number(text):
         return None
     total = section = digit = 0
     seen = False
+    last_small = None
+    last_big = None
+    digit_pending = False
     for ch in text:
         if ch in _KANJI_DIGITS:
+            if digit_pending:
+                return None
             digit = _KANJI_DIGITS[ch]
+            digit_pending = True
             seen = True
         elif ch in _KANJI_UNITS:
-            section += (digit or 1) * _KANJI_UNITS[ch]
+            unit = _KANJI_UNITS[ch]
+            if last_small is not None and unit >= last_small:
+                return None
+            last_small = unit
+            section += (digit if digit_pending else 1) * unit
             digit = 0
+            digit_pending = False
             seen = True
         else:
+            big = _KANJI_BIG[ch]
+            if last_big is not None and big >= last_big:
+                return None
+            last_big = big
+            last_small = None
             section = (section + digit) or 1
-            total += section * _KANJI_BIG[ch]
+            total += section * big
             section = digit = 0
+            digit_pending = False
             seen = True
     return float(total + section + digit) if seen else None
 
@@ -138,8 +160,18 @@ def _parse_number(value):
         return float(value)
     if not isinstance(value, str):
         return None
-    text = _fold_text(value).strip("。．.、,，;；:：")
-    text = text.replace(",", "").replace("_", "").replace(" ", "")
+    # Sentence punctuation may trail the number, but a leading
+    # decimal point is content: ".5" is 0.5, never 5.
+    text = _fold_text(value).rstrip("。．、,，;；:：")
+    if text.endswith(".") and not text[:-1].replace(".", "").isdigit():
+        text = text.rstrip(".")
+    elif text.count(".") == 1 and text.endswith("."):
+        text = text[:-1]
+    text = text.replace("_", "").replace(" ", "")
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", text):
+        text = text.replace(",", "")  # thousands separators
+    elif re.fullmatch(r"[+-]?\d+,\d+", text):
+        text = text.replace(",", ".")  # decimal comma
     if not text:
         return None
     percent = text.endswith("%")

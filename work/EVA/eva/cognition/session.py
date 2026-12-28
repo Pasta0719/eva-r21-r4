@@ -1568,6 +1568,22 @@ def _admission_blocked_by_backlog(app,moment=None):
     return False
 
 
+def _refund_backlog_trickle(app):
+    """Give back a trickle share no admission actually used.
+
+    The gate consumes the interval's share when it lets an
+    admission through; if _admit then finds nothing to admit,
+    normal work got no share and must not wait another interval.
+    """
+    state=_backlog_state(app)
+    if not state.get("last_trickle_at"):
+        return
+    state["last_trickle_at"]=None
+    state["trickle_admissions"]=max(
+        0,state.get("trickle_admissions",0)-1)
+    _save_backlog_state(app,state)
+
+
 def next_session(app):
     store=app.store
     autonomous=_autonomous(app)
@@ -1749,6 +1765,8 @@ def next_session(app):
             policy.stalls(r) or (r["stage"]=="reason" and r["reason_calls"]>=2)
             for r in ready))) and not _admission_blocked_by_backlog(app):
         admitted=_admit(app)
+        if not admitted:
+            _refund_backlog_trickle(app)
         if admitted and admitted["state"]=="ready" and all(r["id"]!=admitted["id"] for r in ready):
             ready.append(admitted)
     for i,row in enumerate(ready):

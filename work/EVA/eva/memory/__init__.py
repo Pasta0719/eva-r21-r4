@@ -1024,7 +1024,28 @@ def confirm_correction_quote(store, quote, topic=None, replaces=None):
                 provenance.get("evaluation"):
             continue
         text = " ".join(str(row.get("text") or "").split())
-        if body in text:
+        # A quote cut short before the owner's negation is not the
+        # owner's statement: 「好きなのは赤7じゃない」 must not
+        # confirm 「好きなのは赤7」.  An occurrence immediately
+        # followed by a negation suffix is skipped; another
+        # occurrence (or the full negated wording) can still
+        # confirm.  This guards the grounding, not the phrasing:
+        # EVA's reading of meaning still decides what is declared.
+        start = 0
+        found = False
+        while True:
+            index = text.find(body, start)
+            if index < 0:
+                break
+            tail = text[index + len(body):]
+            if not tail.startswith((
+                    "じゃない", "ではない", "じゃありません",
+                    "ではありません", "とは限らない", "なんて言って",
+                    "とは言って", "じゃなかった", "ではなかった")):
+                found = True
+                break
+            start = index + 1
+        if found:
             return Knowledge(store).record_owner_correction(
                 body, provenance={
                     "source": "model_declared_correction",

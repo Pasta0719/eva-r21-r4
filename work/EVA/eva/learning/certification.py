@@ -323,10 +323,12 @@ def assess(skill, evidence=None):
         and practical.get("judge_version") == JUDGE_VERSION
         and type(cases) is int and cases >= PRACTICAL_CASES
         and type(passed) is int and passed == cases
-        and type(distinct) is int and distinct >= 2
+        and type(distinct) is int and 2 <= distinct <= cases
         and type(majority) in (int, float)
-        and majority <= PRACTICAL_MAX_MAJORITY_SHARE
-        and type(trivial) is int and trivial < cases
+        and 0 < majority <= PRACTICAL_MAX_MAJORITY_SHARE
+        and abs(majority * cases
+                - round(majority * cases)) <= 0.01
+        and type(trivial) is int and 0 <= trivial < cases
         and practical.get("discriminating") is True
         and set(practical.get("sides") or [])
         == {"agree", "differ"})
@@ -918,6 +920,11 @@ def generation_mark_discrepancies(store):
             else:
                 certified_generations.setdefault(mark, []).append(
                     skill_id)
+                if mark < 2:
+                    discrepancies.append({
+                        "kind": "certified_mark_below_two",
+                        "skill_id": skill_id,
+                        "generation_certified": mark})
                 if type(generation) is int and mark > generation:
                     discrepancies.append({
                         "kind": "certified_mark_above_genome",
@@ -928,13 +935,6 @@ def generation_mark_discrepancies(store):
                 discrepancies.append({
                     "kind": "certified_not_counted",
                     "skill_id": skill_id})
-            acquired = skill.get("generation_acquired")
-            if acquired is not None and not (
-                    type(acquired) is int and acquired >= 1):
-                discrepancies.append({
-                    "kind": "invalid_generation_acquired",
-                    "skill_id": skill_id,
-                    "generation_acquired": acquired})
         else:
             if record.get("generation_counted") is True:
                 discrepancies.append({
@@ -946,6 +946,13 @@ def generation_mark_discrepancies(store):
                     "skill_id": skill_id, "status": status,
                     "generation_certified":
                         record.get("generation_certified")})
+        acquired = skill.get("generation_acquired")
+        if acquired is not None and not (
+                type(acquired) is int and acquired >= 1):
+            discrepancies.append({
+                "kind": "invalid_generation_acquired",
+                "skill_id": skill_id,
+                "generation_acquired": acquired})
     for mark, skill_ids in sorted(certified_generations.items()):
         if len(skill_ids) > 1:
             discrepancies.append({
@@ -953,7 +960,7 @@ def generation_mark_discrepancies(store):
                 "generation_certified": mark,
                 "skill_ids": skill_ids})
     expected = 1 + len(certified)
-    if type(generation) is int and generation != expected:
+    if generation != expected:
         discrepancies.append({
             "kind": "genome_generation_differs_from_certified_count",
             "genome_generation": generation,
@@ -1073,10 +1080,21 @@ def reconcile_generation_marks(store):
         for skill_id in inherited:
             skill = skills[skill_id]
             record = certification_record(skill)
-            if record is None and skill_id not in target_marks:
+            acquired = skill.get("generation_acquired")
+            invalid_acquired = acquired is not None and not (
+                type(acquired) is int and acquired >= 1)
+            if record is None and skill_id not in target_marks \
+                    and not invalid_acquired:
                 continue
             record = dict(record or {})
             changed = {}
+            if invalid_acquired:
+                # Not a generation number at all: preserve the
+                # value in history and clear the mark, instead of
+                # listing a discrepancy no repair can close.
+                changed["generation_acquired"] = [acquired, None]
+                skill = {**skill, "generation_acquired": None,
+                         "generation_acquired_invalid": acquired}
             if skill_id in target_marks:
                 if record.get("generation_certified") != \
                         target_marks[skill_id]:
@@ -1153,8 +1171,9 @@ def reconcile_generation_marks(store):
                 "certified_skill_ids": ordered,
                 "generation": target_generation, "at": now()})
     after = generation_mark_discrepancies(store)
-    return {"status": "repaired" if actions or acknowledged
-            else "already_consistent",
+    return {"status": ("pending" if after else
+                       "repaired" if actions or acknowledged
+                       else "already_consistent"),
             "actions": actions,
             "discrepancies_before": before,
             "discrepancies_after": after,

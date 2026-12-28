@@ -1085,7 +1085,14 @@ def refresh_method_status(store, method_id):
                and _wilson_lower(successes, trials) > 0.3
                and quality_trials > 0 and quality / quality_trials >= 0.8
                and preserved_successes >= 1 and degraded_successes == 0)
-    status = "adopted" if adopted else "candidate"
+    # A retired candidate stays retired unless the recorded
+    # evidence actually earns adoption: refreshing evidence must
+    # not silently revive it (that undid lifetime retirement on
+    # every verification sweep, so a hypothesis could trial
+    # forever with no terminal outcome).
+    status = ("adopted" if adopted else
+              "retired" if row.get("status") == "retired"
+              else "candidate")
     evidence_fields = {
         "status": status,
         "evidence_trials": trials,
