@@ -825,6 +825,41 @@ def _recorded_task(store, skill, receipt):
 # skipped so other skills drain first, and a changed record
 # (new baseline evidence, new attribution) retries at once.
 BASELINE_REMEASURE_COOLDOWN_SECONDS = 3600
+# A route-transient failure (the local model server reset the
+# connection and discovery had not restored availability yet, the
+# transport breaker was open, or the background queue was full)
+# says nothing about this skill's material, and the measurement
+# now waits such outages out in-call.  If it still fails that
+# way, retrying on the next ten-minute sweep is the exit; the
+# full hour only buries certification evidence behind a
+# seconds-long outage.  Skill-specific failures (identity not
+# confirmed, material unbound, format) keep the full cooldown so
+# other skills drain first.
+BASELINE_REMEASURE_TRANSIENT_COOLDOWN_SECONDS = 600
+
+
+def _baseline_attempt_transient(attempt):
+    from .model_baseline import TRANSIENT_ROUTE_CODES
+    reason = str(attempt.get("reason") or "")
+    if any(code in reason for code in TRANSIENT_ROUTE_CODES):
+        return True
+    measurement = attempt.get("measurement") or {}
+    failures = measurement.get("failures") or []
+    if any(any(code in str(failure)
+               for code in TRANSIENT_ROUTE_CODES)
+           for failure in failures):
+        return True
+    # Records written before failure codes existed carry only
+    # the exception type.  Three instant InferenceUnavailable
+    # rounds with zero trials is the documented route-outage
+    # shape (2026-12-28 13:05/13:15 JST); the next attempt
+    # overwrites the record with a coded one, so this legacy
+    # reading can only shorten one cooldown per skill.
+    return ("route_waits" not in measurement
+            and bool(failures)
+            and all(failure == "InferenceUnavailable"
+                    for failure in failures)
+            and not measurement.get("trials"))
 
 
 def _baseline_attempt_recent(attempt, fingerprint):
@@ -840,7 +875,10 @@ def _baseline_attempt_recent(attempt, fingerprint):
         age = (datetime.now(timezone.utc) - at).total_seconds()
     except (TypeError, ValueError):
         return False
-    return age < BASELINE_REMEASURE_COOLDOWN_SECONDS
+    cooldown = (BASELINE_REMEASURE_TRANSIENT_COOLDOWN_SECONDS
+                if _baseline_attempt_transient(attempt)
+                else BASELINE_REMEASURE_COOLDOWN_SECONDS)
+    return age < cooldown
 
 
 def _baseline_task(store, skill, attribution):

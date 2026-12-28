@@ -227,7 +227,9 @@ class Router:
             self.interactive_active = \
                 getattr(self, "interactive_active", 0) + 1
         if not interactive and self.queue.qsize() >= 63:
-            raise InferenceUnavailable("背景推論の待機上限に達しました")
+            exc = InferenceUnavailable("背景推論の待機上限に達しました")
+            exc.queue_full = True
+            raise exc
         if self.service is None or self.service.done():
             self.service = asyncio.create_task(self._dispatch(), name="inference-queue")
         future = asyncio.get_running_loop().create_future()
@@ -236,7 +238,9 @@ class Router:
         except asyncio.QueueFull as exc:
             if interactive:
                 self.interactive_active -= 1
-            raise InferenceUnavailable("推論待機列が満杯です") from exc
+            full = InferenceUnavailable("推論待機列が満杯です")
+            full.queue_full = True
+            raise full from exc
         self.enqueued[request.request_id]=monotonic()
         publish(self.store,"inference_queued",request_id=request.request_id,task=request.task_type,
                 reason="scheduler",queue_depth=self.queue.qsize())
@@ -375,10 +379,13 @@ class Router:
         if not options:
             publish(self.store,"inference_finished",request_id=request.request_id,task=request.task_type,
                     status="failed",reason="route_unavailable")
-            raise InferenceUnavailable("指定先が未設定・未接続、またはこの活動に非対応です。知能資源で設定を確認してください。")
+            exc = InferenceUnavailable("指定先が未設定・未接続、またはこの活動に非対応です。知能資源で設定を確認してください。")
+            exc.no_viable_route = True
+            raise exc
         failures = []
         exhausted = 0
         overfull = 0
+        transport_failed = False
         _, primary, _, auto=self._policy(request)
         # One total allowance for the whole request, not one per
         # candidate: with the allowance reset per option, a reset
@@ -663,6 +670,8 @@ class Router:
                             and isinstance(exc, (httpx.NetworkError, httpx.ConnectTimeout))):
                         self.registry.transport_lost(model["backend_id"])
                     failures.append(f"{model['display_name']} ({type(exc).__name__})")
+                    if isinstance(exc, httpx.NetworkError):
+                        transport_failed = True
                     break
                 finally:
                     if attempt.get("status") == "decoded" or \
@@ -724,7 +733,14 @@ class Router:
             raise PromptBudgetExceeded("必須入力と生成枠がモデルのコンテキストに収まりません")
         if failures and exhausted==len(failures):
             raise IncompleteGeneration("回答が完成する前に生成トークンの上限に達しました")
-        raise InferenceUnavailable("推論に失敗しました: " + " / ".join(failures))
+        exc = InferenceUnavailable(
+            "推論に失敗しました: " + " / ".join(failures))
+        if transport_failed:
+            # The wire died, not the model: callers that measure
+            # the model (baseline re-measurement) may wait for
+            # the route instead of counting this as an answer.
+            exc.transport_failure = True
+        raise exc
 
     async def _invoke(self, backend, model, candidate, attempt):
         if candidate.local_only and not _local_destination(backend, model):

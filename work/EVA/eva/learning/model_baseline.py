@@ -505,10 +505,51 @@ _FORMAT_HINTS = {
 }
 
 
+# Route-transient inference failures (2026-12-28, real machine):
+# one connection reset from the local model server flips the
+# backend offline (transport_lost clears availability), so for
+# the seconds until discovery refresh restores it every
+# background think request is rejected instantly with
+# no_viable_route -- no generation is even attempted.  The
+# transport circuit breaker (circuit_open, 60s) and a full
+# background queue (queue_full) reject the same way, and a
+# dispatched attempt that dies on the wire is transport_failure.
+# Dialogue waits for the route to return; background measurement
+# did not, so its three rounds all failed inside one outage
+# window (13:15:51-13:16:15 JST) or in the startup window before
+# discovery first restored availability (13:05, 11s after start),
+# and the one-hour re-measure cooldown then buried the skill.
+# These codes are therefore waited out, bounded, inside the
+# measurement instead of being counted as failed rounds.  The
+# classification thresholds do not move: a waited-out round is
+# still answered by the bare model on the same unseen inputs, or
+# it is not measured at all.
+TRANSIENT_ROUTE_CODES = ("no_viable_route", "circuit_open",
+                         "queue_full", "transport_failure")
+ROUTE_WAIT_SECONDS = 120.0
+ROUTE_POLL_SECONDS = 5.0
+
+
+def _failure_code(exc):
+    for code in TRANSIENT_ROUTE_CODES:
+        if getattr(exc, code, None):
+            return code
+    return None
+
+
+def _failure_label(exc):
+    code = _failure_code(exc)
+    return (type(exc).__name__ + ":" + code if code
+            else type(exc).__name__)
+
+
 async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                         max_examples=MAX_EXAMPLES,
                         explicit_format=False, budget_seconds=None,
-                        prior=None, checkpoint=None):
+                        prior=None, checkpoint=None,
+                        route_wait_seconds=ROUTE_WAIT_SECONDS,
+                        route_poll_seconds=ROUTE_POLL_SECONDS,
+                        sleep=None):
     """One measurement attempt; see ``measure`` for the contract.
 
     Budgeted calls are resumable: completed rounds (and, when the
@@ -533,6 +574,7 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
         "format_mismatch": 0, "format_normalised": 0,
         "completed_rounds": 0, "failed_rounds": 0,
         "chunk_index": 0, "failures": [],
+        "route_waits": 0,
         "identities": [], "chunk_size": None,
         "explicit_format": bool(explicit_format)}
     if isinstance(prior, dict) and prior.get(
@@ -552,6 +594,10 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
               for i in range(0, len(pairs), chunk_size)]
     budget_spent = False
     failures_this_call = 0
+    route_waited = 0.0
+    if sleep is None:
+        import asyncio as _asyncio
+        sleep = _asyncio.sleep
     while state["completed_rounds"] < rounds:
         while state["chunk_index"] < len(chunks):
             if deadline is not None and \
@@ -589,8 +635,33 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                     schema, tokens=tokens, timeout=timeout,
                     report_failure=True, lean_contract=True)
             except Exception as exc:  # measurement must not block
+                # A route-transient rejection measured the outage,
+                # not the model: wait for the route (bounded, and
+                # inside any budget deadline) and retry the same
+                # chunk instead of spending a round on it.
+                if _failure_code(exc) is not None and \
+                        route_waited < route_wait_seconds:
+                    wait = min(
+                        route_wait_seconds - route_waited,
+                        max(route_poll_seconds,
+                            float(getattr(exc, "retry_after_s", 0)
+                                  or 0) + 0.5))
+                    if deadline is not None:
+                        # Leave room to actually infer afterwards;
+                        # a wait that eats the whole budget arm
+                        # only defers to the checkpoint resume.
+                        wait = min(wait, deadline
+                                   - _time.monotonic() - 15.0)
+                    if wait > 0:
+                        route_waited += wait
+                        state["route_waits"] = \
+                            state.get("route_waits", 0) + 1
+                        if checkpoint is not None:
+                            checkpoint(dict(state))
+                        await sleep(wait)
+                        continue
                 state["failures"] = [
-                    *state["failures"], type(exc).__name__][-12:]
+                    *state["failures"], _failure_label(exc)][-12:]
                 failures_this_call += 1
                 if checkpoint is not None:
                     checkpoint(dict(state))
@@ -675,6 +746,7 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                  "content_rate": (
                      round(state["correct"] / state["readable"], 4)
                      if state["readable"] else None),
+                 "route_waits": state.get("route_waits", 0),
                  "models": models_seen, **identity}
     partial = {"partial": dict(state),
                "rounds_completed": completed,
@@ -715,7 +787,10 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
 
 async def measure(deliberation, task, *, rounds=ROUNDS,
                   max_examples=MAX_EXAMPLES, budget_seconds=None,
-                  prior=None, checkpoint=None):
+                  prior=None, checkpoint=None,
+                  route_wait_seconds=ROUTE_WAIT_SECONDS,
+                  route_poll_seconds=ROUTE_POLL_SECONDS,
+                  sleep=None):
     """Measure the bare model on unseen inputs of ``task``.
 
     ``deliberation`` is the cognition Deliberation (model inference
@@ -742,7 +817,9 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
     record = await _measure_once(
         deliberation, task, rounds=rounds,
         max_examples=max_examples, budget_seconds=budget_seconds,
-        prior=prior, checkpoint=checkpoint)
+        prior=prior, checkpoint=checkpoint,
+        route_wait_seconds=route_wait_seconds,
+        route_poll_seconds=route_poll_seconds, sleep=sleep)
     if record.get("status") == "measured":
         return {**record, "measurement_attempts": 1}
     reason = record.get("reason") or ""
@@ -787,7 +864,9 @@ async def measure(deliberation, task, *, rounds=ROUNDS,
             budget_seconds=remaining,
             checkpoint=(checkpoint
                         if retry_examples == max_examples
-                        else None))
+                        else None),
+            route_wait_seconds=route_wait_seconds,
+            route_poll_seconds=route_poll_seconds, sleep=sleep)
         retry = {**retry, "measurement_attempts": 2,
                  "remeasured_after": (
                      "timeout_split" if timed_out
