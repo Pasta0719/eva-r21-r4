@@ -1414,6 +1414,39 @@ async def run_checks(app, *, respond_fn=None, pacing_seconds=13.0,
             "trace": trace.record(),
             "elapsed_ms": int((time.monotonic() - began) * 1000),
         })
+        # Human-style learning ledger (stage 1, mechanical scenes):
+        # seal the question/answer and attach the assessed outcome.
+        # EVA already saw the lookup sources while answering, so the
+        # scene is marked exposed: it is daily-learning material and
+        # never certification evidence.  Acquisition failures are
+        # tier 4 (unconfirmed), never a wrong answer.  Ledger
+        # failure must not abort the self-check.
+        try:
+            from . import human_learning
+            store = app.store
+            scene_id = human_learning.record_scene(
+                store, f"selfcheck:{check['id']}",
+                {"question": question},
+                (answer or None),
+                bundle_id=f"selfcheck:{record['at']}",
+                exposed_at=now())
+            if scene_id is not None:
+                if assessment.get("failure_class") == \
+                        "acquisition_failure":
+                    tier = 4
+                elif check["id"] in ("fx", "weather"):
+                    tier = 1
+                elif len(sources) >= 2:
+                    tier = 3
+                else:
+                    tier = 4
+                human_learning.record_outcome(
+                    store, scene_id,
+                    {"ok": assessment["ok"],
+                     "reason": assessment["reason"]},
+                    tier, now(), f"selfcheck:{route}")
+        except Exception:
+            pass
         emit()
     record["overall"] = ("pass" if all(c["ok"] for c in record["checks"])
                          else "fail")

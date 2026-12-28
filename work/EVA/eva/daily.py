@@ -48,6 +48,18 @@ VOICE = (
 RECENT = re.compile(r"最近.{0,8}(?:研究|調査|公開資料)|(?:研究|調査)で.{0,8}(?:何か|何を).{0,8}(?:分か|見つけ)", re.I)
 
 
+def _human_learning_counts(store):
+    """Human-style learning ledger counts for the status line.
+
+    Exception-safe: a ledger problem must never break status.
+    """
+    try:
+        from . import human_learning
+        return human_learning.status_counts(store)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
 @contextmanager
 def _section(app, label):
     """Name a synchronous stretch for the GUI wait display, if the
@@ -865,6 +877,7 @@ class Daily:
                 "backup_error": getattr(self, "backup_error", None),
                 "loop_errors": dict(getattr(self, "loop_errors", {})),
                 "selfcheck": getattr(self, "selfcheck_state", None),
+                "human_learning": _human_learning_counts(store),
                 "recovery_notice": (getattr(store, "recovery_notice", None)
                                     or store.get("operational", "recovery-notice")),
                 "voice_last": store.get("operational", "voice-last"),

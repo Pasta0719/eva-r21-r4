@@ -284,9 +284,42 @@ async def respond(app, bundle, turn, trace):
     typed = _pc_typed_request(capability, fields, autonomous=False)
     if typed is None:
         return None
+    # Human-style learning ledger (stage 1): seal the planned action
+    # BEFORE executing it, then attach the read-back as the
+    # mechanically confirmed fact.  Unexposed at seal time, so these
+    # scenes can enter a certification batch for a claim fixed
+    # earlier.  Ledger failure must not block the operation.
+    scene_id = None
+    try:
+        from .. import human_learning
+        from ..kernel import now as _now
+        scene_id = human_learning.record_scene(
+            app.store, f"pc_operation:{capability}",
+            {"request": text[:500], "capability": capability},
+            {"capability": capability,
+             "fields": {k: str(v)[:200] for k, v in fields.items()
+                        if k != "capability"}},
+            bundle_id=f"pc_operation:{turn}")
+    except Exception:
+        scene_id = None
     receipt = await asyncio.to_thread(broker.execute, capability, typed)
     read_back = await asyncio.to_thread(
         _read_back, broker, capability, fields, receipt)
+    if scene_id is not None:
+        try:
+            from .. import human_learning
+            from ..kernel import now as _now
+            confirmed = bool(read_back) and (
+                "確認しました" in read_back
+                or "読み戻して確認" in read_back)
+            human_learning.record_outcome(
+                app.store, scene_id,
+                {"status": receipt.status, "reason": receipt.reason,
+                 "read_back": read_back},
+                1 if confirmed else 4, _now(),
+                f"pc_operation:{capability}")
+        except Exception:
+            pass
     trace.stage("action", "dialogue_pc_operation",
                 capability=capability, status=receipt.status,
                 reason=receipt.reason)
