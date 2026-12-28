@@ -100,6 +100,20 @@ def test_empty_ledger_is_ok(store):
     assert hl.status_counts(store)["scenes"] == 0
 
 
+def test_ledger_read_does_not_parse_unrelated_operational_rows(store):
+    # Real operational holds ~30k rows / 160MB of session bodies.
+    # ledger_entries/status_counts must use the human_ledger: prefix
+    # range only; parsing unrelated rows blocked the event loop and
+    # falsely took Glimmer offline (2026-12-28 21:55 JST).
+    _scene(store)
+    store.db.execute(
+        "INSERT INTO operational(id, body, updated) VALUES(?, ?, ?)",
+        ("cognition-session:unrelated", "not json", T1))
+    store.db.commit()
+    assert hl.verify_chain(store)["ok"]
+    assert hl.status_counts(store)["scenes"] == 1
+
+
 # ------------------------------------------------------------------
 # claim fixing
 # ------------------------------------------------------------------

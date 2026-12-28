@@ -27,6 +27,7 @@ a content-free exclusion count entry is appended.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import UTC, datetime
 
@@ -133,7 +134,22 @@ def ledger_entries(store) -> list[dict]:
     ``human_ledger:<int>`` are ignored here and flagged by
     verify_chain only if they claim the prefix)."""
     entries = []
-    for key, body in store.rows("operational", _SCAN_LIMIT):
+    # Prefix range on the primary key, never a full operational scan:
+    # that table holds ~30k rows / 160MB of session bodies on the real
+    # machine, and status_counts runs on the daily status loop (every
+    # ~2s).  Scanning+parsing all of it blocked the event loop for
+    # seconds at a time, which timed out the 3s model health check
+    # (Glimmer falsely offline), self-check acquisition, and forecast
+    # warm-up after the stage-0/1 restart (2026-12-28 21:55 JST).
+    db = getattr(store, "db", None)
+    if db is not None:
+        rows = [(row[0], json.loads(row[1])) for row in db.execute(
+            "SELECT id, body FROM operational "
+            "WHERE id >= ? AND id < ? ORDER BY id",
+            (LEDGER_PREFIX, LEDGER_PREFIX[:-1] + ";"))]
+    else:
+        rows = store.rows("operational", _SCAN_LIMIT)
+    for key, body in rows:
         if not key.startswith(LEDGER_PREFIX):
             continue
         try:
@@ -179,7 +195,10 @@ def verify_chain(store) -> dict:
     the problem (gap, prev_hash mismatch, hash mismatch, malformed).
     An empty ledger is ok.
     """
-    entries = ledger_entries(store)
+    return _verify_entries(ledger_entries(store))
+
+
+def _verify_entries(entries) -> dict:
     errors = []
     prev_hash = None
     expected = 1
@@ -669,7 +688,7 @@ def status_counts(store) -> dict:
         batchable_ids.update(s["scene_id"] for s in eligible)
     return {
         "ledger_entries": len(state["entries"]),
-        "chain_ok": verify_chain(store)["ok"],
+        "chain_ok": _verify_entries(state["entries"])["ok"],
         "scenes": len(scenes),
         "awaiting_outcome": sum(1 for s in scenes if s["outcome"] is None),
         "unconfirmed_tier4": sum(
