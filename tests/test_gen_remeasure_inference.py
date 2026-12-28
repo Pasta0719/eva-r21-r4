@@ -121,7 +121,10 @@ def test_non_transient_failure_is_not_waited_out():
         route_poll_seconds=5, sleep=sleep))
     assert record["status"] == "unmeasured"
     assert waits == []
-    assert record["failures"] == ["InferenceUnavailable"] * 3
+    # No route wait, but the unreadable rounds are retried a
+    # bounded number of times before giving up unmeasured.
+    assert record["round_retries"] == 4
+    assert record["failures"] == ["InferenceUnavailable"] * 7
 
 
 def _attempt(reason, failures, *, minutes_ago, route_waits=None):
@@ -216,3 +219,35 @@ def test_router_marks_queue_full_and_no_route():
         assert getattr(exc, "queue_full", False) is True
     else:  # pragma: no cover
         raise AssertionError("expected InferenceUnavailable")
+
+
+def test_unreadable_rounds_retry_until_answered():
+    # 2026-12-28 13:33 JST shape: rounds die on schema
+    # validation / empty content while other rounds answer
+    # cleanly.  The measurement must collect its answered
+    # rounds instead of discarding the clean one.
+    class FlakyAnswers:
+        def __init__(self):
+            self.calls = 0
+            self.priorities = []
+
+        async def infer(self, name, instructions, packet, schema,
+                        **kw):
+            self.calls += 1
+            self.priorities.append(kw.get("priority"))
+            if self.calls in (1, 3):
+                exc = InferenceUnavailable("推論に失敗しました")
+                exc.failure_kind = "ValidationError"
+                raise exc
+            return {"answers": ANSWERS}, "fake-model"
+
+    fake = FlakyAnswers()
+    record = asyncio.run(measure(fake, TASK))
+    assert record["status"] == "measured"
+    assert record["exact_rate"] == 1.0
+    assert record["trials"] == 12
+    assert record["round_retries"] == 2
+    assert record["failures"] == [
+        "InferenceUnavailable:ValidationError"] * 2
+    # Ahead of ordinary background cognition, behind dialogue.
+    assert fake.priorities == [6] * fake.calls

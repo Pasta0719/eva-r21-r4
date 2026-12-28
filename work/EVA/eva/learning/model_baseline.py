@@ -538,9 +538,28 @@ def _failure_code(exc):
 
 
 def _failure_label(exc):
-    code = _failure_code(exc)
+    code = _failure_code(exc) or getattr(exc, "failure_kind", None)
     return (type(exc).__name__ + ":" + code if code
             else type(exc).__name__)
+
+
+# A round that produced no readable answers at all (schema
+# validation failed, empty content, generation truncated) is
+# instrument failure, not evidence about the model: on the real
+# machine (2026-12-28 13:33 JST) one of three rounds answered
+# (8/8 readable) and two died that way, so the measurement was
+# discarded as unmeasured despite a clean round.  Such rounds
+# are retried, bounded, until the required rounds have actually
+# answered or the extra attempts run out.  The rate is still
+# over answered trials only, thresholds unchanged; a model
+# that never produces a readable answer still ends unmeasured.
+MAX_EXTRA_ROUND_ATTEMPTS = 4
+# Certification-evidence measurement queues ahead of ordinary
+# background cognition (priority 14) instead of behind every
+# session turn: one measured round waited 71s in queue on the
+# real machine, and a two-skill sweep at that pace cannot
+# drain.  Dialogue (priority <= 2) still preempts it.
+MEASUREMENT_PRIORITY = 6
 
 
 async def _measure_once(deliberation, task, *, rounds=ROUNDS,
@@ -574,7 +593,7 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
         "format_mismatch": 0, "format_normalised": 0,
         "completed_rounds": 0, "failed_rounds": 0,
         "chunk_index": 0, "failures": [],
-        "route_waits": 0,
+        "route_waits": 0, "round_retries": 0,
         "identities": [], "chunk_size": None,
         "explicit_format": bool(explicit_format)}
     if isinstance(prior, dict) and prior.get(
@@ -633,7 +652,8 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                      "output_type": task.output_type,
                      "inputs": inputs},
                     schema, tokens=tokens, timeout=timeout,
-                    report_failure=True, lean_contract=True)
+                    report_failure=True, lean_contract=True,
+                    priority=MEASUREMENT_PRIORITY)
             except Exception as exc:  # measurement must not block
                 # A route-transient rejection measured the outage,
                 # not the model: wait for the route (bounded, and
@@ -660,6 +680,22 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                             checkpoint(dict(state))
                         await sleep(wait)
                         continue
+                if _failure_code(exc) is None and \
+                        type(exc).__name__ in (
+                        "InferenceUnavailable",
+                        "IncompleteGeneration") and \
+                        state.get("round_retries", 0) < \
+                        MAX_EXTRA_ROUND_ATTEMPTS and \
+                        (deadline is None or deadline
+                         - _time.monotonic() > 20.0):
+                    state["round_retries"] = \
+                        state.get("round_retries", 0) + 1
+                    state["failures"] = [
+                        *state["failures"],
+                        _failure_label(exc)][-12:]
+                    if checkpoint is not None:
+                        checkpoint(dict(state))
+                    continue
                 state["failures"] = [
                     *state["failures"], _failure_label(exc)][-12:]
                 failures_this_call += 1
@@ -681,6 +717,18 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
             answers = response.get("answers") \
                 if isinstance(response, dict) else None
             if not isinstance(answers, list):
+                if state.get("round_retries", 0) < \
+                        MAX_EXTRA_ROUND_ATTEMPTS and \
+                        (deadline is None or deadline
+                         - _time.monotonic() > 20.0):
+                    state["round_retries"] = \
+                        state.get("round_retries", 0) + 1
+                    state["failures"] = [
+                        *state["failures"],
+                        "invalid_response"][-12:]
+                    if checkpoint is not None:
+                        checkpoint(dict(state))
+                    continue
                 state["failures"] = [
                     *state["failures"], "invalid_response"][-12:]
                 failures_this_call += 1
@@ -747,6 +795,7 @@ async def _measure_once(deliberation, task, *, rounds=ROUNDS,
                      round(state["correct"] / state["readable"], 4)
                      if state["readable"] else None),
                  "route_waits": state.get("route_waits", 0),
+                 "round_retries": state.get("round_retries", 0),
                  "models": models_seen, **identity}
     partial = {"partial": dict(state),
                "rounds_completed": completed,

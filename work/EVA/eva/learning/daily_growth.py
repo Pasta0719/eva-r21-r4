@@ -844,6 +844,10 @@ def _baseline_attempt_transient(attempt):
     if any(code in reason for code in TRANSIENT_ROUTE_CODES):
         return True
     measurement = attempt.get("measurement") or {}
+    if measurement.get("route_waits"):
+        # The attempt already waited out route outages; its
+        # failure is entangled with them, not skill-specific.
+        return True
     failures = measurement.get("failures") or []
     if any(any(code in str(failure)
                for code in TRANSIENT_ROUTE_CODES)

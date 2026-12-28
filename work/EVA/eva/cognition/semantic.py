@@ -102,7 +102,7 @@ class Deliberation:
         self.store, self.router = store, router
 
     async def infer(self, name, instructions, packet, schema, tokens=500, *, timeout=55, report_failure=False, request_id=None, lean_contract=False,
-                    packet_budget=None, budget_feedback=None, diagnostics=None, retry_schema=True, adaptive=False, retry_length=True, model_preference=None, resource_ceiling=None, local_source_check=None):
+                    packet_budget=None, budget_feedback=None, diagnostics=None, retry_schema=True, adaptive=False, retry_length=True, model_preference=None, resource_ceiling=None, local_source_check=None, priority=14):
         if lean_contract:
             from .grounded_state import current
             if "current_eva" not in packet:
@@ -130,7 +130,7 @@ class Deliberation:
         request = InferenceRequest("think", [
             {"role": "system", "content": f"{PRINCIPLE}。{guideline}担当は{name}。{instructions}"},
             {"role": "user", "content": json.dumps(packet, ensure_ascii=False)},
-        ], response_schema=schema, token_budget=tokens, timeout=timeout, priority=14, local_only=True,
+        ], response_schema=schema, token_budget=tokens, timeout=timeout, priority=priority, local_only=True,
             packet=packet_budget or Packet(("prior_artifacts","known_names","concepts","memories")),
             budget_feedback=budget_feedback, diagnostics=diagnostics, retry_schema=retry_schema, adaptive_budget=adaptive,
             retry_length=retry_length, model_preference=model_preference, resource_ceiling=resource_ceiling,

@@ -211,7 +211,9 @@ class Router:
                 try:
                     self.queue.put_nowait((request.priority, next(self.order), request, future, handler))
                 except asyncio.QueueFull:
-                    future.set_exception(InferenceUnavailable("中断した背景推論を再開できません"))
+                    exc = InferenceUnavailable("中断した背景推論を再開できません")
+                    exc.queue_full = True
+                    future.set_exception(exc)
             else:
                 future.cancel()
             raise
@@ -386,6 +388,7 @@ class Router:
         exhausted = 0
         overfull = 0
         transport_failed = False
+        failure_kind = None
         _, primary, _, auto=self._policy(request)
         # One total allowance for the whole request, not one per
         # candidate: with the allowance reset per option, a reset
@@ -670,6 +673,7 @@ class Router:
                             and isinstance(exc, (httpx.NetworkError, httpx.ConnectTimeout))):
                         self.registry.transport_lost(model["backend_id"])
                     failures.append(f"{model['display_name']} ({type(exc).__name__})")
+                    failure_kind = type(exc).__name__
                     if isinstance(exc, httpx.NetworkError):
                         transport_failed = True
                     break
@@ -740,6 +744,11 @@ class Router:
             # the model (baseline re-measurement) may wait for
             # the route instead of counting this as an answer.
             exc.transport_failure = True
+        if failure_kind:
+            # Why the attempt produced no usable answer (schema
+            # validation, empty content, ...), so a measurement
+            # record can name it instead of a bare wrapper type.
+            exc.failure_kind = failure_kind
         raise exc
 
     async def _invoke(self, backend, model, candidate, attempt):
