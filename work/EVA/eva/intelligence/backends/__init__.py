@@ -250,12 +250,23 @@ class InferenceBackend:
         return response.json()
 
     async def health(self):
-        try:
-            await self.request("GET", {"ollama": "api/version", "llama.cpp": "health"}.get(self.kind, "v1/models"),
-                               timeout=3)
-            return True
-        except (httpx.HTTPError, ValueError):
-            return False
+        # A single 3s probe also fails when EVA's own event loop was
+        # busy with synchronous work and the request never really
+        # reached the server (2026-12-28: Glimmer answered external
+        # probes in 1-35ms while EVA marked it offline repeatedly).
+        # Retry a few times so a transient local stall is not
+        # reported as the model server being down; a server that is
+        # actually down still fails every attempt.
+        path = {"ollama": "api/version", "llama.cpp": "health"}.get(
+            self.kind, "v1/models")
+        for attempt in range(3):
+            try:
+                await self.request("GET", path, timeout=3)
+                return True
+            except (httpx.HTTPError, ValueError):
+                if attempt < 2:
+                    await asyncio.sleep(1)
+        return False
 
     async def list_models(self):
         if self.kind == "ollama":
